@@ -114,6 +114,14 @@ LEDs:
 
 All of this wiring lives in one place, [`common/util/Topology.h`](common/util/Topology.h). It is written as templates, so the same functions configure the serial link (hardware) and the UDP `NetworkNode` (simulator).
 
+The same link also carries one request/reply service (DataBus `ServiceLink`, see [DATABUS.md](../../docs/DATABUS.md#requestreply-servicelink)):
+
+| Service | Request → reply | Purpose |
+|:---|:---|:---|
+| `GetStatus` (`RID_GET_STATUS`) | `StatusRequestMsg` (GUI) → `PumpStatusMsg` (controller) | The controller's status, answered on its own thread. The GUI self-test calls it and checks the reply against `pump/status` |
+
+Each controller's `main` calls `PumpController::Serve(link.Services())`; `ConfigureServices()` in `Topology.h` registers the service on both sides, and `SerialLink::Services()` mirrors `NetworkNode::Services()`. The GUI keeps `QUERY` for its resync on reconnect, which also republishes the active alarms. The self-test passes on the simulator (UDP), the STM32F4 (RS-232) and the ESP32-S3 (Wi-Fi), each reply in 15-17 ms.
+
 ---
 
 ## Why DelegateMQ

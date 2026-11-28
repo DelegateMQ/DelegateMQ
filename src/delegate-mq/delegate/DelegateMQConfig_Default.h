@@ -277,6 +277,22 @@
     #define DMQ_NETWORK_NODE_MAX_TOPICS     16
 #endif
 
+// ServiceLink (request/reply): requests in flight at once per link; a request
+// past it fails with RequestStatus::TABLE_FULL. Each takes a dmq::Semaphore.
+#ifndef DMQ_SERVICE_MAX_PENDING
+    #define DMQ_SERVICE_MAX_PENDING         8
+#endif
+
+// ServiceLink: services (AddService()) per link
+#ifndef DMQ_SERVICE_MAX_SERVICES
+    #define DMQ_SERVICE_MAX_SERVICES        8
+#endif
+
+// ServiceLink: routes (AddRoute(), one per peer) per link
+#ifndef DMQ_SERVICE_MAX_ROUTES
+    #define DMQ_SERVICE_MAX_ROUTES          4
+#endif
+
 // Default SpyReporter send queue: DataBus messages waiting to go to dmq-spy.
 // When it's full, new ones are dropped (counted, reported by
 // SpyReporter::OnDropped). Override per instance via SpyReporter's constructor.

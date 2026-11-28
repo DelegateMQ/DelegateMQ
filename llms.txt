@@ -91,6 +91,25 @@ auto conn = dmq::databus::DataBus::Subscribe<float>(
 dmq::databus::DataBus::Publish<float>("sensor/temp", 25.5f);
 ```
 
+On bare metal (`DMQ_THREAD_NONE`, `DMQ_DATABUS` `ON`) local topics work in a super loop: `Publish()` runs the subscribers before it returns (sample `bare-metal/databus-local`). `NetworkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
+
+### DataBus request/reply (a remote call that returns a value)
+
+```cpp
+using namespace dmq::databus;
+// Both sides, before or after Start(): remote ID and serializers of the service
+node.Services().AddService<Req, Rep>(SVC_ID, reqSer, repSer);       // node: NetworkNode
+// Server: return the reply, or a status (REJECTED, ...); optional handler thread
+node.Services().Serve<Req, Rep>(SVC_ID, dmq::MakeDelegate(this, &Io::Handle), &ioThread);
+RequestResult<Rep> Io::Handle(const Req& r) { if (!Ok(r)) return RequestStatus::REJECTED; return Rep{...}; }
+// Client: blocking with a deadline, or async (result on the callback's thread)
+RequestResult<Rep> res = node.Services().Request<Req, Rep>(SVC_ID, req, 200ms);
+if (res) Use(*res.value); else Log(ToString(res.status));          // TIMEOUT, NO_SERVER, ...
+RequestId id = node.Services().RequestAsync<Req, Rep>(SVC_ID, req, 200ms, dmq::MakeDelegate(this, &X::OnRep, thread));
+```
+
+`ServiceLink` (`extras/databus/ServiceLink.h`) shares the DataBus link (one serial line or UDP port) with the topics. On a raw `Participant`: `ServiceLink link(participant, sendTransport)`, and call `ProcessTimeouts()` periodically for async timeouts. Several requesters: set node IDs (`DmqHeader::SetLocalNodeId()`, `AddPeer(name, addr, port, nodeId)`). `Cancel(id)`/`CancelAll()`; `Stop()` cancels requests in flight. Thread ports only.
+
 ## Threading and Async Model
 
 - The core library creates no threads; every thread is explicitly constructed by the application. The exceptions are opt-in helpers that each own one receive thread: `dmq::databus::NetworkNode` and `dmq::rpc::RemoteDispatcher`.
@@ -128,6 +147,7 @@ The samples bind async delegates with a raw `this` (`MakeDelegate(this, &X::F, m
 - A UDP SUB socket's `Receive()` waits up to 2 s (`DMQ_UDP_SUB_RECV_TIMEOUT_MS`) when idle; a thread that polls it between other work needs `SetRecvTimeout()` of a few ms.
 - `Participant` drops a sequence number it saw recently from the same sender (retries). A restarted sender reuses numbers: set `SetSeqHistoryExpiry()` to the sender's retry window and watch `OnDuplicateDropped`.
 - On ESP-IDF, FreeRTOS stack sizes (`DMQ_FREERTOS_STACK_WORDS`, `SetStackMem()`) are bytes, not words.
+- `ServiceLink::Request()` blocks: on the link's receive thread it returns `WOULD_DEADLOCK`; on a GUI or watchdog-monitored thread use `RequestAsync()`. A slow `Serve()` handler needs its own thread. A request re-sent after `TIMEOUT` runs the handler again: make commands set a state, not toggle one.
 - No FreeRTOS heap (`configSUPPORT_DYNAMIC_ALLOCATION = 0`): give every `Thread` `SetStackMem(stack, words)` and `SetQueueMem(buf, sizeof(buf))` with `uint8_t buf[Thread::QueueMemSize(maxQueueSize)]` before `CreateThread()`, or it faults. CMSIS-RTOS2 has the same two calls (stack in bytes). A thread on a static stack is ended by `ExitThread()` from another thread; deleting its `Thread` from its own callback faults. With `configSUPPORT_STATIC_ALLOCATION`, FreeRTOS mutexes live inside their objects: re-measure static xallocator pools.
 - One `std::cout`/`std::stringstream` in MCU firmware links all of iostreams (~160-200 KB of flash); use `printf`/`snprintf`.
 - Remote messages over `DMQ_MAX_MESSAGE_SIZE` (65535; 4096 with `DMQ_ALLOCATOR`) fail with `ERR_MESSAGE_TOO_LARGE`.

@@ -114,10 +114,22 @@ FREERTOS_QEMU_TARGETS = {
 
 # Samples with QEMU targets (build-<target> each, -DBM_TARGET=<target>, or
 # the spec's bm_target and cmake_args for a variant of one)
+# example/sample-projects/bare-metal/databus-local: DataBus in a bare-metal
+# super loop (local topics, DMQ_THREAD_NONE), on bare-metal/qemu's targets.
+# The one build of DataBus without threads.
+DATABUS_LOCAL_SAMPLE = "bare-metal/databus-local"
+DATABUS_LOCAL_TARGETS = {
+    "arm-m4": BARE_METAL_TARGETS["arm-m4"],
+}
+
 QEMU_TARGET_SAMPLES = {
     BARE_METAL_SAMPLE: BARE_METAL_TARGETS,
     FREERTOS_QEMU_SAMPLE: FREERTOS_QEMU_TARGETS,
+    DATABUS_LOCAL_SAMPLE: DATABUS_LOCAL_TARGETS,
 }
+
+# QEMU targets only: nothing else to configure, build or run
+QEMU_ONLY_SAMPLES = {BARE_METAL_SAMPLE, DATABUS_LOCAL_SAMPLE}
 
 # Skip reason for a bare-metal target on Windows whose toolchain or QEMU isn't
 # installed: the Linux run (docker/run.sh, which has them all) covers it.

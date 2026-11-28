@@ -1098,7 +1098,7 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
             continue
         if project_name in full_suite.QEMU_TARGET_SAMPLES:
             run_bare_metal(project_dir, passed, failed, skipped)
-            if project_name == full_suite.BARE_METAL_SAMPLE:
+            if project_name in full_suite.QEMU_ONLY_SAMPLES:
                 continue
         if project_name in WINDOWS_ONLY and not IS_WINDOWS:
             skipped.append((project_name, "Windows only"))

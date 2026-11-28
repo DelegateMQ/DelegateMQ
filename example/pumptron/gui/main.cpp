@@ -198,12 +198,27 @@ int main(int argc, char* argv[])
             dmq::databus::SpyLogSink::Attach(*reporter);
     }
 
+    // Subscribe to controller topics before System::Initialize() opens the link,
+    // so early packets from an already-running board never arrive unhandled.
+    if (selfTest)
+        gui::SubscribeSelfTest();
+    else
+        gui::UI::GetInstance().Subscribe();
+
+    auto cleanupSubscribers = [selfTest] {
+        if (selfTest)
+            gui::UnsubscribeSelfTest();
+        else
+            gui::UI::GetInstance().Shutdown();
+    };
+
     std::string error;
     if (!System::GetInstance().Initialize(options, error)) {
         fprintf(stderr, "Pumptron GUI: %s\n", error.c_str());
         if (spy.enabled)
             StopSpy();
         System::GetInstance().Shutdown();
+        cleanupSubscribers();
         return 1;
     }
 
@@ -241,6 +256,7 @@ int main(int argc, char* argv[])
             if (spy.enabled)
                 StopSpy();
             System::GetInstance().Shutdown();
+            cleanupSubscribers();
             return 1;
         }
         mqttStarted = true;
@@ -271,6 +287,7 @@ int main(int argc, char* argv[])
         NodeBridge::Stop();
     }
     System::GetInstance().Shutdown();
+    cleanupSubscribers();
 
     // The watchdog thread never returns from OnWatchdog(); skip static
     // destructors that would try to join it.

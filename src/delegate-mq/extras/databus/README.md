@@ -17,7 +17,7 @@ DelegateMQ has two distinct patterns for talking across threads/processes/machin
 | Multi-peer topology | Built in — `NetworkNode` manages any number of peers | One connection per `RemoteDispatcher` instance; the app manages multiple peers itself if it needs more than one |
 | Typical use | Sensor data, telemetry, status broadcasts, state that should reach whoever's currently interested | Commands, remote function calls, request/response where the caller needs to know the call landed |
 
-**Rule of thumb:** if you're asking "who needs to know this happened?" reach for DataBus. If you're asking "did that specific call succeed?" reach for RemoteDispatcher.
+**Rule of thumb:** if you're asking "who needs to know this happened?" reach for DataBus. If you're asking "did that specific call succeed?" reach for RemoteDispatcher. If you need the answer (a value, or why there's none) on a DataBus link, use its request/reply, `ServiceLink` (below): it shares the link with the topics.
 
 ## Quickstart
 
@@ -75,6 +75,8 @@ To span multiple processes over a network, see [Multi-Process Quickstart — `Ne
 - **Remote Distribution**: `dmq::databus::Participant` integration allows the `dmq::databus::DataBus` to span multiple physical nodes over any supported transport (UDP, TCP, ZeroMQ, etc.).
 - **Monitoring & Spying**: The `Monitor` API allows for global observation of all bus traffic, useful for logging, debugging, or UI dashboards.
 - **Type Safety**: Built on C++ templates to ensure type-safe data transmission.
+- **Request/Reply**: `ServiceLink` (`ServiceLink.h`, `NetworkNode::Services()`) sends a request to one peer and returns its handler's reply, or a `RequestStatus` saying why not (`TIMEOUT`, `REJECTED`, ...), blocking or async, on the same link as the topics. See [DATABUS.md](../../../../docs/DATABUS.md#requestreply-servicelink).
+- **Bare Metal**: local topics work without threads (`DMQ_THREAD_NONE`), in a super loop; see `example/sample-projects/bare-metal/databus-local`.
 
 ## Basic Usage
 

@@ -68,6 +68,16 @@ public:
     const LinkStats& GetLinkStats() const { return m_stats; }
     const std::string& GetLinkDescription() const { return m_linkDescription; }
 
+    /// Request/reply on the link to the controller (e.g. the GetStatus
+    /// service, RID_GET_STATUS). After Start().
+    dmq::databus::ServiceLink& Services()
+    {
+#if defined(PUMPTRON_HAVE_SERIAL)
+        if (m_serial) return m_serial->Services();
+#endif
+        return m_udp->Services();
+    }
+
     /// For dmq-monitor and dmq-thread (--monitor): register this node's threads
     /// with ThreadMonitor and give its link to NodeBridge for the health column.
     /// Call after Initialize(), with NodeBridge started.

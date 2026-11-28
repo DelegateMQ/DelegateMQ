@@ -31,6 +31,7 @@
     - [Status — NetworkNode signals](#status--networknode-signals)
   - [Design Philosophy](#design-philosophy)
   - [Pub/Sub vs. RPC](#pubsub-vs-rpc)
+  - [Request/Reply (ServiceLink)](#requestreply-servicelink)
   - [Features](#features)
   - [Threading and Performance](#threading-and-performance)
   - [Quality of Service (QoS)](#quality-of-service-qos)
@@ -269,12 +270,48 @@ A plain non-zero `Receive()`/`ProcessIncoming()` result during `NetworkNode`'s n
 
 ## Pub/Sub vs. RPC
 
-| | `dmq::databus::DataBus` (Pub/Sub) | `dmq::RemoteChannel` (RPC) |
-|:---|:---|:---|
-| **Paradigm** | Data-centric (State) | Call-centric (Action) |
-| **Arguments** | One typed value `void(T)` | Arbitrary `RetType(A, B, C, ...)` |
-| **Addressing**| Topic string | Remote ID |
-| **Return Value**| None | None (`RemoteInvokeWait()` can block until the remote ACKs) |
+| | `dmq::databus::DataBus` (Pub/Sub) | `dmq::databus::ServiceLink` (Request/Reply) | `dmq::RemoteChannel` (RPC) |
+|:---|:---|:---|:---|
+| **Paradigm** | Data-centric (State) | Confirmed command or query | Call-centric (Action) |
+| **Arguments** | One typed value `void(T)` | One request `Req`, one reply `Rep` | Arbitrary `RetType(A, B, C, ...)` |
+| **Addressing**| Topic string | Remote ID, to one peer | Remote ID |
+| **Return Value**| None | The reply, or a status saying why not | None (`RemoteInvokeWait()` can block until the remote ACKs) |
+| **Link** | Any DataBus link | The same DataBus link as the topics | Its own (`RemoteDispatcher`) |
+
+## Request/Reply (`ServiceLink`)
+
+Publish/subscribe is one-way. When the sender needs the answer (read a parameter from an I/O board, open a valve and know it opened), use request/reply on the same link (`extras/databus/ServiceLink.h`):
+
+```cpp
+// Both sides, before or after Start(): the service's remote ID and serializers
+node.Services().AddService<ReadParamReq, ReadParamRep>(READ_PARAM_ID, reqSer, repSer);
+
+// Server: the handler's result goes back to the requester
+node.Services().Serve<ReadParamReq, ReadParamRep>(READ_PARAM_ID, MakeDelegate(this, &Io::ReadParam), &ioThread);
+RequestResult<ReadParamRep> Io::ReadParam(const ReadParamReq& req) {
+    if (!Valid(req)) return RequestStatus::REJECTED;
+    return ReadParamRep{ ... };                         // OK
+}
+
+// Client: blocking, with a deadline ...
+auto r = node.Services().Request<ReadParamReq, ReadParamRep>(READ_PARAM_ID, req, 200ms);
+if (r) Use(*r.value); else Report(ToString(r.status));
+
+// ... or asynchronous: the result (or TIMEOUT, CANCELLED, ...) on a thread of yours
+node.Services().RequestAsync<ReadParamReq, ReadParamRep>(READ_PARAM_ID, req, 200ms,
+    MakeDelegate(this, &Process::OnReadParam, processThread));
+```
+
+- **Where:** `NetworkNode::Services()`, or a `ServiceLink` on any `Participant` (a serial link: `ServiceLink link(participant, transport)`, as Pumptron's `SerialLink` does). Requests and replies share the link with its topics: one serial line or one UDP port.
+- **A status, always:** `RequestResult<Rep>` holds the reply's value, or a `RequestStatus`: `TIMEOUT`, `CANCELLED`, `REJECTED` (the server's handler refused), `NO_SERVER`, `UNKNOWN_SERVICE`, `TABLE_FULL`, `NO_ROUTE`, `WOULD_DEADLOCK`, `SEND_FAILED`, `BAD_MESSAGE`, `HANDLER_FAILED`.
+- **On the wire:** the service's own serializers write the payload, followed by an 8-byte trailer (request ID, requester node ID, request or reply, status, version). Any serializer works, and the `DmqHeader` is unchanged.
+- **Several requesters:** a reply goes back by the requester's node ID (`DmqHeader::SetLocalNodeId()`, `NetworkNode::AddPeer(name, addr, port, nodeId)`). One peer without a node ID works; with several, give each one, or a reply fails with `NO_ROUTE` rather than reach the wrong node.
+- **Threads:** the link's receive thread receives requests and replies. A blocking `Request()` on it returns `WOULD_DEADLOCK`; a slow server handler belongs on a handler thread (`Serve(..., &thread)`) so it doesn't hold up the link's other traffic. `RequestAsync()` timeouts are swept by `ProcessTimeouts()` (`NetworkNode` calls it on its thread).
+- **Memory:** fixed tables, `DMQ_SERVICE_MAX_PENDING` (8) requests in flight, `DMQ_SERVICE_MAX_SERVICES` (8), `DMQ_SERVICE_MAX_ROUTES` (4). Each pending slot's `dmq::Semaphore` is created lazily on its first blocking `Request()`, so a `NetworkNode` (or async-only link) that never makes blocking requests creates no semaphores. A full pending table fails the request with `TABLE_FULL`. `AddRoute()` faults when the route table is full; `TryAddRoute()` returns `false` instead (`NetworkNode` uses it per peer and logs a warning rather than faulting if `MaxPeers > DMQ_SERVICE_MAX_ROUTES`, with requests to that peer failing with `NO_ROUTE`). Late or unroutable replies are counted (`GetDroppedCount()`) and reported (`OnDropped()`).
+- **Retries:** send through a reliable transport (`NetworkNode` and Pumptron's `SerialLink` do). A transport retry is dropped as a duplicate on the server, but a request the application sends again after a timeout runs the handler again: make commands set a state, not toggle one.
+- **Cancel:** `Cancel(id)`, `CancelAll()` (e.g. on an E-stop); `Stop()` cancels the requests in flight.
+
+Pumptron's GUI self-test asks the controller for its status this way (`GetStatus`, `RID_GET_STATUS`): over UDP to the simulator and the ESP32-S3, and over RS-232 to the STM32F4. Thread ports only (it waits on semaphores); not with `DMQ_THREAD_NONE`.
 
 ## Features
 
@@ -290,6 +327,7 @@ A plain non-zero `Receive()`/`ProcessIncoming()` result during `NetworkNode`'s n
 ## Threading and Performance
 
 - **No hidden threads**: You control the CPU via application threads (`NetworkNode` owns its one receive thread).
+- **No threads at all**: on bare metal (`DMQ_THREAD_NONE`, with `DMQ_DATABUS` `ON`, off by default there) local topics work in a super loop: every `Publish()` runs its subscribers before it returns. [`bare-metal/databus-local`](../example/sample-projects/bare-metal/databus-local/README.md) runs modules joined only by topics, with a late subscriber and a rate-limited one, on a Cortex-M4 under QEMU. `NetworkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
 - **Publishing**: Runs on the caller's thread. Synchronous subscribers are called there, async subscribers are queued to their own thread, and remote sends happen there too unless the participant has a send thread (`NetworkNode` sets one).
 - **Receiving**: Polled via `Participant::ProcessIncoming()`.
 - **Latency**: Dominated by transport timeouts and OS scheduler wake-ups.

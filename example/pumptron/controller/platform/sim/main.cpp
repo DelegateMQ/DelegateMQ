@@ -112,6 +112,7 @@ static void MainTask(void*)
     static pump::LinkErrorReporter errorReporter(link, pumpController);
 
     ConfigureControllerLink(link);
+    pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.Start("Controller", CONTROLLER_UDP_PORT);
     link.AddPeer("GUI", "127.0.0.1", GUI_UDP_PORT);
 

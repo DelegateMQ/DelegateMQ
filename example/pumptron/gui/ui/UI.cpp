@@ -259,8 +259,11 @@ void RegisterStringifiers()
     pumptron::RegisterStringifiers();   // common/util/Stringifiers.cpp, shared with the controller
 }
 
-void UI::Run(const std::string& linkDescription)
+void UI::Subscribe()
 {
+    if (m_controllerWatch)
+        return;
+
     m_thread.SetDroppedHandler(MakeDelegate(this, &UI::OnMessageDropped));
     m_thread.CreateThread(WATCHDOG_TIMEOUT);
 
@@ -277,6 +280,11 @@ void UI::Run(const std::string& linkDescription)
         MakeDelegate(this, &UI::OnControllerHeartbeat),
         MakeDelegate(this, &UI::OnControllerLost),
         &m_thread));
+}
+
+void UI::Run(const std::string& linkDescription)
+{
+    Subscribe();
 
     m_sliderRpm = m_lastSentRpm = DEFAULT_SETPOINT_RPM;
     AddEvent("Pumptron GUI started on " + linkDescription);
@@ -437,7 +445,6 @@ void UI::Run(const std::string& linkDescription)
     });
 
     screen.Loop(app);
-    Shutdown();
 }
 
 void UI::Shutdown()

@@ -324,6 +324,49 @@ int NetworkNodeTestMain() {
         sub.Close();
     }
 
+    // ------------------------------------------------------------------
+    // Request/reply over real UDP (Services()): a blocking request and an
+    // async one from GUI to Controller, replies routed back by node ID; and
+    // Stop() releasing a request in flight.
+    // ------------------------------------------------------------------
+    {
+        constexpr DelegateRemoteId DOUBLE_ID = 3100;
+        NetworkNode<NetworkNodeTestTransport> gui, controller;
+        DMQ_ASSERT_TRUE(gui.Start("SvcGui", 15330));
+        DMQ_ASSERT_TRUE(controller.Start("SvcCtrl", 15331));
+        // One process: both sides send the same (unset) node ID, so each
+        // knows the other as node 0, its only peer
+        gui.AddPeer("SvcCtrl", "127.0.0.1", 15331);
+        controller.AddPeer("SvcGui", "127.0.0.1", 15330);
+
+        gui.Services().AddService<int, int>(DOUBLE_ID, serializer, serializer);
+        controller.Services().AddService<int, int>(DOUBLE_ID, serializer, serializer);
+        controller.Services().Serve<int, int>(DOUBLE_ID, MakeDelegate(+[](const int& v) {
+            return RequestResult<int>(v * 2);
+        }));
+
+        auto r = gui.Services().Request<int, int>(DOUBLE_ID, 21, std::chrono::seconds(2));
+        DMQ_ASSERT_TRUE(r && *r.value == 42);
+
+        std::atomic<int> asyncValue{0};
+        auto onResult = MakeDelegate(std::function<void(RequestResult<int>)>(
+            [&](RequestResult<int> res) { asyncValue = res ? *res.value : -1; }));
+        DMQ_ASSERT_TRUE((gui.Services().RequestAsync<int, int>(DOUBLE_ID, 5, std::chrono::seconds(2), onResult) != 0));
+        DMQ_ASSERT_TRUE((WaitFor([&] { return asyncValue.load() != 0; }, std::chrono::seconds(3))));
+        DMQ_ASSERT_TRUE(asyncValue == 10);
+
+        // Stop() cancels a request still waiting for its reply
+        controller.Stop();
+        std::atomic<int> status{-1};
+        std::thread caller([&] {
+            status = static_cast<int>(gui.Services().Request<int, int>(DOUBLE_ID, 1, std::chrono::seconds(10)).status);
+        });
+        DMQ_ASSERT_TRUE((WaitFor([&] { return gui.Services().GetPendingCount() > 0; }, std::chrono::seconds(2))));
+        gui.Stop();
+        caller.join();
+        DMQ_ASSERT_TRUE(status == static_cast<int>(RequestStatus::CANCELLED));
+    }
+
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif
     return 0;

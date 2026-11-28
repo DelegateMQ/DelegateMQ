@@ -406,7 +406,7 @@ def build_samples(use_clang=False, clean=False, full=False):
             if full_suite.sample_name(dirpath) in full_suite.QEMU_TARGET_SAMPLES:
                 configure_bare_metal(dirpath, clean, full)
                 dirnames.clear()
-                if full_suite.sample_name(dirpath) == full_suite.BARE_METAL_SAMPLE:
+                if full_suite.sample_name(dirpath) in full_suite.QEMU_ONLY_SAMPLES:
                     continue
 
             # transport/serializer: one build directory per combination

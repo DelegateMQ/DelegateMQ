@@ -145,6 +145,7 @@ static void StartupTask(void*)
     }
 
     ConfigureControllerLink(link);
+    pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.GetSendThread().SetStackMem(s_linkTxStack, LINK_TX_STACK_WORDS);
     link.GetSendThread().SetThreadPriority(PRIORITY_LINK);
     link.Start("GUI", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT);

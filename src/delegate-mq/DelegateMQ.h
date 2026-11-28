@@ -303,6 +303,9 @@
     #include "extras/databus/DataBus.h"
     #include "extras/databus/Participant.h"
     #include "extras/databus/DeadlineSubscription.h"
+    #if defined(DMQ_HAS_THREADING)
+        #include "extras/databus/ServiceLink.h"     // request/reply on a DataBus link
+    #endif
 #endif
 
 

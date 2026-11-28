@@ -60,12 +60,14 @@ bool System::Initialize(const Options& options, std::string& error)
         m_udp.emplace();
         ConfigureGuiLink(*m_udp);
         ConnectLinkSignals(*m_udp);
+        // Add the peer before Start() so an immediate QUERY sent in response to
+        // the first incoming heartbeat already has an outbound route.
+        m_udp->AddPeer("Controller", options.udpHost.c_str(), CONTROLLER_UDP_PORT);
         if (!m_udp->Start("GUI", GUI_UDP_PORT)) {
             error = "could not open UDP port " + std::to_string(GUI_UDP_PORT);
             m_udp.reset();
             return false;
         }
-        m_udp->AddPeer("Controller", options.udpHost.c_str(), CONTROLLER_UDP_PORT);
         if (options.udpHost == "127.0.0.1")
             m_linkDescription = "UDP localhost:" + std::to_string(CONTROLLER_UDP_PORT) + " (simulator)";
         else

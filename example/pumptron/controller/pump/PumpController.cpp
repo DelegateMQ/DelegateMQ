@@ -375,6 +375,19 @@ void PumpController::OnGuiLinkLost()
 // Publishing
 // ---------------------------------------------------------------------------
 
+void PumpController::Serve(dmq::databus::ServiceLink& services)
+{
+    // On m_thread, like every other handler here: the state it reads is
+    // this thread's alone, so no lock is needed
+    services.Serve<StatusRequestMsg, PumpStatusMsg>(RID_GET_STATUS,
+        dmq::MakeDelegate(this, &PumpController::GetStatus), &m_thread);
+}
+
+dmq::databus::RequestResult<PumpStatusMsg> PumpController::GetStatus(const StatusRequestMsg&)
+{
+    return PumpStatusMsg(m_state, m_fault, m_setpointRpm);
+}
+
 void PumpController::PublishStatus()
 {
     DataBus::Publish<PumpStatusMsg>(topics::STATUS, PumpStatusMsg(m_state, m_fault, m_setpointRpm));

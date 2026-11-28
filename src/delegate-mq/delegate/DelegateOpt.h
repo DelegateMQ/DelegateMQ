@@ -435,6 +435,18 @@ namespace dmq
     /// via NetworkNode's MaxTopics template parameter.
     inline constexpr size_t NETWORK_NODE_MAX_TOPICS = DMQ_NETWORK_NODE_MAX_TOPICS;
 
+    /// @brief ServiceLink: requests in flight at once per link (fixed table).
+    /// Override via DMQ_SERVICE_MAX_PENDING in delegatemqconfig.h.
+    inline constexpr size_t SERVICE_MAX_PENDING = DMQ_SERVICE_MAX_PENDING;
+
+    /// @brief ServiceLink: services per link (AddService()).
+    /// Override via DMQ_SERVICE_MAX_SERVICES in delegatemqconfig.h.
+    inline constexpr size_t SERVICE_MAX_SERVICES = DMQ_SERVICE_MAX_SERVICES;
+
+    /// @brief ServiceLink: routes per link (AddRoute(), one per peer).
+    /// Override via DMQ_SERVICE_MAX_ROUTES in delegatemqconfig.h.
+    inline constexpr size_t SERVICE_MAX_ROUTES = DMQ_SERVICE_MAX_ROUTES;
+
     /// @brief Default SpyReporter send queue size (messages waiting to go to dmq-spy).
     /// Override via DMQ_SPY_REPORTER_QUEUE_SIZE in delegatemqconfig.h, or per
     /// instance via SpyReporter's constructor.

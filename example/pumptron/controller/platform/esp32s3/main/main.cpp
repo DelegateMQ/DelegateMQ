@@ -197,6 +197,7 @@ extern "C" void app_main()
     static pump::LinkErrorReporter errorReporter(link, pumpController);
 
     ConfigureControllerLink(link);
+    pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.SetCoreAffinity(NET_CORE_MASK);
     if (!link.Start("Controller", CONTROLLER_UDP_PORT)) {
         printf("Controller: ERROR - could not open UDP port %u\n", CONTROLLER_UDP_PORT);

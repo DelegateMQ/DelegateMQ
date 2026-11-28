@@ -394,3 +394,6 @@ dump_*.txt
 
 # PlatformIO
 .pio/
+
+# Local developer environment notes (host IPs, COM ports, tool paths)
+/LOCAL-ENV.md

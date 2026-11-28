@@ -16,6 +16,14 @@
 
 namespace pumptron {
 
+/// Request/reply services, registered the same on both sides (each a remote
+/// ID with its request and reply serializers; see ServiceLink.h)
+template <typename Link>
+void ConfigureServices(Link& link)
+{
+    link.Services().template AddService<StatusRequestMsg, PumpStatusMsg>(RID_GET_STATUS, serStatusRequest, serStatus);
+}
+
 /// Controller side: publishes status/telemetry/alarms, receives commands.
 template <typename Link>
 void ConfigureControllerLink(Link& link)
@@ -32,6 +40,10 @@ void ConfigureControllerLink(Link& link)
     // High-rate or self-healing: newest value wins -> fire-and-forget.
     link.template Send<TelemetryMsg> (topics::TELEMETRY,     RID_TELEMETRY,     serTelemetry, Rel::UNRELIABLE);
     link.template Send<HeartbeatMsg> (topics::HB_CONTROLLER, RID_HB_CONTROLLER, serHeartbeat, Rel::UNRELIABLE);
+
+    // Request/reply: the GUI asks for the status, the controller answers
+    // (PumpController::Serve() installs the handler)
+    ConfigureServices(link);
 }
 
 /// GUI side: the mirror image of ConfigureControllerLink().
@@ -48,6 +60,8 @@ void ConfigureGuiLink(Link& link)
 
     link.template Send<PumpCommandMsg>(topics::CMD,    RID_CMD,    serCommand,   Rel::RELIABLE);
     link.template Send<HeartbeatMsg>  (topics::HB_GUI, RID_HB_GUI, serHeartbeat, Rel::UNRELIABLE);
+
+    ConfigureServices(link);
 }
 
 } // namespace pumptron
