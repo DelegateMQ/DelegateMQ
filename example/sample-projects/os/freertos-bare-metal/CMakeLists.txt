@@ -7,6 +7,10 @@
 #     arm-m3   Cortex-M3, arm-none-eabi-gcc, FreeRTOS GCC/ARM_CM3, QEMU mps2-an385
 #     cmake -B build-arm-m3 -G Ninja -DBM_TARGET=arm-m3
 #
+#   No FreeRTOS heap at all (with BM_TARGET): configSUPPORT_DYNAMIC_ALLOCATION
+#   = 0, no heap_x.c, and main_static.cpp's checks instead of the full tests:
+#     cmake -B build-arm-m3-static -G Ninja -DBM_TARGET=arm-m3 -DFREERTOS_STATIC_ONLY=ON
+#
 # targets/<name>/ has toolchain.cmake (compilers, flags, FreeRTOS port; read
 # before project()) and target.cmake (startup code, linker script, bsp.c).
 
@@ -14,6 +18,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 set(BM_TARGET "" CACHE STRING "Cortex-M target: a folder in targets/ (arm-m3); empty for the Win32 simulator")
+option(FREERTOS_STATIC_ONLY "With BM_TARGET: no FreeRTOS heap (configSUPPORT_DYNAMIC_ALLOCATION = 0), main_static.cpp" OFF)
 
 if(BM_TARGET)
     set(BM_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/targets/${BM_TARGET}")
@@ -22,6 +27,12 @@ if(BM_TARGET)
     endif()
     # Cross compiler, flags and FreeRTOS port: must be set before project()
     include("${BM_TARGET_DIR}/toolchain.cmake")
+    if(FREERTOS_STATIC_ONLY)
+        # No heap_x.c: a FreeRTOS allocation anywhere fails to link
+        set(FREERTOS_HEAP "none")
+    endif()
+elseif(FREERTOS_STATIC_ONLY)
+    message(FATAL_ERROR "FREERTOS_STATIC_ONLY needs a Cortex-M BM_TARGET (e.g. -DBM_TARGET=arm-m3)")
 elseif (CMAKE_HOST_SYSTEM_NAME MATCHES "Windows")
     if (${CMAKE_GENERATOR_PLATFORM} MATCHES "Win32")
         message(STATUS "32-bit architecture (Win32) set.")
@@ -63,8 +74,14 @@ source_group("FreeRTOS Files" FILES ${FREERTOS_SOURCES})
 if(BM_TARGET)
     # The tests, DelegateMQ and the FreeRTOS kernel; the target adds startup
     # code, FreeRTOS hooks and the timer interrupt
-    add_executable(${DELEGATE_APP} main_delegate.cpp
-        ${DMQ_PORT_SOURCES} ${FREERTOS_SOURCES} ${DMQ_LIB_SOURCES})
+    if(FREERTOS_STATIC_ONLY)
+        add_executable(${DELEGATE_APP} main_static.cpp
+            ${DMQ_PORT_SOURCES} ${FREERTOS_SOURCES} ${DMQ_LIB_SOURCES})
+        target_compile_definitions(${DELEGATE_APP} PRIVATE FREERTOS_STATIC_ONLY)
+    else()
+        add_executable(${DELEGATE_APP} main_delegate.cpp
+            ${DMQ_PORT_SOURCES} ${FREERTOS_SOURCES} ${DMQ_LIB_SOURCES})
+    endif()
     target_include_directories(${DELEGATE_APP} PRIVATE
         .
         ${DMQ_INCLUDE_DIR}
@@ -79,6 +96,8 @@ endif()
 # Win32 simulator: every source file in this folder (main.c is the
 # simulator's entry point)
 file(GLOB SOURCES "${CMAKE_SOURCE_DIR}/*.c*" "${CMAKE_SOURCE_DIR}/*.h")
+# main_static.cpp is the FREERTOS_STATIC_ONLY Cortex-M build's
+list(FILTER SOURCES EXCLUDE REGEX "main_static\\.cpp$")
 
 # Collect DelegateMQ port/extras source files
 list(APPEND SOURCES ${DMQ_PORT_SOURCES})

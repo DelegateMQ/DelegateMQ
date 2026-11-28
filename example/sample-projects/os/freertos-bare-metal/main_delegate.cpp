@@ -819,7 +819,9 @@ extern "C" void main_delegate(void)
     xSystemTimer = xTimerCreate("SysTimer", mainTIMER_FREQUENCY_MS, pdTRUE, NULL, TimerCallback);
     xTimerStart(xSystemTimer, 0);
 
-    xTaskCreate(RunTestsTask, "MainTask", 2048, NULL, 2, NULL);
+    // The tests keep several Threads on this stack: with static allocation each
+    // holds its queue's and semaphores' control blocks (about 400 bytes on Cortex-M)
+    xTaskCreate(RunTestsTask, "MainTask", 3072, NULL, 2, NULL);
 
     // Test 9: a gated thread created before the scheduler starts
     static StartGate earlyGate;

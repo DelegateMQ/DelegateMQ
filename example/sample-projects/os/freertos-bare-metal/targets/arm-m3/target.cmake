@@ -22,9 +22,10 @@ target_compile_definitions(${DELEGATE_APP} PRIVATE
     DMQ_XALLOCATOR_STATIC_POOLS
     DMQ_XALLOC_POOL_16=8        # peak 4
     DMQ_XALLOC_POOL_32=48       # peak 37
-    DMQ_XALLOC_POOL_64=12       # peak 7
-    DMQ_XALLOC_POOL_128=4       # peak 1
-    DMQ_XALLOC_POOL_512=2       # peak 1
+    DMQ_XALLOC_POOL_64=12       # peak 5
+    DMQ_XALLOC_POOL_128=8       # peak 5: a Signal's state, which holds its mutex
+    DMQ_XALLOC_POOL_256=4       # peak 1: an async-wait call's message (semaphore and mutex inside)
+    DMQ_XALLOC_POOL_1024=2      # peak 1: Test 10's new Thread (queue and semaphore control blocks inside)
 )
 
 # Every call to malloc, calloc or realloc -- C++ new included -- goes through

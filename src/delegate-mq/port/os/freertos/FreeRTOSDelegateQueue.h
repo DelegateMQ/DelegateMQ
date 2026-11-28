@@ -52,9 +52,17 @@
 ///
 /// @note Requires configUSE_COUNTING_SEMAPHORES == 1 in the application's
 /// FreeRTOSConfig.h (needed for xSemaphoreCreateCounting).
+///
+/// Memory: with configSUPPORT_STATIC_ALLOCATION == 1 the three control blocks
+/// live inside this object, and SetStorage() supplies the lanes' storage
+/// (MemSize(capacity) bytes), so Create() takes nothing from the FreeRTOS
+/// heap. Without SetStorage() the lanes' storage comes from the heap
+/// (xQueueCreate()), which configSUPPORT_DYNAMIC_ALLOCATION == 0 doesn't
+/// allow: Create() then faults (DMQ_ASSERT).
 
 #include "FreeRTOSHeaders.h"
 #include "port/os/common/ThreadMsg.h"
+#include <cstdint>
 
 namespace dmq::os {
 
@@ -67,6 +75,23 @@ public:
     FreeRTOSDelegateQueue(const FreeRTOSDelegateQueue&) = delete;
     FreeRTOSDelegateQueue& operator=(const FreeRTOSDelegateQueue&) = delete;
 
+    /// Bytes of lane storage SetStorage() needs for 'capacity' messages per lane
+    static constexpr size_t MemSize(size_t capacity) { return 2 * capacity * sizeof(ThreadMsg*); }
+
+    /// Use 'storage' (at least MemSize(capacity) bytes, outliving this object)
+    /// for both lanes instead of the heap. Call before Create(); nullptr goes
+    /// back to the heap. Needs configSUPPORT_STATIC_ALLOCATION == 1.
+    void SetStorage(uint8_t* storage, size_t bytes)
+    {
+        DMQ_ASSERT_TRUE(!IsCreated());
+#if (configSUPPORT_STATIC_ALLOCATION != 1)
+        // xQueueCreateStatic(): set configSUPPORT_STATIC_ALLOCATION to 1
+        DMQ_ASSERT_TRUE(storage == nullptr);
+#endif
+        m_storage = storage;
+        m_storageBytes = (storage != nullptr) ? bytes : 0;
+    }
+
     /// Create the underlying URGENT and NORMAL queues, each with room for
     /// 'capacity' pointers, plus the counting semaphore doorbell (max count
     /// 2 * capacity, matching the combined capacity of both lanes).
@@ -77,12 +102,38 @@ public:
         if (m_highQueue && m_normalQueue && m_countSem)
             return true;
 
-        if (!m_highQueue)
-            m_highQueue = xQueueCreate(static_cast<UBaseType_t>(capacity), sizeof(ThreadMsg*));
-        if (!m_normalQueue)
-            m_normalQueue = xQueueCreate(static_cast<UBaseType_t>(capacity), sizeof(ThreadMsg*));
-        if (!m_countSem)
-            m_countSem = xSemaphoreCreateCounting(static_cast<UBaseType_t>(capacity * 2), 0);
+        const UBaseType_t cap = static_cast<UBaseType_t>(capacity);
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        if (m_storage != nullptr) {
+            // Too small for the thread's queue size: see FreeRTOSThread::SetQueueMem()
+            DMQ_ASSERT_TRUE(m_storageBytes >= MemSize(capacity));
+            uint8_t* const normalStorage = m_storage + capacity * sizeof(ThreadMsg*);
+            if (!m_highQueue)
+                m_highQueue = xQueueCreateStatic(cap, sizeof(ThreadMsg*), m_storage, &m_highBuf);
+            if (!m_normalQueue)
+                m_normalQueue = xQueueCreateStatic(cap, sizeof(ThreadMsg*), normalStorage, &m_normalBuf);
+        }
+        else
+#endif
+        {
+#if (configSUPPORT_DYNAMIC_ALLOCATION == 1)
+            if (!m_highQueue)
+                m_highQueue = xQueueCreate(cap, sizeof(ThreadMsg*));
+            if (!m_normalQueue)
+                m_normalQueue = xQueueCreate(cap, sizeof(ThreadMsg*));
+#else
+            // No FreeRTOS heap (configSUPPORT_DYNAMIC_ALLOCATION == 0): the
+            // queue needs static storage, FreeRTOSThread::SetQueueMem()
+            DMQ_ASSERT_TRUE(m_storage != nullptr);
+#endif
+        }
+        if (!m_countSem) {
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+            m_countSem = xSemaphoreCreateCountingStatic(cap * 2, 0, &m_semBuf);
+#else
+            m_countSem = xSemaphoreCreateCounting(cap * 2, 0);
+#endif
+        }
 
         if (!m_highQueue || !m_normalQueue || !m_countSem) {
             Destroy();
@@ -181,6 +232,13 @@ private:
     QueueHandle_t m_highQueue = nullptr;
     QueueHandle_t m_normalQueue = nullptr;
     SemaphoreHandle_t m_countSem = nullptr;
+    uint8_t* m_storage = nullptr;      // SetStorage(): both lanes, or nullptr (heap)
+    size_t m_storageBytes = 0;
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+    StaticQueue_t m_highBuf;           // control blocks, in this object
+    StaticQueue_t m_normalBuf;
+    StaticSemaphore_t m_semBuf;
+#endif
 };
 
 } // namespace dmq::os

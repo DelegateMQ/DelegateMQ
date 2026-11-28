@@ -91,7 +91,7 @@ Common settings for a microcontroller, on top of the OS port and transport:
 | No exceptions | Build with `-fno-exceptions`; `DMQ_ASSERTS` turns on by itself (faults call `FaultHandler`) |
 | No RTTI | Build with `-fno-rtti` (`DMQ_NO_RTTI` follows) |
 | Deterministic allocation, no fragmentation | `DMQ_ALLOCATOR` (fixed-block pools) |
-| No heap at all | `DMQ_ALLOCATOR` with `DMQ_XALLOCATOR_STATIC_POOLS` and pool sizes from `xalloc_print_pool_config()` |
+| No heap at all | `DMQ_ALLOCATOR` with `DMQ_XALLOCATOR_STATIC_POOLS` and pool sizes from `xalloc_print_pool_config()`. On FreeRTOS or CMSIS-RTOS2, also `Thread::SetStackMem()` and `SetQueueMem()`; FreeRTOS then runs with `configSUPPORT_DYNAMIC_ALLOCATION = 0` ([SAFETY.md](SAFETY.md#no-heap-after-startup-static-pools)) |
 | Smaller flash | `DMQ_DATABUS` `OFF` (already the default on RTOS and bare-metal ports), `DMQ_SERIALIZE_NONE` and `DMQ_TRANSPORT_NONE` if unused, `DMQ_UTIL` `OFF` without `Timer`, monitors or `ReliableTransport`. And no iostreams in your firmware ([pitfall](APP-GUIDE.md#pitfalls)) |
 
 Every option, with its default: [`DelegateMQConfig_Template.h`](../src/delegate-mq/delegate/DelegateMQConfig_Template.h).

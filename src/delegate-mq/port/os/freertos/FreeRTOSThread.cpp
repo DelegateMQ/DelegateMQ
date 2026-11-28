@@ -48,6 +48,15 @@ FreeRTOSThread::~FreeRTOSThread()
 {
     ExitThread();
 
+    // A static task that exited itself still runs on m_tcb and its stack
+    // until it parks: wait for that, then delete it. Deleting this Thread from
+    // its own callback can't: the task would park on freed memory.
+    if (m_parkedTask != nullptr) {
+        DMQ_ASSERT_TRUE(m_parkedTask != xTaskGetCurrentTaskHandle());
+        ReapStaticTask(m_parkedTask);
+        m_parkedTask = nullptr;
+    }
+
     {
         const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
         FreeRTOSThread** pp = &GetWatchdogHead();
@@ -79,15 +88,76 @@ FreeRTOSThread::~FreeRTOSThread()
 //----------------------------------------------------------------------------
 void FreeRTOSThread::SetStackMem(StackType_t* stackBuffer, uint32_t stackSizeInWords)
 {
+    DMQ_ASSERT_TRUE(!IsThreadCreated());
+    DMQ_ASSERT_TRUE(stackBuffer == nullptr || stackSizeInWords > 0);
 #if (configSUPPORT_STATIC_ALLOCATION != 1)
     // A static stack needs xTaskCreateStatic(): set
     // configSUPPORT_STATIC_ALLOCATION to 1 in FreeRTOSConfig.h
     DMQ_ASSERT_TRUE(stackBuffer == nullptr);
+#elif (defined(ESP_PLATFORM) || (defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1))) && \
+      (!defined(INCLUDE_eTaskGetState) || (INCLUDE_eTaskGetState != 1))
+    // SMP: ReapStaticTask() needs eTaskGetState() to wait until the parked
+    // task is off the other core before deleting it. Set
+    // INCLUDE_eTaskGetState to 1 in FreeRTOSConfig.h (a fault here, not an
+    // #error, so SMP builds that use no static stack still compile)
+    DMQ_ASSERT_TRUE(stackBuffer == nullptr);
 #endif
-    if (stackBuffer && stackSizeInWords > 0) {
-        m_stackBuffer = stackBuffer;
-        m_stackSize = stackSizeInWords;
+    // A static task that exited itself may still be parked on the current
+    // stack: delete it before the application can reuse or free that stack
+    if (m_parkedTask != nullptr) {
+        DMQ_ASSERT_TRUE(m_parkedTask != xTaskGetCurrentTaskHandle());
+        ReapStaticTask(m_parkedTask);
+        m_parkedTask = nullptr;
     }
+    m_stackBuffer = stackBuffer;
+    m_stackSize = (stackBuffer != nullptr) ? stackSizeInWords : dmq::FREERTOS_STACK_WORDS;
+}
+
+//----------------------------------------------------------------------------
+// SetQueueMem (Static Queue Configuration)
+//----------------------------------------------------------------------------
+void FreeRTOSThread::SetQueueMem(uint8_t* queueBuffer, size_t bytes)
+{
+    DMQ_ASSERT_TRUE(!IsThreadCreated());
+    // Checked against the queue size here too, not only in CreateThread(),
+    // so a wrong size faults where it was given
+    DMQ_ASSERT_TRUE(queueBuffer == nullptr || bytes >= QueueMemSize(m_queueSize));
+    m_queue.SetStorage(queueBuffer, bytes);
+}
+
+//----------------------------------------------------------------------------
+// CreateBinarySem
+//----------------------------------------------------------------------------
+SemaphoreHandle_t FreeRTOSThread::CreateBinarySem(StaticSemaphore_t* storage)
+{
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+    return xSemaphoreCreateBinaryStatic(storage);
+#else
+    (void)storage;
+    return xSemaphoreCreateBinary();
+#endif
+}
+
+//----------------------------------------------------------------------------
+// ReapStaticTask
+//----------------------------------------------------------------------------
+void FreeRTOSThread::ReapStaticTask(TaskHandle_t task)
+{
+    // Process() sets m_taskParked as the task's last access to this object,
+    // then blocks for good. Not deleted before: the task may still be running
+    // its exit handler, or on its way out of Run().
+    while (!m_taskParked.load())
+        vTaskDelay(1);
+#if (defined(ESP_PLATFORM) || (defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1))) && (INCLUDE_eTaskGetState == 1)
+    // Another core may still be running it between the flag and its block.
+    // vTaskDelete() of a task running on another core would leave its control
+    // block (m_tcb) on the kernel's termination list until the idle task runs.
+    while (eTaskGetState(task) != eBlocked && eTaskGetState(task) != eSuspended)
+        vTaskDelay(1);
+#endif
+    // Not running: deleted at once. A static task's control block and stack
+    // are the application's, so the kernel frees nothing.
+    vTaskDelete(task);
 }
 
 //----------------------------------------------------------------------------
@@ -97,6 +167,15 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
     if (IsThreadCreated())
         return true;
+
+    // A static task that exited itself: delete it before m_tcb and its stack
+    // are used again. Not from that task itself (a callback that exited its
+    // thread and creates it again).
+    if (m_parkedTask != nullptr) {
+        DMQ_ASSERT_TRUE(m_parkedTask != xTaskGetCurrentTaskHandle());
+        ReapStaticTask(m_parkedTask);
+        m_parkedTask = nullptr;
+    }
 
     // Reset from a previous ExitThread(), so the thread can be created again
     m_exit.store(false);
@@ -109,7 +188,11 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
     // 1. Create Synchronization Semaphore (Critical for cleanup)
     if (!m_exitSem) {
-        m_exitSem = xSemaphoreCreateBinary();
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        m_exitSem = CreateBinarySem(&m_exitSemBuf);
+#else
+        m_exitSem = CreateBinarySem(nullptr);
+#endif
         DMQ_ASSERT_TRUE(m_exitSem != nullptr);
     }
 
@@ -156,9 +239,22 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // when the scheduler starts, still before any message is processed.
     m_startSync = (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED);
     if (m_startSync && !m_startSem) {
-        m_startSem = xSemaphoreCreateBinary();
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        m_startSem = CreateBinarySem(&m_startSemBuf);
+#else
+        m_startSem = CreateBinarySem(nullptr);
+#endif
         DMQ_ASSERT_TRUE(m_startSem != nullptr);
     }
+
+    // Read by Process() as the task starts, so set before it exists
+    m_staticTask = (m_stackBuffer != nullptr);
+    m_taskParked.store(false);
+#if (configSUPPORT_DYNAMIC_ALLOCATION != 1)
+    // No FreeRTOS heap (configSUPPORT_DYNAMIC_ALLOCATION == 0): the task
+    // needs a static stack, SetStackMem()
+    DMQ_ASSERT_TRUE(m_staticTask);
+#endif
 
     // 3. Create Task, on the cores set by SetCoreAffinity()
 #if defined(ESP_PLATFORM)
@@ -203,18 +299,22 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     }
     else
 #endif  // configSUPPORT_STATIC_ALLOCATION; otherwise SetStackMem() faults, so always heap
+#if (configSUPPORT_DYNAMIC_ALLOCATION == 1)
     {
         // --- DYNAMIC ALLOCATION (Heap) ---
+        // Into a local: m_thread is atomic. Stored below, before Run() can use it
+        // (with the scheduler running, Run() waits for CreateThread()'s notify).
+        TaskHandle_t created = nullptr;
         // m_stackSize is the DMQ_FREERTOS_STACK_WORDS default here: SetStackMem()
         // changes it only together with a static buffer (the branch above).
 #if defined(ESP_PLATFORM)
         BaseType_t xReturn = xTaskCreatePinnedToCore(
             (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, &m_thread, coreId);
+            this, m_priority, &created, coreId);
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
         BaseType_t xReturn = xTaskCreateAffinitySet(
             (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, affinity, &m_thread);
+            this, m_priority, affinity, &created);
 #else
         BaseType_t xReturn = xTaskCreate(
             (TaskFunction_t)&FreeRTOSThread::Process,
@@ -222,7 +322,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             m_stackSize,
             this,
             m_priority,
-            &m_thread);
+            &created);
 #endif
 
         if (xReturn != pdPASS) {
@@ -231,7 +331,13 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             m_startGate.OnCreateFailed();
             return false;
         }
+        m_thread = created;
     }
+#else
+    {
+        // Unreachable: CreateThread() faulted above without a static stack
+    }
+#endif
 
     DMQ_ASSERT_TRUE(m_thread != nullptr);
     m_stackWatermark.Start();   // GetStackFreeMin() may query the task now
@@ -273,6 +379,9 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
             // The task deletes itself once Run() returns: no queries of it after this
             FinishStackWatermark();
+            // A static task parks instead; deleted later from another task
+            if (m_staticTask)
+                m_parkedTask = m_thread;
         } else {
             ThreadMsg* msg = new (std::nothrow) ThreadMsg(MSG_EXIT_THREAD);
             if (!msg)
@@ -290,6 +399,11 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
             if (m_exitSem) {
                 xSemaphoreTake(m_exitSem, portMAX_DELAY);
             }
+
+            // A static task doesn't delete itself (it runs on m_tcb): delete
+            // it here, so m_tcb and the stack are free when this returns
+            if (m_staticTask)
+                ReapStaticTask(m_thread);
         }
 
         // The thread has finished (or, on a self-exit, is in its last handler):
@@ -407,7 +521,18 @@ void FreeRTOSThread::Process(void* instance)
 {
     FreeRTOSThread* thread = static_cast<FreeRTOSThread*>(instance);
     DMQ_ASSERT_TRUE(thread != nullptr);
+    const bool staticTask = thread->m_staticTask;
     thread->Run();
+    if (staticTask) {
+        // Its control block (m_tcb) and stack are the application's: a task
+        // that deleted itself would stay on them until the idle task cleaned
+        // up, so they couldn't safely be reused or freed. Park instead;
+        // ReapStaticTask() deletes it from another task. The Thread outlives
+        // this: its destructor waits for the flag (and faults if run on this task).
+        thread->m_taskParked.store(true);
+        for (;;)
+            vTaskDelay(portMAX_DELAY);
+    }
     vTaskDelete(NULL);
 }
 

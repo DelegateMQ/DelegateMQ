@@ -28,7 +28,7 @@ The subdirectories contain the platform-specific thread wrappers:
       POSIX. See `example/sample-projects/os/posix/`.
 * **`freertos`**: Real-Time OS implementation.
     * *Target:* Embedded ARM Cortex-M (STM32, NXP, etc.), ESP32, and others running FreeRTOS.
-    * *Implementation:* Uses native FreeRTOS primitives: `xTaskCreate`, `xQueueSend/Receive`, and `vTaskDelay`.
+    * *Implementation:* Uses native FreeRTOS primitives: `xTaskCreate`, `xQueueSend/Receive`, and `vTaskDelay`. With `SetStackMem()`/`SetQueueMem()` and `configSUPPORT_STATIC_ALLOCATION`, the `...Static()` variants, so it also runs with no FreeRTOS heap (`configSUPPORT_DYNAMIC_ALLOCATION = 0`).
 * **`threadx`**: Azure RTOS (ThreadX) implementation.
     * *Target:* Enterprise embedded devices running Eclipse ThreadX (formerly Azure RTOS).
     * *Implementation:* Uses `tx_thread_create` and `tx_queue_send/receive`.
@@ -37,7 +37,7 @@ The subdirectories contain the platform-specific thread wrappers:
     * *Implementation:* Uses kernel primitives `k_thread_create` and `k_msgq_put/get`.
 * **`cmsis-rtos2`**: CMSIS-RTOS API v2 implementation.
     * *Target:* Any kernel compliant with the ARM CMSIS-RTOS2 standard (Keil RTX5, Micrium OS, etc.).
-    * *Implementation:* Uses standard APIs `osThreadNew` and `osMessageQueuePut/Get`.
+    * *Implementation:* Uses standard APIs `osThreadNew` and `osMessageQueuePut/Get`. `SetStackMem()`/`SetQueueMem()` pass application memory as `stack_mem`/`mq_mem`.
 * **`nuttx`**: Apache NuttX RTOS implementation.
     * *Target:* Any board supported by NuttX (POSIX-compliant embedded RTOS), including its `sim` simulation target.
     * *Implementation:* Uses NuttX's native POSIX APIs directly: `pthread_create`, `pthread_mutex_t`, `sem_t`, and a POSIX `mqueue` (with native `msg_prio`-based priority) for message passing.

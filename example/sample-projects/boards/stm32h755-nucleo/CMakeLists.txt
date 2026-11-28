@@ -145,8 +145,9 @@ target_compile_definitions(h755_cm7 PRIVATE BSP_TARGET DMQ_CUSTOM_FAULT_HANDLER
     DMQ_XALLOC_POOL_16=8
     DMQ_XALLOC_POOL_32=48
     DMQ_XALLOC_POOL_64=12
-    DMQ_XALLOC_POOL_128=4
-    DMQ_XALLOC_POOL_512=2
+    DMQ_XALLOC_POOL_128=8
+    DMQ_XALLOC_POOL_256=4
+    DMQ_XALLOC_POOL_1024=2
 )
 # Every malloc, calloc and realloc (C++ new included) goes through hooks.c's
 # counting wrappers (BspHeapCallCount()), for the suite's Test 14

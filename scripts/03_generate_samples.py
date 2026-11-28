@@ -189,7 +189,11 @@ def configure_bare_metal(sample_dir, clean, full):
         build_dir = full_suite.build_dir(sample_dir, f"build-{target}")
         if clean and os.path.exists(build_dir):
             shutil.rmtree(build_dir, ignore_errors=True)
-        cmd = ["cmake", "-B", build_dir, f"-DBM_TARGET={target}", "."]
+        # A variant of a target: its own build dir, the target's folder
+        # (bm_target) and extra options (cmake_args)
+        spec = full_suite.QEMU_TARGET_SAMPLES[sample][target]
+        cmd = ["cmake", "-B", build_dir, f"-DBM_TARGET={spec.get('bm_target', target)}",
+               *spec.get("cmake_args", []), "."]
         if shutil.which("ninja"):
             cmd[3:3] = ["-G", "Ninja"]
         print(f"[CONFIGURING] {label}")

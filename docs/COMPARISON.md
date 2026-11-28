@@ -363,14 +363,14 @@ Full DDS implementations carry substantial binary and RAM overhead driven by dis
 |---|---|---|---|---|---|
 | Library binary size | 15–50 MB | 5–15 MB | 2–5 MB | ~100 KB flash | **Small** (only what you instantiate, plus a few ports) |
 | RAM per participant | 10+ MB | Several MB | 1–3 MB | ~20 KB | Per-topic `dmq::Signal<>` + map entry |
-| Dynamic heap use | Continuous | Continuous | Continuous | Continuous | Optional (fixed-block allocator available) |
+| Dynamic heap use | Continuous | Continuous | Continuous | Continuous | Optional: fixed-block or static pools; no RTOS heap on FreeRTOS |
 | Bare-metal capable | No | No | No | Limited | Yes |
 
 Key points:
 
 - **Header-only core**: the delegates and DataBus are templates in headers; the OS port, allocator, fault handler and a few utilities are a small set of `.cpp` files built with your application. Compiled code size scales with the templates instantiated — topics and serializers you don't use contribute zero code.
 - **Predictable allocation**: Per-topic overhead is a `dmq::Signal<>` and a small `xmap` entry. No hidden history queues or discovery tables consume memory in the background.
-- **Fixed-block allocator**: Building with `DMQ_ALLOCATOR=ON` replaces `new`/`delete` with a fixed-block pool, eliminating heap fragmentation. No DDS implementation offers this.
+- **Fixed-block allocator**: Building with `DMQ_ALLOCATOR=ON` replaces `new`/`delete` with a fixed-block pool, eliminating heap fragmentation; with static pools it never touches the heap. General-purpose DDS implementations allocate at run time.
 - **Bare-metal proof**: The `bare-metal/qemu` sample runs on Cortex-M0, Cortex-M3, Cortex-M4, Cortex-M33 and RISC-V (RV32) with no OS and no transport, driven by real hardware timer interrupts (delegates allocate from a minimal `_sbrk` heap; `DMQ_ALLOCATOR` can replace it with fixed-block pools). The Cortex-M0 target builds with `-fno-rtti` — demonstrating the lower bound of the footprint.
 
 Micro XRCE-DDS is the embedded-targeted DDS variant and achieves a much smaller footprint (~100 KB flash, ~20 KB RAM) but at the cost of requiring a full DDS broker/agent process on the other end of the connection and losing most standard QoS policies.
@@ -384,7 +384,7 @@ Micro XRCE-DDS is the embedded-targeted DDS variant and achieves a much smaller 
 | No external build dependencies | No | No | No | Yes (built-in serializer and UDP need no third-party code) |
 | Qualifiable (DO-178C / IEC 61508) | High cost | High cost | High cost | Low cost |
 
-DelegateMQ also builds with `-fno-rtti` and `-fno-exceptions` (faults then go through `DMQ_ASSERT` to a fault handler), and `DMQ_ALLOCATOR` replaces the heap with fixed-block pools — the language subset many certified and MISRA-style codebases require.
+DelegateMQ also builds with `-fno-rtti` and `-fno-exceptions` (faults then go through `DMQ_ASSERT` to a fault handler), and `DMQ_ALLOCATOR` replaces the heap with fixed-block pools — the language subset many certified and MISRA-style codebases require. With static pools and static thread stacks and queues, a FreeRTOS build has no heap at all (`configSUPPORT_DYNAMIC_ALLOCATION = 0`; see [SAFETY.md](SAFETY.md#no-heap-after-startup-static-pools)).
 
 For safety-critical or certified software, qualification cost scales directly with lines of code — every line is subject to review, traceability, and test coverage requirements. DelegateMQ's core fits comfortably in a single review pass. Full DDS stacks are effectively unqualifiable at practical cost.
 

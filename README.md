@@ -21,7 +21,7 @@ DelegateMQ is a modular C++17 library with a header-only core, plus optional com
 - **Remote (RPC):** function calls between processes and processors, over any transport and serializer.
 - **DataBus (DDS Lite):** topic-based publish/subscribe across threads, processes and processors, in the style of DDS without its weight, with quality-of-service options.
 
-No external dependencies; works with `-fno-exceptions` and `-fno-rtti`, with an optional fixed-block allocator for heap-free builds. Unit-tested, full source, MIT license.
+No external dependencies; works with `-fno-exceptions` and `-fno-rtti`, with heap-free builds through static fixed-block pools and static thread stacks and queues. Unit-tested, full source, MIT license.
 
 ## A Quick Tour
 
@@ -173,7 +173,7 @@ Why choose DelegateMQ over a callback, signal/slot, or messaging library.
 | Safe with object lifetimes | A delegate bound to an object held by `std::shared_ptr` keeps only a `std::weak_ptr`: an async call that arrives after the object is destroyed is skipped, never run through a dangling pointer. |
 | Interrupt to thread | An ISR posts a call that runs later on any thread, with no heap, mutex or blocking in the ISR, on every RTOS and bare metal. |
 | Application owns every thread | The library creates no internal threads — scheduling, stack sizes, and watchdogs stay explicit and auditable. |
-| Portable worker threads | One `dmq::os::Thread` API on every supported OS, with delegate dispatch, thread priorities (RTOS ports), a priority message queue, queue-full and shutdown policies, start/exit/idle hooks, a start gate for synchronized startup, a watchdog with failure-capture hooks, and error reporting built in. |
+| Portable worker threads | One `dmq::os::Thread` API on every supported OS, with delegate dispatch, portable thread priority bands, a priority message queue, queue-full and shutdown policies, start/exit/idle hooks, a start gate for synchronized startup, a watchdog with failure-capture hooks, and error reporting built in. |
 | Off-target development | Embedded application logic builds and runs on a Windows or Linux host for testing; moving to hardware swaps only the thread port and transport. |
 | Location transparency | DataBus subscribers receive data identically whether the publisher is in the same thread, another process, or a remote processor. |
 | Reliable delivery built in | Acknowledgments and retries, duplicate and stale-message filtering, delivery-failure and error signals, queue-full policies and thread watchdogs: the parts of a link that are hardest to get right by hand. See [Hand-Coded Infrastructure](docs/COMPARISON.md#hand-coded-infrastructure). |
@@ -191,7 +191,7 @@ Numerous platform, serialization, transport, and tool integrations are available
 | **Serialization** | [MessagePack](https://msgpack.org/index.html), [RapidJSON](https://github.com/Tencent/rapidjson), [Cereal](https://github.com/USCiLab/cereal), [Bitsery](https://github.com/fraillt/bitsery), [MessageSerialize](https://github.com/endurodave/MessageSerialize) |
 | **Transport** | [ZeroMQ](https://zeromq.org/), [NNG](https://github.com/nanomsg/nng), [MQTT](https://github.com/eclipse-paho/paho.mqtt.c), [Serial Port](https://github.com/sigrokproject/libserialport), TCP, UDP, ARM LwIP, ThreadX NetX/Duo, Zephyr Networking, data pipe, Unix domain socket, shared memory (between cores of a dual-core MCU, or processes), memory buffer |
 | **Bridges & Tools** | [MQTT gateway](tools/TOOLS.md#json-bridges--jsontopics-and-mqttbridge) (standard MQTT with JSON payloads, for MQTT tools such as [Node-RED](https://nodered.org/), [Home Assistant](https://www.home-assistant.io/) and [Grafana](https://grafana.com/)); [PlotJuggler](https://github.com/facontidavide/PlotJuggler) live plots; [Wireshark](https://www.wireshark.org/) dissector |
-| **Logging** | [spdlog](https://github.com/gabime/spdlog) (`DMQ_LOG`) |
+| **Logging** | Built-in `DMQ_LOG_*` to printf, ESP-IDF, Zephyr, NuttX or `dmq-spy`; [spdlog](https://github.com/gabime/spdlog) optional (`DMQ_LOG`) |
 
 # Example Use Cases
 
@@ -425,6 +425,8 @@ while (running) {
 
 heartbeat.Stop();
 ```
+
+For a timeout, retry or debounce, `dmq::util::OneShotTimer` does it in one member: `Start(timeout, callback)` runs the callback once on its thread, `Start()` again restarts the countdown, and `Stop()` cancels, even an expiry already queued.
 
 For low power or precise timing, a task can instead sleep until the next timer is due (`Timer::GetNextExpiry()`, woken early by `Timer::SetScheduleChangedHandler()` when a sooner one starts), so the CPU wakes only when a timer fires. See "Event-driven processing" in [llms.txt](llms.txt).
 

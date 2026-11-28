@@ -102,9 +102,18 @@ FREERTOS_QEMU_TARGETS = {
         "tools": ["arm-none-eabi-gcc", "qemu-system-arm"],
         "qemu":  ["qemu-system-arm", "-M", "mps2-an385", "-cpu", "cortex-m3"],
     },
+    # The same CPU with no FreeRTOS heap (configSUPPORT_DYNAMIC_ALLOCATION 0,
+    # no heap_x.c): main_static.cpp, static threads, queues and semaphores
+    "arm-m3-static": {
+        "bm_target": "arm-m3",
+        "cmake_args": ["-DFREERTOS_STATIC_ONLY=ON"],
+        "tools": ["arm-none-eabi-gcc", "qemu-system-arm"],
+        "qemu":  ["qemu-system-arm", "-M", "mps2-an385", "-cpu", "cortex-m3"],
+    },
 }
 
-# Samples with QEMU targets (build-<target> each, -DBM_TARGET=<target>)
+# Samples with QEMU targets (build-<target> each, -DBM_TARGET=<target>, or
+# the spec's bm_target and cmake_args for a variant of one)
 QEMU_TARGET_SAMPLES = {
     BARE_METAL_SAMPLE: BARE_METAL_TARGETS,
     FREERTOS_QEMU_SAMPLE: FREERTOS_QEMU_TARGETS,

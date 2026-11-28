@@ -170,12 +170,44 @@ public:
     void SetThreadPriority(int priority);
 
     /// Optional: Provide a static buffer for the task stack to avoid Heap usage.
+    /// The task's control block is then in this object (xTaskCreateStatic()).
+    /// Call before CreateThread(). Needs configSUPPORT_STATIC_ALLOCATION == 1.
     /// @param stackBuffer Pointer to a buffer of type StackType_t.
+    /// nullptr goes back to a heap stack of DMQ_FREERTOS_STACK_WORDS. On SMP
+    /// FreeRTOS (ESP-IDF, configNUMBER_OF_CORES > 1) a static stack also needs
+    /// INCLUDE_eTaskGetState, to delete the task only once it's off its core;
+    /// without it this faults.
     /// @param stackSizeInWords Size of the buffer in StackType_t units: words on
     /// mainline FreeRTOS (4 bytes on a 32-bit MCU), but BYTES on ESP-IDF, where
     /// StackType_t is uint8_t. 4096 is a 16 KB stack on an STM32 and 4 KB on an
     /// ESP32. The same holds for DMQ_FREERTOS_STACK_WORDS.
+    /// @note With a static stack, deleting this Thread from its own callback
+    /// faults (DMQ_ASSERT): the task still runs on the control block in this
+    /// object. Exit it from its callback, and delete it from another task.
     void SetStackMem(StackType_t* stackBuffer, uint32_t stackSizeInWords);
+
+    /// Bytes SetQueueMem() needs for a queue of maxQueueSize messages (the
+    /// constructor's; 0 is dmq::DEFAULT_QUEUE_SIZE, as there): two lanes of pointers.
+    static constexpr size_t QueueMemSize(size_t maxQueueSize = 0)
+    {
+        return FreeRTOSDelegateQueue::MemSize(maxQueueSize == 0 ? dmq::DEFAULT_QUEUE_SIZE : maxQueueSize);
+    }
+
+    /// Optional: Provide a static buffer for the message queue to avoid Heap
+    /// usage. With SetStackMem() as well, CreateThread() takes nothing from the
+    /// FreeRTOS heap, so the thread works with configSUPPORT_DYNAMIC_ALLOCATION
+    /// == 0, where both are required. Call before CreateThread().
+    /// Needs configSUPPORT_STATIC_ALLOCATION == 1.
+    /// @code
+    /// static StackType_t stack[1024];
+    /// static uint8_t queueMem[dmq::os::Thread::QueueMemSize(16)];
+    /// dmq::os::Thread worker("Worker", 16);
+    /// worker.SetStackMem(stack, 1024);
+    /// worker.SetQueueMem(queueMem, sizeof(queueMem));
+    /// @endcode
+    /// @param queueBuffer at least QueueMemSize(maxQueueSize) bytes, outliving the thread
+    /// @param bytes its size; too small for maxQueueSize faults here
+    void SetQueueMem(uint8_t* queueBuffer, size_t bytes);
 
     // IThread Interface Implementation
     virtual bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg) override;
@@ -284,6 +316,13 @@ private:
     /// Record the task's final stack reading; on this task, before it can exit
     void FinishStackWatermark();
 
+    /// Create a binary semaphore, in sem's storage when static allocation is on
+    static SemaphoreHandle_t CreateBinarySem(StaticSemaphore_t* storage);
+
+    /// Wait for a static task to leave Run() and park (see Process()), then
+    /// delete it, so its control block and stack can be reused or freed
+    void ReapStaticTask(TaskHandle_t task);
+
     /// Check watchdog is expired for this instance.
     /// @return true if expired, with the time since the thread was last alive in stalledFor.
     bool WatchdogExpired(dmq::Duration& stalledFor);
@@ -311,7 +350,8 @@ private:
     size_t m_queueSize;
     int m_priority;
 
-    TaskHandle_t m_thread = nullptr;
+    // Atomic: another task polls it (IsThreadCreated()) while a self-exit clears it
+    std::atomic<TaskHandle_t> m_thread{nullptr};
     FreeRTOSDelegateQueue m_queue;
 
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)
@@ -335,7 +375,17 @@ private:
     uint32_t m_stackSize = dmq::FREERTOS_STACK_WORDS; // Default size (words), see DMQ_FREERTOS_STACK_WORDS
 #if (configSUPPORT_STATIC_ALLOCATION == 1)
     StaticTask_t m_tcb;          // TCB storage for static creation
+    StaticSemaphore_t m_exitSemBuf;     // m_exitSem and m_startSem, in this object
+    StaticSemaphore_t m_startSemBuf;
 #endif
+    // The task was created with SetStackMem()'s stack (xTaskCreateStatic()). It
+    // runs on m_tcb, so it doesn't delete itself: once Run() returns it parks,
+    // and ExitThread() (or, after a self-exit, the next CreateThread() or the
+    // destructor) deletes it from another task, after which m_tcb and the
+    // stack are free again.
+    bool m_staticTask = false;
+    std::atomic<bool> m_taskParked{false};  // the static task has left Run() for good
+    TaskHandle_t m_parkedTask = nullptr;    // a static task that exited itself, not yet deleted
     detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()
 
     // Watchdog related members

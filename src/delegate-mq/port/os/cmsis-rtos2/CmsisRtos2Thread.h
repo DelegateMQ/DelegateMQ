@@ -164,6 +164,45 @@ public:
     /// @param[in] timeout - the duration to sleep.
     static void Sleep(dmq::Duration timeout);
 
+    /// Optional: the thread's stack from the application instead of the
+    /// kernel's allocator (osThreadAttr_t::stack_mem). Call before CreateThread().
+    /// Its alignment is the implementation's: 8 bytes on Keil RTX5; on Zephyr,
+    /// define it with K_THREAD_STACK_DEFINE() and pass K_THREAD_STACK_SIZEOF().
+    /// The control blocks (thread, queues, semaphores) still come from the
+    /// implementation: Keil RTX5's object pools and Zephyr's slabs are static.
+    /// @param stackBuffer the stack, outliving the thread
+    /// @param stackSizeBytes its size in bytes
+    /// @note With an application stack, deleting this Thread from its own
+    /// callback faults (DMQ_ASSERT): the thread still runs on that stack. Exit it
+    /// from its callback, and delete it from another thread.
+    void SetStackMem(void* stackBuffer, uint32_t stackSizeBytes);
+
+    /// Bytes SetQueueMem() needs for a queue of maxQueueSize messages (the
+    /// constructor's; 0 is dmq::DEFAULT_QUEUE_SIZE, as there): two lanes of
+    /// bytesPerMessage each, each rounded up to 8 bytes. bytesPerMessage is the implementation's storage
+    /// for one pointer-sized message: sizeof(void*) on Zephyr and the FreeRTOS
+    /// CMSIS-RTOS2 wrapper; osRtxMessageQueueMemSize(1, sizeof(void*)) (16) on
+    /// Keil RTX5, which adds a header to each message.
+    static constexpr uint32_t QueueMemSize(size_t maxQueueSize = 0, uint32_t bytesPerMessage = sizeof(void*))
+    {
+        return CmsisRtos2DelegateQueue::MemSize(maxQueueSize == 0 ? dmq::DEFAULT_QUEUE_SIZE : maxQueueSize,
+                                                bytesPerMessage);
+    }
+
+    /// Optional: the message queue's storage from the application instead of
+    /// the kernel's allocator (osMessageQueueAttr_t::mq_mem; Zephyr's
+    /// CMSIS-RTOS2 layer otherwise takes it from the heap). Call before
+    /// CreateThread().
+    /// @code
+    /// alignas(8) static uint8_t queueMem[dmq::os::Thread::QueueMemSize(16)];
+    /// dmq::os::Thread worker("Worker", 16);
+    /// worker.SetQueueMem(queueMem, sizeof(queueMem));
+    /// @endcode
+    /// @param queueBuffer at least QueueMemSize(maxQueueSize) bytes, 8-byte
+    ///        aligned, outliving the thread
+    /// @param bytes its size; split evenly between the two lanes
+    void SetQueueMem(void* queueBuffer, uint32_t bytes);
+
     virtual bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg) override;
 
     /// @brief Register a handler invoked when DispatchDelegate() drops a message:
@@ -268,6 +307,21 @@ private:
     /// Record the thread's final stack reading; on this thread, before it can exit
     void FinishStackWatermark();
 
+    /// Wait for a thread on an application stack to leave Run() and park (see
+    /// Process()), then terminate it, so its stack can be reused or freed
+    void ReapUserStackThread(osThreadId_t thread);
+
+    // SetStackMem(): the application's stack, or nullptr (the kernel's)
+    void* m_stackMem = nullptr;
+    uint32_t m_stackMemSize = 0;
+    // The running thread is on m_stackMem. It doesn't end itself (osThreadExit()
+    // could leave it on that stack after ExitThread() returns): once Run()
+    // returns it parks, and ExitThread() (or, after a self-exit, the next
+    // CreateThread() or the destructor) terminates it from another thread.
+    bool m_userStack = false;
+    std::atomic<bool> m_threadParked{false};    // it has left Run() for good
+    osThreadId_t m_parkedThread = NULL;         // exited itself, not yet terminated
+
     detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()
     std::atomic<uint32_t> m_stackSize{0};      // GetStackSize(); set by the constructor and CreateThread()
 
@@ -284,7 +338,8 @@ private:
     const dmq::Duration m_dispatchTimeout;
     osPriority_t m_priority;
 
-    osThreadId_t m_thread = NULL;
+    // Atomic: another thread polls it (GetThreadId()) while a self-exit clears it
+    std::atomic<osThreadId_t> m_thread{NULL};
     CmsisRtos2DelegateQueue m_queue;
 
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)

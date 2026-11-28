@@ -59,7 +59,27 @@ cmake --build build-arm-m3
 qemu-system-arm -M mps2-an385 -cpu cortex-m3 -kernel build-arm-m3/delegate_app -nographic -semihosting-config enable=on,target=native
 ```
 
-QEMU exits with status 0 when every test passed. `targets/arm-m3/`:
+QEMU exits with status 0 when every test passed.
+
+### No FreeRTOS Heap (`-DFREERTOS_STATIC_ONLY=ON`)
+
+The same Cortex-M3 target, built with `configSUPPORT_DYNAMIC_ALLOCATION = 0` and no `heap_x.c`: a call to any FreeRTOS allocating API doesn't compile, and one hidden in the kernel doesn't link. It runs `main_static.cpp` instead of the full tests. Every task, queue, semaphore and mutex is static: the sample's own tasks with `xTaskCreateStatic()`, DelegateMQ's threads with `Thread::SetStackMem()` and `SetQueueMem()`, and DelegateMQ's mutexes and semaphores inside their objects.
+
+- **Static 1:** a worker on a static stack and queue runs 600 async calls and signal emits, 30 async-wait calls and timer ticks.
+- **Static 2:** `ExitThread()` and `CreateThread()` again on the same stack and queue, 5 times, then 3 times after the thread exited itself from its own callback (its task parks, and the next `CreateThread()` deletes it before reusing the stack).
+- **Static 3:** 3 `Thread` objects created and destroyed in turn on the same stack and queue.
+
+None of it may call `malloc` (counted as in Test 14), and the pools' peaks are printed at the end.
+
+```shell
+cmake -B build-arm-m3-static -G Ninja -DBM_TARGET=arm-m3 -DFREERTOS_STATIC_ONLY=ON .
+cmake --build build-arm-m3-static
+qemu-system-arm -M mps2-an385 -cpu cortex-m3 -kernel build-arm-m3-static/delegate_app -nographic -semihosting-config enable=on,target=native
+```
+
+`build_all.py` runs it as target `arm-m3-static`.
+
+`targets/arm-m3/`:
 - `toolchain.cmake`: compilers and flags, and the FreeRTOS port (`GCC/ARM_CM3`) and heap (`heap_4`) for DelegateMQ's `External.cmake`.
 - `startup.c`: vector table with the kernel's SVC, PendSV and SysTick handlers and the timer interrupt; fault handlers that report and end the run.
 - `main.c`: FreeRTOS hooks, and newlib's malloc lock (tasks allocate concurrently).
