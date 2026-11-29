@@ -88,11 +88,18 @@ static std::string StackValue(uint32_t bytes) {
     return bytes == dmq::STACK_UNKNOWN ? std::string("n/a") : std::to_string(bytes);
 }
 
-/// "least free / size" for the Stack column; "n/a" when neither is known
+/// Peak stack used in bytes (size - least free), or STACK_UNKNOWN if either is unknown
+static uint32_t StackUsed(const dmq::util::ThreadStatsPacket& p) {
+    if (p.stack_free_min == dmq::STACK_UNKNOWN || p.stack_size == dmq::STACK_UNKNOWN)
+        return dmq::STACK_UNKNOWN;
+    return p.stack_size >= p.stack_free_min ? (p.stack_size - p.stack_free_min) : 0u;
+}
+
+/// "peak used / size" for the Stack column; "n/a" when neither is known
 static std::string StackText(const dmq::util::ThreadStatsPacket& p) {
     if (p.stack_free_min == dmq::STACK_UNKNOWN && p.stack_size == dmq::STACK_UNKNOWN)
         return "n/a";
-    return StackValue(p.stack_free_min) + "/" + StackValue(p.stack_size);
+    return StackValue(StackUsed(p)) + "/" + StackValue(p.stack_size);
 }
 
 /// Least free stack as a fraction of the size; negative when either is unknown
@@ -118,7 +125,7 @@ static void PrintThreadTable() {
               << std::right << std::setw(6) << "QCur" << std::setw(6) << "QWin" << std::setw(6) << "QMax"
               << std::setw(10) << "LatAvg" << std::setw(10) << "LatMax" << std::setw(10) << "InvAvg"
               << std::setw(10) << "InvMax" << std::setw(10) << "Dispatch"
-              << std::setw(11) << "StackFree" << std::setw(11) << "StackSize" << "\n";
+              << std::setw(11) << "StackUsed" << std::setw(11) << "StackSize" << "\n";
     for (const auto& r : records) {
         const auto& p = r.packet;
         std::cout << std::left << std::setw(12) << (std::string)p.cpu_name << std::setw(26) << (std::string)p.thread_name
@@ -128,7 +135,7 @@ static void PrintThreadTable() {
                   << std::setw(10) << p.latency_avg_ms << std::setw(10) << p.latency_max_all_ms
                   << std::setw(10) << p.invoke_avg_ms << std::setw(10) << p.invoke_max_all_ms
                   << std::setw(10) << p.dispatch_count
-                  << std::setw(11) << StackValue(p.stack_free_min) << std::setw(11) << StackValue(p.stack_size) << "\n";
+                  << std::setw(11) << StackValue(StackUsed(p)) << std::setw(11) << StackValue(p.stack_size) << "\n";
     }
     std::cout << records.size() << " thread(s), " << g_packetCount.load() << " packet(s) received" << std::endl;
 }
@@ -276,7 +283,7 @@ int main(int argc, char* argv[]) {
             text("DelegateMQ Thread Monitor") | bold | color(Color::Cyan) | center,
             text(" Packets: " + std::to_string(g_packetCount)) | dim,
             text(" Q: queue depth (now, this window, max). L: wait in queue, I: run time, in ms (average, "
-                 "this window's max, all-time max). Stack: least free / size, bytes") | dim,
+                 "this window's max, all-time max). Stack: peak used / size, bytes") | dim,
             vbox(std::move(rows)) | border,
         });
     });
