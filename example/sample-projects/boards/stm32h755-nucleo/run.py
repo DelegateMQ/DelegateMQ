@@ -136,6 +136,12 @@ def find_vcp(probe_sn):
 
 
 def main():
+    # A garbled byte on the console (e.g. around a reset) mustn't crash the
+    # print on a Windows console's code page
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except AttributeError:
+        pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build-dir", default=os.path.join(HERE, "build"))
     ap.add_argument("--port", help="console port (default: the ST-LINK VCP)")

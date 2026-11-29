@@ -1,6 +1,7 @@
 /// @file main.c
 /// NUCLEO-H755ZI-Q, Cortex-M7: system setup, then the DelegateMQ FreeRTOS test
-/// suite (os/freertos-bare-metal/main_delegate.cpp).
+/// suite (os/freertos-bare-metal/main_delegate.cpp), after a check of the link
+/// to the Cortex-M4 (amp_cm7.cpp).
 ///
 /// Boot (option bytes as shipped: both cores boot). The Cortex-M4 puts its
 /// domain (D2) in STOP mode at reset and waits. This core sets the clocks,
@@ -14,6 +15,7 @@
 #define HSEM_ID_BOOT 0U
 
 extern void main_delegate(void);
+extern void AmpPrepare(void);   // amp_cm7.cpp
 
 static void MPU_Config(void);
 static void SystemClock_Config(void);
@@ -40,7 +42,9 @@ int main(void)
     SystemClock_Config();
     BoardInit();    // LEDs and the console UART
 
-    // Release the Cortex-M4: take and release HSEM 0, which it is waiting on
+    // No stale shared-memory link from the last run (amp_cm7.cpp), then
+    // release the Cortex-M4: take and release HSEM 0, which it is waiting on
+    AmpPrepare();
     __HAL_RCC_HSEM_CLK_ENABLE();
     HAL_HSEM_FastTake(HSEM_ID_BOOT);
     HAL_HSEM_Release(HSEM_ID_BOOT, 0);

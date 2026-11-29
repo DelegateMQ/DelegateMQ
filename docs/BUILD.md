@@ -186,7 +186,7 @@ python3 build_all.py --full
 ```
 
 `transport/serializer` is built and run once per transport/serializer combination in `full_suite.TRANSPORT_COMBOS`, each in its own `<transport>-<serializer>` build directory. Samples that need a broker, a serial port pair or an emulator are run with them: `transport/mqtt` against a mosquitto broker started for the run, `transport/serialport` over a `socat` pseudo-terminal pair (Linux), the `bare-metal` targets on QEMU, the Zephyr samples on `native_sim` (with `ZEPHYR_BASE` set) `os/nuttx` on NuttX's `sim` board (with `NUTTX_SRC` set) and `os/freertos-esp32` on Espressif's QEMU (with `IDF_PATH` set). The three board samples run on the boards when they're connected to the Windows machine, each through its own `run.py`, which `05_run_samples.py` calls with `--check` first:
-- `boards/stm32h755-nucleo`: both cores flashed, and the FreeRTOS test suite (`os/freertos-bare-metal`'s) on the Cortex-M7.
+- `boards/stm32h755-nucleo`: both cores flashed, the link between them (remote delegates over `ShmRingTransport` in SRAM4), and the FreeRTOS test suite (`os/freertos-bare-metal`'s) on the Cortex-M7.
 - `boards/stm32-freertos`: the STM32F4 Discovery's self-checking tests, read on the serial port wired to its USART6 (COM3), then its network demo with the PC client.
 - `boards/esp32s3-devkitc`: built with PlatformIO, then `os/freertos-esp32`'s test suite and the demo.
 

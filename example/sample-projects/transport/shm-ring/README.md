@@ -1,6 +1,6 @@
 # transport/shm-ring
 
-Remote delegates between two processes over shared memory. It's the desktop version of two cores on an AMP MCU (such as the STM32H755's M7 and M4) talking through a shared SRAM region.
+Remote delegates between two processes over shared memory. It's the desktop version of two cores on an AMP MCU talking through a shared SRAM region: [boards/stm32h755-nucleo](../../boards/stm32h755-nucleo/README.md) runs the same code between the STM32H755's Cortex-M7 and Cortex-M4, with a hardware-semaphore interrupt as the wake-up.
 
 - **Side A**, the "controller", calls `SetSpeed(Command)` on side B every 20 ms.
 - **Side B**, the "motor", runs `SetSpeed()` and calls `OnTelemetry(Telemetry)` back on side A.

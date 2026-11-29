@@ -32,6 +32,14 @@ void BspStopTimerIsr(void);
 /// semihosting this ends QEMU with the same status.
 void BspExit(int status) __attribute__((noreturn));
 
+/// Checks a target runs before the suite, from the test task (e.g. the
+/// NUCLEO-H755's link to its other core). Before, not after: the last test
+/// (16) ends the run itself. They must leave nothing running that allocates
+/// or loads the CPU (Tests 11 and 14). Returns 0 to go on with the suite, or
+/// the status to end the run with. Optional: main_delegate.cpp's weak
+/// default runs nothing and returns 0.
+int BspBeforeTests(void);
+
 /// Calls to malloc, calloc and realloc (C++ new included) since startup.
 uint32_t BspHeapCallCount(void);
 

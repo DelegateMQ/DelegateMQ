@@ -17,16 +17,20 @@
 // DelegateMQ allocates with new/malloc from several tasks; newlib's malloc
 // is thread safe only if these lock. Overrides newlib's no-op lock.
 // Never called from an interrupt: nothing here allocates in ISR context.
+// Before the scheduler runs (main.c's printf) there is nothing to lock out,
+// and xTaskResumeAll() would leave interrupts masked until it starts.
 void __malloc_lock(struct _reent *r)
 {
     (void)r;
-    vTaskSuspendAll();
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+        vTaskSuspendAll();
 }
 
 void __malloc_unlock(struct _reent *r)
 {
     (void)r;
-    (void)xTaskResumeAll();
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+        (void)xTaskResumeAll();
 }
 
 // Count every heap call (linked with -Wl,--wrap=malloc,calloc,realloc; see

@@ -5,10 +5,14 @@
 #   cmake --build build
 #   python run.py            (flash both cores, check the output on the ST-LINK VCP)
 #
-# build/h755_cm7.elf  flash bank 1 (0x08000000): FreeRTOS and the DelegateMQ
-#                     test suite of os/freertos-bare-metal
-# build/h755_cm4.elf  flash bank 2 (0x08100000): waits for the Cortex-M7's
-#                     release, then idles (the shared-memory link comes next)
+# build/h755_cm7.elf  flash bank 1 (0x08000000): FreeRTOS, side A of the link
+#                     to the Cortex-M4 (cm7/amp_cm7.cpp), checked first, then
+#                     the DelegateMQ test suite of os/freertos-bare-metal
+# build/h755_cm4.elf  flash bank 2 (0x08100000): its own FreeRTOS and side B of
+#                     the link (cm4/amp_cm4.cpp)
+#
+# The link: remote delegates over ShmRingTransport, its rings in SRAM4, each
+# core woken by a hardware semaphore interrupt (common/amp.h, HsemSignal.h)
 #
 # The STM32Cube H7 package (HAL, CMSIS) comes from STM32CUBE_H7_DIR, by default
 # where STM32CubeMX downloads it. FreeRTOS is the example workspace's
@@ -130,6 +134,9 @@ add_executable(h755_cm7
     cm7/fault.cpp
     cm7/stm32h7xx_it.c
     cm7/transport_check.cpp
+    cm7/amp_cm7.cpp
+    common/amp_shared.cpp
+    common/HsemSignal.cpp
     "${SUITE_DIR}/main_delegate.cpp"
     ${DMQ_LIB_SOURCES}
     ${DMQ_PORT_SOURCES}
@@ -162,11 +169,23 @@ target_link_options(h755_cm7 PRIVATE
     "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc")
 
 # --------------------------------------------------------------------------
-# Cortex-M4: boot handshake only (no RTOS yet)
+# Cortex-M4: its own FreeRTOS and DelegateMQ, side B of the link
 # --------------------------------------------------------------------------
 add_executable(h755_cm4
     cm4/main.c
     cm4/stm32h7xx_it.c
+    cm4/hooks.c
+    cm4/amp_cm4.cpp
+    common/amp_shared.cpp
+    common/HsemSignal.cpp
+    ${DMQ_LIB_SOURCES}
+    ${DMQ_PORT_SOURCES}
+    ${FREERTOS_SOURCES}
 )
 h755_image(h755_cm4 CM4)
+# Before the suite folder: this core's FreeRTOSConfig.h
 target_include_directories(h755_cm4 BEFORE PRIVATE cm4)
+# DMQ_ALLOCATOR without static pools here: its blocks come from the heap
+# (newlib's malloc, locked in hooks.c). A fault is recorded in SRAM4 for the
+# M7 to print (amp_cm4.cpp): this core has no console.
+target_compile_definitions(h755_cm4 PRIVATE DMQ_CUSTOM_FAULT_HANDLER)

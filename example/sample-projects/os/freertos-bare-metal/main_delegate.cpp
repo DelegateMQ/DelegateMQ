@@ -804,6 +804,12 @@ void ExecuteAllTests() {
     // This safely unregisters the Timer before the task is deleted.
 }
 
+#if defined(BSP_TARGET)
+// A target with checks of its own before the suite defines BspBeforeTests()
+// (bsp.h); the others run none
+extern "C" __attribute__((weak)) int BspBeforeTests(void) { return 0; }
+#endif
+
 static void PrintAllTestsPassed() {
     printf("\n=========================================\n");
     printf("           ALL TESTS PASSED              \n");
@@ -814,6 +820,13 @@ static void PrintAllTestsPassed() {
 // TEST RUNNER TASK
 // --------------------------------------------------------------------------
 void RunTestsTask(void* pvParameters) {
+
+#if defined(BSP_TARGET)
+    // The target's own checks first, if any (bsp.h)
+    const int status = BspBeforeTests();
+    if (status != 0)
+        BspExit(status);
+#endif
 
     // Run all tests in a function to ensure stack unwinding happens
     ExecuteAllTests();
