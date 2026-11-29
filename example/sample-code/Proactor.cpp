@@ -4,6 +4,7 @@
 #include "Proactor.h"
 #include "DelegateMQ.h"
 #include <iostream>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <future>
@@ -72,21 +73,36 @@ namespace Example
             // Process the result of the asynchronous operation (e.g., print content).
             // Callback invoked from the m_fileThread context.
             std::cout << "File read completed with result: \n" << result << std::endl;
+            m_done.set_value();
         }
+
+        std::future<void> Done() { return m_done.get_future(); }
+
+    private:
+        std::promise<void> m_done;
     };
 
     void ProactorExample() {
+        // A file to read
+        const auto path = std::filesystem::temp_directory_path() / "dmq_proactor_example.txt";
+        std::ofstream(path) << "Hello from the proactor example";
+
         // Create a Proactor instance
         Proactor proactor;
 
         // Create a handler that will process the file read result
         auto handler = xmake_shared<FileReadHandler>();
+        auto done = handler->Done();
 
         // Initiate an asynchronous file read operation
-        proactor.asyncReadFile("example.txt", handler);
+        proactor.asyncReadFile(path.string(), handler);
 
-        // Simulate doing other work in the main thread
+        // The main thread is free while the read runs on m_fileThread
         std::cout << "Main thread doing other work..." << std::endl;
-        std::this_thread::sleep_for(std::chrono::seconds(1));  // Simulating other work
+
+        // Wait for the completion, then clean up
+        done.wait();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
     }
 }

@@ -139,15 +139,22 @@ h755_image(h755_cm7 CM7)
 # Before the suite folder: this core's FreeRTOSConfig.h, not the suite's
 target_include_directories(h755_cm7 BEFORE PRIVATE cm7)
 target_compile_definitions(h755_cm7 PRIVATE BSP_TARGET DMQ_CUSTOM_FAULT_HANDLER
+    # The suite's MainTask, in words: 12 KB isn't enough here (a Thread is
+    # 1320 bytes with newlib's reentrancy, see main_delegate.cpp); 24 KB is
+    MAIN_TASK_STACK_WORDS=6144
     # DMQ_ALLOCATOR in static pools: the same counts as the suite's Cortex-M3
-    # target (os/freertos-bare-metal/targets/arm-m3/target.cmake)
+    # target (os/freertos-bare-metal/targets/arm-m3/target.cmake), except the
+    # largest. That one holds Test 10's new Thread, whose FreeRTOS control block
+    # (StaticTask_t) is inside it: with configUSE_NEWLIB_REENTRANT (this core's
+    # FreeRTOSConfig.h) the block carries newlib's struct _reent, and a Thread
+    # is 1320 bytes, not under 1024 as on the Cortex-M3
     DMQ_XALLOCATOR_STATIC_POOLS
     DMQ_XALLOC_POOL_16=8
     DMQ_XALLOC_POOL_32=48
     DMQ_XALLOC_POOL_64=12
     DMQ_XALLOC_POOL_128=8
     DMQ_XALLOC_POOL_256=4
-    DMQ_XALLOC_POOL_1024=2
+    DMQ_XALLOC_POOL_2048=2
 )
 # Every malloc, calloc and realloc (C++ new included) goes through hooks.c's
 # counting wrappers (BspHeapCallCount()), for the suite's Test 14

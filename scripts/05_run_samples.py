@@ -40,10 +40,15 @@ QEMU; it passes if QEMU exits 0, which the program's semihosting exit makes
 happen only when every check passed, and prints ALL TESTS PASSED.
 os/freertos-bare-metal's Win32 simulator build/ also runs, on Windows.
 
-Skip List (always excluded):
-    - boards/stm32-freertos         STM32F4 firmware + PC client: built by 04, run only with the board
-    - boards/esp32s3-devkitc        ESP32-S3 board, cannot run on host
-    - boards/stm32h755-nucleo       Dual-core STM32H755 board, cannot run on host
+Hardware, run when connected (Windows), each through its run.py: skipped
+unless run.py --check finds the board. Each picks its own board's probe or
+port, so all three can be connected at once.
+    - boards/stm32h755-nucleo       Both cores flashed (the board's own ST-LINK); the
+                                    FreeRTOS suite must print ALL TESTS PASSED
+    - boards/stm32-freertos         The Discovery flashed (the ST-LINK with an STM32F407
+                                    behind it); the PC client on COM3 must receive its data
+    - boards/esp32s3-devkitc        Flashed through the board's USB port; os/freertos-esp32's
+                                    suite must pass, then the demo start
 
 Windows-only (skipped on Linux):
     - databus/freertos        Server uses FreeRTOS Win32 simulator (32-bit); full pair only runs on Windows
@@ -92,9 +97,6 @@ APP_DURATION = 10
 APP_TIMEOUT = APP_DURATION + 15
 
 SKIP_ALWAYS = {
-    "boards/stm32-freertos",
-    "boards/esp32s3-devkitc",
-    "boards/stm32h755-nucleo",
     "test",
     "tools",
 }
@@ -135,6 +137,9 @@ WINDOWS_ONLY = {
     "databus/freertos",        # server uses FreeRTOS Win32 simulator (32-bit); client/server pair only runs on Windows
     "os/freertos-bare-metal",
     "os/win32",                # DMQ_THREAD_WIN32 port
+    "boards/stm32h755-nucleo", # built on Windows; flashed and run there when connected
+    "boards/stm32-freertos",   # likewise, with the PC client on COM3
+    "boards/esp32s3-devkitc",  # likewise (PlatformIO)
 }
 
 LINUX_ONLY = {
@@ -650,6 +655,81 @@ def run_tests(repo_root, use_clang, passed, failed, skipped):
             passed.append(label)
 
 
+def run_board(label, project_dir, artifacts, run_args, success, timeout, passed, failed, skipped):
+    """A hardware board sample, through its run.py: skipped unless the build
+    artifacts exist and `run.py --check` finds the board; then `run.py
+    run_args` must exit 0 and print success. Each run.py picks its own board's
+    probe or port, never another board's (three may be connected at once)."""
+    if not all(os.path.exists(a) for a in artifacts):
+        skipped.append((label, "not built"))
+        return
+    run_py = os.path.join(project_dir, "run.py")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        check = subprocess.run([sys.executable, run_py, "--check"], cwd=project_dir, env=env,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=120)
+    except subprocess.TimeoutExpired:
+        check = None
+    if check is None or check.returncode != 0:
+        print(f"[SKIPPED] {label} -- board not connected")
+        skipped.append((label, "board not connected"))
+        return
+
+    print(f"[RUNNING] {label}  (flash and run on the board)", flush=True)
+    try:
+        r = subprocess.run([sys.executable, run_py] + run_args, cwd=project_dir, env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout)
+        output, code, timed_out = r.stdout + r.stderr, r.returncode, False
+    except subprocess.TimeoutExpired as e:
+        output = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        code, timed_out = -1, True
+    if code == 0 and not timed_out and success in output:
+        print("   passed")
+        passed.append(label)
+    else:
+        print("   FAILED" + (" (timed out)" if timed_out else f" (exit {code})"))
+        for line in output.strip().splitlines()[-25:]:
+            print(f"   {line}")
+        failed.append(label)
+
+
+def run_stm32h755(project_dir, passed, failed, skipped):
+    """boards/stm32h755-nucleo: flash both cores and run the FreeRTOS suite."""
+    build = full_suite.build_dir(project_dir)
+    images = [os.path.join(build, f"h755_{core}.elf") for core in ("cm7", "cm4")]
+    run_board(full_suite.STM32H755_SAMPLE, project_dir, images, ["--build-dir", build],
+              full_suite.BARE_METAL_SUCCESS, full_suite.STM32H755_TIMEOUT, passed, failed, skipped)
+
+
+def run_stm32_freertos(project_dir, passed, failed, skipped):
+    """boards/stm32-freertos: the Discovery's self-checking tests (server/build,
+    ALL TESTS PASSED on COM3), then the network demo (server/build-network)
+    with the PC client, which must receive the board's data."""
+    server = os.path.join(project_dir, "server")
+    elf_name = "stm32_freertos_server.elf"
+    tests_elf = os.path.join(full_suite.build_dir(server), elf_name)
+    network_elf = os.path.join(full_suite.build_dir(server, "build-network"), elf_name)
+    client = find_executable(full_suite.build_dir(os.path.join(project_dir, "client")),
+                             get_exe_name(os.path.join(project_dir, "client", "CMakeLists.txt")))
+    if not client:
+        skipped.append((full_suite.STM32_FREERTOS_SAMPLE, "not built"))
+        return
+    run_board(full_suite.STM32_FREERTOS_SAMPLE, project_dir, [tests_elf, network_elf, client],
+              ["--tests-elf", tests_elf, "--network-elf", network_elf, "--client", client],
+              "tests passed; network demo passed",
+              full_suite.STM32_FREERTOS_TIMEOUT, passed, failed, skipped)
+
+
+def run_esp32s3_board(project_dir, passed, failed, skipped):
+    """boards/esp32s3-devkitc: flash the PlatformIO build; the test suite must
+    pass, then the demo start."""
+    firmware = os.path.join(project_dir, ".pio", "build", "esp32s3", "firmware.bin")
+    run_board(full_suite.ESP32S3_BOARD_SAMPLE, project_dir, [firmware], ["--no-build"],
+              full_suite.BARE_METAL_SUCCESS, full_suite.ESP32S3_BOARD_TIMEOUT, passed, failed, skipped)
+
+
 def run_bare_metal(project_dir, passed, failed, skipped):
     """Run each built QEMU target of the sample (full_suite.QEMU_TARGET_SAMPLES)."""
     sample = full_suite.sample_name(project_dir)
@@ -1105,6 +1185,15 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
             continue
         if project_name in LINUX_ONLY and IS_WINDOWS:
             skipped.append((project_name, "Linux only"))
+            continue
+        if project_name == full_suite.STM32H755_SAMPLE:
+            run_stm32h755(project_dir, passed, failed, skipped)
+            continue
+        if project_name == full_suite.STM32_FREERTOS_SAMPLE:
+            run_stm32_freertos(project_dir, passed, failed, skipped)
+            continue
+        if project_name == full_suite.ESP32S3_BOARD_SAMPLE:
+            run_esp32s3_board(project_dir, passed, failed, skipped)
             continue
         if project_name == full_suite.SERIAL_SAMPLE:
             run_serial(project_dir, use_clang, passed, failed, skipped)

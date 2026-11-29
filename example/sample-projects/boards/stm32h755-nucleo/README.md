@@ -6,8 +6,8 @@ Status, step by step:
 
 | Step | What | State |
 | :--- | :--- | :--- |
-| 1 | CMake project for both cores, flashing and console checks (`run.py`) | Builds; not yet run on the board |
-| 2 | Cortex-M7: FreeRTOS and the DelegateMQ test suite | Builds; not yet run on the board |
+| 1 | CMake project for both cores, flashing and console checks (`run.py`) | Done: flashes both banks and reads the console on the board |
+| 2 | Cortex-M7: FreeRTOS and the DelegateMQ test suite | Done: all 16 tests pass on the board |
 | 3 | Cortex-M4: FreeRTOS and DelegateMQ | Next. For now it only completes the boot handshake and blinks LD2 |
 | 4 | `ShmRingTransport` between the cores (SRAM4, HSEM interrupts) | Planned. The linker scripts already reserve the `.shared` section; the M7's MPU makes it non-cacheable |
 
@@ -32,7 +32,13 @@ cmake --build build
 python run.py
 ```
 
-`run.py` flashes `build/h755_cm7.elf` (bank 1, `0x08000000`) and `build/h755_cm4.elf` (bank 2, `0x08100000`), resets the board, prints the console and returns the suite's status (0 = all tests passed). `--no-flash` only resets and reads; `--port` names the console if the ST-LINK's port isn't found by its USB ID.
+`run.py` flashes `build/h755_cm7.elf` (bank 1, `0x08000000`) and `build/h755_cm4.elf` (bank 2, `0x08100000`), resets the board, prints the console and returns the suite's status (0 = all tests passed). `--no-flash` only resets and reads; `--port` names the console if the ST-LINK's port isn't found by its USB ID; `--check` reports whether the board is connected. `build_all.py` on Windows builds this sample and, when the board is connected, runs it this way.
+
+With several ST-LINKs on the PC (another board's as well), `run.py` uses the one whose board name is NUCLEO-H755ZI-Q, and the virtual COM port with the same serial number. A bare `port=SWD` would take probe 0, which may be the other board. `--sn <serial>` picks one by hand; `STM32_Programmer_CLI -l st-link` lists them.
+
+Differences from the suite's Cortex-M3 target, found on the board:
+- This core's `FreeRTOSConfig.h` sets `configUSE_NEWLIB_REENTRANT`, which puts newlib's `struct _reent` in every task's control block. The control block is inside each `Thread` (static allocation), so a `Thread` is 1320 bytes instead of about 700. The largest fixed-block pool is 2048 bytes (for Test 10's `new Thread`), and the test task's stack is 24 KB (`MAIN_TASK_STACK_WORDS`).
+- The `GCC/ARM_CM4F` port saves EXC_RETURN, and FPU registers for a task that used the FPU, along with r4-r11, so Test 16 finds a hung task's saved PC at a different offset than on `ARM_CM3` (`SavedPc()` in `main_delegate.cpp`).
 
 ## Board notes
 

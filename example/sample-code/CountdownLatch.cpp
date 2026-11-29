@@ -21,8 +21,9 @@ namespace Example
     static void process(int id, std::latch& startLatch) {
         startLatch.wait();  // Wait until all threads are ready to start
 
-        std::this_thread::sleep_for(std::chrono::seconds(1)); // Simulate work
-        std::cout << "Task " << id << " is done!" << std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // Simulate work
+        // One write per line, so lines from the three threads don't interleave
+        std::cout << ("Task " + std::to_string(id) + " is done!\n") << std::flush;
     }
 
     // Countdown Latch (Synchronizing Tasks Before Proceeding). Assumes the 
@@ -51,7 +52,7 @@ namespace Example
         std::thread t2(delegate2, 2, std::ref(startLatch));
         std::thread t3(delegate3, 3, std::ref(startLatch));
 
-        std::this_thread::sleep_for(std::chrono::seconds(1)); // Simulate some setup time
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // Simulate some setup time
         std::cout << "All threads ready, proceeding..." << std::endl;
 
         startLatch.count_down();  // Decrease latch count and allow threads to proceed
@@ -61,6 +62,11 @@ namespace Example
         t1.join();
         t2.join();
         t3.join();
+
+        // Exit each thread explicitly, never left to ~Thread()
+        wt1.ExitThread();
+        wt2.ExitThread();
+        wt3.ExitThread();
     }
 }
 #endif

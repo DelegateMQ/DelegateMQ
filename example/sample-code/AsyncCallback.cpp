@@ -32,115 +32,42 @@ namespace Example
     };
 
     // -------------------------------------------------------------------------
-    // Subscriber 1: RAII Connection with Manual Disconnect (Init / Term Pattern)
-    // -------------------------------------------------------------------------
-    class DataLogger : public std::enable_shared_from_this<DataLogger>
-    {
-    public:
-        DataLogger() = default;
-
-        // 1. Init: Register for callbacks using shared_from_this()
-        void Init(Sensor& sensor, Thread& workerThread)
-        {
-            m_connection = sensor.OnData.Connect(MakeDelegate(
-                shared_from_this(),
-                &DataLogger::HandleData,
-                workerThread
-            ));
-        }
-
-        // 2. Term: Explicitly disconnect before destruction if needed
-        void Term()
-        {
-            m_connection.Disconnect();
-        }
-
-        ~DataLogger()
-        {
-            cout << "DataLogger destroyed" << endl;
-        }
-
-    private:
-        void HandleData(int value, const std::string& source)
-        {
-            cout << "[DataLogger] Received " << value << " from " << source
-                << " on thread " << Thread::GetCurrentThreadId() << endl;
-        }
-
-        ScopedConnection m_connection;
-    };
-
-    // -------------------------------------------------------------------------
-    // Subscriber 2: Stored Connection Pattern (Semi-Automatic)
-    // -------------------------------------------------------------------------
-    class DataAnalyzer : public std::enable_shared_from_this<DataAnalyzer>
-    {
-    public:
-        DataAnalyzer() = default;
-
-        void Init(Sensor& sensor, Thread& workerThread)
-        {
-            // Connect and store the RAII handle as a member.
-            m_connection = sensor.OnData.Connect(MakeDelegate(
-                shared_from_this(),
-                &DataAnalyzer::Analyze,
-                workerThread
-            ));
-        }
-
-        ~DataAnalyzer()
-        {
-            // m_connection destructor auto-disconnects
-            cout << "DataAnalyzer destroyed (Connection auto-severed)" << endl;
-        }
-
-        void Stop()
-        {
-            // Unregister explicitly using the stored connection
-            m_connection.Disconnect();
-        }
-
-    private:
-        void Analyze(int value, const std::string& source)
-        {
-            cout << "[DataAnalyzer] Analysis: " << (value * 2)
-                << " on thread " << Thread::GetCurrentThreadId() << endl;
-        }
-
-        ScopedConnection m_connection;
-    };
-
-    // -------------------------------------------------------------------------
-    // Subscriber 3: Modern RAII Management (ScopedConnection)
+    // Subscriber: created and destroyed at runtime, so it is bound with
+    // shared_from_this() (the delegate holds a weak_ptr and skips the call once
+    // the object is gone) and dispatched to a thread that outlives it.
     // -------------------------------------------------------------------------
     class DataMonitor : public std::enable_shared_from_this<DataMonitor>
     {
     public:
-        DataMonitor() = default;
+        DataMonitor(const char* name, int threshold) : m_name(name), m_threshold(threshold) {}
 
-        void Init(Sensor& sensor, Thread& workerThread)
+        ~DataMonitor()
+        {
+            // m_connection's destructor disconnects, if Stop() didn't already
+            cout << "[" << m_name << "] destroyed" << endl;
+        }
+
+        // Call right after creating the shared_ptr (shared_from_this() needs it)
+        void Start(Sensor& sensor, Thread& workerThread)
         {
             m_connection = sensor.OnData.Connect(MakeDelegate(
-                shared_from_this(),
-                &DataMonitor::CheckThreshold,
-                workerThread
-            ));
+                shared_from_this(), &DataMonitor::OnData, workerThread));
         }
 
-        ~DataMonitor() {
-            cout << "DataMonitor destroyed (Connection severed)" << endl;
-        }
+        // Stop receiving now, while the object stays alive
+        void Stop() { m_connection.Disconnect(); }
 
     private:
-        void CheckThreshold(int value, const std::string& source)
+        void OnData(int value, const std::string& source)     // on workerThread
         {
-            if (value > 15) {
-                cout << "[DataMonitor] ALERT! High value " << value
-                    << " on thread " << Thread::GetCurrentThreadId() << endl;
-            }
+            if (value > m_threshold)
+                cout << "[" << m_name << "] " << value << " from " << source
+                     << " over " << m_threshold << " on thread " << Thread::GetCurrentThreadId() << endl;
         }
 
-        ScopedConnection m_connection;
+        const char* m_name;
+        int m_threshold;
+        ScopedConnection m_connection;  // the subscription lives as long as this
     };
 
     // -------------------------------------------------------------------------
@@ -153,55 +80,40 @@ namespace Example
 
         Sensor sensor;
 
-        // 1. Setup Subscriber 1 (Manual Disconnect)
-        auto logger = xmake_shared<DataLogger>();
-        logger->Init(sensor, callback_thread);
+        auto logger = xmake_shared<DataMonitor>("Logger", 0);       // logs everything
+        logger->Start(sensor, callback_thread);
+        auto monitor = xmake_shared<DataMonitor>("Monitor", 15);    // alerts over 15
+        monitor->Start(sensor, callback_thread);
 
-        // 2. Setup Subscriber 2 (Stored Connection)
-        auto analyzer = xmake_shared<DataAnalyzer>();
-        analyzer->Init(sensor, callback_thread);
-
-        // 3. Setup Subscriber 3 (Scoped Connection)
-        auto monitor = xmake_shared<DataMonitor>();
-        monitor->Init(sensor, callback_thread);
-
-        // 4. Setup Lambda (ScopedConnection)
-        auto lambdaConnection = sensor.OnData.Connect(MakeDelegate([](int val, const std::string& src) {
+        // A lambda subscriber: the connection is a local, so it ends with this scope
+        auto lambdaConnection = sensor.OnData.Connect(MakeDelegate([](int val, const std::string&) {
             cout << "[Lambda] Got " << val << " on thread " << Thread::GetCurrentThreadId() << endl;
         }, callback_thread));
 
-        // 5. Produce Data
-        cout << "\n--- Producing Batch 1 ---" << endl;
-        sensor.ProduceData(10); // Monitor ignores (<= 15)
-        sensor.ProduceData(20); // Monitor alerts (> 15)
+        cout << "\n--- Batch 1: all three subscribed ---" << endl;
+        sensor.ProduceData(10);     // Monitor ignores (<= 15)
+        sensor.ProduceData(20);     // Monitor alerts (> 15)
 
-        // Give time for callbacks to process
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // Wait for the queued callbacks: a blocking no-op on callback_thread
+        // returns once everything ahead of it has run (no sleep needed)
+        auto flush = MakeDelegate([]() {}, callback_thread, WAIT_INFINITE);
+        flush();
 
-        // 6. Cleanup & Demonstration
-        cout << "\n--- Cleanup Phase ---" << endl;
+        // Two ways to end a subscription; both disconnect
+        cout << "\n--- Batch 2: Logger stopped, still alive ---" << endl;
+        logger->Stop();             // 1. explicitly, keeping the object
+        sensor.ProduceData(25);     // Monitor and Lambda only
+        flush();
 
-        // Manual disconnect then destroy
-        logger->Term();
+        cout << "\n--- Batch 3: both objects destroyed ---" << endl;
         logger.reset();
+        monitor.reset();            // 2. by destroying the object (its ScopedConnection).
+                                    //    A callback still queued for it is skipped: weak_ptr
+        sensor.ProduceData(30);     // only the lambda
 
-        // Explicit stop, then destroy (m_connection destructor also disconnects)
-        analyzer->Stop();
-        analyzer.reset();
-
-        // Automatic cleanup (Monitor - ScopedConnection)
-        // Just destroying the object disconnects it.
-        monitor.reset();
-
-        // 7. Verify Cleanup
-        cout << "\n--- Producing Batch 2 (Should only show Lambda) ---" << endl;
-        sensor.ProduceData(30);
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-        // Cleanup Lambda (explicit disconnect or let lambdaConnection go out of scope)
+        // Run what is queued, then end the thread. The lambda connection is
+        // disconnected first, so nothing new arrives meanwhile.
         lambdaConnection.Disconnect();
-
         callback_thread.ExitThread();
     }
 }

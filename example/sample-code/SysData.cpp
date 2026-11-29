@@ -29,16 +29,19 @@ SysData::~SysData()
 //----------------------------------------------------------------------------
 void SysData::SetSystemMode(SystemMode::Type systemMode)
 {
-	const std::lock_guard<std::mutex> lock(m_lock);
-
-	// Create the callback data
+	// Update the mode under the lock, and build the callback data from it
 	SystemModeChanged callbackData;
-	callbackData.PreviousSystemMode = m_systemMode;
-	callbackData.CurrentSystemMode = systemMode;
+	{
+		const std::lock_guard<std::mutex> lock(m_lock);
+		callbackData.PreviousSystemMode = m_systemMode;
+		callbackData.CurrentSystemMode = systemMode;
+		m_systemMode = systemMode;
+	}
 
-	// Update the system mode
-	m_systemMode = systemMode;
-
-	// Callback all registered subscribers
+	// Call the subscribers after releasing the lock. Holding it here would
+	// deadlock a subscriber that calls SetSystemMode() (synchronous ones run on
+	// this thread), and block every other caller while subscribers run. The
+	// cost: two threads setting the mode at once may notify in either order.
+	// SysDataNoLock avoids both by making every change on one thread.
 	SystemModeChangedDelegate(callbackData);
 }

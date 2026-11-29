@@ -3,10 +3,10 @@
 
 namespace Example
 {
-    /// @brief Demonstrates Signal as a plain member variable (single-threaded, minimal heap).
+    /// @brief Demonstrates Signal as a local or member variable (allocation-free emits).
     void SignalSlotMemberExample();
 
-    /// @brief Demonstrates Signal as a static variable (thread-safe, no heap management needed).
+    /// @brief Demonstrates Signal as a static variable (allocation-free emits).
     void SignalSlotNoHeapExample();
 }
 

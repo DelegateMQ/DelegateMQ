@@ -19,3 +19,9 @@ CONFIG_COMPILER_CXX_RTTI=y
 CONFIG_FREERTOS_HZ=1000
 CONFIG_FREERTOS_TIMER_TASK_PRIORITY=10
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
+
+# The DelegateMQ tests that run before the demo (os/freertos-esp32's
+# EspTests.cpp): esp_timer callbacks dispatched from the timer interrupt, and a
+# failed check prints the panic and halts instead of rebooting and rerunning
+CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD=y
+CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y

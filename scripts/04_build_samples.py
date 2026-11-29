@@ -61,8 +61,6 @@ import full_suite
 # ---------------------------------------------------------------------------
 
 SKIP_ALWAYS = {
-    "boards/esp32s3-devkitc",
-    "boards/stm32h755-nucleo",
     "system-architecture/python",
 }
 
@@ -78,6 +76,8 @@ WINDOWS_ONLY = {
     "os/freertos-bare-metal",
     "os/win32",                # DMQ_THREAD_WIN32 port
     "boards/stm32-freertos",   # STM32F4 firmware + PC client; the board's tools (FW_F4) are on the Windows side
+    "boards/stm32h755-nucleo", # both cores' firmware; FW_H7 and the board are on the Windows side
+    "boards/esp32s3-devkitc",  # PlatformIO build; the board is on the Windows side
 }
 
 LINUX_ONLY = {
@@ -256,6 +256,29 @@ def build_nuttx(sample_dir, repo_root, passed, failed, skipped):
         for line in result.stdout.strip().splitlines()[-15:]:
             print(f"   {line}")
         failed.append(name)
+
+
+def build_esp32s3_board(sample_dir, passed, failed, skipped):
+    """boards/esp32s3-devkitc: a PlatformIO build (pio run, into the sample's
+    .pio/), which 05 flashes when the board is connected. PlatformIO downloads
+    ESP-IDF and the toolchain on its first build."""
+    label = full_suite.ESP32S3_BOARD_SAMPLE
+    pio = full_suite.find_pio()
+    if not pio:
+        print(f"[SKIPPED] {label} -- PlatformIO (pio) not found")
+        skipped.append((label, "PlatformIO (pio) not found"))
+        return
+    print(f"[BUILDING] {label}  (PlatformIO)", flush=True)
+    r = subprocess.run([pio, "run"], cwd=sample_dir, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode == 0:
+        print("   ok")
+        passed.append(label)
+    else:
+        print("   FAILED")
+        for line in (r.stdout + r.stderr).strip().splitlines()[-15:]:
+            print(f"   {line}")
+        failed.append(label)
 
 
 def build_esp32(sample_dir, passed, failed, skipped):
@@ -480,6 +503,10 @@ def build_samples(use_clang=False, full=False):
                 build_esp32(project_dir, passed, failed, skipped)
                 continue
 
+            if project_name == full_suite.ESP32S3_BOARD_SAMPLE:
+                build_esp32s3_board(project_dir, passed, failed, skipped)
+                continue
+
             if project_name == full_suite.NUTTX_SAMPLE:
                 build_nuttx(project_dir, repo_root, passed, failed, skipped)
                 continue
@@ -493,6 +520,8 @@ def build_samples(use_clang=False, full=False):
             # left from before a toolchain was removed would call a missing compiler
             extra = ([f"build-{t}" for t in qemu_targets
                       if not full_suite.bare_metal_missing(t, project_name)] if bare_metal else None)
+            if project_name == full_suite.STM32_FREERTOS_SAMPLE:
+                extra = ["build-network"]   # the server's network-demo firmware (03)
             if project_name == full_suite.CROSS_ENDIAN_SAMPLE and not IS_WINDOWS:
                 extra = [full_suite.CROSS_ENDIAN_BUILD]   # client/server for the big-endian CPU
             if project_name in full_suite.ZEPHYR_QEMU_TARGETS and not IS_WINDOWS:

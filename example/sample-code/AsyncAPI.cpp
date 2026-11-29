@@ -146,7 +146,7 @@ namespace Example
         // Test member functions
         // These calls originate on the main thread but execute on 'comm_thread'.
         comm->SetMode(true);
-        bool mode = comm->GetMode();
+        const bool mode = comm->GetMode();
         comm->SendData("SendData message");
         comm->SendDataV2("SendDataV2 message");
         comm->SendDataV3("SendDataV3 message");
@@ -156,6 +156,7 @@ namespace Example
         AsyncInvoke(&AsyncApiHelpers::set_mode_private, comm_thread, WAIT_INFINITE, true);
         bool mode2 = AsyncInvoke(&AsyncApiHelpers::get_mode_private, comm_thread, WAIT_INFINITE);
         size_t sent = AsyncInvoke(&AsyncApiHelpers::send_data_private, comm_thread, WAIT_INFINITE, std::string("send_data message"));
+        cout << "mode=" << mode << " mode2=" << mode2 << " sent=" << sent << endl;
 
         comm_thread.ExitThread();
 

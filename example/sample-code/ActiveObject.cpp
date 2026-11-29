@@ -64,6 +64,7 @@ namespace Example
         ActiveObject activeObject;
         activeObject.SetValue(1.0);
         activeObject.SetValue(2.0);
-        double value = activeObject.GetValue();
+        double value = activeObject.GetValue();     // 2.0: calls run in order on m_thread
+        cout << "ActiveObject value: " << value << endl;
     }
 }

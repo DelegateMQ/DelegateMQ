@@ -81,6 +81,12 @@ namespace Example
             property1.bind(MakeDelegate(lambda3, workerThread, WAIT_INFINITE));
         }
 
+        // Exit the thread explicitly, before the properties its handlers use
+        // are destroyed (members are destroyed in reverse order, workerThread last)
+        ~PropertyBinding() {
+            workerThread.ExitThread();
+        }
+
         void setProperty1(int value) {
             property1.set(value);
         }

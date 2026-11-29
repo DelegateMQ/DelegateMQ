@@ -60,9 +60,22 @@ cmake -B build -G Ninja
 cmake --build build
 ```
 
-It finds the STM32Cube FW_F4 package in `~/STM32Cube/Repository` (the newest version there), or pass `-DSTM32_REPO=<path>`. Output: `build/stm32_freertos_server.elf`, `.hex` and `.bin`; flash with STM32CubeProgrammer or OpenOCD, or debug the `.elf` from STM32CubeIDE. The test mode is chosen in `Src/main.cpp`, as for the IDE build.
+It finds the STM32Cube FW_F4 package in `~/STM32Cube/Repository` (the newest version there), or pass `-DSTM32_REPO=<path>`. Output: `build/stm32_freertos_server.elf`, `.hex` and `.bin`; flash with STM32CubeProgrammer or OpenOCD, or debug the `.elf` from STM32CubeIDE. The test mode is chosen in `Src/main.cpp`, as for the IDE build, or per build directory with `-DSTM32_TEST_MODE=SIMPLE` (or `STRESS`, `NETWORK`, `DATABUS`).
 
-`build_all.py` builds the firmware this way (Windows, when the toolchain and FW_F4 package are present) and builds the PC client, so a change that breaks either fails the test suite. It runs neither: the firmware needs the board.
+### Running on the Board (`run.py`)
+
+`run.py` tests the board in two steps, from two builds of `server/`:
+
+1. **Tests** (`STM32_TEST_MODE=SIMPLE`): `Src/simple_tests.cpp` checks each kind of call (unicast, multicast, thread-safe multicast, a one-shot timer, a signal, async calls to a worker thread) and prints `ALL TESTS PASSED` or `TESTS FAILED`. Outside network mode, `printf` goes to USART6 as well as SWV ITM, so the result can be read on the PC's serial port.
+2. **Network demo** (`STM32_TEST_MODE=NETWORK`): the PC client (`client/`) runs for 30 s; data from the board must arrive.
+
+```
+python run.py --tests-elf <build>/stm32_freertos_server.elf --network-elf <build-network>/stm32_freertos_server.elf --client <client exe>
+```
+
+It needs USART6 (PC6 TX, PC7 RX) wired to the PC's COM3 (a USB-UART adapter, or the base board's RS-232 port), and finds the board's ST-LINK by its target (an STM32F407), so another board's ST-LINK on the same PC is never flashed. `build_all.py` on Windows builds both firmware variants and the PC client and, when the board and COM3 are connected, runs this.
+
+In network mode the console is SWV ITM only (USART6 carries the messages). Without the IDE, STM32CubeProgrammer reads it: `STM32_Programmer_CLI -c port=SWD sn=<ST-LINK serial> mode=UR -swv freq=168 portnumber=0 swv.log -RA`. That is how the network firmware's startup fault was found: `NetworkMgr` gave the dispatcher thread a static stack after `RemoteDispatcher` had already started it, which `SetStackMem()` now refuses; `NetworkMgr` ends the thread, gives it the stack, and creates it again.
 
 ### 2. Selecting the Test Mode
 Open `server/Src/main.cpp` and uncomment exactly **ONE** of the following lines to choose the operating mode:
@@ -71,10 +84,12 @@ Open `server/Src/main.cpp` and uncomment exactly **ONE** of the following lines 
 // ============================================================================
 // TEST SELECTION (Uncomment ONE)
 // ============================================================================
-//#define RUN_SIMPLE_TESTS      // Runs local unit tests (delegates, timers)
+#define RUN_SIMPLE_TESTS      // Self-checking tests (delegates, timers); the default
 //#define RUN_STRESS_TESTS      // Runs high-load async dispatch tests
-#define RUN_NETWORK_TESTS     // Runs Remote Client-Server Demo (Requires RS-232)
+//#define RUN_NETWORK_TESTS     // Runs Remote Client-Server Demo (Requires RS-232)
 ```
+
+The CMake build's `-DSTM32_TEST_MODE=<mode>` overrides this without editing the file.
 
 ## 🚀 Running Network Tests (Remote Demo)
 

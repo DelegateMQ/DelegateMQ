@@ -53,6 +53,10 @@
 #include "BindingProperty.h"
 #include "RemoteCommunication.h"
 #include "DataBus.h"
+#include "Debounce.h"
+#include "Backpressure.h"
+#include "SystemLifecycle.h"
+#include "RequestReply.h"
 #include "main.h"
 
 using namespace dmq;
@@ -569,6 +573,18 @@ void RunAllExamples()
 
     // Run scatter-gather example
     ScatterGatherExample();
+
+    // OneShotTimer: debounce and a reply timeout
+    DebounceExample();
+
+    // FullPolicy DROP and TIMEOUT: a fast producer, a slow consumer
+    BackpressureExample();
+
+    // StartGate startup and source-to-sink shutdown
+    SystemLifecycleExample();
+
+    // ServiceLink request/reply between two DataBus nodes
+    RequestReplyExample();
 
     // C++20 examples
 #if defined(_MSVC_LANG) && _MSVC_LANG >= 202002L || __cplusplus >= 202002L

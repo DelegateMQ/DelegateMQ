@@ -36,7 +36,7 @@ namespace Example
             while (!m_stop)
             {
                 // Simulate heavy processing
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 cout << "[Worker] Processing chunk " << ++count << "..." << endl;
             }
 
@@ -84,19 +84,16 @@ namespace Example
         worker.Start();
 
         // 3. Main thread continues its own work in parallel
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
         cout << "[Main] Main thread doing other work..." << endl;
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
         // 4. Signal the user loop to end
         cout << "[Main] Signaling worker to stop..." << endl;
         worker.Stop();
 
-        // Wait for the worker to finish its loop and return control to the Thread class
-        // (In a real app, you might use a future or another synchronization primitive)
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-
-        // 5. Clean up
+        // 5. Clean up. ExitThread() waits for the loop to return (it is the
+        // message the thread is running), then for anything queued behind it.
         tempThread.ExitThread();
         cout << "[Main] Example complete." << endl;
     }

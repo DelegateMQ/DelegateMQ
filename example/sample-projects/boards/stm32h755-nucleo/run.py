@@ -5,8 +5,13 @@
                                   reset, print the console until the suite ends
     python run.py --no-flash      reset and read only
     python run.py --port COM7     console port (default: the ST-LINK's VCP)
+    python run.py --sn <serial>   ST-LINK to use (default: the one whose board
+                                  name is NUCLEO-H755ZI-Q, so another board's
+                                  ST-LINK on the same PC is never flashed)
+    python run.py --check         exit 0 if the board is connected, 2 if not
 
-Exit status: the suite's (0 = all tests passed), 1 for no result in time.
+Exit status: the suite's (0 = all tests passed), 1 for no result in time
+(--check: 0 connected, 2 not).
 
 Needs STM32_Programmer_CLI (STM32CubeProgrammer, STM32CubeCLT or STM32CubeIDE:
 found on the PATH, in their default install folders, or through
@@ -53,8 +58,50 @@ def find_programmer():
              "STM32CubeCLT, or set STM32_PROGRAMMER_CLI")
 
 
+BOARD_NAME = "NUCLEO-H755ZI-Q"     # the ST-LINK V3's reported board name
+
+
+def list_probes(cli):
+    """Connected ST-LINKs as (serial number, board name); the name is empty for
+    a probe that doesn't report one (e.g. an external ST-LINK dongle)."""
+    out = subprocess.run([cli, "-l", "st-link"], capture_output=True, text=True).stdout
+    probes = []
+    for block in re.split(r"ST-Link Probe \d+ :", out)[1:]:
+        sn = re.search(r"ST-LINK SN\s*:\s*(\S+)", block)
+        board = re.search(r"Board Name\s*:\s*(.*)", block)
+        if sn:
+            name = board.group(1).strip() if board else ""
+            probes.append((sn.group(1), "" if name in ("--", "N/A") else name))
+    return probes
+
+
+def find_probe(cli, wanted_sn=None):
+    """Serial number of this board's ST-LINK. With several probes connected
+    (e.g. a Discovery's ST-LINK as well), a bare port=SWD takes probe 0, which
+    may be the wrong board: pick the one whose board name matches, or --sn.
+    A probe that names another board is never chosen by default."""
+    probes = list_probes(cli)
+    if not probes:
+        sys.exit("No ST-LINK found")
+    if wanted_sn:
+        if wanted_sn.upper() not in [sn.upper() for sn, _ in probes]:
+            sys.exit(f"No ST-LINK with serial number {wanted_sn}; found: {probes}")
+        return wanted_sn
+    matches = [sn for sn, board in probes if board == BOARD_NAME]
+    if len(matches) == 1:
+        return matches[0]
+    # No fallback to a lone probe: a Discovery's ST-LINK/V2 reports no board
+    # name at all, so "the only probe" could be another board. An external
+    # ST-LINK wired to this board is named with --sn.
+    sys.exit(f"No ST-LINK named {BOARD_NAME} (or more than one): pass --sn. "
+             f"Found: {probes}")
+
+
+PROBE_SN = None     # set in main(); every programmer() call targets this probe
+
+
 def programmer(cli, *args):
-    cmd = [cli, "-c", "port=SWD", "mode=UR", *args]
+    cmd = [cli, "-c", "port=SWD", f"sn={PROBE_SN}", "mode=UR", *args]
     print("+", " ".join(cmd))
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
@@ -72,15 +119,20 @@ def check_boot_option_bytes(cli):
         m = re.search(rf"\b{name}\s*:\s*0x([0-9A-Fa-f]+)", out)
         if m and int(m.group(1), 16) != 1:
             sys.exit(f"Option byte {name} is 0: this sample needs both cores to boot. "
-                     f"Set it with: STM32_Programmer_CLI -c port=SWD -ob {name}=1")
+                     f"Set it with: STM32_Programmer_CLI -c port=SWD sn={PROBE_SN} -ob {name}=1")
 
 
-def find_vcp():
+def find_vcp(probe_sn):
+    """The virtual COM port of the same ST-LINK: its USB serial number is the
+    probe's."""
     from serial.tools import list_ports
     ports = [p for p in list_ports.comports() if p.vid == ST_VID]
-    if not ports:
-        sys.exit("No ST-LINK virtual COM port found; pass --port")
-    return ports[0].device
+    same = [p for p in ports if (p.serial_number or "").upper() == probe_sn.upper()]
+    if same:
+        return same[0].device
+    if len(ports) == 1:
+        return ports[0].device
+    sys.exit("No virtual COM port for this ST-LINK found; pass --port")
 
 
 def main():
@@ -90,12 +142,23 @@ def main():
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--timeout", type=float, default=180.0, help="seconds to wait for the result")
     ap.add_argument("--no-flash", action="store_true", help="reset and read only")
+    ap.add_argument("--sn", help="ST-LINK serial number (default: the probe named " + BOARD_NAME + ")")
+    ap.add_argument("--check", action="store_true",
+                    help="only report whether the board is connected (exit 0) or not (exit 2); "
+                         "used by scripts/05_run_samples.py")
     args = ap.parse_args()
 
-    import serial   # pyserial
-
+    global PROBE_SN
     cli = find_programmer()
-    port = args.port or find_vcp()
+    if args.check:
+        connected = any(board == BOARD_NAME for _, board in list_probes(cli))
+        print(f"{BOARD_NAME} {'connected' if connected else 'not connected'}")
+        return 0 if connected else 2
+
+    import serial   # pyserial
+    PROBE_SN = find_probe(cli, args.sn)
+    print(f"ST-LINK {PROBE_SN}")
+    port = args.port or find_vcp(PROBE_SN)
     console = serial.Serial(port, args.baud, timeout=0.2)
     print(f"Console on {port} at {args.baud}")
 

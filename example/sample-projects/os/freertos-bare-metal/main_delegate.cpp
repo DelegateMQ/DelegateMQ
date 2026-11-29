@@ -193,12 +193,22 @@ static SemaphoreHandle_t s_neverGiven = nullptr;
 __attribute__((noinline)) static void SpinForever() { while (s_spin) { } }
 static void BlockForever() { xSemaphoreTake(s_neverGiven, portMAX_DELAY); }
 
-// The PC a suspended task resumes at. FreeRTOS ARM_CM3 port: the TCB starts with
-// pxTopOfStack, where PendSV saved r4-r11 below the exception frame (r0-r3, r12,
-// lr, pc, xPSR), so the PC is word 8 + 6.
+// The PC a suspended task resumes at. The TCB starts with pxTopOfStack, where
+// PendSV saved the task's registers below the exception frame (r0-r3, r12, lr,
+// pc, xPSR: the PC is its word 6).
+// - ARM_CM3 port: r4-r11 (8 words), then the exception frame.
+// - ARM_CM4F port (Cortex-M4F/M7, e.g. the NUCLEO-H755): r4-r11 and EXC_RETURN
+//   (9 words); if the task had used the FPU (EXC_RETURN bit 4 clear), s16-s31
+//   (16 words) come next, then the exception frame.
 static uint32_t SavedPc(TaskHandle_t task) {
     const uint32_t* sp = *reinterpret_cast<uint32_t* const*>(task);
+#if defined(__ARM_FP)
+    const uint32_t excReturn = sp[8];
+    const uint32_t* frame = sp + 9 + ((excReturn & 0x10u) ? 0 : 16);
+    return frame[6];
+#else
     return sp[8 + 6];
+#endif
 }
 
 // The watchdog hook: runs in the checker task, under the watchdog list lock.
@@ -826,8 +836,15 @@ extern "C" void main_delegate(void)
     xTimerStart(xSystemTimer, 0);
 
     // The tests keep several Threads on this stack: with static allocation each
-    // holds its queue's and semaphores' control blocks (about 400 bytes on Cortex-M)
-    xTaskCreate(RunTestsTask, "MainTask", 3072, NULL, 2, NULL);
+    // holds its task's, queue's and semaphores' control blocks. About 12 KB
+    // covers the Cortex-M3 (-fstack-usage: ExecuteAllTests() 5.9 KB, plus 2.8 KB
+    // for 15c's three Threads). A FreeRTOSConfig.h with configUSE_NEWLIB_REENTRANT
+    // puts newlib's struct _reent in every task's control block, so a Thread is
+    // 1320 bytes, not 700: the NUCLEO-H755 sets MAIN_TASK_STACK_WORDS higher.
+#ifndef MAIN_TASK_STACK_WORDS
+#define MAIN_TASK_STACK_WORDS 3072
+#endif
+    xTaskCreate(RunTestsTask, "MainTask", MAIN_TASK_STACK_WORDS, NULL, 2, NULL);
 
     // Test 9: a gated thread created before the scheduler starts
     static StartGate earlyGate;

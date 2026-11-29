@@ -1,6 +1,8 @@
 /// @file main.cpp
-/// @brief DelegateMQ on an ESP32-S3-DevKitC-1 (N8R8): sync and async delegates
-/// on the board's RGB LED and BOOT button.
+/// @brief DelegateMQ on an ESP32-S3-DevKitC-1 (N8R8): first the DelegateMQ test
+/// suite (os/freertos-esp32's EspTests.cpp, the tests the ESP32 runs under
+/// QEMU), then a demo of sync and async delegates on the board's RGB LED and
+/// BOOT button.
 ///
 /// An App object owns a worker thread (AppThread) and the LED; only AppThread
 /// touches the LED, so it needs no lock. A second thread (LogThread) keeps
@@ -27,6 +29,7 @@
 /// See README.md for building, flashing and the board's pins.
 
 #include "DelegateMQ.h"
+#include "EspTests.h"
 
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
@@ -240,6 +243,25 @@ void ProcessTimersCallback(TimerHandle_t) { Timer::ProcessTimers(); }
 
 int Add(int a, int b) { return a + b; }
 
+// The test suite runs on its own task, at the priority and stack size it
+// expects (EspTests.h); app_main waits for it
+SemaphoreHandle_t s_testsDone = nullptr;
+
+void TestTask(void*)
+{
+    RunEspTests();
+    xSemaphoreGive(s_testsDone);
+    vTaskDelete(nullptr);
+}
+
+void RunTestsAndWait()
+{
+    s_testsDone = xSemaphoreCreateBinary();
+    xTaskCreate(TestTask, "TestTask", 16384, nullptr, ESP_TESTS_TASK_PRIORITY, nullptr);
+    xSemaphoreTake(s_testsDone, portMAX_DELAY);
+    vSemaphoreDelete(s_testsDone);
+}
+
 void PrintBoard()
 {
     esp_chip_info_t chip;
@@ -255,13 +277,24 @@ extern "C" void app_main(void)
 {
     PrintBoard();
 
+    TimerHandle_t timer = xTimerCreate("DmqTimers", pdMS_TO_TICKS(10), pdTRUE, nullptr,
+                                       ProcessTimersCallback);
+    xTimerStart(timer, 0);
+
+    // First the DelegateMQ test suite, the one the ESP32 runs under QEMU
+    // (os/freertos-esp32's EspTests.cpp), now on this chip: it prints
+    // ALL TESTS PASSED, or halts at a failure. Then the demo.
+    RunTestsAndWait();
+
+    // The demo's interrupt drain, after the tests (they install, then clear,
+    // a post handler of their own)
     s_drainSem = xSemaphoreCreateBinary();
     xTaskCreate(DrainTask, "IsrDrain", 4096, nullptr, 6, nullptr);
     IsrDelegates::SetPostHandler(&WakeDrainTask);
 
-    TimerHandle_t timer = xTimerCreate("DmqTimers", pdMS_TO_TICKS(10), pdTRUE, nullptr,
-                                       ProcessTimersCallback);
-    xTimerStart(timer, 0);
+    printf("\n=========================================\n");
+    printf("   DEMO                                  \n");
+    printf("=========================================\n");
 
     // Constructed here, in task context (the IsrDelegate registers itself
     // under an OS mutex), and never destroyed

@@ -9,7 +9,8 @@ cmake_minimum_required(VERSION 3.20)
 # Produces stm32_freertos_server.elf / .hex / .bin. Flash with
 # STM32CubeProgrammer, OpenOCD, or debug the .elf from STM32CubeIDE. The test
 # mode (RUN_SIMPLE_TESTS, RUN_NETWORK_TESTS, ...) is chosen in Src/main.cpp, as
-# for the IDE build.
+# for the IDE build, or with -DSTM32_TEST_MODE=NETWORK (SIMPLE, STRESS,
+# DATABUS) for one build directory per mode.
 #
 # Same sources as the IDE project: Src/, ../common, its FreeRTOS copy
 # (STM32CubeIDE/Middlewares/FreeRTOS), startup code, syscalls and linker
@@ -82,6 +83,17 @@ set(CMAKE_CXX_STANDARD 17)
 
 add_compile_definitions(STM32F407xx USE_HAL_DRIVER USE_STM32F4_DISCO SERVER_APP
                         DMQ_MAX_TIMER_EXPIRED=8 $<$<CONFIG:Debug>:DEBUG>)
+
+# Test mode: SIMPLE, STRESS, NETWORK or DATABUS sets RUN_<mode>_TESTS. Empty
+# (the default): the one selected in Src/main.cpp. build_all.py builds SIMPLE
+# (build/) and NETWORK (build-network/); ../run.py runs both on the board.
+set(STM32_TEST_MODE "" CACHE STRING "SIMPLE, STRESS, NETWORK or DATABUS; empty: as Src/main.cpp selects")
+if(STM32_TEST_MODE)
+    if(NOT STM32_TEST_MODE MATCHES "^(SIMPLE|STRESS|NETWORK|DATABUS)$")
+        message(FATAL_ERROR "STM32_TEST_MODE must be SIMPLE, STRESS, NETWORK or DATABUS")
+    endif()
+    add_compile_definitions(RUN_${STM32_TEST_MODE}_TESTS)
+endif()
 
 # --- DelegateMQ ---
 set(DMQ_THREAD     "DMQ_THREAD_FREERTOS")

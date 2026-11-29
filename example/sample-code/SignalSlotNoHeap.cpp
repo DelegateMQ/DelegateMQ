@@ -1,24 +1,30 @@
 /**
  * @file SignalSlotNoHeap.cpp
- * @brief Demonstrates minimal-heap Signal usage for embedded targets.
+ * @brief Signal use on embedded targets: where Signal touches the heap, and
+ * how to keep it off the hot path (or off the system heap entirely).
  *
  * @details
- * Two approaches are shown, both using `Signal<>` as a direct variable:
+ * Where a Signal allocates:
+ * - **Construction:** one small state block (the subscriber list).
+ * - **Connect():** a copy of the delegate and a list node. Connect at startup,
+ *   not per event.
+ * - **Emit (operator()):** nothing for up to `DMQ_SIGNAL_SBO_COUNT` (default 8)
+ *   subscribers: the emit copies the subscriber list into a fixed array, so it
+ *   can call them without holding the lock. More subscribers than that
+ *   allocate on every emit.
+ * - **The target:** a free function, static function or member function
+ *   delegate is fixed-size; a lambda with a large capture is wrapped in a
+ *   std::function, which may allocate.
  *
- * **Approach 1 — Signal as a plain member variable.**
- * `Signal` owns a single small heap-allocated lifetime token (`shared_ptr<void>`),
- * but the Signal object itself requires no external heap management. This covers
- * the majority of embedded signal/slot use cases with minimal heap impact.
- * With `DMQ_ALLOCATOR` enabled, the fixed-block allocator replaces the system heap
- * entirely for all internal delegate library allocations.
+ * So with connections made at startup, at most `DMQ_SIGNAL_SBO_COUNT`
+ * subscribers per signal and function-pointer or member targets, emitting a
+ * signal never allocates. Build with `DMQ_ALLOCATOR` (plus
+ * `DMQ_XALLOCATOR_STATIC_POOLS`) and the remaining allocations come from
+ * fixed-block pools instead of the system heap; see "No Heap After Startup" in
+ * docs/SAFETY.md.
  *
- * **Approach 2 — Signal as a static variable.**
- * `Signal<>` is inherently thread-safe and can be declared as a plain static
- * variable. No shared_ptr wrapper or allocate_shared is needed. This is
- * equivalent to Approach 1 but with a static lifetime.
- *
- * To ensure the internal delegate list also avoids the system heap, compile with
- * `DMQ_ALLOCATOR` to enable the fixed-block allocator for all library containers.
+ * Two placements are shown: a Signal as a local (or member) variable, and as a
+ * static. Signal is thread-safe either way; neither needs a shared_ptr.
  *
  * @see https://github.com/DelegateMQ/DelegateMQ
  */
@@ -36,8 +42,8 @@ namespace Example
 {
     // ============================================================================
     // SHARED SUBSCRIBER FUNCTION
-    // A static free function guarantees MakeDelegate uses a function pointer
-    // with no additional heap allocation.
+    // A free function: the delegate holds a function pointer, fixed size, no
+    // std::function.
     // ============================================================================
     static void MySubscriber(int value) {
         cout << "[Subscriber] Received value: " << value << endl;
@@ -45,9 +51,9 @@ namespace Example
 
 
     // ============================================================================
-    // APPROACH 1: Single-threaded Signal as a plain class member
-    // No shared_ptr management required. Signal can live on the stack or as a
-    // member variable. Only the internal m_lifetime token touches the heap.
+    // APPROACH 1: Signal as a local or member variable
+    // No shared_ptr management required. Construction allocates the subscriber
+    // list's state block; Connect() allocates once; the emits below don't.
     // ============================================================================
     void SignalSlotMemberExample()
     {
@@ -72,21 +78,20 @@ namespace Example
 
 
     // ============================================================================
-    // APPROACH 2: Thread-safe Signal as a static variable
-    // Signal<> is inherently thread-safe — no shared_ptr or allocate_shared
-    // required. Declare as a plain static variable for static lifetime.
+    // APPROACH 2: Signal as a static variable
+    // The same, with static lifetime: the Signal object is in static storage,
+    // and its state block is allocated once, the first time through.
     // ============================================================================
     void SignalSlotNoHeapExample()
     {
         cout << "\n=== Approach 2: Signal as Static Variable ===" << endl;
 
-        // Static Signal — lives in BSS/data section, no heap allocation needed
-        // for the Signal object itself.
+        // Static Signal: the object itself is in static storage
         static Signal<void(int)> mySignal;
 
         cout << "[Info] Signal at static address: " << (void*)&mySignal << endl;
 
-        // Connect a static function pointer — zero additional heap allocation.
+        // Connect a free function (Connect() allocates the stored copy; the emit doesn't)
         auto conn = mySignal.Connect(MakeDelegate(&MySubscriber));
 
         cout << "[Main] Broadcasting 42..." << endl;

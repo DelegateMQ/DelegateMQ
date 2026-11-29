@@ -187,6 +187,34 @@ SAMPLE_GROUPS = {"os", "bare-metal", "boards", "transport", "databus",
 # run here (the firmware needs the board).
 STM32_FREERTOS_SAMPLE = "boards/stm32-freertos"
 
+# example/sample-projects/boards/stm32h755-nucleo: firmware for both cores of
+# the NUCLEO-H755ZI-Q, cross-built on Windows (where STM32CubeMX puts the FW_H7
+# package). When the board is connected (its run.py --check finds an ST-LINK
+# named NUCLEO-H755ZI-Q), 05_run_samples.py flashes it and runs the FreeRTOS
+# test suite through run.py; otherwise the run is skipped (PENDING).
+STM32H755_SAMPLE = "boards/stm32h755-nucleo"
+STM32H755_TIMEOUT = 300     # flash both banks and run the suite (about 90 s)
+
+# The other two boards are run the same way, each through its own run.py
+# (--check, then a run that exits 0 on a pass), Windows only:
+# - boards/stm32-freertos: flash the server firmware into the STM32F4
+#   Discovery and run the PC client against it over COM3 (USART6).
+# - boards/esp32s3-devkitc: built with PlatformIO (pio run), then flashed;
+#   the firmware runs os/freertos-esp32's test suite, then its demo.
+STM32_FREERTOS_TIMEOUT = 200
+ESP32S3_BOARD_SAMPLE = "boards/esp32s3-devkitc"
+ESP32S3_BOARD_TIMEOUT = 600
+
+
+def find_pio():
+    """PlatformIO's pio, on the PATH or in its default install, or None."""
+    for candidate in (shutil.which("pio"),
+                      os.path.expanduser("~/.platformio/penv/Scripts/pio.exe"),
+                      os.path.expanduser("~/.platformio/penv/bin/pio")):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
 
 def sample_name(path):
     """The name the scripts use for the sample folder at path: "<group>/<sample>"
@@ -408,6 +436,10 @@ TEST_VARIANTS = [
     # Without RTTI (-fno-rtti, /GR-): DelegateMQ's DMQ_NO_RTTI
     {"suffix": "build-no-rtti", "clang": False, "linux": False,
      "cmake": ["-DNO_RTTI=ON"], "env": {}, "success": "Success!"},
+    # C++20: the default builds are C++17, where example/sample-code's C++20
+    # samples (Coroutine.cpp, CountdownLatch.cpp) compile to nothing
+    {"suffix": "build-cpp20", "clang": False, "linux": False,
+     "cmake": ["-DCMAKE_CXX_STANDARD=20"], "env": {}, "success": "Success!"},
     {"suffix": "build-stress", "clang": False, "linux": False,
      "cmake": ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS=-DSTRESS_TESTS"],
      "env": {}, "success": None},
@@ -467,9 +499,9 @@ def test_variants():
 
 # Samples --full doesn't cover yet: name -> what it needs.
 PENDING = {
-    "boards/stm32-freertos":         "hardware: built (firmware and PC client), run needs the STM32F4 Discovery",
-    "boards/esp32s3-devkitc":        "hardware: needs an ESP32-S3 board",
-    "boards/stm32h755-nucleo":       "hardware: needs a NUCLEO-H755ZI-Q board",
+    "boards/stm32-freertos":         "hardware: built (firmware and PC client); runs when the STM32F4 Discovery and COM3 are connected",
+    "boards/esp32s3-devkitc":        "hardware: built with PlatformIO; runs when the ESP32-S3 board is connected",
+    "boards/stm32h755-nucleo":       "hardware: built (both cores); runs when a NUCLEO-H755ZI-Q is connected",
 }
 
 # Folders with nothing to build or run at that step: name -> why.
