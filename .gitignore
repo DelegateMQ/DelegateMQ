@@ -395,5 +395,8 @@ dump_*.txt
 # PlatformIO
 .pio/
 
+# VS Code workspace settings (PlatformIO generates launch.json etc. per project)
+.vscode/
+
 # Local developer environment notes (host IPs, COM ports, tool paths)
 /LOCAL-ENV.md

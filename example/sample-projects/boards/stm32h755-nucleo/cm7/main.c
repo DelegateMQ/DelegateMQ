@@ -27,10 +27,13 @@ int main(void)
     SCB_EnableICache();
     SCB_EnableDCache();
 
-    // Wait until the Cortex-M4 is in STOP mode (its domain clock off)
+    // Wait until the Cortex-M4 is in STOP mode (its domain clock off). A
+    // debugger that keeps D2 clocked in STOP (DBGMCU_CR DBG_STOPD2, set by
+    // OpenOCD and STM32CubeIDE) leaves D2CKRDY set, and the bit stays set
+    // until power-off: then the M4 is waiting all the same, so carry on.
     int32_t timeout = 0xFFFF;
     while ((__HAL_RCC_GET_FLAG(RCC_FLAG_D2CKRDY) != RESET) && (timeout-- > 0)) {}
-    if (timeout < 0)
+    if (timeout < 0 && (DBGMCU->CR & DBGMCU_CR_DBG_STOPD2) == 0)
         BoardFatal();
 
     HAL_Init();
