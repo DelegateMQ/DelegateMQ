@@ -1,7 +1,7 @@
 ![License MIT](https://img.shields.io/github/license/DelegateMQ/DelegateMQ?color=blue)
 [![Ubuntu](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/cmake_ubuntu.yml/badge.svg)](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/cmake_ubuntu.yml)
 [![Windows](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/cmake_windows.yml/badge.svg)](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/cmake_windows.yml)
-[![PlatformIO build](https://img.shields.io/github/actions/workflow/status/DelegateMQ/DelegateMQ/platformio.yml?label=PlatformIO%20build)](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/platformio.yml)
+[![PlatformIO](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/platformio.yml/badge.svg)](https://github.com/DelegateMQ/DelegateMQ/actions/workflows/platformio.yml)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)
 [![Docs](https://img.shields.io/badge/docs-delegatemq.github.io-blue)](https://delegatemq.github.io/DelegateMQ/)
 [![PlatformIO Registry](https://badges.registry.platformio.org/packages/endurodave/library/DelegateMQ.svg)](https://registry.platformio.org/libraries/endurodave/DelegateMQ)
