@@ -260,6 +260,61 @@ int main() {
         Check(gaps == dropped, "each gap in the sequence is a counted drop");
     }
 
+    // --- TEST 8: SpscRing: the timer interrupt pushes blocks, the main loop pops ---
+    // Bulk data from an interrupt (as from a DMA half-transfer): each tick the
+    // interrupt pushes a block of 5 sequence numbers with PushN(); the main loop
+    // drains them with PopN(). No lock: plain 32-bit atomic loads and stores,
+    // which also link on the Cortex-M0 (no LDREX/STREX).
+    printf("\n[Test 8] SpscRing (blocks pushed from the timer interrupt, popped in the main loop):\n");
+    {
+        static SpscRing<uint32_t, 64> ring;
+        static volatile uint32_t produced = 0;      // written in the interrupt only
+        ring.Reset();
+        produced = 0;
+
+        Timer pushTimer;
+        ScopedConnection conn = pushTimer.OnExpired.Connect(MakeDelegate(std::function<void()>([]() {
+            uint32_t block[5];
+            uint32_t seq = produced;
+            for (auto& v : block) v = seq++;
+            produced = seq;
+            ring.PushN(block, 5);                   // interrupt context; what doesn't fit is counted
+        })));
+        pushTimer.Start(std::chrono::milliseconds(1));
+
+        uint32_t received = 0, next = 0, gaps = 0, outOfOrder = 0;
+        uint32_t out[16];
+        auto drain = [&]() {
+            while (size_t n = ring.PopN(out, 16)) {
+                for (size_t i = 0; i < n; i++) {
+                    if (out[i] < next)
+                        outOfOrder++;
+                    else
+                        gaps += out[i] - next;      // values dropped before this one
+                    next = out[i] + 1;
+                    received++;
+                }
+            }
+        };
+        auto waitStart = BareMetalClock::now();
+        for (unsigned long spins = 0; spins < 500000000UL; spins++) {
+            drain();
+            if (BareMetalClock::now() - waitStart >= std::chrono::milliseconds(300))
+                break;
+        }
+        pushTimer.Stop();
+        drain();
+
+        const uint32_t dropped = ring.GetDroppedCount();
+        printf("  -> %lu pushed by the interrupt, %lu popped by the main loop, %lu dropped (ring full)\n",
+               static_cast<unsigned long>(produced), static_cast<unsigned long>(received),
+               static_cast<unsigned long>(dropped));
+        Check(produced >= 100, "the timer interrupt pushed");
+        Check(received + dropped == produced, "every value popped once or counted as dropped");
+        Check(outOfOrder == 0, "popped in order");
+        Check(gaps + (produced - next) == dropped, "each gap is a counted drop");
+    }
+
     printf("\n=========================================\n");
     if (g_failures == 0)
         printf("           ALL TESTS PASSED              \n");

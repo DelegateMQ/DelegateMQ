@@ -7,6 +7,7 @@
 #include "../../../../test/portable/StackPortableTest.h"
 #include "../../../../test/portable/ClockPortableTest.h"
 #include "../../../../test/portable/PriorityPortableTest.h"
+#include "../../../../test/portable/CountingSemaphorePortableTest.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -756,6 +757,11 @@ void ExecuteAllTests() {
     printf("\n[Test 15c] Thread priority bands (SetPriority()):\n");
     PriorityPortableTest::Run(/*priorityOrder=*/true);
     printf("  -> bands map to FreeRTOS priorities, in order\n");
+
+    // --- TEST 15d: Counting semaphore (FreeRTOS's own, xSemaphoreCreateCountingStatic) ---
+    printf("\n[Test 15d] Counting semaphore (dmq::CountingSemaphore):\n");
+    CountingSemaphorePortableTest::Run();
+    printf("  -> counts to max and back; a pool of 3 waits for a token from another task\n");
 
     // --- TEST 16: Watchdog hook (last: a watchdog expiry ends the run) ---
     printf("\n[Test 16] Watchdog hook: two hung threads reported, then one fault:\n");

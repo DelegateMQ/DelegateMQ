@@ -31,6 +31,7 @@
 #include "StartGatePortableTest.h"
 #include "StackPortableTest.h"
 #include "ClockPortableTest.h"
+#include "CountingSemaphorePortableTest.h"
 #include "PriorityPortableTest.h"
 #include <iostream>
 #include <random>
@@ -502,6 +503,11 @@ void DelegateThreadsTests(const Options& options)
 
     std::cout << "Thread priority bands:" << std::endl;
     PriorityPortableTest::Run(options.priorityOrder && options.concurrentThreads);
+
+#if defined(DMQ_HAS_SEMAPHORE)
+    std::cout << "Counting semaphore:" << std::endl;
+    CountingSemaphorePortableTest::Run(options.concurrentThreads);
+#endif
 }
 
 } // namespace PortableTests

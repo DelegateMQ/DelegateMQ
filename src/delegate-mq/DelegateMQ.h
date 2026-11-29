@@ -273,6 +273,10 @@
 // IsrDelegate needs only dmq::CriticalSection too: every port, bare metal included
 #include "extras/util/IsrDelegate.h"
 
+// SpscRing: lock-free single-producer/single-consumer ring, plain 32-bit
+// atomic loads and stores only: every port, bare metal included
+#include "extras/util/SpscRing.h"
+
 // TimerDelegate/AsyncInvoke/TransportMonitor/ThreadMonitor/RetryMonitor/
 // ReliableTransport/RemoteDispatcher all take or operate on a dmq::IThread&
 // (RetryMonitor/ReliableTransport indirectly, via TransportMonitor), which

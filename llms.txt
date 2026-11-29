@@ -260,6 +260,8 @@ For applications running on MCUs with limited RAM (e.g., 64KB–512KB), follow t
     - **Prefer**: Passing by `const T&` if the object's lifetime is guaranteed (e.g., a singleton or global).
     - **Prefer**: Using `std::shared_ptr<T>` to share ownership; only the smart pointer is copied, not the underlying data.
 4. **Tune capacities in `DelegateMQConfig.h`**: queue sizes (`DMQ_DEFAULT_QUEUE_SIZE`), `DMQ_MAX_PARTICIPANTS`, `DMQ_MAX_TIMER_EXPIRED`, etc. Defaults and descriptions are in `delegate/DelegateMQConfig_Default.h`.
+5. **Interrupt data paths**: one event per interrupt: `dmq::util::IsrDelegate::Post()`. Bulk data (DMA, ADC, CAN, audio): `dmq::util::SpscRing<T, N>` (`extras/util/SpscRing.h`), a lock-free single-producer/single-consumer ring: `PushN()` in the ISR, `PopN()` in the consumer, which a `dmq::Semaphore::Signal()` (ISR-safe on the RTOS ports) or an `IsrDelegate<void()>` wakes. One producer and one consumer only; `T` trivially copyable; N a power of 2; a full ring drops and counts (`GetDroppedCount()`). Plain 32-bit atomic loads and stores, so it also runs on a Cortex-M0 and on bare metal.
+6. **Counting resources**: `dmq::CountingSemaphore pool(initial, max)` (each port's native semaphore; not on bare metal). `Wait(timeout)` takes one, `Signal()` gives one back and returns false at max. Both arguments are required. `dmq::Semaphore` is the same semaphore with max 1 (binary): `Signal()` on an already signaled one returns false.
 
 ## Lambdas
 

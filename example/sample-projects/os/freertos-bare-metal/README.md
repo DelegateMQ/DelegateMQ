@@ -49,6 +49,8 @@ It also adds **Test 12**: the same interrupt posts to a `dmq::util::IsrDelegate`
 
 **Test 15**: the stack high-water mark (`Thread::GetStackSize()`, `GetStackFreeMin()`, from `test/portable/StackPortableTest.h`). A thread that goes down by about half its free stack must show the reading drop, and the last reading must still be there after `ExitThread()`. On QEMU the code runs on the stack FreeRTOS reports, so this checks the real measurement, not only the plumbing.
 
+**Test 15d**: `dmq::CountingSemaphore` on FreeRTOS's counting semaphore (`test/portable/CountingSemaphorePortableTest.h`): the initial count, `Wait()` timing out at zero, `Signal()` refusing past the maximum, `dmq::Semaphore` staying binary, and a pool of 3 tokens that a worker thread returns. On the `arm-m3-static` target the semaphore is `xSemaphoreCreateCountingStatic()`, with no heap.
+
 **Test 16**, last because it ends the run: the watchdog hook (`dmq::os::SetWatchdogHook()`). Two watched threads hang, one blocked forever on a semaphore and one spinning in `SpinForever()`, and a checker task calls `Thread::WatchdogCheckAll()`. The hook must see both (one pass reports every hung thread), recording each one's stall time and the program counter FreeRTOS saved for it; then `WatchdogHandler()` (`targets/arm-m3/fault.cpp`) runs once, checks the records and ends the run. The spinning thread's saved PC must be inside `SpinForever()`; the blocked one's resolves to `xQueueSemaphoreTake` (`arm-none-eabi-addr2line -f -e delegate_app <pc>`).
 
 Needs `arm-none-eabi-gcc` and `qemu-system-arm`; runs on Windows and Linux:

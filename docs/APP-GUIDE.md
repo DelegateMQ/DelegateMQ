@@ -147,6 +147,21 @@ dmq::util::IsrDelegates::ProcessAll();                              // task or m
 
 Details: the IsrDelegate section of [llms.txt](../llms.txt).
 
+**Bulk data** (DMA, ADC, CAN, audio): one post per value is too slow. Push blocks into a `dmq::util::SpscRing<T, N>`, lock-free and allocation-free, and wake the consumer separately:
+
+```cpp
+dmq::util::SpscRing<int16_t, 1024> g_samples;      // one producer, one consumer; N a power of 2
+dmq::Semaphore g_dataReady;
+
+void DMA_IRQHandler() { g_samples.PushN(half, 256); g_dataReady.Signal(); }   // ISR
+// consumer thread: g_dataReady.Wait(...); while (size_t n = g_samples.PopN(buf, 256)) Process(buf, n);
+```
+
+- One producer (an ISR or one thread) and one consumer; `T` trivially copyable. No lock and no read-modify-write atomics, so it works on a Cortex-M0.
+- A full ring drops what doesn't fit and counts it (`GetDroppedCount()`): size it for the longest the consumer can fall behind.
+
+**Counting resources** (N DMA buffers, N connection slots): `dmq::CountingSemaphore pool(N, N)` on each port's native semaphore. `Wait()` takes one, `Signal()` gives one back (from an interrupt too, on the RTOS ports) and returns false if the count was already at its maximum. `dmq::Semaphore` stays binary: `Signal()` on an already signaled one returns false.
+
 ## Failure Capture
 
 The default fault and watchdog handlers print and halt. To record a failure first (a log in RAM that survives the reset, a core dump, which thread hung and where), set hooks at startup:
