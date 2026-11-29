@@ -10,7 +10,7 @@ Status, step by step:
 | 2 | Cortex-M7: FreeRTOS and the DelegateMQ test suite | Done: all 16 tests pass on the board |
 | 3 | Cortex-M4: FreeRTOS and DelegateMQ | Done |
 | 4 | `ShmRingTransport` between the cores (SRAM4, HSEM interrupts) | Done: remote delegates both ways, a 77 µs round trip |
-| 5 | Pumptron's controller on the M4, the M7 on Ethernet (`dmq-spy` and the other tools) | Next, in `example/pumptron` |
+| 5 | Pumptron's controller on the M4, the M7 on Ethernet (`dmq-spy` and the other tools) | Done, in [example/pumptron](../../../pumptron/PUMPTRON.md#nucleo-h755zi-q-firmware): the GUI's self-test passes over Ethernet through both cores |
 
 ## What runs
 

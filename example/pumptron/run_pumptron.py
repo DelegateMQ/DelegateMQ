@@ -10,8 +10,9 @@ the operator console is started, on the given serial port:
     python run_pumptron.py --serial COM5
     python run_pumptron.py --serial /dev/ttyUSB0 --baud 115200
 
-Or the flashed ESP32-S3-DevKitC-1, over Wi-Fi: the operator console is
-started, talking UDP to the board's address (it prints it at startup), with
+Or a board on the network: the flashed ESP32-S3-DevKitC-1 (Wi-Fi) or
+NUCLEO-H755ZI-Q (Ethernet). The operator console is started, talking UDP to
+the board's address (it prints it at startup), with
 DelegateMQ's three diagnostic consoles (--no-tools to leave them out):
 dmq-spy (the traffic, from both the board and the GUI), dmq-monitor (both
 nodes and their link health) and dmq-thread (both nodes' threads):
@@ -124,13 +125,14 @@ def kill_orphans():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Launch Pumptron (simulator or real STM32F4/ESP32-S3 hardware).")
+    parser = argparse.ArgumentParser(description="Launch Pumptron (simulator or real STM32F4/ESP32-S3/NUCLEO-H755 hardware).")
     link = parser.add_mutually_exclusive_group()
     link.add_argument("--serial", metavar="PORT",
                       help="Controller is a real STM32F4 board on this serial port "
                            "(e.g. COM5, /dev/ttyUSB0). Only the operator console is started.")
     link.add_argument("--udp", metavar="ADDRESS",
-                      help="Controller is a real ESP32-S3 board at this IPv4 address, over Wi-Fi. "
+                      help="Controller is a real board on the network at this IPv4 address: an ESP32-S3 "
+                           "(Wi-Fi) or a NUCLEO-H755ZI-Q (Ethernet). "
                            "Starts the operator console and the diagnostic consoles (see --no-tools).")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
     parser.add_argument("--config", choices=["Debug", "Release"], default=None,
@@ -147,7 +149,7 @@ def main():
                              "and threads to them (multicast 239.1.1.1:9998)")
     parser.add_argument("--no-tools", action="store_true",
                         help="With --udp: don't open dmq-spy, dmq-monitor and dmq-thread "
-                             "(opened by default for the ESP32-S3)")
+                             "(opened by default for a board on the network)")
     parser.add_argument("--plotjuggler", action="store_true",
                         help="Like --spy, and dmq-spy also forwards numeric values to PlotJuggler's UDP "
                              "Server (127.0.0.1:9870) for live plots. See tools/TOOLS.md")
@@ -162,8 +164,8 @@ def main():
     args = parser.parse_args()
 
     simulate = args.serial is None and args.udp is None
-    # The ESP32-S3 is on the network and reports to the consoles itself: open
-    # them all by default
+    # A board on the network (ESP32-S3, NUCLEO-H755) reports to the consoles
+    # itself: open them all by default
     board_tools = args.udp is not None and not args.no_tools
     use_spy = args.spy or args.plotjuggler or board_tools
     use_monitor = args.monitor or board_tools
@@ -220,7 +222,7 @@ def main():
     if simulate:
         mode = "Simulation (FreeRTOS simulator over UDP)"
     elif args.udp:
-        mode = f"Hardware (ESP32-S3 at {args.udp}, UDP over Wi-Fi)"
+        mode = f"Hardware (board at {args.udp}, UDP)"
     else:
         mode = f"Hardware (STM32F4 on {args.serial} @ {args.baud})"
     print(f"  Mode:   {mode}")

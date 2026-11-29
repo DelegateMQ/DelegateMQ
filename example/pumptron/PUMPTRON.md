@@ -2,7 +2,7 @@
 
 **Pumptron** is a two-CPU DelegateMQ demo: an **STM32F4 Discovery** board runs a simulated industrial pump controller on FreeRTOS, and a **Windows/Linux** operator console (FTXUI) monitors and commands it over a **serial link** (USART6: a 3.3 V USB-UART adapter, or RS-232 via a base board). Both sides communicate only through the **DataBus**.
 
-It is Cellutron's hardware sibling. Cellutron simulates three CPUs on one PC; Pumptron runs the controller on a real microcontroller. The exact same controller code also runs on the FreeRTOS simulator over UDP, so you can develop without the board, and on an **ESP32-S3-DevKitC-1** over Wi-Fi, with its two cores split between the network and the pump (see [ESP32-S3 Firmware](#esp32-s3-firmware)).
+It is Cellutron's hardware sibling. Cellutron simulates three CPUs on one PC; Pumptron runs the controller on a real microcontroller. The exact same controller code also runs on the FreeRTOS simulator over UDP, so you can develop without the board, on an **ESP32-S3-DevKitC-1** over Wi-Fi, with its two cores split between the network and the pump (see [ESP32-S3 Firmware](#esp32-s3-firmware)), and on the Cortex-M4 of a dual-core **NUCLEO-H755ZI-Q**, whose Cortex-M7 relays it to the GUI over Ethernet (see [NUCLEO-H755ZI-Q Firmware](#nucleo-h755zi-q-firmware)).
 
 **What it showcases:**
 
@@ -56,7 +56,7 @@ Pumptron builds and runs on **Windows** and **Linux**. Steps 1–3 run the whole
     ```
     On Linux, `--serial` needs libserialport (see [Hardware](#hardware)).
 
-    Or use an ESP32-S3-DevKitC-1 instead of the F4, over Wi-Fi with no wiring: see [ESP32-S3 Firmware](#esp32-s3-firmware), then `python3 run_pumptron.py --udp <the board's address>`.
+    Or use an ESP32-S3-DevKitC-1 instead of the F4, over Wi-Fi with no wiring, or a NUCLEO-H755ZI-Q over Ethernet: see [ESP32-S3 Firmware](#esp32-s3-firmware) or [NUCLEO-H755ZI-Q Firmware](#nucleo-h755zi-q-firmware), then `python3 run_pumptron.py --udp <the board's address>`.
 ---
 
 ## What It Does
@@ -70,13 +70,13 @@ any --E-STOP / board button / over-temp / vibration trip--> FAULT (latched)
 FAULT --RESET (stopped, cooled, button released)--> IDLE
 ```
 
-| Signal | Source on the F4 | Source on the ESP32-S3 | Source on the simulator |
-|:---|:---|:---|:---|
-| Speed, flow, pressure, motor temperature | Pump model | Pump model | Pump model |
-| Ambient temperature | **MCU die temperature sensor** (ADC1) | **Chip temperature sensor** | Fixed 25 °C |
-| Vibration | Model + **LIS3DSH accelerometer** (shake the board!) | Model only | Model only |
-| Local E-STOP | **Blue USER button** | **BOOT button** | — |
-| Status indicators | **LD3–LD6 LEDs** | **RGB LED** colours | Console prints |
+| Signal | Source on the F4 | Source on the ESP32-S3 | Source on the NUCLEO-H755 | Source on the simulator |
+|:---|:---|:---|:---|:---|
+| Speed, flow, pressure, motor temperature | Pump model | Pump model | Pump model | Pump model |
+| Ambient temperature | **MCU die temperature sensor** (ADC1) | **Chip temperature sensor** | **Chip temperature sensor** (ADC3) | Fixed 25 °C |
+| Vibration | Model + **LIS3DSH accelerometer** (shake the board!) | Model only | Model only | Model only |
+| Local E-STOP | **Blue USER button** | **BOOT button** | **Blue B1 button** | — |
+| Status indicators | **LD3–LD6 LEDs** | **RGB LED** colours | **LD1–LD3 LEDs** | Console prints |
 
 Demo scenarios built into the model:
 
@@ -157,6 +157,8 @@ pumptron/
 │   ├── pump/                 PumpController (state machine) + PumpModel (physics)
 │   ├── platform/sim/         FreeRTOS simulator main + SimBoard (UDP link)
 │   ├── platform/esp32s3/     ESP32-S3 firmware (ESP-IDF): main, Esp32Board, Wi-Fi
+│   ├── platform/h755/        NUCLEO-H755ZI-Q firmware: cm4/ the controller (H755Board),
+│   │                         cm7/ the Ethernet gateway (lwIP), common/ shared memory
 │   └── platform/f4/          STM32F4 firmware: main, F4Board, CoreDump, HAL/FreeRTOS
 │                             config, startup, linker script, toolchain, CMakeLists.txt
 └── gui/
@@ -259,6 +261,59 @@ The task watchdog (TWDT) watches the `main` loop, as the F4's IWDG does, and res
 
 Measured: 887 KB of flash (the 1.5 MB app partition, `-Os`), 58 KB of static RAM. Of that, the spy reporter and the stringifiers are 15 KB and 4 KB; the node reporter, `ThreadMonitor` and the per-thread statistics (`DMQ_DATABUS_TOOLS`, which times every dispatch) 32 KB and 6 KB. The self-test passes over Wi-Fi with every step on time, the controller clock at 1.00× real time, and no retries.
 
+### NUCLEO-H755ZI-Q Firmware
+
+On an ST **NUCLEO-H755ZI-Q** (STM32H755: a Cortex-M7 at 400 MHz and a Cortex-M4 at 200 MHz) the two cores split the work the way a dual-core product would: the **M4 runs the pump controller**, the same code as on the other targets, with the core to itself; the **M7 is the gateway** to the GUI, over **Ethernet**. They talk through DelegateMQ over shared memory, so to the GUI the board is the controller, and to the controller the M7 is the GUI. Each core runs its own FreeRTOS.
+
+```
+GUI (PC) <--UDP/Ethernet--> M7 gateway <--shared memory (SRAM4)--> M4 controller
+```
+
+- **M4** (`controller/platform/h755/cm4/`): `PumpController` and `H755Board`, linked to the M7 by Pumptron's `SerialLink` over `ShmRingTransport` instead of RS-232: `ConfigureControllerLink()`, as on the F4.
+- **M7** (`cm7/`): Ethernet and lwIP 2.2 (an address from DHCP), and two links, each wired with `Delivery::RELAY` so a topic from one goes out the other: to the M4 as the GUI wires its link (`ConfigureGuiLink()`), to the GUI as the controller wires its link (`ConfigureControllerLink()`, a UDP `NetworkNode`). The GUI's `GetStatus` request is served on the M7 by asking the M4 (`ServiceLink::Request()`), so the answer is the controller's.
+- **Shared memory** (`common/Shared.h`): the link's rings in SRAM4 (the D3 domain both cores reach; the M7's MPU makes it non-cacheable), and each core wakes the other with a hardware semaphore interrupt (`HsemSignal`), so neither polls. The M4 has no console of its own: its `printf()` output goes into a ring there, and the M7 prints it, each line marked `[M4]`. A fault on the M4 is recorded there too and printed by the M7. The link is the one `boards/stm32h755-nucleo` checks on its own (a 77 µs round trip).
+- **Tools**, as on the ESP32-S3: the M7 reports every DataBus message it relays (both ways) to `dmq-spy`, as sender `Gateway`, and its node, both links' health and its threads to `dmq-monitor` and `dmq-thread`. The M4's threads (`Pump`, `LinkTx`) show in `dmq-thread` too, as node `Controller`: its `ThreadMonitor` sends their statistics to the M7 over the shared-memory link (topic `m4/ThreadStats`), and the M7 names them and passes them on, as the M4 has no network.
+
+```bash
+cmake -S controller/platform/h755 -B build/h755 -G Ninja -DPUMPTRON_GUI_ADDRESS=<the PC's address>
+cmake --build build/h755
+```
+
+It needs the Arm GNU Toolchain, Ninja and the STM32Cube FW_H7 package (as `boards/stm32h755-nucleo`). `PUMPTRON_GUI_ADDRESS` is the PC that runs the GUI and `dmq-spy`: the M7 sends there. Plug the board's Ethernet port into the PC's network, flash both cores, and watch the console on the ST-LINK's virtual COM port (115200):
+
+```bash
+STM32_Programmer_CLI -c port=SWD sn=<ST-LINK serial> mode=UR -w build/h755/pumptron_h755_cm7.elf -v -w build/h755/pumptron_h755_cm4.elf -v -hardRst
+```
+
+```
+Pumptron (NUCLEO-H755ZI-Q): gateway on the Cortex-M7, controller on the Cortex-M4
+Ethernet: link up, 100 Mbit/s, full duplex
+Ethernet: address 192.168.0.69 (DHCP)
+SpyReporter: DataBus traffic to dmq-spy at 192.168.0.79:9999
+NodeReporter: to dmq-monitor and dmq-thread at 239.1.1.1:9998
+Pumptron gateway (NUCLEO-H755ZI-Q) at 192.168.0.69, UDP 5021; GUI at 192.168.0.79:5020
+On the PC: pumptron_gui --udp 192.168.0.69
+[M4] Pumptron controller (NUCLEO-H755ZI-Q (Cortex-M4)) running, linked to the Cortex-M7
+[M4] [INF] Pump: -> IDLE
+```
+
+Then on the PC: `python run_pumptron.py --udp 192.168.0.69`, as for the ESP32-S3. `sn=` picks the board's ST-LINK when another board's is connected too (`STM32_Programmer_CLI -l st-link` lists them). After an OpenOCD session on this board, STM32CubeProgrammer has failed to erase the flash; OpenOCD flashed fine then: `openocd -c "adapter serial <sn>" -f board/st_nucleo_h745zi.cfg -c "init; reset halt; program build/h755/pumptron_h755_cm7.elf verify; program build/h755/pumptron_h755_cm4.elf verify; reset run; shutdown"`.
+
+The board's hardware (`cm4/H755Board.h`):
+
+| `IBoard` | NUCLEO-H755ZI-Q |
+|:---|:---|
+| Ambient temperature | The chip's temperature sensor on ADC3. Its factory calibration is in system memory, which the M4 can't read (a bus fault): the M7 copies it into the shared memory at boot |
+| Vibration | None: the board has no accelerometer, so only the pump model's vibration shows |
+| Local E-STOP | The blue **B1** user button (PC13) |
+| Indicators | **LD1** (green) running, **LD3** (red) fault, **LD2** (yellow) powered, blinking while the link is degraded. No activity LED. The M7 leaves the LEDs to the M4 |
+
+The M7 sets up every pin, the M4's included, before it releases the M4 (`cm7/system.c`): the M4's LEDs and button share GPIO ports with the Ethernet pins, and setting up a pin is a read-modify-write of its port's registers, with no lock between the cores. After that, each core only writes a port's set/reset register or reads its input register, which is safe from both.
+
+The Ethernet driver (`cm7/ethernetif.c`) is ST's zero-copy one for the NUCLEO-H723ZG (same PHY, the LAN8742, same pins), on plain FreeRTOS and upstream lwIP. Its DMA descriptors and receive buffers are in the last 32 KB of the M7's AXI SRAM, which the MPU makes non-cacheable; outgoing frames are cleaned from the data cache before the DMA reads them. ST's examples put that memory in the D2 SRAM, which is the M4's here.
+
+Measured: the M7 263 KB of flash and 297 KB of RAM (with a 192 KB FreeRTOS heap and lwIP's 32 KB), the M4 185 KB and 152 KB (a 128 KB heap). The self-test passes over Ethernet, through both cores: every step on time, `GetStatus` answered by the M4 in 12 to 32 ms, no retries.
+
 ---
 
 ## Running
@@ -268,7 +323,7 @@ Measured: 887 KB of flash (the 1.5 MB app partition, `-Os`), 58 KB of static RAM
 ```bash
 python run_pumptron.py                         # simulation: controller + GUI, each in its own terminal
 python run_pumptron.py --serial COM5           # hardware: GUI only, talking to the flashed board
-python run_pumptron.py --udp 192.168.0.241     # ESP32-S3: GUI + dmq-spy, dmq-monitor, dmq-thread, over Wi-Fi
+python run_pumptron.py --udp 192.168.0.241     # ESP32-S3 or NUCLEO-H755: GUI + dmq-spy, dmq-monitor, dmq-thread
 python run_pumptron.py --monitor               # any mode: also open dmq-monitor and dmq-thread
 python run_pumptron.py --selftest              # simulation, headless end-to-end check
 python run_pumptron.py --serial COM5 --selftest

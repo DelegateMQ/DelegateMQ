@@ -19,8 +19,8 @@ Key Features:
        03_generate_samples.py on Linux), proving DelegateMQ isolates app code
        from the RTOS choice.
     6. Pumptron: builds the desktop build (GUI + FreeRTOS-simulator
-       controller) and, if 03_generate_samples.py configured it, the STM32F4
-       firmware in example/pumptron/build/f4.
+       controller) and, if 03_generate_samples.py configured them, the
+       STM32F4 and NUCLEO-H755 firmware.
     7. Full suite (--full): also builds the extra unit-test builds in test/
        (full_suite.TEST_VARIANTS). A project that should have been configured
        but wasn't is then a failure, not a skip; samples --full doesn't cover
@@ -441,13 +441,15 @@ def build_samples(use_clang=False, full=False):
             if os.path.isdir(zephyr_dir):
                 targets.append(("zephyr", zephyr_dir))
         if project_name == "pumptron":
-            f4_dir = full_suite.build_dir(target_dir, "f4")
-            if os.path.isdir(f4_dir):
-                if pumptron_f4_toolchain_present(f4_dir):
-                    targets.append(("f4", f4_dir))
-                else:
-                    print("[SKIPPED] pumptron/f4 -- ARM toolchain from its configure is no longer available")
-                    skipped.append(("pumptron/f4", "ARM toolchain not found"))
+            # The STM32F4 and NUCLEO-H755 firmware, each a cross-compiled tree
+            for fw in ("f4", "h755"):
+                fw_dir = full_suite.build_dir(target_dir, fw)
+                if os.path.isdir(fw_dir):
+                    if pumptron_f4_toolchain_present(fw_dir):
+                        targets.append((fw, fw_dir))
+                    else:
+                        print(f"[SKIPPED] pumptron/{fw} -- ARM toolchain from its configure is no longer available")
+                        skipped.append((f"pumptron/{fw}", "ARM toolchain not found"))
         if targets:
             project_failed = False
             for label, build_dir in targets:

@@ -25,8 +25,8 @@ Key Features:
        'build' directory, proving DelegateMQ isolates app code from the RTOS.
     8. Pumptron: configures the desktop build (GUI + FreeRTOS-simulator
        controller) from example/pumptron only, and -- when Ninja,
-       arm-none-eabi-gcc and the STM32Cube FW_F4 package are available --
-       the STM32F4 firmware cross-build into example/pumptron/build/f4.
+       arm-none-eabi-gcc and the STM32Cube FW_F4 / FW_H7 packages are
+       available -- the STM32F4 and NUCLEO-H755 firmware cross-builds.
     9. QEMU targets: configures example/sample-projects/bare-metal/qemu and
        os/freertos-bare-metal once per target (build-<target>, see
        full_suite.QEMU_TARGET_SAMPLES) whose cross toolchain and QEMU are
@@ -620,11 +620,15 @@ def build_samples(use_clang=False, clean=False, full=False):
 
                     report_failure(display_name, e.stderr)
 
-                # --- PUMPTRON STM32F4 FIRMWARE CONFIGURE ---
+                # --- PUMPTRON STM32F4 AND NUCLEO-H755 FIRMWARE CONFIGURE ---
                 if project_name == "pumptron":
                     configure_stm32_f4_firmware("pumptron (STM32F4 firmware)", dirpath,
                                                 os.path.join("controller", "platform", "f4"),
                                                 full_suite.build_dir(dirpath, "f4"))
+                    # Both cores' images, one CMake project (as boards/stm32h755-nucleo)
+                    configure_stm32_h755_firmware("pumptron (NUCLEO-H755 firmware)",
+                                                  os.path.join(dirpath, "controller", "platform", "h755"),
+                                                  full_suite.build_dir(dirpath, "h755"), clean)
 
                 # --- CELLUTRON THREADX CONFIGURE (Linux only) ---
                 # Cellutron's controller/safety nodes support a CELLUTRON_RTOS
