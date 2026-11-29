@@ -2,24 +2,6 @@
 
 DelegateMQ is mostly headers. The delegates themselves are header-only; the OS ports, allocator, fault handler and a few utilities are a small set of `.cpp` files, built for you by CMake or added as a single file without it (see [Adding DelegateMQ to Your Project](#adding-delegatemq-to-your-project)). The repository also includes examples, tests and TUI tools, which need a build environment.
 
-## Table of Contents
-- [Prerequisites](#prerequisites)
-- [Main Application Build](#main-application-build)
-  - [Checking for Heap Use Outside the Fixed-Block Allocator](#checking-for-heap-use-outside-the-fixed-block-allocator)
-- [Adding DelegateMQ to Your Project](#adding-delegatemq-to-your-project)
-  - [With CMake](#with-cmake)
-  - [Without CMake](#without-cmake)
-- [Example Ecosystem (Sandbox)](#example-ecosystem-sandbox)
-  - [Automated Workspace Setup](#automated-workspace-sandbox-setup)
-  - [Full Test Suite (`--full`)](#full-test-suite---full)
-  - [Manual Sample Build](#manual-sample-build)
-- [Configuration and Overrides](#configuration-and-overrides)
-  - [CMake Options](#1-cmake-options)
-  - [User Config File (`DelegateMQConfig.h`)](#2-user-config-file-delegatemqconfigh)
-- [Platform Specifics](#platform-specifics)
-  - [Embedded (ARM/Bare-Metal)](#embedded-armbare-metal)
-  - [Windows / Linux](#windows--linux)
-
 ---
 
 ## Prerequisites

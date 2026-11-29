@@ -1,0 +1,86 @@
+site_name: DelegateMQ
+site_description: Lightweight C++17 messaging middleware — delegates, signals, remote RPC, and DataBus pub/sub from bare metal to desktop.
+site_url: https://delegatemq.github.io/DelegateMQ/
+repo_url: https://github.com/DelegateMQ/DelegateMQ
+repo_name: DelegateMQ/DelegateMQ
+edit_uri: edit/master/docs/
+
+docs_dir: docs
+site_dir: site
+
+hooks:
+  - scripts/mkdocs_hooks.py
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: index.md
+  - Start Here:
+      - Tutorial: TUTORIAL.md
+      - Library Map (Reference): REFERENCE.md
+      - Choosing a Configuration: CHOOSING.md
+      - Application Guide: APP-GUIDE.md
+      - Build & CMake: BUILD.md
+      - PlatformIO & Arduino: examples/platformio.md
+  - Core & Middleware:
+      - Signals & Slots: SIGNALS.md
+      - DataBus (DDS Lite): DATABUS.md
+      - Design Details: DETAILS.md
+      - Cross-Language Interop: INTEROP.md
+  - Embedded & Porting:
+      - Porting Guide: PORTING.md
+      - Safety & Static Pools: SAFETY.md
+      - Comparison & Benchmarks: COMPARISON.md
+  - Tools & Examples:
+      - Diagnostic Tools: tools/TOOLS.md
+      - Sample Code Patterns: examples/sample-code.md
+      - Sample Projects: examples/sample-projects.md
+      - Pumptron (Hardware Demo): examples/pumptron.md
+      - Cellutron (Multi-Node Demo): examples/cellutron.md
+  - Changelog: CHANGELOG.md

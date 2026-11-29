@@ -6,30 +6,6 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
 
 ---
 
-## Table of Contents
-
-- [Porting Checklist](#porting-checklist)
-- [Embedded Systems](#embedded-systems)
-- [Interfaces](#interfaces)
-  - [`dmq::IThread`](#dmqithread)
-    - [Send `dmq::DelegateMsg`](#send-dmqdelegatemsg)
-    - [Receive `dmq::DelegateMsg`](#receive-dmqdelegatemsg)
-  - [`dmq::ISerializer`](#dmqiserializer)
-  - [`dmq::IDispatcher`](#dmqidispatcher)
-- [Thread Implementations](#thread-implementations)
-  - [Thread Priority and Latency](#thread-priority-and-latency)
-  - [Core Affinity](#core-affinity)
-  - [Message Queueing](#message-queueing)
-    - [dmq::FullPolicy (Back Pressure / Drop)](#dmqfullpolicy-back-pressure--drop)
-    - [dmq::ExitPolicy (Shutdown)](#dmqexitpolicy-shutdown)
-  - [Start, Exit and Idle Handlers](#start-exit-and-idle-handlers)
-  - [Start Gate (Synchronized Start)](#start-gate-synchronized-start)
-  - [Watchdog Integration](#watchdog-integration)
-  - [Performance Monitoring](#performance-monitoring)
-  - [Current Thread](#current-thread)
-
----
-
 ## Porting Checklist
 
 1. **Search for `@TODO`** — marks the port-specific decisions in the source:

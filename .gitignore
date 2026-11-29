@@ -380,6 +380,9 @@ language.settings.xml
 # Generated Doxygen HTML output (regenerate locally with `doxygen Doxyfile`)
 docs/html/
 
+# MkDocs local build output
+/site/
+
 # Pumptron GUI crash dumps received from the controller
 dump_*.txt
 

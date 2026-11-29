@@ -6,22 +6,6 @@ This document is an informational self-assessment — a snapshot of how the libr
 
 ---
 
-## Table of Contents
-
-- [Table of Contents](#table-of-contents)
-- [Scope](#scope)
-- [What's Already Handled Well](#whats-already-handled-well)
-- [Areas of Concern](#areas-of-concern)
-  - [RTTI Is Optional (`DMQ_NO_RTTI`)](#rtti-is-optional-dmq_no_rtti)
-  - [No Heap After Startup (Static Pools)](#no-heap-after-startup-static-pools)
-  - [C-Style Casts](#c-style-casts)
-  - [Dynamic Memory Details](#dynamic-memory-details)
-  - [Global State](#global-state)
-- [Findings Table](#findings-table)
-- [Notes for Safety-Conscious Integrators](#notes-for-safety-conscious-integrators)
-
----
-
 ## Scope
 
 This assessment covers `src/delegate-mq/**` — the library itself, not `example/` or `test/`. It was produced by reviewing the codebase against categories drawn from MISRA C++ (dynamic memory, RTTI, casts, recursion, banned standard-library functions, global state, undefined-behavior-prone patterns, `extern "C"`/exception boundaries, format strings). Every finding below cites the actual file(s) it came from rather than a general impression.

@@ -2,21 +2,6 @@
 
 DelegateMQ is a [PlatformIO](https://platformio.org/) library: add one line to `platformio.ini` and use delegates, signals and async calls on ESP32, STM32, Raspberry Pi Pico and the desktop.
 
-- [Supported Boards](#supported-boards)
-- [Quick Start](#quick-start)
-- [Project Setup](#project-setup)
-  - [platformio.ini](#platformioini)
-  - [C++17](#c17)
-  - [Configuration Header](#configuration-header)
-- [Thread Ports](#thread-ports)
-  - [ESP32 (FreeRTOS)](#esp32-freertos)
-  - [STM32 with FreeRTOS](#stm32-with-freertos)
-  - [Bare Metal (No RTOS)](#bare-metal-no-rtos)
-  - [Desktop (native)](#desktop-native)
-- [The Example Sketch](#the-example-sketch)
-- [Troubleshooting](#troubleshooting)
-- [Developing DelegateMQ with PlatformIO](#developing-delegatemq-with-platformio)
-
 ## Supported Boards
 
 The example sketch, [`example/platformio/async-delegates`](async-delegates/src/main.cpp), is built for each board below by the [PlatformIO CI workflow](../../.github/workflows/platformio.yml).

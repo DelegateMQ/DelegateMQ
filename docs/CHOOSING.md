@@ -2,12 +2,6 @@
 
 DelegateMQ has many options: about ten OS ports, over a dozen transports, six serializers. This page answers "I have this system; which do I pick?" One table per choice, each row pointing to the details. The choices are independent: any OS port works with any transport and any serializer.
 
-- [OS port](#os-port)
-- [Transport](#transport)
-- [Serializer](#serializer)
-- [System topology](#system-topology)
-- [Embedded build profile](#embedded-build-profile)
-
 Options are set in CMake (`set(DMQ_THREAD ...)` before including `DelegateMQ.cmake`) or, without CMake, as `#define`s in `DelegateMQConfig.h`. See [BUILD.md](BUILD.md#configuration-and-overrides).
 
 ## OS Port

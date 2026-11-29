@@ -81,6 +81,8 @@ The same call can run in four places. Only where the delegate is created changes
 | on another thread, waiting for the result | `MakeDelegate(&f, thread, timeout)` |
 | in another process or on another processor | `MakeDelegate(&f, id, channel)` |
 
+For a one-page map of every class, port, tool, and configuration macro in the library, see the [**Library Reference**](docs/REFERENCE.md). To pick an OS port, transport, and serializer for your system, see [**Choosing a Configuration**](docs/CHOOSING.md).
+
 # Getting Started
 
 Build and run it in a few commands, on the desktop or on a microcontroller board.
@@ -586,6 +588,7 @@ Yes. DelegateMQ is MIT licensed: use, modify and ship it, closed source included
 
 | Guide | Description | Key Focus |
 | :--- | :--- | :--- |
+| [**Library Reference**](docs/REFERENCE.md) | One-page map of every API, port, tool, and config macro | Whole-Library Index |
 | [**Tutorial**](docs/TUTORIAL.md) | Step-by-step system evolution | Adoption & Use Cases |
 | [**Application Guide**](docs/APP-GUIDE.md) | Rules for writing an app with DelegateMQ (also for coding agents) | Setup, Threads, Shutdown Order |
 | [**Choosing a Configuration**](docs/CHOOSING.md) | Which OS port, transport, serializer and topology for your system | Selection Tables |

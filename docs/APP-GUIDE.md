@@ -4,23 +4,6 @@ Rules and patterns for writing an application **with** DelegateMQ. It's short on
 
 [CLAUDE.md](../CLAUDE.md) holds the rules for changing the library itself (`src/delegate-mq/`). Most of them **don't** apply to application code. See [Library Rules That Don't Apply](#library-rules-that-dont-apply-to-application-code).
 
-## Table of Contents
-- [Start From the Nearest Sample](#start-from-the-nearest-sample)
-- [Setup](#setup)
-- [Threads](#threads)
-- [Connections Must Be Stored](#connections-must-be-stored)
-- [Timers](#timers)
-- [Interrupts](#interrupts)
-- [Failure Capture](#failure-capture)
-- [Shutdown and Object Lifetime](#shutdown-and-object-lifetime)
-- [DataBus](#databus)
-- [Remote DataBus](#remote-databus)
-- [Remote RPC](#remote-rpc)
-- [Diagnostics and Interop](#diagnostics-and-interop)
-- [Pitfalls](#pitfalls)
-- [Library Rules That Don't Apply to Application Code](#library-rules-that-dont-apply-to-application-code)
-- [Checklist](#checklist)
-
 ## Start From the Nearest Sample
 
 Most applications are a small step from an existing sample. Copy its structure, CMake file and shutdown sequence, then change it.

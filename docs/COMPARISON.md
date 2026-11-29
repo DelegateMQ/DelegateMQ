@@ -4,35 +4,6 @@ This document compares DelegateMQ to related technologies across three areas: **
 
 ---
 
-## Table of Contents
-
-- [DelegateMQ — Technology Comparison](#delegatemq--technology-comparison)
-  - [Table of Contents](#table-of-contents)
-  - [Signal / Slot Libraries](#signal--slot-libraries)
-    - [Qt Signals \& Slots](#qt-signals--slots)
-    - [Boost.Signals2](#boostsignals2)
-    - [sigslot / nano-signal-slot](#sigslot--nano-signal-slot)
-    - [Signal/Slot Summary](#signalslot-summary)
-  - [Remote / IPC Communication](#remote--ipc-communication)
-    - [DataBus (DDS Lite)](#databus-dds-lite)
-    - [DDS (Data Distribution Service)](#dds-data-distribution-service)
-    - [gRPC](#grpc)
-    - [Raw ZeroMQ / NNG](#raw-zeromq--nng)
-    - [Remote Summary](#remote-summary)
-  - [Asynchronous Callbacks and Thread Dispatch](#asynchronous-callbacks-and-thread-dispatch)
-    - [std::async / std::future](#stdasync--stdfuture)
-    - [OS Message Queues (FreeRTOS, Win32, POSIX)](#os-message-queues-freertos-win32-posix)
-    - [Boost.Asio / Executors](#boostasio--executors)
-    - [Async Summary](#async-summary)
-  - [Hand-Coded Infrastructure](#hand-coded-infrastructure)
-    - [What a Reliable Link Has to Handle](#what-a-reliable-link-has-to-handle)
-    - [Tested Once, Fixed Once](#tested-once-fixed-once)
-    - [A Worked Example: sensor-node](#a-worked-example-sensor-node)
-    - [When Hand-Coding Is the Better Choice](#when-hand-coding-is-the-better-choice)
-  - [Unified API: The Core Differentiator](#unified-api-the-core-differentiator)
-
----
-
 ## Signal / Slot Libraries
 
 ### Qt Signals & Slots

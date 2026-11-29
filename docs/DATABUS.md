@@ -2,46 +2,6 @@
 
 `dmq::databus::DataBus` is a high-level middleware built on top of DelegateMQ's core delegates. It provides a topic-based data distribution system (DDS Lite) that works across threads and remote nodes with full location transparency.
 
-## Table of Contents
-
-- [DataBus](#databus)
-  - [Table of Contents](#table-of-contents)
-  - [Quick Start](#quick-start)
-  - [Core Concepts](#core-concepts)
-  - [System Architecture](#system-architecture)
-    - [High-Level View](#high-level-view)
-  - [System Initialization](#system-initialization)
-    - [1. Threading (for Async Subscribers)](#1-threading-for-async-subscribers)
-    - [2. Timer Loop (for QoS Features)](#2-timer-loop-for-qos-features)
-    - [3. Remote Node Polling (for Remote Distribution)](#3-remote-node-polling-for-remote-distribution)
-    - [4. Memory Allocator (Optional)](#4-memory-allocator-optional)
-  - [Component Reference](#component-reference)
-    - [DataBus (`dmq::databus::DataBus`)](#databus-dmqdatabusdatabus)
-    - [Participant (`dmq::databus::Participant`)](#participant-dmqdatabusparticipant)
-    - [Transport (`dmq::transport::ITransport`)](#transport-dmqtransportitransport)
-    - [NetworkNode (`dmq::databus::NetworkNode`)](#networknode-dmqdatabusnetworknode)
-  - [Internal Data Flow](#internal-data-flow)
-  - [Remote Integration](#remote-integration)
-    - [Setup Checklist](#setup-checklist)
-    - [Relay Nodes](#relay-nodes)
-    - [Relay Loop Hazard](#relay-loop-hazard)
-  - [Topologies](#topologies)
-  - [Error & Status Reporting](#error--status-reporting)
-    - [Errors — DataBus::SubscribeError](#errors--databussubscribeerror)
-    - [Status — NetworkNode signals](#status--networknode-signals)
-  - [Design Philosophy](#design-philosophy)
-  - [Pub/Sub vs. RPC](#pubsub-vs-rpc)
-  - [Request/Reply (ServiceLink)](#requestreply-servicelink)
-  - [Features](#features)
-  - [Threading and Performance](#threading-and-performance)
-  - [Quality of Service (QoS)](#quality-of-service-qos)
-  - [Ordering and Guarantees](#ordering-and-guarantees)
-  - [Examples](#examples)
-    - [Local Pub/Sub](#local-pubsub)
-    - [Async Dispatch (Thread)](#async-dispatch-thread)
-    - [Remote Distribution](#remote-distribution)
-    - [Advanced: Cellutron System](#advanced-cellutron-system)
-
 ## Quick Start
 
 Three steps to send data between components:
