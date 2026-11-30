@@ -41,6 +41,7 @@ CmsisRtos2Thread::CmsisRtos2Thread(const char* threadName, size_t maxQueueSize, 
 {
     // Default Priority
     m_priority = osPriorityNormal;
+    m_stackSize.store(STACK_SIZE);   // what CreateThread() asks for
 
 #if defined(DMQ_DATABUS_TOOLS)
     m_statMutex = osMutexNew(NULL);
@@ -53,6 +54,15 @@ CmsisRtos2Thread::CmsisRtos2Thread(const char* threadName, size_t maxQueueSize, 
 CmsisRtos2Thread::~CmsisRtos2Thread()
 {
     ExitThread();
+
+    // A thread on an application stack that exited itself still runs on that
+    // stack until it parks: wait for that, then terminate it. Deleting this
+    // Thread from its own callback can't: the thread would park on freed memory.
+    if (m_parkedThread != NULL) {
+        DMQ_ASSERT_TRUE(m_parkedThread != osThreadGetId());
+        ReapUserStackThread(m_parkedThread);
+        m_parkedThread = NULL;
+    }
 
     const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
     CmsisRtos2Thread** pp = &GetWatchdogHead();
@@ -89,10 +99,59 @@ CmsisRtos2Thread::~CmsisRtos2Thread()
 //----------------------------------------------------------------------------
 // CreateThread
 //----------------------------------------------------------------------------
+void CmsisRtos2Thread::SetStackMem(void* stackBuffer, uint32_t stackSizeBytes)
+{
+    DMQ_ASSERT_TRUE(m_thread == NULL);
+    DMQ_ASSERT_TRUE(stackBuffer == nullptr || stackSizeBytes > 0);
+    // 8-byte aligned: the Arm ABI and Keil RTX5 require it (K_THREAD_STACK_DEFINE() is)
+    DMQ_ASSERT_TRUE((reinterpret_cast<uintptr_t>(stackBuffer) & 7u) == 0);
+    // A thread that exited itself may still be parked on the current stack:
+    // terminate it before the application can reuse or free that stack
+    if (m_parkedThread != NULL) {
+        DMQ_ASSERT_TRUE(m_parkedThread != osThreadGetId());
+        ReapUserStackThread(m_parkedThread);
+        m_parkedThread = NULL;
+    }
+    m_stackMem = stackBuffer;
+    m_stackMemSize = (stackBuffer != nullptr) ? stackSizeBytes : 0;
+    m_stackSize.store(stackBuffer != nullptr ? stackSizeBytes : STACK_SIZE);
+}
+
+void CmsisRtos2Thread::SetQueueMem(void* queueBuffer, uint32_t bytes)
+{
+    DMQ_ASSERT_TRUE(m_thread == NULL);
+    // Checked here too, not only in CreateThread(), so a wrong size faults
+    // where it was given
+    DMQ_ASSERT_TRUE(queueBuffer == nullptr || bytes >= QueueMemSize(m_queueSize));
+    m_queue.SetStorage(queueBuffer, bytes);
+}
+
+void CmsisRtos2Thread::ReapUserStackThread(osThreadId_t thread)
+{
+    // Process() sets m_threadParked as the thread's last access to this
+    // object, then waits for good. Not terminated before: it may still be
+    // running its exit handler, or on its way out of Run().
+    while (!m_threadParked.load())
+        osDelay(1);
+    // Terminated from here, it's off the stack when this returns (Keil RTX5
+    // and Zephyr terminate a thread that isn't running at once; Zephyr's SMP
+    // k_thread_abort() waits for one running on another CPU)
+    (void)osThreadTerminate(thread);
+}
+
 bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
     if (m_thread == NULL)
     {
+        // A thread on an application stack that exited itself: terminate it
+        // before the stack is used again. Not from that thread itself (a
+        // callback that exited its thread and creates it again).
+        if (m_parkedThread != NULL) {
+            DMQ_ASSERT_TRUE(m_parkedThread != osThreadGetId());
+            ReapUserStackThread(m_parkedThread);
+            m_parkedThread = NULL;
+        }
+
         // Reset from a previous ExitThread(), so the thread can be created again
         m_exit.store(false);
         // Held from creation, so the watchdog never sees a gated thread as hung
@@ -121,6 +180,14 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         attr.name = THREAD_NAME.c_str();
         attr.stack_size = STACK_SIZE;
         attr.priority = m_priority;
+        // SetStackMem(): the application's stack
+        if (m_stackMem != nullptr) {
+            attr.stack_mem = m_stackMem;
+            attr.stack_size = m_stackMemSize;
+        }
+        // Read by Process() as the thread starts, so set before it exists
+        m_userStack = (m_stackMem != nullptr);
+        m_threadParked.store(false);
         // The cores set by SetCoreAffinity()
 #if defined(osThreadProcessor)
         attr.affinity_mask = m_coreMask;
@@ -150,6 +217,11 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
 
         m_thread = osThreadNew(CmsisRtos2Thread::Process, this, &attr);
         DMQ_ASSERT_TRUE(m_thread != NULL);
+        // The stack the kernel actually gave the thread, which the free-stack
+        // readings are relative to (Zephyr's layer may give more than asked)
+        const uint32_t actualSize = osThreadGetStackSize(m_thread.load());
+        m_stackSize.store(actualSize != 0 ? actualSize : attr.stack_size);
+        m_stackWatermark.Start();   // GetStackFreeMin() may query the thread now
 
         if (m_startSync) {
             // m_thread is now stored: let Run() proceed to the start handler (see
@@ -202,6 +274,21 @@ void CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
 }
 
 //----------------------------------------------------------------------------
+// SetPriority
+//----------------------------------------------------------------------------
+bool CmsisRtos2Thread::SetPriority(ThreadPriority band, int step)
+{
+    // The named levels, so a step moves through osPriorityNormal1..7 and the
+    // like. osPriorityIdle is the kernel's idle thread's.
+    static constexpr detail::PriorityBands BANDS = {
+        { osPriorityLow, osPriorityLow4, osPriorityBelowNormal, osPriorityNormal,
+          osPriorityAboveNormal, osPriorityHigh, osPriorityRealtime },
+        osPriorityLow, osPriorityRealtime7 };
+    SetThreadPriority(static_cast<osPriority_t>(detail::PriorityToNative(BANDS, band, step)));
+    return true;
+}
+
+//----------------------------------------------------------------------------
 // GetThreadPriority
 //----------------------------------------------------------------------------
 osPriority_t CmsisRtos2Thread::GetThreadPriority()
@@ -236,6 +323,11 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         if (osThreadGetId() == m_thread) {
             if (m_selfExitPtr) { *m_selfExitPtr = true; m_selfExitPtr = nullptr; }
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
+            // The thread exits once Run() returns: no queries of it after this
+            FinishStackWatermark();
+            // On an application stack it parks instead; terminated later from another thread
+            if (m_userStack)
+                m_parkedThread = m_thread;
         } else {
             // Send exit message
             ThreadMsg* msg = new (std::nothrow) ThreadMsg(MSG_EXIT_THREAD);
@@ -252,10 +344,12 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
 
             // Wait for thread to process the exit message and signal completion.
             if (m_exitSem != NULL) osSemaphoreAcquire(m_exitSem, osWaitForever);
-        }
 
-        // Thread has finished Run(). Now we can safely clean up resources.
-        m_thread = NULL;
+            // On an application stack the thread doesn't end itself: terminate
+            // it here, so the stack is free when this returns
+            if (m_userStack)
+                ReapUserStackThread(m_thread);
+        }
 
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
@@ -264,6 +358,11 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
 
         m_queue.DrainAndDelete();
         m_queue.Destroy();
+
+        // Last, as FreeRTOSThread does: a thread polling GetThreadId() for a
+        // self-exit to finish must not see NULL while the queue is still being
+        // torn down (its destructor's ExitThread() would take the other path)
+        m_thread = NULL;
     }
 }
 
@@ -315,7 +414,7 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     if (!threadMsg)
         BAD_ALLOC();
 #if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(Timer::GetNow());
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
     // 2. Send pointer to queue
@@ -333,7 +432,7 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             printf("[Thread] CRITICAL: Queue full on thread '%s'! TRIGGERING FAULT.\n", THREAD_NAME.c_str());
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
-            printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", THREAD_NAME.c_str());
+            DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(GetQueueSize());
         } else { // DROP
@@ -365,7 +464,18 @@ void CmsisRtos2Thread::Process(void* argument)
     CmsisRtos2Thread* thread = static_cast<CmsisRtos2Thread*>(argument);
     if (thread)
     {
+        const bool userStack = thread->m_userStack;
         thread->Run();
+        if (userStack) {
+            // On the application's stack (SetStackMem()): a thread that ended
+            // itself could still be on it after ExitThread() returned and the
+            // stack was reused. Park instead; ReapUserStackThread() terminates
+            // it from another thread. The Thread outlives this: its destructor
+            // waits for the flag (and faults if run on this thread).
+            thread->m_threadParked.store(true);
+            for (;;)
+                osDelay(osWaitForever);
+        }
     }
 
     // Thread terminates automatically when function returns.
@@ -555,7 +665,7 @@ void CmsisRtos2Thread::Run()
             {
             #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
-                dmq::Duration latency = Timer::GetNow() - msg->GetEnqueueTime();
+                const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
                     osMutexAcquire(m_statMutex, osWaitForever);
                     m_latencyTotalWindow += latency;
@@ -573,7 +683,7 @@ void CmsisRtos2Thread::Run()
                 DMQ_ASSERT_TRUE(invoker);
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::TimePoint start = Timer::GetNow();
+                const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
                 bool success = false;
@@ -611,7 +721,7 @@ void CmsisRtos2Thread::Run()
                 }
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::Duration invokeTime = Timer::GetNow() - start;
+                const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
                     osMutexAcquire(m_statMutex, osWaitForever);
                     m_invokeTotalWindow += invokeTime;
@@ -638,12 +748,38 @@ void CmsisRtos2Thread::Run()
     currentScope.reset();
     exitGuard.Fire();
 
+    // Before signalling: Process() ends the thread (osThreadExit(), and the
+    // kernel may free its control block and stack) once Run() returns
+    FinishStackWatermark();
+
     // Clear before signalling: once ExitThread() returns, 'this' may be destroyed
     m_selfExitPtr = nullptr;
     // Signal ExitThread() that we are done
     if (m_exitSem) {
         osSemaphoreRelease(m_exitSem);
     }
+}
+
+//----------------------------------------------------------------------------
+// Stack high-water mark
+//----------------------------------------------------------------------------
+uint32_t CmsisRtos2Thread::MeasureStackFree(osThreadId_t thread)
+{
+    // 0: no watermarking in this kernel, or an error (never a real reading of
+    // a thread that is still running)
+    const uint32_t space = osThreadGetStackSpace(thread);
+    return space != 0 ? space : dmq::STACK_UNKNOWN;
+}
+
+void CmsisRtos2Thread::FinishStackWatermark()
+{
+    if (m_stackWatermark.IsLive())
+        m_stackWatermark.Finish(MeasureStackFree(osThreadGetId()), [] { osDelay(1); });
+}
+
+uint32_t CmsisRtos2Thread::GetStackFreeMin()
+{
+    return m_stackWatermark.Get([this] { return MeasureStackFree(m_thread); });
 }
 
 #if defined(DMQ_DATABUS_TOOLS)
@@ -680,16 +816,18 @@ CmsisRtos2Thread::ThreadStats CmsisRtos2Thread::SnapshotStats()
     stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
 
     // Reset windowed stats
     m_queueDepthMaxWindow = 0;
-    m_latencyTotalWindow = Duration(0);
+    m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     m_latencyCountWindow = 0;
-    m_latencyMaxWindow = Duration(0);
+    m_latencyMaxWindow = dmq::HighResClock::duration::zero();
 
-    m_invokeTotalWindow = Duration(0);
+    m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     m_invokeCountWindow = 0;
-    m_invokeMaxWindow = Duration(0);
+    m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     osMutexRelease(m_statMutex);
     return stats;

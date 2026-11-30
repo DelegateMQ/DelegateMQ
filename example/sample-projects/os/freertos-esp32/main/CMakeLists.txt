@@ -1,11 +1,13 @@
-# The app component: main.cpp, DelegateMQ (src/DelegateMQ.cpp, the single
-# file that compiles whatever the DMQ_* options select) and the portable tests.
+# The app component: main.cpp, the tests (EspTests.cpp, also run by
+# boards/esp32s3-devkitc), DelegateMQ (src/DelegateMQ.cpp, the single file that
+# compiles whatever the DMQ_* options select) and the portable tests.
 
 set(DMQ_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../..")
 
 idf_component_register(
     SRCS
         "main.cpp"
+        "EspTests.cpp"
         "${DMQ_ROOT}/src/DelegateMQ.cpp"
         "${DMQ_ROOT}/test/portable/DelegateThreadsPortableTests.cpp"
         "${DMQ_ROOT}/test/portable/TimerDelegatePortableTests.cpp"

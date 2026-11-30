@@ -25,8 +25,8 @@ Key Features:
        'build' directory, proving DelegateMQ isolates app code from the RTOS.
     8. Pumptron: configures the desktop build (GUI + FreeRTOS-simulator
        controller) from example/pumptron only, and -- when Ninja,
-       arm-none-eabi-gcc and the STM32Cube FW_F4 package are available --
-       the STM32F4 firmware cross-build into example/pumptron/build/f4.
+       arm-none-eabi-gcc and the STM32Cube FW_F4 / FW_H7 packages are
+       available -- the STM32F4 and NUCLEO-H755 firmware cross-builds.
     9. QEMU targets: configures example/sample-projects/bare-metal/qemu and
        os/freertos-bare-metal once per target (build-<target>, see
        full_suite.QEMU_TARGET_SAMPLES) whose cross toolchain and QEMU are
@@ -86,6 +86,53 @@ def find_stm32_f4_repo():
     return None
 
 
+def find_stm32_h7_repo():
+    """Locate the STM32Cube FW_H7 package (HAL/CMSIS) for the NUCLEO-H755 firmware."""
+    candidates = []
+    if os.environ.get("STM32CUBE_H7_DIR"):
+        candidates.append(os.environ["STM32CUBE_H7_DIR"])
+    home = os.path.expanduser("~")
+    candidates += sorted(glob.glob(os.path.join(home, "STM32Cube", "Repository", "STM32Cube_FW_H7_V*")), reverse=True)
+    for c in candidates:
+        if os.path.isdir(os.path.join(c, "Drivers", "STM32H7xx_HAL_Driver")):
+            return c
+    return None
+
+
+def configure_stm32_h755_firmware(label, source_dir, build_path, clean):
+    """Configure boards/stm32h755-nucleo (both cores' firmware, one CMake
+    project with its own toolchain file) into build_path, if Ninja, the Arm
+    cross toolchain and the STM32Cube FW_H7 package are there. No build type:
+    the sample is sized and checked on the board as its README builds it. A
+    missing tool removes a stale build_path, so 04 and 05 skip it too."""
+    missing = []
+    if not shutil.which("ninja"):
+        missing.append("ninja")
+    if not find_arm_gcc():
+        missing.append("arm-none-eabi-gcc (Arm GNU Toolchain or STM32CubeIDE)")
+    h7_repo = find_stm32_h7_repo()
+    if not h7_repo:
+        missing.append("STM32Cube FW_H7 package (STM32CubeMX, or set STM32CUBE_H7_DIR)")
+    if missing:
+        print(f"[SKIPPED] {label} -- missing: {', '.join(missing)}")
+        if os.path.isdir(build_path):
+            shutil.rmtree(build_path, ignore_errors=True)
+        return
+    if clean and os.path.isdir(build_path):
+        shutil.rmtree(build_path, ignore_errors=True)
+
+    print(f"[CONFIGURING] {label}")
+    cmd = ["cmake", "-S", source_dir, "-B", build_path, "-G", "Ninja",
+           f"-DSTM32CUBE_H7_DIR={h7_repo}"]
+    try:
+        subprocess.run(cmd, cwd=source_dir, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        print("   Success!")
+    except subprocess.CalledProcessError as e:
+        print("   FAILED (STM32H755 firmware)")
+        report_failure(label, e.stderr)
+
+
 def find_arm_gcc():
     """arm-none-eabi-gcc from ARM_TOOLCHAIN_DIR, STM32CubeIDE's bundled GCC, or PATH."""
     exe = "arm-none-eabi-gcc.exe" if IS_WINDOWS else "arm-none-eabi-gcc"
@@ -104,11 +151,12 @@ def find_arm_gcc():
     return shutil.which("arm-none-eabi-gcc")
 
 
-def configure_pumptron_f4(pumptron_dir):
-    """Configure Pumptron's STM32F4 firmware (Ninja, Release) into its f4 build, if the
-    cross toolchain and STM32Cube FW_F4 package are available. The toolchain file
-    finds the compiler itself; these checks only decide whether to try."""
-    label = "pumptron (STM32F4 firmware)"
+def configure_stm32_f4_firmware(label, cwd, source_dir, build_path, extra_args=()):
+    """Configure an STM32F4 firmware cross-build (Ninja, Release) into build_path, if
+    the cross toolchain and STM32Cube FW_F4 package are available. The toolchain
+    file finds the compiler itself; these checks only decide whether to try. A
+    missing tool removes a stale build_path, so 04_build_samples.py skips it too.
+    Used for Pumptron's controller and boards/stm32-freertos's server."""
     missing = []
     if not shutil.which("ninja"):
         missing.append("ninja")
@@ -120,18 +168,16 @@ def configure_pumptron_f4(pumptron_dir):
     if missing:
         print(f"[SKIPPED] {label} -- missing: {', '.join(missing)}")
         # Drop a stale firmware tree from an earlier configure so
-        # 04_build_samples.py (which builds the f4 build if present) skips it too.
-        stale = full_suite.build_dir(pumptron_dir, "f4")
-        if os.path.isdir(stale):
-            shutil.rmtree(stale, ignore_errors=True)
+        # 04_build_samples.py (which builds it if present) skips it too.
+        if os.path.isdir(build_path):
+            shutil.rmtree(build_path, ignore_errors=True)
         return
 
     print(f"[CONFIGURING] {label}")
-    cmd = ["cmake", "-S", os.path.join("controller", "platform", "f4"),
-           "-B", full_suite.build_dir(pumptron_dir, "f4"), "-G", "Ninja",
-           "-DCMAKE_BUILD_TYPE=Release", f"-DSTM32_REPO={stm32_repo}"]
+    cmd = ["cmake", "-S", source_dir, "-B", build_path, "-G", "Ninja",
+           "-DCMAKE_BUILD_TYPE=Release", f"-DSTM32_REPO={stm32_repo}", *extra_args]
     try:
-        subprocess.run(cmd, cwd=pumptron_dir, check=True,
+        subprocess.run(cmd, cwd=cwd, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         print("   Success!")
     except subprocess.CalledProcessError as e:
@@ -190,7 +236,11 @@ def configure_bare_metal(sample_dir, clean, full):
         build_dir = full_suite.build_dir(sample_dir, f"build-{target}")
         if clean and os.path.exists(build_dir):
             shutil.rmtree(build_dir, ignore_errors=True)
-        cmd = ["cmake", "-B", build_dir, f"-DBM_TARGET={target}", "."]
+        # A variant of a target: its own build dir, the target's folder
+        # (bm_target) and extra options (cmake_args)
+        spec = full_suite.QEMU_TARGET_SAMPLES[sample][target]
+        cmd = ["cmake", "-B", build_dir, f"-DBM_TARGET={spec.get('bm_target', target)}",
+               *spec.get("cmake_args", []), "."]
         if shutil.which("ninja"):
             cmd[3:3] = ["-G", "Ninja"]
         print(f"[CONFIGURING] {label}")
@@ -393,7 +443,7 @@ def build_samples(use_clang=False, clean=False, full=False):
             if "install" in dirnames: dirnames.remove("install")
             
             # SKIP: Explicitly skip directories to prevent processing as standalone apps
-            skip_dirs = ["unit-tests", "boards/stm32-freertos", "boards/esp32s3-devkitc"]
+            skip_dirs = ["unit-tests", "boards/esp32s3-devkitc"]
             dirnames[:] = [d for d in dirnames if d not in skip_dirs
                            and full_suite.sample_name(os.path.join(dirpath, d)) not in skip_dirs]
 
@@ -403,7 +453,7 @@ def build_samples(use_clang=False, clean=False, full=False):
             if full_suite.sample_name(dirpath) in full_suite.QEMU_TARGET_SAMPLES:
                 configure_bare_metal(dirpath, clean, full)
                 dirnames.clear()
-                if full_suite.sample_name(dirpath) == full_suite.BARE_METAL_SAMPLE:
+                if full_suite.sample_name(dirpath) in full_suite.QEMU_ONLY_SAMPLES:
                     continue
 
             # transport/serializer: one build directory per combination
@@ -432,6 +482,33 @@ def build_samples(use_clang=False, clean=False, full=False):
                     configure_zephyr(dirpath, name, clean, full)
                 if name in full_suite.ZEPHYR_QEMU_TARGETS:
                     configure_zephyr_qemu(dirpath, name, clean, full)
+                continue
+
+            # boards/stm32-freertos: the PC client is an ordinary sample (below);
+            # the server is the STM32F4 Discovery firmware, cross-compiled (Windows,
+            # where the board's tools live) when the toolchain and FW_F4 package
+            # are there, twice: the self-checking tests (build/) and the network
+            # demo (build-network/). 05 runs both when the board is connected.
+            if (os.path.basename(dirpath) == "server"
+                    and full_suite.sample_name(os.path.dirname(dirpath)) == full_suite.STM32_FREERTOS_SAMPLE):
+                dirnames.clear()
+                if IS_WINDOWS:
+                    configure_stm32_f4_firmware(f"{full_suite.STM32_FREERTOS_SAMPLE}/server (STM32F4 firmware, tests)",
+                                                dirpath, ".", full_suite.build_dir(dirpath),
+                                                ["-DSTM32_TEST_MODE=SIMPLE"])
+                    configure_stm32_f4_firmware(f"{full_suite.STM32_FREERTOS_SAMPLE}/server (STM32F4 firmware, network)",
+                                                dirpath, ".", full_suite.build_dir(dirpath, "build-network"),
+                                                ["-DSTM32_TEST_MODE=NETWORK"])
+                continue
+
+            # boards/stm32h755-nucleo: one cross-compiled project for both cores
+            # (cm7/, cm4/ and common/ are its parts, not samples). Windows only,
+            # like the Discovery's firmware; 05 runs it when the board is connected.
+            if full_suite.sample_name(dirpath) == full_suite.STM32H755_SAMPLE:
+                dirnames.clear()
+                if IS_WINDOWS:
+                    configure_stm32_h755_firmware(f"{full_suite.STM32H755_SAMPLE} (both cores)",
+                                                  dirpath, full_suite.build_dir(dirpath), clean)
                 continue
 
             # Pumptron is configured once from its top-level CMakeLists.txt
@@ -543,9 +620,15 @@ def build_samples(use_clang=False, clean=False, full=False):
 
                     report_failure(display_name, e.stderr)
 
-                # --- PUMPTRON STM32F4 FIRMWARE CONFIGURE ---
+                # --- PUMPTRON STM32F4 AND NUCLEO-H755 FIRMWARE CONFIGURE ---
                 if project_name == "pumptron":
-                    configure_pumptron_f4(dirpath)
+                    configure_stm32_f4_firmware("pumptron (STM32F4 firmware)", dirpath,
+                                                os.path.join("controller", "platform", "f4"),
+                                                full_suite.build_dir(dirpath, "f4"))
+                    # Both cores' images, one CMake project (as boards/stm32h755-nucleo)
+                    configure_stm32_h755_firmware("pumptron (NUCLEO-H755 firmware)",
+                                                  os.path.join(dirpath, "controller", "platform", "h755"),
+                                                  full_suite.build_dir(dirpath, "h755"), clean)
 
                 # --- CELLUTRON THREADX CONFIGURE (Linux only) ---
                 # Cellutron's controller/safety nodes support a CELLUTRON_RTOS

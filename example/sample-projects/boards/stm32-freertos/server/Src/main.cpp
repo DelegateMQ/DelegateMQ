@@ -16,12 +16,16 @@
 #include "../../src/delegate-mq/port/transport/stm32-uart/Stm32UartTransport.h"
 
 // ============================================================================
-// TEST SELECTION
+// TEST SELECTION (uncomment ONE, or define one when building: the CMake build's
+// -DSTM32_TEST_MODE=NETWORK sets RUN_NETWORK_TESTS)
 // ============================================================================
+#if !defined(RUN_SIMPLE_TESTS) && !defined(RUN_STRESS_TESTS) && \
+    !defined(RUN_NETWORK_TESTS) && !defined(RUN_DATABUS_TESTS)
 #define RUN_SIMPLE_TESTS
 //#define RUN_STRESS_TESTS
 //#define RUN_NETWORK_TESTS
 //#define RUN_DATABUS_TESTS
+#endif
 
 // ============================================================================
 // FORWARD DECLARATIONS
@@ -207,8 +211,21 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOD_CLK_ENABLE();
 }
 
+// printf goes to the SWV ITM console (a debugger) and, except in network mode
+// (where USART6 carries the DelegateMQ messages), to USART6 too, so a PC on
+// that port sees the output (run.py checks the tests' result there). Polled
+// register writes, not HAL_UART_Transmit(): it is called from any task and
+// before the scheduler, and must never drop a character for a busy handle.
 extern "C" int __io_putchar(int ch) {
     ITM_SendChar(ch);
+#if !defined(RUN_NETWORK_TESTS)
+    if (ch == '\n') {
+        while (!(USART6->SR & USART_SR_TXE)) {}
+        USART6->DR = '\r';
+    }
+    while (!(USART6->SR & USART_SR_TXE)) {}
+    USART6->DR = static_cast<uint8_t>(ch);
+#endif
     return ch;
 }
 

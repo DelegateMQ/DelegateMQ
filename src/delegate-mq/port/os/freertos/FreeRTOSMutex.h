@@ -3,6 +3,11 @@
 
 #include "FreeRTOSHeaders.h"
 
+// With configSUPPORT_STATIC_ALLOCATION == 1 each mutex lives inside its
+// object (xSemaphoreCreate[Recursive]MutexStatic()), so it takes no heap and
+// works with configSUPPORT_DYNAMIC_ALLOCATION == 0. Otherwise it comes from
+// the FreeRTOS heap.
+
 namespace dmq::os {
 
     // =========================================================================
@@ -12,7 +17,11 @@ namespace dmq::os {
     class FreeRTOSMutex {
     public:
         FreeRTOSMutex() {
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+            m_handle = xSemaphoreCreateMutexStatic(&m_buffer);
+#else
             m_handle = xSemaphoreCreateMutex();
+#endif
             configASSERT(m_handle);
         }
 
@@ -48,6 +57,9 @@ namespace dmq::os {
 
     private:
         SemaphoreHandle_t m_handle = nullptr;
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        StaticSemaphore_t m_buffer;     // the mutex itself: no heap
+#endif
     };
 
     // =========================================================================
@@ -58,7 +70,11 @@ namespace dmq::os {
     public:
         FreeRTOSRecursiveMutex() {
             // Requires configUSE_RECURSIVE_MUTEXES == 1 in FreeRTOSConfig.h
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+            m_handle = xSemaphoreCreateRecursiveMutexStatic(&m_buffer);
+#else
             m_handle = xSemaphoreCreateRecursiveMutex();
+#endif
             configASSERT(m_handle);
         }
 
@@ -95,6 +111,9 @@ namespace dmq::os {
 
     private:
         SemaphoreHandle_t m_handle = nullptr;
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        StaticSemaphore_t m_buffer;     // the mutex itself: no heap
+#endif
     };
 
 } // namespace dmq::os

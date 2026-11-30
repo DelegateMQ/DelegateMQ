@@ -1,6 +1,10 @@
 #include "DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include "StartGatePortableTest.h"
+#include "StackPortableTest.h"
+#include "ClockPortableTest.h"
+#include "CountingSemaphorePortableTest.h"
+#include "PriorityPortableTest.h"
 #include "port/os/common/CoreAffinity.h"
 #include <iostream>
 #include <random>
@@ -1209,4 +1213,8 @@ void DelegateThreadsTests()
 #if defined(DMQ_HAS_START_GATE)
     StartGatePortableTest::Run();
 #endif
+    StackPortableTest::Run(/*realStacks=*/false);   // desktop: both values unknown
+    ClockPortableTest::Run();
+    PriorityPortableTest::Run(/*priorityOrder=*/false);   // desktop: several cores
+    CountingSemaphorePortableTest::Run();
 }

@@ -50,6 +50,7 @@
 ///                    in delegatemqconfig.h).
 
 #include "DataBus.h"
+#include "ServiceLink.h"
 #include "extras/util/TransportMonitor.h"
 #include "extras/util/RetryMonitor.h"
 #include "extras/util/ReliableTransport.h"
@@ -157,6 +158,43 @@ public:
     NetworkNode(const NetworkNode&)            = delete;
     NetworkNode& operator=(const NetworkNode&) = delete;
 
+    /// @brief Run this node's thread (it receives, and sends to every peer) only
+    ///        on the cores in coreMask, as dmq::os::Thread::SetCoreAffinity():
+    ///        bit 0 = core 0, bit 1 = core 1, ... 0 (the default) = any core.
+    ///        On the ESP32-S3, e.g. pin it to core 0 with ESP-IDF's Wi-Fi and
+    ///        TCP/IP tasks, and the application's threads to core 1.
+    /// @note Call before Start(): the thread's core is fixed when it is created.
+    void SetCoreAffinity(uint32_t coreMask)
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        DMQ_ASSERT_TRUE(!m_running);
+        m_coreMask = coreMask;
+    }
+
+    /// @brief The mask given to SetCoreAffinity() (0 = any core).
+    uint32_t GetCoreAffinity() const
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        return m_coreMask;
+    }
+
+    /// @brief This node's thread (it receives, and sends to every peer), e.g. to
+    ///        register it with dmq::util::ThreadMonitor; nullptr before Start().
+    /// @note The thread lives until the node is destroyed: Start() again after
+    ///       Stop() makes a new one.
+    dmq::os::Thread* GetThread()
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        return m_thread ? &*m_thread : nullptr;
+    }
+
+    /// @brief Request/reply on this node's link (see ServiceLink.h): register
+    /// services, serve them, and send requests to peers by node ID. Requests and
+    /// replies go out reliable; this node's thread receives them and runs the
+    /// timeout sweep. Set up before or after Start(), as topics are. Requests
+    /// work from Start() to Stop(); Stop() cancels the ones in flight.
+    ServiceLink& Services() { return m_services; }
+
     /// @brief Open the inbound transport and start the receive thread.
     ///
     /// @param nodeName    Human-readable name used for thread naming and logging.
@@ -179,7 +217,7 @@ public:
         // (LinuxUdpTransport binds the address it's given; the other UDP ports
         // already bind INADDR_ANY for SUB and ignore it.)
         if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0) {
-            printf("NetworkNode [%s]: ERROR - failed to open recv port %u\n", nodeName, listenPort);
+            DMQ_LOG_ERR("NetworkNode", "[%s] failed to open receive port %u", nodeName, listenPort);
             return false;
         }
         m_recvTransport.SetRecvTimeout(std::chrono::milliseconds(1));
@@ -189,6 +227,14 @@ public:
         m_recvTransport.SetSendTransport(&m_recvTransport);
 
         m_recvParticipant = dmq::xmake_shared<Participant>(m_recvTransport);
+
+        // Request/reply on this node's link (Services()): requests and replies
+        // arrive on the receive participant, and go out on each peer's
+        // reliable transport, routed by the peer's node ID (AddPeer())
+        m_services.Attach(*m_recvParticipant);
+        for (size_t i = 0; i < m_peerCount; ++i)
+            if (m_peers[i].active)
+                AddServiceRoute(m_peers[i].nodeId, m_peers[i].reliableTransport, m_peers[i].name);
 
         // Apply incoming topics registered before Start().
         for (size_t i = 0; i < m_inCount; ++i)
@@ -204,10 +250,14 @@ public:
         m_running    = true;
         m_tickPeriod = tickPeriod;
 
+        if (m_coreMask != 0)
+            m_thread->SetCoreAffinity(m_coreMask);
+
         std::optional<dmq::Duration> wd = (watchdog.count() > 0)
             ? std::optional<dmq::Duration>{watchdog}
             : std::nullopt;
         m_thread->CreateThread(wd);
+        m_services.SetReceiveThread(&*m_thread);
 
         m_recvConn = m_recvTimer.OnExpired.Connect(
             dmq::util::MakeTimerDelegate(this, &NetworkNode::ReceiverThread, *m_thread));
@@ -227,6 +277,14 @@ public:
             m_recvTimer.Stop();
             m_recvTransport.Close();
         }
+
+        // Request/reply, with no lock held (it completes cancelled async
+        // requests, whose callbacks may call this node): requests in flight
+        // return CANCELLED, and once Detach() returns nothing sends on the
+        // peers' transports, which close below. Services stay registered for
+        // a later Start().
+        m_services.Detach();
+        m_services.ClearRoutes();
 
         // Exit the receive thread with no lock held. ReceiverThread() is dispatched
         // asynchronously via TimerDelegate, so a tick may already be queued on
@@ -267,10 +325,13 @@ public:
     /// Outgoing topics already registered via Send() are applied immediately.
     /// May be called before or after Start().
     ///
-    /// @param name  Peer name (for logging, up to 47 chars).
-    /// @param addr  IP address of the peer.
-    /// @param port  UDP port the peer listens on.
-    void AddPeer(const char* name, const char* addr, uint16_t port)
+    /// @param name    Peer name (for logging, up to 47 chars).
+    /// @param addr    IP address of the peer.
+    /// @param port    UDP port the peer listens on.
+    /// @param nodeId  The peer's node ID (its DmqHeader::SetLocalNodeId()), for
+    ///                request/reply (Services()): replies to its requests are
+    ///                routed by it. 0: unknown; fine while it's the only such peer.
+    void AddPeer(const char* name, const char* addr, uint16_t port, uint8_t nodeId = 0)
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         DMQ_ASSERT_TRUE(m_peerCount < MaxPeers);
@@ -282,7 +343,7 @@ public:
         node.name[nameLen] = '\0';
 
         if (node.rawTransport.Create(Transport::Type::PUB, addr, port) != 0) {
-            printf("NetworkNode: ERROR - failed to connect to peer '%s' at %s:%u\n", name, addr, port);
+            DMQ_LOG_ERR("NetworkNode", "failed to connect to peer \'%s\' at %s:%u", name, addr, port);
             return;
         }
 
@@ -306,19 +367,19 @@ public:
         dmq::xstring peerName(name);
         node.capConn = node.transportMonitor.OnCapExceeded.Connect(
             dmq::MakeDelegate([this, peerName](size_t n) {
-                printf("NetworkNode [%s]: cap exceeded (%zu unacked messages)\n",
-                       peerName.c_str(), n);
+                DMQ_LOG_WRN("NetworkNode", "[%s] cap exceeded (%lu unacked messages)",
+                       peerName.c_str(), static_cast<unsigned long>(n));
                 this->OnPeerCapExceeded(peerName, n);
             }));
         node.pendingConn = node.transportMonitor.OnPendingExceeded.Connect(
             dmq::MakeDelegate([this, peerName](size_t n) {
-                printf("NetworkNode [%s]: pending exceeded (%zu entries remain)\n",
-                       peerName.c_str(), n);
+                DMQ_LOG_WRN("NetworkNode", "[%s] pending exceeded (%lu entries remain)",
+                       peerName.c_str(), static_cast<unsigned long>(n));
                 this->OnPeerPendingExceeded(peerName, n);
             }));
         node.deliveryFailedConn = node.retryMonitor.OnDeliveryFailed.Connect(
             dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq) {
-                printf("NetworkNode [%s]: delivery failed id=%u seq=%u (retries exhausted)\n",
+                DMQ_LOG_ERR("NetworkNode", "[%s] delivery failed id=%u seq=%u (retries exhausted)",
                        peerName.c_str(), id, seq);
                 this->OnDeliveryFailed(peerName, id, seq);
             }));
@@ -327,7 +388,7 @@ public:
                 // Only TIMEOUT is print-worthy here -- SUCCESS fires on every
                 // acked RELIABLE message and would flood the log under normal load.
                 if (status == TransportMonitor::Status::TIMEOUT) {
-                    printf("NetworkNode [%s]: send status TIMEOUT id=%u seq=%u (retry pending)\n",
+                    DMQ_LOG_WRN("NetworkNode", "[%s] send TIMEOUT id=%u seq=%u (retry pending)",
                            peerName.c_str(), id, seq);
                 }
                 this->OnPeerSendStatus(peerName, id, seq, status);
@@ -353,8 +414,12 @@ public:
                 node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
         }
 
+        node.nodeId = nodeId;
         node.active = true;
         m_peerCount++;
+
+        if (m_running)
+            AddServiceRoute(node.nodeId, node.reliableTransport, node.name);
     }
 
     /// @brief Register a topic this node publishes to all peers.
@@ -420,6 +485,15 @@ public:
     }
 
 private:
+    // A peer's request/reply route. Not a fault when the table is full
+    // (DMQ_SERVICE_MAX_ROUTES < MaxPeers): an app may never use Services();
+    // requests to that peer then fail with NO_ROUTE.
+    void AddServiceRoute(uint8_t nodeId, dmq::transport::ITransport& reliable, const char* name)
+    {
+        if (!m_services.TryAddRoute(nodeId, reliable))
+            DMQ_LOG_WRN("NetworkNode", "[%s] no request/reply route (DMQ_SERVICE_MAX_ROUTES full)", name);
+    }
+
     void ReceiverThread()
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -430,6 +504,9 @@ private:
             for (int i = 0; i < MAX_WORK; ++i)
                 if (m_recvParticipant->ProcessIncoming() != 0) break;
         }
+
+        // Async requests past their deadline complete with TIMEOUT
+        m_services.ProcessTimeouts();
 
         // Drain ACKs that arrived on each peer's PUB socket (ephemeral source port).
         // Remote peers send ACKs to the source address they received from, which is
@@ -478,6 +555,7 @@ private:
         std::shared_ptr<Participant> reliableParticipant;    // xmake_shared on construction
         std::shared_ptr<Participant> unreliableParticipant;  // xmake_shared on construction
         bool active = false;
+        uint8_t nodeId = 0;                 // AddPeer(); routes replies to its requests
         char name[48] = {};
     };
 
@@ -520,8 +598,13 @@ private:
     dmq::ScopedConnection            m_recvConn;
     dmq::Duration                    m_tickPeriod{};
     dmq::TimePoint                   m_lastMonitorCheck{};
+    uint32_t                         m_coreMask = 0;     // SetCoreAffinity(); 0 = any core
     bool                             m_running = false;
     mutable dmq::RecursiveMutex      m_mutex;
+
+    // Last: destroyed first, while the peers' transports and the receive
+    // participant it uses still exist. Attached from Start() to Stop().
+    ServiceLink                      m_services;
 };
 
 } // namespace dmq::databus

@@ -59,6 +59,9 @@
 
 #include "DataBus.h"
 #include "extras/util/Timer.h"
+#if defined(DMQ_HAS_THREADING)
+    #include "extras/util/TimerDelegate.h"  // the thread overload; not on bare metal
+#endif
 #include "delegate/UnicastDelegate.h"
 #include <string>
 
@@ -99,10 +102,17 @@ public:
             m_onMissed = dmq::DelegateFunction<void()>(std::forward<M>(onMissed));
 
         // Connect onMissed to the timer expiry signal, dispatching to thread if provided
+#if defined(DMQ_HAS_THREADING)
         if (thread) {
             m_timerConn = m_timer.OnExpired.Connect(
                 dmq::util::MakeTimerDelegate(this, &DeadlineSubscription::OnTimerExpired, *thread));
-        } else {
+        } else
+#else
+        // Bare metal: no thread to dispatch to (onMissed runs where
+        // Timer::ProcessTimers() runs, e.g. the tick interrupt)
+        DMQ_ASSERT_TRUE(thread == nullptr);
+#endif
+        {
             m_timerConn = m_timer.OnExpired.Connect(
                 dmq::MakeDelegate(this, &DeadlineSubscription::OnTimerExpired));
         }

@@ -2,7 +2,7 @@
 
 DelegateMQ on an Espressif **ESP32-S3-DevKitC-1 N8R8**: a dual-core Xtensa LX7 with 8 MB flash and 8 MB octal PSRAM, Wi-Fi and Bluetooth LE, running ESP-IDF's FreeRTOS on both cores. The hardware-free counterpart, on a plain ESP32 under QEMU, is [os/freertos-esp32](../../os/freertos-esp32/README.md).
 
-A simple board demo: DelegateMQ's synchronous and asynchronous calls on the board's RGB LED and BOOT button. No network, and no thread is pinned to a core (ESP-IDF schedules them on either). The multi-core, networked app is [example/sensor-node](../../../sensor-node/README.md).
+First DelegateMQ's ESP-IDF test suite ([Tests, then the Demo](#tests-then-the-demo)), then a simple board demo: DelegateMQ's synchronous and asynchronous calls on the board's RGB LED and BOOT button. No network, and no thread is pinned to a core (ESP-IDF schedules them on either). The multi-core, networked app is [example/sensor-node](../../../sensor-node/README.md).
 
 An `App` object owns a worker thread (`AppThread`) and the LED; only `AppThread` touches the LED, so there's no lock. A second thread, `LogThread`, keeps statistics. At startup the app shows each kind of call once:
 
@@ -58,4 +58,14 @@ idf.py set-target esp32s3        # once
 idf.py build flash monitor
 ```
 
-The LED driver (`espressif/led_strip`) comes from the ESP-IDF component manager (`main/idf_component.yml`) on the first build. `build_all.py` doesn't build this sample: it needs the board.
+The LED driver (`espressif/led_strip`) comes from the ESP-IDF component manager (`main/idf_component.yml`) on the first build.
+
+## Tests, then the Demo
+
+Before the demo, the firmware runs DelegateMQ's ESP-IDF test suite: `os/freertos-esp32`'s `EspTests.cpp` (and the portable tests), the same tests the ESP32 runs under QEMU, now on this chip. It covers cross-thread dispatch, `FullPolicy`, `StartGate`, timers, `dmq::util::Timer` started and stopped from a hardware timer interrupt while a task on each core does the same, `IsrDelegate` from that interrupt, `SetCoreAffinity()` on both cores and the watchdog. It prints `ALL TESTS PASSED`, then the demo starts; a failed check halts with a panic (`CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT`).
+
+The interrupt test found a bug QEMU had not: `Timer::GetLock()` was a guarded function-local static, and ESP-IDF's GCC calls `__cxa_guard_acquire()`, which takes a FreeRTOS semaphore, on every pass, from the interrupt too. The interrupt watchdog fired. The lock is now constant-initialized (`detail::ImmortalLock` in `Timer.h`).
+
+`python run.py` builds (`pio run`), flashes through the "USB" port, resets the board through the "UART" port and checks the console: `ALL TESTS PASSED`, then each demo step, and no panic. `--no-build` flashes the existing build; `--check` reports whether the board is connected (both ports). `build_all.py` on Windows builds it with PlatformIO and, when the board is connected, runs it this way.
+
+`sdkconfig.defaults` changed for the tests (`CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD`, `CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT`): delete an existing `sdkconfig.esp32s3` so PlatformIO creates it again from them.

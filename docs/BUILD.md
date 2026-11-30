@@ -2,24 +2,6 @@
 
 DelegateMQ is mostly headers. The delegates themselves are header-only; the OS ports, allocator, fault handler and a few utilities are a small set of `.cpp` files, built for you by CMake or added as a single file without it (see [Adding DelegateMQ to Your Project](#adding-delegatemq-to-your-project)). The repository also includes examples, tests and TUI tools, which need a build environment.
 
-## Table of Contents
-- [Prerequisites](#prerequisites)
-- [Main Application Build](#main-application-build)
-  - [Checking for Heap Use Outside the Fixed-Block Allocator](#checking-for-heap-use-outside-the-fixed-block-allocator)
-- [Adding DelegateMQ to Your Project](#adding-delegatemq-to-your-project)
-  - [With CMake](#with-cmake)
-  - [Without CMake](#without-cmake)
-- [Example Ecosystem (Sandbox)](#example-ecosystem-sandbox)
-  - [Automated Workspace Setup](#automated-workspace-sandbox-setup)
-  - [Full Test Suite (`--full`)](#full-test-suite---full)
-  - [Manual Sample Build](#manual-sample-build)
-- [Configuration and Overrides](#configuration-and-overrides)
-  - [CMake Options](#1-cmake-options)
-  - [User Config File (`DelegateMQConfig.h`)](#2-user-config-file-delegatemqconfigh)
-- [Platform Specifics](#platform-specifics)
-  - [Embedded (ARM/Bare-Metal)](#embedded-armbare-metal)
-  - [Windows / Linux](#windows--linux)
-
 ---
 
 ## Prerequisites
@@ -132,7 +114,7 @@ Requirements:
 ---
 
 ### PlatformIO
-DelegateMQ is a PlatformIO library: `lib_deps = endurodave/DelegateMQ@^3.0.0`, with C++17 enabled and `DelegateMQConfig.h` in the project's `include/` folder. PlatformIO compiles every `.cpp` in `src/delegate-mq`, so it follows the [Without CMake](#without-cmake) rules.
+DelegateMQ is a PlatformIO library: `lib_deps = endurodave/DelegateMQ@^3.1.0`, with C++17 enabled and `DelegateMQConfig.h` in the project's `include/` folder. PlatformIO compiles every `.cpp` in `src/delegate-mq`, so it follows the [Without CMake](#without-cmake) rules.
 
 See [PLATFORMIO.md](../example/platformio/PLATFORMIO.md) for supported boards, project setup, thread ports (ESP32, STM32 with FreeRTOS, bare metal), the example sketch and troubleshooting.
 
@@ -185,7 +167,12 @@ Results are also written to `full-suite-results/<platform>.json` (gitignored).
 python3 build_all.py --full
 ```
 
-`transport/serializer` is built and run once per transport/serializer combination in `full_suite.TRANSPORT_COMBOS`, each in its own `<transport>-<serializer>` build directory. Samples that need a broker, a serial port pair or an emulator are run with them: `transport/mqtt` against a mosquitto broker started for the run, `transport/serialport` over a `socat` pseudo-terminal pair (Linux), the `bare-metal` targets on QEMU, the Zephyr samples on `native_sim` (with `ZEPHYR_BASE` set) `os/nuttx` on NuttX's `sim` board (with `NUTTX_SRC` set) and `os/freertos-esp32` on Espressif's QEMU (with `IDF_PATH` set). Samples that need real hardware (`boards/stm32-freertos`) are listed in `full_suite.PENDING` and reported as skipped with the reason; `bare-metal/keil` needs Keil MDK and is never built. Windows-only samples are skipped on Linux and the reverse: a full run needs one run on each platform.
+`transport/serializer` is built and run once per transport/serializer combination in `full_suite.TRANSPORT_COMBOS`, each in its own `<transport>-<serializer>` build directory. Samples that need a broker, a serial port pair or an emulator are run with them: `transport/mqtt` against a mosquitto broker started for the run, `transport/serialport` over a `socat` pseudo-terminal pair (Linux), the `bare-metal` targets on QEMU, the Zephyr samples on `native_sim` (with `ZEPHYR_BASE` set) `os/nuttx` on NuttX's `sim` board (with `NUTTX_SRC` set) and `os/freertos-esp32` on Espressif's QEMU (with `IDF_PATH` set). The three board samples run on the boards when they're connected to the Windows machine, each through its own `run.py`, which `05_run_samples.py` calls with `--check` first:
+- `boards/stm32h755-nucleo`: both cores flashed, the link between them (remote delegates over `ShmRingTransport` in SRAM4), and the FreeRTOS test suite (`os/freertos-bare-metal`'s) on the Cortex-M7.
+- `boards/stm32-freertos`: the STM32F4 Discovery's self-checking tests, read on the serial port wired to its USART6 (COM3), then its network demo with the PC client.
+- `boards/esp32s3-devkitc`: built with PlatformIO, then `os/freertos-esp32`'s test suite and the demo.
+
+Each `run.py` finds its own board's probe or port, never another board's, so all three can be connected at once. A board that isn't connected is skipped (`full_suite.PENDING`), not failed; `bare-metal/keil` needs Keil MDK and is never built. Windows-only samples are skipped on Linux and the reverse: a full run needs one run on each platform.
 
 #### In Docker (Linux)
 `docker/Dockerfile` has every Linux tool `--full` needs, and `docker/run.sh` runs `build_all.py` in it on the current checkout. It needs Docker, with your user in the `docker` group:

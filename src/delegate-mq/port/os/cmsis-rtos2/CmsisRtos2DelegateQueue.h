@@ -42,6 +42,7 @@
 
 #include "cmsis_os2.h"
 #include "port/os/common/ThreadMsg.h"
+#include <cstdint>
 
 namespace dmq::os {
 
@@ -54,6 +55,27 @@ public:
     CmsisRtos2DelegateQueue(const CmsisRtos2DelegateQueue&) = delete;
     CmsisRtos2DelegateQueue& operator=(const CmsisRtos2DelegateQueue&) = delete;
 
+    /// Bytes of lane storage for 'capacity' messages per lane, at
+    /// bytesPerMessage each (the implementation's, see CmsisRtos2Thread::QueueMemSize())
+    static constexpr uint32_t MemSize(size_t capacity, uint32_t bytesPerMessage)
+    {
+        // Each lane rounded up to 8 bytes, so Create()'s 8-byte-aligned split
+        // still gives each lane room for 'capacity' messages
+        return 2u * ((static_cast<uint32_t>(capacity) * bytesPerMessage + 7u) & ~7u);
+    }
+
+    /// Use 'storage' for both lanes (osMessageQueueAttr_t::mq_mem, half each)
+    /// instead of the kernel's allocator. Call before Create(); nullptr goes
+    /// back to the kernel's.
+    void SetStorage(void* storage, uint32_t bytes)
+    {
+        DMQ_ASSERT_TRUE(!IsCreated());
+        // 8-byte aligned: Keil RTX5 requires it, and the lane split keeps it
+        DMQ_ASSERT_TRUE((reinterpret_cast<uintptr_t>(storage) & 7u) == 0);
+        m_storage = static_cast<uint8_t*>(storage);
+        m_storageBytes = (storage != nullptr) ? bytes : 0;
+    }
+
     /// Create both lanes (each with room for 'capacity' pointers) and the
     /// doorbell semaphore. On a partial failure everything created so far is
     /// destroyed, so a later Create() starts clean.
@@ -64,10 +86,27 @@ public:
             return true;
 
         const uint32_t cap = static_cast<uint32_t>(capacity);
+        osMessageQueueAttr_t highAttr = {};
+        osMessageQueueAttr_t normalAttr = {};
+        const osMessageQueueAttr_t* highAttrPtr = NULL;
+        const osMessageQueueAttr_t* normalAttrPtr = NULL;
+        if (m_storage != nullptr) {
+            // Too small for the queue size: see CmsisRtos2Thread::SetQueueMem()
+            DMQ_ASSERT_TRUE(m_storageBytes >= MemSize(capacity, sizeof(ThreadMsg*)));
+            // Half each, kept 8-byte aligned (RTX5's requirement) for the second
+            const uint32_t lane = (m_storageBytes / 2) & ~7u;
+            DMQ_ASSERT_TRUE(lane >= cap * sizeof(ThreadMsg*));
+            highAttr.mq_mem = m_storage;
+            highAttr.mq_size = lane;
+            normalAttr.mq_mem = m_storage + lane;
+            normalAttr.mq_size = lane;
+            highAttrPtr = &highAttr;
+            normalAttrPtr = &normalAttr;
+        }
         if (!m_highQueue)
-            m_highQueue = osMessageQueueNew(cap, sizeof(ThreadMsg*), NULL);
+            m_highQueue = osMessageQueueNew(cap, sizeof(ThreadMsg*), highAttrPtr);
         if (!m_normalQueue)
-            m_normalQueue = osMessageQueueNew(cap, sizeof(ThreadMsg*), NULL);
+            m_normalQueue = osMessageQueueNew(cap, sizeof(ThreadMsg*), normalAttrPtr);
         if (!m_countSem)
             m_countSem = osSemaphoreNew(cap * 2, 0, NULL);
 
@@ -161,6 +200,8 @@ private:
     osMessageQueueId_t m_highQueue = NULL;
     osMessageQueueId_t m_normalQueue = NULL;
     osSemaphoreId_t m_countSem = NULL;
+    uint8_t* m_storage = nullptr;      // SetStorage(): both lanes, or nullptr (the kernel's)
+    uint32_t m_storageBytes = 0;
 };
 
 } // namespace dmq::os

@@ -4,16 +4,6 @@
 
 ---
 
-## Table of Contents
-
-- [Basic Usage](#basic-usage)
-- [Lambda Slots](#lambda-slots)
-- [Mixed Sync and Async Slots](#mixed-sync-and-async-slots)
-- [Disconnect and Calls Already in Progress](#disconnect-and-calls-already-in-progress)
-- [When to use `dmq::MulticastDelegateSafe` instead](#when-to-use-dmqmulticastdelegatesafe-instead)
-
----
-
 ## Basic Usage
 
 **Publisher** — declare `dmq::Signal<>` as a plain class member and call it to emit:

@@ -64,6 +64,12 @@
 #define DMQ_CMSIS_RTOS2_STACK_BYTES     2048
 #define DMQ_NUTTX_STACK_BYTES           8192
 
+/// dmq::HighResClock on FreeRTOS and ThreadX on ARM Cortex-M adds SysTick's
+/// progress through the current tick to the tick count, assuming SysTick is the
+/// kernel tick (the default). If the kernel ticks from another timer, define
+/// this: HighResClock then has tick resolution. See SysTickInterpolation.h.
+// #define DMQ_NO_SYSTICK_INTERPOLATION
+
 /// Default dmq::os::Thread priority on the RTOS ports whose default is a plain
 /// number. SetThreadPriority() overrides it per thread. ThreadX: 0 is highest.
 /// Zephyr: passed to K_PRIO_PREEMPT(). NuttX: SCHED_FIFO priority. (FreeRTOS and
@@ -71,6 +77,35 @@
 #define DMQ_THREADX_THREAD_PRIORITY     10
 #define DMQ_ZEPHYR_THREAD_PRIORITY      5
 #define DMQ_NUTTX_THREAD_PRIORITY       100
+
+/// dmq::Log() and DMQ_LOG_ERR/WRN/INF/DBG (extras/util/Log.h): the most detailed
+/// level compiled in: 0 none, 1 errors, 2 adds warnings, 3 info, 4 debug. Lines
+/// above it cost no code or flash. Nothing is printed until the app sets a
+/// handler with dmq::SetLogHandler().
+#define DMQ_LOG_LEVEL                   3
+
+/// Longest log line, in bytes with the terminating NUL. It is formatted on the
+/// calling thread's stack; a longer line is truncated and counted
+/// (dmq::GetLogTruncatedCount()).
+#define DMQ_LOG_LINE_SIZE               128
+
+/// Native priority of each dmq::os::ThreadPriority band (Thread::SetPriority()) on
+/// the RTOS ports. Left undefined, the port spreads the seven bands across its
+/// own range (FreeRTOS: 0 to configMAX_PRIORITIES-1; ThreadX: TX_MAX_PRIORITIES-1
+/// to 0; Zephyr: the preemptible priorities; CMSIS-RTOS2: osPriorityLow to
+/// osPriorityRealtime; NuttX: around SCHED_PRIORITY_DEFAULT). Set one to place a
+/// band around fixed kernel or vendor tasks, e.g. keep HIGHEST below an ESP-IDF
+/// Wi-Fi task. Values are the port's native numbers (ThreadX and Zephyr: lower is
+/// more urgent); the bands must stay in order, or SetPriority() faults. A step
+/// (SetPriority(band, step)) moves within a band, never onto the next one. The
+/// desktop ports ignore these.
+// #define DMQ_PRIORITY_BAND_IDLE          1
+// #define DMQ_PRIORITY_BAND_LOWEST        4
+// #define DMQ_PRIORITY_BAND_BELOW_NORMAL  8
+// #define DMQ_PRIORITY_BAND_NORMAL        12
+// #define DMQ_PRIORITY_BAND_ABOVE_NORMAL  16
+// #define DMQ_PRIORITY_BAND_HIGHEST       20
+// #define DMQ_PRIORITY_BAND_TIME_CRITICAL 22
 
 /// Fallback queue size (maxQueueSize == 0) for the desktop stdlib/Win32/POSIX/Qt
 /// Thread ports only. A high-water-mark safety net (not a throughput limiter) against
@@ -127,6 +162,33 @@
 /// Override per-instantiation via NetworkNode's MaxTopics template parameter.
 #define DMQ_NETWORK_NODE_MAX_TOPICS     16
 
+/// ServiceLink (request/reply, extras/databus/ServiceLink.h): requests in flight
+/// at once per link. A request past it fails with RequestStatus::TABLE_FULL.
+/// Each pending slot holds one dmq::Semaphore, created with the link.
+#define DMQ_SERVICE_MAX_PENDING         8
+
+/// ServiceLink: services registered with AddService() per link.
+#define DMQ_SERVICE_MAX_SERVICES        8
+
+/// ServiceLink: routes added with AddRoute() (one per peer) per link.
+#define DMQ_SERVICE_MAX_ROUTES          4
+
+/// Default SpyReporter send queue: DataBus messages waiting to go to dmq-spy.
+/// When it's full, new ones are dropped (counted, reported by
+/// SpyReporter::OnDropped). Override per instance via SpyReporter's constructor.
+#define DMQ_SPY_REPORTER_QUEUE_SIZE       64
+
+/// Default NodeReporter send queue: heartbeat ticks and thread statistics
+/// waiting to go to dmq-monitor / dmq-thread. When it's full, new ones are
+/// dropped (counted, reported by NodeReporter::OnDropped). Override per
+/// instance via NodeReporter's constructor.
+#define DMQ_NODE_REPORTER_QUEUE_SIZE      16
+
+/// Default NodeReporter heartbeat period (ms): how often a node sends its
+/// heartbeat and health counters to dmq-monitor. Override per instance via
+/// NodeReporter::Start().
+#define DMQ_NODE_REPORTER_HEARTBEAT_MS    1000
+
 /// Max messages drained per NetworkNode::ReceiverThread() tick (incoming-message
 /// drain and per-peer ACK drain).
 #define DMQ_NETWORK_NODE_MAX_WORK       20
@@ -152,14 +214,28 @@
 #define DMQ_UDP_PUB_RECV_TIMEOUT_MS     2
 #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 
-/// STM32 UART transport: RX ring buffer bytes (absorbs bursts between reads),
-/// max payload per frame (both ends must agree), blocking transmit timeout per
-/// frame (raise for low baud rates or large payloads), and the most Receive()
-/// waits for the rest of a frame once its marker has arrived.
+/// Framed stream transports (FramedStreamTransport: Stm32UartTransport,
+/// SerialTransport, any UART/USB-CDC link): RX ring buffer bytes (absorbs
+/// bursts between reads), max payload per frame (both ends must agree),
+/// blocking transmit timeout per frame (raise for low baud rates or large
+/// payloads), the most Receive() waits for the rest of a frame once its marker
+/// has arrived, and how long Receive() waits for a frame to start before
+/// returning RECEIVE_NO_DATA (so its thread can check for exit).
 #define DMQ_UART_RX_RING_SIZE           1024
 #define DMQ_UART_MAX_PAYLOAD            512
 #define DMQ_UART_TX_TIMEOUT_MS          500
 #define DMQ_UART_FRAME_TIMEOUT_MS       100
+#define DMQ_UART_RECV_TIMEOUT_MS        100
+
+/// Shared-memory ring transport (ShmRingTransport, two cores or two processes):
+/// slots per direction (a power of 2; a full ring fails Send()), max payload
+/// bytes per message (both sides must agree: the region's layout depends on it),
+/// and the most Receive() blocks for data when a signal (IShmSignal) is
+/// attached. Footprint: about 2 x SLOT_COUNT x (MAX_PAYLOAD + 10) bytes,
+/// plus a few hundred bytes of indices.
+#define DMQ_SHM_SLOT_COUNT              16
+#define DMQ_SHM_MAX_PAYLOAD             256
+#define DMQ_SHM_RECV_TIMEOUT_MS         100
 
 /// serialize (msg_serialize.h, DMQ_SERIALIZE_SERIALIZE): max string length and max
 /// container element count, on write and on read. Both must be <= 65535 (16-bit

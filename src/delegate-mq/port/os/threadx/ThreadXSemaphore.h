@@ -17,9 +17,9 @@
 /// holds the "signaled" state the generic class tracks with a flag. Like all
 /// ThreadX objects its control block lives in this object: no heap.
 ///
-/// Semantics match the generic class: binary, not counting. Signal() uses
-/// tx_semaphore_ceiling_put() with a ceiling of 1, so a second Signal()
-/// before a Wait() is a no-op; Wait() consumes the one pending signal. Both
+/// With max 1 (the default) it is binary, like the generic class; more is
+/// dmq::CountingSemaphore. Signal() uses tx_semaphore_ceiling_put() with a
+/// ceiling of max, so a Signal() at max returns false; Wait() takes one. Both
 /// tx_semaphore_ceiling_put() and tx_semaphore_get(TX_NO_WAIT) are callable
 /// from an interrupt.
 ///
@@ -35,9 +35,13 @@ namespace dmq::os {
 
     class ThreadXSemaphore {
     public:
-        ThreadXSemaphore() {
+        /// @param initial count to start with
+        /// @param max highest count; 1 (the default) is a binary semaphore,
+        ///        more is a counting one (dmq::CountingSemaphore)
+        explicit ThreadXSemaphore(uint32_t initial = 0, uint32_t max = 1) : m_max(max) {
+            DMQ_ASSERT_TRUE(max >= 1 && initial <= max);
             // (CHAR*): the C API takes a non-const name
-            const UINT status = tx_semaphore_create(&m_sem, (CHAR*)"DMQ_Semaphore", 0);
+            const UINT status = tx_semaphore_create(&m_sem, (CHAR*)"DMQ_Semaphore", initial);
             DMQ_ASSERT_TRUE(status == TX_SUCCESS);
         }
 
@@ -56,8 +60,10 @@ namespace dmq::os {
 
         /// Signal the semaphore (thread or interrupt context). Already
         /// signaled: no change (TX_CEILING_EXCEEDED, ignored).
-        void Signal() {
-            tx_semaphore_ceiling_put(&m_sem, 1);
+        /// @return false if the count was already at max (unchanged)
+        bool Signal() {
+            // TX_CEILING_EXCEEDED at max; ISR-callable
+            return tx_semaphore_ceiling_put(&m_sem, m_max) == TX_SUCCESS;
         }
 
         ThreadXSemaphore(const ThreadXSemaphore&) = delete;
@@ -87,6 +93,7 @@ namespace dmq::os {
         }
 
         TX_SEMAPHORE m_sem;
+        const ULONG m_max;
     };
 
 } // namespace dmq::os

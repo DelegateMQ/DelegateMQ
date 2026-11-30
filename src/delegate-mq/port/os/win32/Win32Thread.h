@@ -38,6 +38,7 @@
 #include "./extras/util/Timer.h"
 #include "port/os/common/ThreadMsg.h"
 #include "port/os/common/StartGate.h"
+#include "port/os/common/ThreadPriority.h"
 #include <deque>
 #include <atomic>
 #include <optional>
@@ -82,6 +83,8 @@ public:
         float invoke_max_window_ms;  // Max execution since last snapshot
         float invoke_max_all_ms;     // All-time max execution
         uint64_t dispatch_count;      // Total dispatches (all-time)
+        uint32_t stack_size;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
+        uint32_t stack_free_min;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
     };
 #endif
 
@@ -132,6 +135,12 @@ public:
     /// Get size of thread message queue.
     size_t GetQueueSize();
 
+    /// Stack size and high-water mark: not tracked on the desktop ports, so
+    /// always dmq::STACK_UNKNOWN. On an RTOS port they report the thread's
+    /// stack size and the least free stack it has had, in bytes.
+    uint32_t GetStackSize() const { return dmq::STACK_UNKNOWN; }
+    uint32_t GetStackFreeMin() const { return dmq::STACK_UNKNOWN; }
+
     /// Sleep for a duration.
     /// @param[in] timeout - the duration to sleep.
     static void Sleep(dmq::Duration timeout);
@@ -155,6 +164,15 @@ public:
     /// a platform without thread affinity (macOS), faults (DMQ_ASSERT) there.
     void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(m_hThread == NULL); m_coreMask = coreMask; }
     uint32_t GetCoreAffinity() const { return m_coreMask; }
+
+    /// Set the priority as a portable band (port/os/common/ThreadPriority.h),
+    /// mapped to the OS's thread priorities (DesktopPriority.h). Can be called
+    /// before or after CreateThread(); set before, it applies as the thread
+    /// starts, best effort.
+    /// @param band the band
+    /// @param step ignored here (on an RTOS port, native levels within the band)
+    /// @return false if Windows refused the running thread's new priority
+    bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
 
     /// @brief Register a handler invoked on the worker thread before it processes
     /// any message. Use it for per-thread setup (COM, a language runtime attach,
@@ -279,6 +297,11 @@ private:
     // Optional handlers invoked on the worker thread at start, exit and when idle
     dmq::UnicastDelegate<void()> m_startHandler;
     uint32_t m_coreMask = 0;  // SetCoreAffinity(); 0 = any core
+
+    // SetPriority(): the thread's OS id while it runs (0 otherwise) and its band
+    std::atomic<uint64_t> m_nativeThreadId{0};
+    std::atomic<dmq::os::ThreadPriority> m_priorityBand{dmq::os::ThreadPriority::NORMAL};
+    std::atomic<bool> m_priorityBandSet{false};
     dmq::UnicastDelegate<void()> m_exitHandler;
     dmq::UnicastDelegate<void()> m_idleHandler;
     dmq::Duration m_idleInterval = dmq::Duration::zero();
@@ -299,15 +322,15 @@ private:
     size_t m_queueDepthMaxWindow = 0;
     size_t m_queueDepthMaxAll = 0;
 
-    dmq::Duration m_latencyTotalWindow = dmq::Duration(0);
+    dmq::HighResClock::duration m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     uint32_t m_latencyCountWindow = 0;
-    dmq::Duration m_latencyMaxWindow = dmq::Duration(0);
-    dmq::Duration m_latencyMaxAll = dmq::Duration(0);
+    dmq::HighResClock::duration m_latencyMaxWindow = dmq::HighResClock::duration::zero();
+    dmq::HighResClock::duration m_latencyMaxAll = dmq::HighResClock::duration::zero();
 
-    dmq::Duration m_invokeTotalWindow = dmq::Duration(0);
+    dmq::HighResClock::duration m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     uint32_t m_invokeCountWindow = 0;
-    dmq::Duration m_invokeMaxWindow = dmq::Duration(0);
-    dmq::Duration m_invokeMaxAll = dmq::Duration(0);
+    dmq::HighResClock::duration m_invokeMaxWindow = dmq::HighResClock::duration::zero();
+    dmq::HighResClock::duration m_invokeMaxAll = dmq::HighResClock::duration::zero();
 
     uint64_t m_dispatchCountAll = 0;
 #endif

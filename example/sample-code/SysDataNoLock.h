@@ -4,8 +4,10 @@
 #include "DelegateMQ.h"
 #include "SysDataTypes.h"
 
-/// @brief SysData stores common data accessible by any system thread. This class
-/// is thread-safe.
+/// @brief SysDataNoLock stores common data accessible by any system thread,
+/// with no lock: every change is made on one thread (workerThread2), reached
+/// through an async delegate, so changes and their notifications are always in
+/// order. Shows three ways to get the call onto that thread.
 class SysDataNoLock
 {
 public:

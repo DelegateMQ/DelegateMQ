@@ -1,31 +1,67 @@
 /**
   * @file simple_tests.cpp
-  * @brief Basic sanity checks for DelegateMQ functionality.
+  * @brief Basic checks of DelegateMQ on the board: each kind of call, and that
+  * every callback ran the expected number of times, on the expected task.
+  *
+  * Prints ALL TESTS PASSED, or TESTS FAILED with the failed checks. In this
+  * mode printf also goes out on USART6 (main.cpp's __io_putchar), so
+  * ../run.py reads the result on the PC's serial port.
   */
 #include "DelegateMQ.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include <atomic>
+#include <cstring>
 #include <stdio.h>
 
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 
+// --- Call counts, checked after each step ---
+static std::atomic<int> s_freeCalls{0};
+static std::atomic<int> s_lastFree{0};
+static std::atomic<int> s_memberCalls{0};
+static std::atomic<int> s_timerCalls{0};
+static std::atomic<int> s_lambdaCalls{0};
+static std::atomic<int> s_workerCalls{0};      // calls that ran on the worker task
+static int s_failures = 0;
+
+static void Check(bool ok, const char* what)
+{
+    if (!ok) {
+        s_failures++;
+        printf("  [FAIL] %s\n", what);
+    }
+}
+
+static void CountTask()
+{
+    if (std::strcmp(pcTaskGetName(NULL), "Worker_Thread") == 0)
+        s_workerCalls.store(s_workerCalls.load() + 1);
+}
+
 // --- Test Handlers ---
 static void FreeFunction(int val) {
     printf("  [Simple] FreeFunction: %d (Task: %s)\n", val, pcTaskGetName(NULL));
+    s_lastFree.store(val);
+    s_freeCalls.store(s_freeCalls.load() + 1);
+    CountTask();
 }
 
 class SimpleHandler {
 public:
     void MemberFunc(int val) {
         printf("  [Simple] MemberFunc: %d (Task: %s)\n", val, pcTaskGetName(NULL));
+        s_memberCalls.store(s_memberCalls.load() + 1);
+        CountTask();
     }
 
-    void OnTimerExpired() { 
+    void OnTimerExpired() {
         printf("  [Simple] Timer Expired! (Task: %s)\n", pcTaskGetName(NULL));
-        BSP_LED_Toggle(LED3); 
+        s_timerCalls.store(s_timerCalls.load() + 1);
+        BSP_LED_Toggle(LED3);
     }
 };
 
@@ -43,6 +79,7 @@ void StartSimpleTests() {
     // MakeDelegate automatically picks up the function pointer type
     UnicastDelegate<void(int)> unicast = MakeDelegate(FreeFunction);
     unicast(100);
+    Check(s_freeCalls == 1 && s_lastFree == 100, "unicast: FreeFunction(100) called once");
 
     // --------------------------------------------------------
     // 2. Multicast (Synchronous)
@@ -52,6 +89,7 @@ void StartSimpleTests() {
     multicast += MakeDelegate(&handler, &SimpleHandler::MemberFunc);
     multicast += MakeDelegate(FreeFunction);
     multicast(200);
+    Check(s_memberCalls == 1 && s_freeCalls == 2, "multicast: both targets called");
 
     // --------------------------------------------------------
     // 3. Thread-Safe (Synchronous)
@@ -60,6 +98,7 @@ void StartSimpleTests() {
     MulticastDelegateSafe<void(int)> safeMulticast;
     safeMulticast += MakeDelegate(FreeFunction);
     safeMulticast(300);
+    Check(s_freeCalls == 3 && s_lastFree == 300, "thread-safe multicast: called");
 
     // --------------------------------------------------------
     // 4. Timer (Synchronous via Timer Task)
@@ -67,8 +106,9 @@ void StartSimpleTests() {
     printf("\n[4] Timer (Wait 200ms)\n");
     Timer myTimer;
     dmq::ScopedConnection timerConn = myTimer.OnExpired.Connect(MakeDelegate(&handler, &SimpleHandler::OnTimerExpired));
-    myTimer.Start(std::chrono::milliseconds(200));
-    vTaskDelay(pdMS_TO_TICKS(250));
+    myTimer.Start(std::chrono::milliseconds(200), /*once=*/true);
+    vTaskDelay(pdMS_TO_TICKS(400));
+    Check(s_timerCalls == 1, "one-shot timer: expired once");
 
     // --------------------------------------------------------
     // 5. Signals & Slots
@@ -80,6 +120,7 @@ void StartSimpleTests() {
         signal(555);
     }
     signal(666); // Should NOT fire
+    Check(s_freeCalls == 4 && s_lastFree == 555, "signal: called while connected, not after");
 
     // --------------------------------------------------------
     // 6. ASYNC DELEGATES (Cross-Thread Dispatch)
@@ -91,7 +132,6 @@ void StartSimpleTests() {
 
     if (worker.CreateThread()) {
         printf("  >> Worker Thread Created.\n");
-        vTaskDelay(pdMS_TO_TICKS(50));
 
         // Test A: Async Free Function
         // MakeDelegate detects (void(*)(int), IThread&) -> Returns DelegateAsync
@@ -111,21 +151,30 @@ void StartSimpleTests() {
         // This avoids std::function entirely and is extremely lightweight.
         printf("  >> Dispatching Lambda (Arg=999)...\n");
         auto d3 = MakeDelegate(
-            +[](int x) { printf("  [Simple] Lambda: %d (Task: %s)\n", x, pcTaskGetName(NULL)); },
+            +[](int x) {
+                printf("  [Simple] Lambda: %d (Task: %s)\n", x, pcTaskGetName(NULL));
+                s_lambdaCalls.store(s_lambdaCalls.load() + 1);
+            },
             worker);
         d3.AsyncInvoke(999);
 
-        // Wait & Cleanup
-        printf("  >> Main Task Waiting for Worker...\n");
-        vTaskDelay(pdMS_TO_TICKS(500));
-
+        // ExitThread() runs what is queued (ExitPolicy::DRAIN), then returns
         printf("  >> Stopping Worker...\n");
         worker.ExitThread();
+        Check(s_freeCalls == 5 && s_lastFree == 777, "async: FreeFunction(777) ran");
+        Check(s_memberCalls == 2, "async: MemberFunc(888) ran");
+        Check(s_lambdaCalls == 1, "async: lambda(999) ran");
+        Check(s_workerCalls == 2, "async: free and member calls ran on the worker task");
     } else {
-        printf("  [FAIL] Could not create Worker Thread!\n");
-        BSP_LED_On(LED5);
+        Check(false, "could not create the worker thread");
     }
 
     printf("\n=== SIMPLE TESTS COMPLETE ===\n");
-    BSP_LED_On(LED4);
+    if (s_failures == 0) {
+        printf("ALL TESTS PASSED\n");
+        BSP_LED_On(LED4);
+    } else {
+        printf("TESTS FAILED: %d\n", s_failures);
+        BSP_LED_On(LED5);
+    }
 }

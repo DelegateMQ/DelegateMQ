@@ -2,45 +2,6 @@
 
 `dmq::databus::DataBus` is a high-level middleware built on top of DelegateMQ's core delegates. It provides a topic-based data distribution system (DDS Lite) that works across threads and remote nodes with full location transparency.
 
-## Table of Contents
-
-- [DataBus](#databus)
-  - [Table of Contents](#table-of-contents)
-  - [Quick Start](#quick-start)
-  - [Core Concepts](#core-concepts)
-  - [System Architecture](#system-architecture)
-    - [High-Level View](#high-level-view)
-  - [System Initialization](#system-initialization)
-    - [1. Threading (for Async Subscribers)](#1-threading-for-async-subscribers)
-    - [2. Timer Loop (for QoS Features)](#2-timer-loop-for-qos-features)
-    - [3. Remote Node Polling (for Remote Distribution)](#3-remote-node-polling-for-remote-distribution)
-    - [4. Memory Allocator (Optional)](#4-memory-allocator-optional)
-  - [Component Reference](#component-reference)
-    - [DataBus (`dmq::databus::DataBus`)](#databus-dmqdatabusdatabus)
-    - [Participant (`dmq::databus::Participant`)](#participant-dmqdatabusparticipant)
-    - [Transport (`dmq::transport::ITransport`)](#transport-dmqtransportitransport)
-    - [NetworkNode (`dmq::databus::NetworkNode`)](#networknode-dmqdatabusnetworknode)
-  - [Internal Data Flow](#internal-data-flow)
-  - [Remote Integration](#remote-integration)
-    - [Setup Checklist](#setup-checklist)
-    - [Relay Nodes](#relay-nodes)
-    - [Relay Loop Hazard](#relay-loop-hazard)
-  - [Topologies](#topologies)
-  - [Error & Status Reporting](#error--status-reporting)
-    - [Errors — DataBus::SubscribeError](#errors--databussubscribeerror)
-    - [Status — NetworkNode signals](#status--networknode-signals)
-  - [Design Philosophy](#design-philosophy)
-  - [Pub/Sub vs. RPC](#pubsub-vs-rpc)
-  - [Features](#features)
-  - [Threading and Performance](#threading-and-performance)
-  - [Quality of Service (QoS)](#quality-of-service-qos)
-  - [Ordering and Guarantees](#ordering-and-guarantees)
-  - [Examples](#examples)
-    - [Local Pub/Sub](#local-pubsub)
-    - [Async Dispatch (Thread)](#async-dispatch-thread)
-    - [Remote Distribution](#remote-distribution)
-    - [Advanced: Cellutron System](#advanced-cellutron-system)
-
 ## Quick Start
 
 Three steps to send data between components:
@@ -103,7 +64,7 @@ DataBus::Subscribe<float>("topic", handler, &workerThread);
 ```
 
 ### 2. Timer Loop (for QoS Features)
-**Deadline Monitoring** (`dmq::databus::DeadlineSubscription<T>`) relies on the `dmq::util::Timer` system. You must call `Timer::ProcessTimers()` periodically (e.g., every 1-10ms) from a main loop or dedicated thread.
+**Deadline Monitoring** (`dmq::databus::DeadlineSubscription<T>`) relies on the `dmq::util::Timer` system. Call `Timer::ProcessTimers()` periodically (e.g., every 1-10ms) from a main loop or dedicated task, or sleep until the next timer is due using `Timer::GetNextExpiry()` and `Timer::SetScheduleChangedHandler()` for event-driven / low-power processing (see [`Timer.h`](../src/delegate-mq/extras/util/Timer.h) and [`databus/local`](../example/sample-projects/databus/local/README.md)).
 ```cpp
 while (app_running) {
     dmq::util::Timer::ProcessTimers();
@@ -157,6 +118,9 @@ Remote distribution requires these specific calls (silent failure if missed):
 2. `DataBus::AddIncomingTopic<T>(topic, remoteId, participant, serializer)`: Maps the incoming network ID to the topic.
 3. **Polling Loop**: You must call `participant->ProcessIncoming()` in a loop (or use `NetworkNode`) to drive the receive side and dispatch data to local subscribers.
 
+**Serializers (including `raw::Serializer`):**
+Each remote topic uses any `dmq::ISerializer<void(T)>` — the built-in serializer, MessagePack, Cereal, Bitsery, RapidJSON, or [`dmq::serialization::raw::Serializer<void(T)>`](../src/delegate-mq/port/serialize/raw/RawSerializer.h). `raw::Serializer` is always available regardless of `DMQ_SERIALIZE_*` and copies each argument's bytes directly with no encoding overhead (useful for high-rate PODs or large `std::array` payloads between same-ABI peers built from the same headers, such as two cores of one chip over shared memory, two processes of one build, or identical boards). Every field must be trivially copyable (checked at compile time); use fixed-width types (`int32_t`, enums with a fixed underlying type), since a type like `long` compiles but differs in size between ABIs. It provides no endianness conversion or schema versioning, so use a portable serializer across differing ABIs.
+
 ### Relay Nodes
 A relay (gateway) node receives a topic on one link and forwards it out others, for example to bridge UDP to a local IPC link or UART to Ethernet. All of the node's links share its one DataBus; each link sends only the topics registered on it. Mark the topic as relayed where it comes in, and as outgoing on each link it should go out on:
 
@@ -178,12 +142,13 @@ m_mcu.Send<PumpCmd>(topics::PUMP_CMD, RID_PUMP_CMD, serCmd, Reliability::RELIABL
 - **The relay uses the data too.** `AddRelayTopic` does a full `Publish`, so relayed data also reaches the relay node's own local subscribers. A gateway can log, display or act on what it forwards with an ordinary `DataBus::Subscribe`.
 - **Transform before forwarding.** To filter or modify data on the way through, don't use `AddRelayTopic`. Receive the topic with `AddIncomingTopic`, subscribe to it, and publish the result on a different topic that is outgoing on the other link. It must be a different topic: a subscriber that republishes on its own topic receives that publish again, an endless local loop.
 - **Each hop is independent.** The relay deserializes each message and serializes it again, so it needs the message type and a serializer for each relayed topic. Remote IDs only have to match between the two ends of one hop. Reliability is per hop too: with `ReliableTransport`, an ACK means the relay received the message, not that the final destination did.
+- **One outgoing serializer per topic.** `DataBus::RegisterSerializer<T>(topic, ser)` sets one send serializer per topic across the whole bus (`NetworkNode::Send()` registers it; the last registration wins), while receive serializers are per link. If a gateway must forward the same message type out two links using different serializers (for example, `raw::Serializer` on a same-ABI link and the built-in serializer over Ethernet to a different ABI), use two topic names (receive with `AddIncomingTopic` and republish on the second topic).
 - **The topic list is fixed.** The relay forwards only the topics registered in its code. There is no discovery across the bridge.
 - **Topic names are global on the bus.** Every link delivers into the same DataBus, so two MCUs that both send `temp` are indistinguishable at the relay and beyond. Give each source its own topic (`mcu1/temp`, `mcu2/temp`). Remote IDs, by contrast, only have to be unique per link.
 - **Participants are shared.** Every link's participants count against one `dmq::MAX_PARTICIPANTS` (`DMQ_MAX_PARTICIPANTS`, default 8). `NetworkNode` and `SerialLink` use two per peer (reliable and unreliable), so two Ethernet peers and two serial MCUs already use all 8. Raise it in the gateway's config; exceeding it reports `ERR_CAPACITY_EXCEEDED` and calls `FaultHandler`.
 - **One `NetworkNode` is one inbound link.** All of its peers arrive on a single receive participant. A topic relayed in from one of its peers and also `Send()` on the same `NetworkNode` goes back to every peer, including the sender. It isn't a loop (the sender receives it with `Delivery::LOCAL`), but the sender gets its own data back. Relay between different links.
 
-[`databus/relay`](../example/sample-projects/databus/relay/README.md) is a worked example: a gateway relaying one topic each way between UDP and a named pipe (Windows) or Unix socket (Linux), and logging both.
+[`databus/relay`](../example/sample-projects/databus/relay/README.md) is a worked example: a gateway relaying one topic each way between UDP and a named pipe (Windows) or Unix socket (Linux), and logging both. With `--shm` the local hop is shared memory (`ShmRingTransport`) instead: the layout of a dual-core MCU, where the network core relays to the real-time core.
 
 ### Relay Loop Hazard
 A relay loop occurs when a node re-broadcasts a message back to its originator.
@@ -222,6 +187,15 @@ Fires for (non-exhaustive):
 
 Several of these (`ERR_TYPE_MISMATCH`, `ERR_CAPACITY_EXCEEDED`) are followed by a hard fault (`DMQ_ASSERT()`) immediately after the report — the report is a last diagnostic before `FaultHandler` runs, not a chance to recover. Errors are latched per (topic, error code) — reported once unless `DataBus::EnableContinuousErrors(true)` is set. Per-participant errors reach the global handler too: `Participant::SubscribeError` catches a single node's errors; `DataBus::SubscribeError` aggregates across every participant.
 
+For non-error diagnosis of silent drops, `DataBus::SubscribeUnhandled` fires whenever a `Publish()` has no local subscribers and no interested remote participants (useful for catching misspelled topic strings; note it also fires when seeding an LVC topic before any subscriber connects):
+
+```cpp
+auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(
+    [](const dmq::xstring& topic) {
+        printf("No subscribers on topic: %s\n", topic.c_str());
+    });
+```
+
 ### Status — `NetworkNode` signals
 
 If you use `NetworkNode` (see [Multi-Process Quickstart](../src/delegate-mq/extras/databus/README.md#multi-process-quickstart--networknode) in the module README), it exposes four additional signals with no `DataBus::SubscribeError` equivalent:
@@ -256,25 +230,64 @@ A plain non-zero `Receive()`/`ProcessIncoming()` result during `NetworkNode`'s n
 
 ## Pub/Sub vs. RPC
 
-| | `dmq::databus::DataBus` (Pub/Sub) | `dmq::RemoteChannel` (RPC) |
-|:---|:---|:---|
-| **Paradigm** | Data-centric (State) | Call-centric (Action) |
-| **Arguments** | One typed value `void(T)` | Arbitrary `RetType(A, B, C, ...)` |
-| **Addressing**| Topic string | Remote ID |
-| **Return Value**| None | None (`RemoteInvokeWait()` can block until the remote ACKs) |
+| | `dmq::databus::DataBus` (Pub/Sub) | `dmq::databus::ServiceLink` (Request/Reply) | `dmq::RemoteChannel` (RPC) |
+|:---|:---|:---|:---|
+| **Paradigm** | Data-centric (State) | Confirmed command or query | Call-centric (Action) |
+| **Arguments** | One typed value `void(T)` | One request `Req`, one reply `Rep` | Arbitrary `RetType(A, B, C, ...)` |
+| **Addressing**| Topic string | Remote ID, to one peer | Remote ID |
+| **Return Value**| None | The reply, or a status saying why not | None (`RemoteInvokeWait()` can block until the remote ACKs) |
+| **Link** | Any DataBus link | The same DataBus link as the topics | Its own (`RemoteDispatcher`) |
+
+## Request/Reply (`ServiceLink`)
+
+Publish/subscribe is one-way. When the sender needs the answer (read a parameter from an I/O board, open a valve and know it opened), use request/reply on the same link (`extras/databus/ServiceLink.h`):
+
+```cpp
+// Both sides, before or after Start(): the service's remote ID and serializers
+node.Services().AddService<ReadParamReq, ReadParamRep>(READ_PARAM_ID, reqSer, repSer);
+
+// Server: the handler's result goes back to the requester
+node.Services().Serve<ReadParamReq, ReadParamRep>(READ_PARAM_ID, MakeDelegate(this, &Io::ReadParam), &ioThread);
+RequestResult<ReadParamRep> Io::ReadParam(const ReadParamReq& req) {
+    if (!Valid(req)) return RequestStatus::REJECTED;
+    return ReadParamRep{ ... };                         // OK
+}
+
+// Client: blocking, with a deadline ...
+auto r = node.Services().Request<ReadParamReq, ReadParamRep>(READ_PARAM_ID, req, 200ms);
+if (r) Use(*r.value); else Report(ToString(r.status));
+
+// ... or asynchronous: the result (or TIMEOUT, CANCELLED, ...) on a thread of yours
+node.Services().RequestAsync<ReadParamReq, ReadParamRep>(READ_PARAM_ID, req, 200ms,
+    MakeDelegate(this, &Process::OnReadParam, processThread));
+```
+
+- **Where:** `NetworkNode::Services()`, or a `ServiceLink` on any `Participant` (a serial link: `ServiceLink link(participant, transport)`, as Pumptron's `SerialLink` does). Requests and replies share the link with its topics: one serial line or one UDP port.
+- **A status, always:** `RequestResult<Rep>` holds the reply's value, or a `RequestStatus`: `TIMEOUT`, `CANCELLED`, `REJECTED` (the server's handler refused), `NO_SERVER`, `UNKNOWN_SERVICE`, `TABLE_FULL`, `NO_ROUTE`, `WOULD_DEADLOCK`, `SEND_FAILED`, `BAD_MESSAGE`, `HANDLER_FAILED`.
+- **On the wire:** the service's own serializers write the payload, followed by an 8-byte trailer (request ID, requester node ID, request or reply, status, version). Any serializer works, and the `DmqHeader` is unchanged.
+- **Several requesters:** a reply goes back by the requester's node ID (`DmqHeader::SetLocalNodeId()`, `NetworkNode::AddPeer(name, addr, port, nodeId)`). One peer without a node ID works; with several, give each one, or a reply fails with `NO_ROUTE` rather than reach the wrong node.
+- **Threads:** the link's receive thread receives requests and replies. A blocking `Request()` on it returns `WOULD_DEADLOCK`; a slow server handler belongs on a handler thread (`Serve(..., &thread)`) so it doesn't hold up the link's other traffic. `RequestAsync()` timeouts are swept by `ProcessTimeouts()` (`NetworkNode` calls it on its thread).
+- **Memory:** fixed tables, `DMQ_SERVICE_MAX_PENDING` (8) requests in flight, `DMQ_SERVICE_MAX_SERVICES` (8), `DMQ_SERVICE_MAX_ROUTES` (4). Each pending slot's `dmq::Semaphore` is created lazily on its first blocking `Request()`, so a `NetworkNode` (or async-only link) that never makes blocking requests creates no semaphores. A full pending table fails the request with `TABLE_FULL`. `AddRoute()` faults when the route table is full; `TryAddRoute()` returns `false` instead (`NetworkNode` uses it per peer and logs a warning rather than faulting if `MaxPeers > DMQ_SERVICE_MAX_ROUTES`, with requests to that peer failing with `NO_ROUTE`). Late or unroutable replies are counted (`GetDroppedCount()`) and reported (`OnDropped()`).
+- **Retries:** send through a reliable transport (`NetworkNode` and Pumptron's `SerialLink` do). A transport retry is dropped as a duplicate on the server, but a request the application sends again after a timeout runs the handler again: make commands set a state, not toggle one.
+- **Cancel:** `Cancel(id)`, `CancelAll()` (e.g. on an E-stop); `Stop()` cancels the requests in flight.
+
+Pumptron's GUI self-test asks the controller for its status this way (`GetStatus`, `RID_GET_STATUS`): over UDP to the simulator and the ESP32-S3, and over RS-232 to the STM32F4. Thread ports only (it waits on semaphores); not with `DMQ_THREAD_NONE`.
 
 ## Features
 
 - **Location Transparency**: Same API for inter-thread and inter-node communication.
 - **Type Safety**: Runtime checks prevent mismatched data types on the same topic.
-- **Spying and Monitoring**: Enable human-readable logs for every message on the bus.
-  - **Stringifiers**: Use `RegisterStringifier<T>(topic, func)` to convert your custom message types into strings.
-  - **Spy Tool**: View real-time traffic using the [`dmq-spy` tool](../tools/TOOLS.md).
+- **Content Filtering**: `DataBus::SubscribeFilter<T>(topic, handler, predicate, thread, qos)` delivers only messages matching a predicate (evaluated with the handler on the target thread if one is given).
+- **Spying and Monitoring**: Observe all local bus traffic with human-readable formatting, with no serializer required.
+  - **Stringifiers**: Use `RegisterStringifier<T>(topic, func)` to format custom message types.
+  - **Monitor Hook**: `DataBus::Monitor(handler, thread)` receives a `SpyPacket` (topic, stringified value, timestamp) for every publish.
+  - **Spy Tool**: Forward traffic to [`dmq-spy`](../tools/TOOLS.md) via `dmq::databus::SpyReporter` (embedded targets, over any `ITransport`) or `SpyBridge` (desktop wrapper in `tools/bridge/spy/`).
 - **Duplicate Protection**: Automatic filtering of redundant network packets.
 
 ## Threading and Performance
 
 - **No hidden threads**: You control the CPU via application threads (`NetworkNode` owns its one receive thread).
+- **No threads at all**: on bare metal (`DMQ_THREAD_NONE`, with `DMQ_DATABUS` `ON`, off by default there) local topics work in a super loop: every `Publish()` runs its subscribers before it returns. [`bare-metal/databus-local`](../example/sample-projects/bare-metal/databus-local/README.md) runs modules joined only by topics, with a late subscriber and a rate-limited one, on a Cortex-M4 under QEMU. `NetworkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
 - **Publishing**: Runs on the caller's thread. Synchronous subscribers are called there, async subscribers are queued to their own thread, and remote sends happen there too unless the participant has a send thread (`NetworkNode` sets one).
 - **Receiving**: Polled via `Participant::ProcessIncoming()`.
 - **Latency**: Dominated by transport timeouts and OS scheduler wake-ups.
@@ -303,6 +316,7 @@ A plain non-zero `Receive()`/`ProcessIncoming()` result during `NetworkNode`'s n
 auto conn = dmq::databus::DataBus::Subscribe<int>("status", [](int s) { /* ... */ });
 dmq::databus::DataBus::Publish<int>("status", 1);
 ```
+See [`databus/local`](../example/sample-projects/databus/local/README.md) for a complete single-process sample (no transport or serializer between threads) covering LVC/lifespan, sync vs. async delivery, `minSeparation`, `SubscribeFilter`, `DeadlineSubscription`, `SubscribeUnhandled`, and `dmq-spy`.
 
 ### Async Dispatch (Thread)
 ```cpp
@@ -316,6 +330,7 @@ participant->AddRemoteTopic("telemetry", 100);
 dmq::databus::DataBus::AddParticipant(participant);
 dmq::databus::DataBus::RegisterSerializer<MyData>("telemetry", serializer);
 ```
+See [`databus/basic`](../example/sample-projects/databus/basic/README.md) for a client/server UDP example, and [DataBus samples](../example/sample-projects/databus/README.md) for the full list (multicast, relay, FreeRTOS, Zephyr, MQTT, interop).
 
 ### Advanced: Cellutron System
 See the [Cellutron Example](../example/cellutron/CELLUTRON.md) for a comprehensive, real-world system architecture using DataBus across multiple threads and nodes.

@@ -285,6 +285,23 @@ void NuttXThread::SetThreadPriority(int priority)
 }
 
 //----------------------------------------------------------------------------
+// SetPriority
+//----------------------------------------------------------------------------
+bool NuttXThread::SetPriority(ThreadPriority band, int step)
+{
+    // SCHED_FIFO, higher is more urgent: NORMAL at NuttX's default priority
+    const int least = sched_get_priority_min(SCHED_FIFO);
+    const int most = sched_get_priority_max(SCHED_FIFO);
+#ifdef SCHED_PRIORITY_DEFAULT
+    const int normal = SCHED_PRIORITY_DEFAULT;
+#else
+    const int normal = (least + most) / 2;
+#endif
+    SetThreadPriority(detail::PriorityToNative(detail::SpreadPriorityBands(least, normal, most), band, step));
+    return true;
+}
+
+//----------------------------------------------------------------------------
 // GetThreadId
 //----------------------------------------------------------------------------
 pthread_t NuttXThread::GetThreadId()
@@ -334,7 +351,7 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     if (!threadMsg)
         BAD_ALLOC();
 #if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(Timer::GetNow());
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
     // 2. Send pointer to queue
@@ -352,7 +369,7 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             printf("[Thread] CRITICAL: Queue full on thread '%s'! TRIGGERING FAULT.\n", THREAD_NAME.c_str());
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
-            printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", THREAD_NAME.c_str());
+            DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(GetQueueSize());
         } else { // DROP
@@ -568,7 +585,7 @@ void NuttXThread::Run()
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
-                dmq::Duration latency = Timer::GetNow() - msg->GetEnqueueTime();
+                const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
                     pthread_mutex_lock(&m_statMutex);
                     m_latencyTotalWindow += latency;
@@ -586,7 +603,7 @@ void NuttXThread::Run()
                 DMQ_ASSERT_TRUE(invoker);
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::TimePoint start = Timer::GetNow();
+                const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
                 bool success = false;
@@ -624,7 +641,7 @@ void NuttXThread::Run()
                 }
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::Duration invokeTime = Timer::GetNow() - start;
+                const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
                     pthread_mutex_lock(&m_statMutex);
                     m_invokeTotalWindow += invokeTime;
@@ -691,16 +708,18 @@ NuttXThread::ThreadStats NuttXThread::SnapshotStats()
     stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
 
     // Reset windowed stats
     m_queueDepthMaxWindow = 0;
-    m_latencyTotalWindow = Duration(0);
+    m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     m_latencyCountWindow = 0;
-    m_latencyMaxWindow = Duration(0);
+    m_latencyMaxWindow = dmq::HighResClock::duration::zero();
 
-    m_invokeTotalWindow = Duration(0);
+    m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     m_invokeCountWindow = 0;
-    m_invokeMaxWindow = Duration(0);
+    m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     pthread_mutex_unlock(&m_statMutex);
     return stats;

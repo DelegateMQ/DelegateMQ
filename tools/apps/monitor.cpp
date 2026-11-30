@@ -14,7 +14,8 @@
 #include <ftxui/component/screen_interactive.hpp>
 
 #include "UdpSocket.h"
-#include "NodeInfoPacket.h"
+#include "extras/databus/NodePackets.h"
+#include "DmqFrame.h"
 #include "port/serialize/serialize/msg_serialize.h"
 #include "extras/util/NetworkConnect.h"
 
@@ -156,15 +157,41 @@ static HealthCounts RecentCounts(const HealthRecord& h) {
     return HealthCounts::From(h.latest) - h.samples.front().second;
 }
 
+/// The node's fullest fixed-block pool at its peak, as a percentage of its
+/// size; -1 when the node doesn't report pools (no static pools). Capped at
+/// 999: a malformed packet (peak above capacity) shows as over 100%, never
+/// as a wrapped negative number
+static int PoolPeakPercent(const dmq::NodeHealthPacket& p) {
+    if ((p.sources & dmq::NodeHealthPacket::SRC_ALLOCATOR) == 0 || p.poolCapacity == 0) return -1;
+    const uint64_t percent = (static_cast<uint64_t>(p.poolPeak) * 100) / p.poolCapacity;
+    return static_cast<int>(percent > 999 ? 999 : percent);
+}
+
+/// A pool this full at its peak warns: the next burst may exhaust it, and a
+/// full pool faults
+static constexpr int POOL_WARN_PERCENT = 90;
+
+/// The fullest pool warns at POOL_WARN_PERCENT, or with one block or none left
+/// at its peak: a small pool (8 blocks) is at 87% with one left, so the
+/// percentage alone would wait until it is full
+static bool PoolWarn(const dmq::NodeHealthPacket& p) {
+    const int percent = PoolPeakPercent(p);
+    if (percent < 0) return false;
+    const uint32_t left = p.poolPeak < p.poolCapacity ? p.poolCapacity - p.poolPeak : 0;
+    return percent >= POOL_WARN_PERCENT || (p.poolPeak > 0 && left <= 1);
+}
+
 /// FAIL: messages lost or rejected recently. WARN: retries or a growing backlog
-/// recently, or any DataBus error since the last reset (DataBus errors are
-/// usually reported once per topic and error, so they stay visible). OK: none.
+/// recently, any DataBus error since the last reset (DataBus errors are
+/// usually reported once per topic and error, so they stay visible), or a
+/// memory pool near full at its peak (PoolWarn()). OK: none.
 static HealthLevel GetHealth(const HealthRecord* h) {
     if (h == nullptr) return HealthLevel::NONE;
     HealthCounts recent = RecentCounts(*h);
     HealthCounts sinceReset = HealthCounts::From(h->latest) - h->baseline;
     if (recent.deliveryFailures > 0 || recent.capExceeded > 0) return HealthLevel::FAIL;
-    if (recent.sendTimeouts > 0 || recent.pendingExceeded > 0 || sinceReset.dataBusErrors > 0)
+    if (recent.sendTimeouts > 0 || recent.pendingExceeded > 0 || sinceReset.dataBusErrors > 0 ||
+        PoolWarn(h->latest))
         return HealthLevel::WARN;
     return HealthLevel::OK;
 }
@@ -193,11 +220,10 @@ static void ResetHealthBaselines() {
 // --- Receiver thread ---
 
 template <typename Packet>
-static bool Decode(const std::vector<uint8_t>& buffer, int received, Packet& packet) {
+static bool Decode(dmq::ByteReader& payload, Packet& packet) {
     serialize ms;
-    dmq::ByteReader iss(reinterpret_cast<const char*>(buffer.data() + 1), static_cast<size_t>(received - 1));
-    ms.read(iss, packet);
-    return iss.good() && !packet.nodeId.empty();
+    ms.read(payload, packet);
+    return payload.good() && !packet.nodeId.empty();
 }
 
 static void ReceiverThread(UdpSocket& socket) {
@@ -207,13 +233,18 @@ static void ReceiverThread(UdpSocket& socket) {
 
     while (g_running) {
         int received = socket.Receive(buffer.data(), (int)buffer.size());
-        if (received < 2) continue;
+        if (received <= 0) continue;
 
-        const auto type = static_cast<dmq::PacketType>(buffer[0]);
-        if (type == dmq::PacketType::NodeInfo) {
+        // One DelegateMQ message per datagram (NodeReporter); the remote ID says which packet
+        uint16_t id = 0;
+        dmq::ByteReader payload;
+        if (!UnframeDmq(buffer.data(), static_cast<size_t>(received), id, payload))
+            continue;
+
+        if (id == dmq::databus::NODE_INFO_REMOTE_ID) {
             g_packetCount++;
             dmq::NodeInfoPacket packet;
-            if (Decode(buffer, received, packet)) {
+            if (Decode(payload, packet)) {
                 std::string key = MakeNodeKey(packet.nodeId, packet.ipAddress);
                 std::lock_guard<std::mutex> lock(g_nodesMutex);
                 NodeRecord& rec = g_nodes[key];
@@ -223,9 +254,9 @@ static void ReceiverThread(UdpSocket& socket) {
                 g_errorCount++;
                 SetStatusMessage("ERROR: cannot decode heartbeat (bytes=" + std::to_string(received) + ")");
             }
-        } else if (type == dmq::PacketType::Health) {
+        } else if (id == dmq::databus::NODE_HEALTH_REMOTE_ID) {
             dmq::NodeHealthPacket packet;
-            if (Decode(buffer, received, packet)) {
+            if (Decode(payload, packet)) {
                 std::string key = MakeNodeKey(packet.nodeId, packet.ipAddress);
                 const auto now = Clock::now();
                 const HealthCounts totals = HealthCounts::From(packet);
@@ -303,6 +334,18 @@ static Element HealthPanel(const NodeRecord& rec, const std::optional<HealthReco
     if (!linkWatched) {
         lines.push_back(text("  Link health not watched: call NodeBridge::Watch() with the node's "
                              "NetworkNode or TransportMonitor/RetryMonitor.") | color(Color::GrayDark));
+    }
+    if (h.latest.sources & dmq::NodeHealthPacket::SRC_ALLOCATOR) {
+        const int poolPercent = PoolPeakPercent(h.latest);
+        std::string pool = "  Memory pools: peak " + std::to_string(h.latest.poolPeakBytes) + " B in fixed blocks";
+        if (poolPercent >= 0) {
+            pool += "; fullest " + std::to_string(h.latest.poolBlockSize) + " B pool, peak " +
+                    std::to_string(h.latest.poolPeak) + " of " + std::to_string(h.latest.poolCapacity) +
+                    " blocks (" + std::to_string(poolPercent) + "%)";
+        } else {
+            pool += " (heap-backed, no fixed limit)";
+        }
+        lines.push_back(text(pool) | color(PoolWarn(h.latest) ? Color::Yellow : Color::White));
     }
     const std::string& last = h.latest.lastEvent;
     if (!last.empty() && total.Any()) {

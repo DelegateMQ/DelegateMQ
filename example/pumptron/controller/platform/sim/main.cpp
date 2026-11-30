@@ -12,6 +12,7 @@
  */
 
 #include "DelegateMQ.h"
+#include "extras/util/LogSinks.h"
 #include "extras/util/NetworkConnect.h"
 #include "extras/databus/NetworkNode.h"
 #include "pump/PumpController.h"
@@ -111,6 +112,7 @@ static void MainTask(void*)
     static pump::LinkErrorReporter errorReporter(link, pumpController);
 
     ConfigureControllerLink(link);
+    pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.Start("Controller", CONTROLLER_UDP_PORT);
     link.AddPeer("GUI", "127.0.0.1", GUI_UDP_PORT);
 
@@ -157,6 +159,8 @@ int main()
     ::InstallCrashHandlers();
     InitialiseHeap();
     Logger_Init();
+    // DMQ_LOG_* lines (the pump, the link, the library) to the console
+    dmq::SetLogHandler(&dmq::log::StdioSink);
     static dmq::util::NetworkContext networkContext;
     printf("Pumptron controller starting (FreeRTOS simulator)...\n");
 

@@ -63,6 +63,45 @@
     #define DMQ_NUTTX_THREAD_PRIORITY       100     // SCHED_FIFO
 #endif
 
+// dmq::Log() (extras/util/Log.h): the most detailed level compiled in (0 none,
+// 1 errors, 2 + warnings, 3 + info, 4 + debug), and the longest line, in bytes
+// with the terminating NUL; a longer line is truncated and counted.
+#ifndef DMQ_LOG_LEVEL
+    #define DMQ_LOG_LEVEL                   3
+#endif
+#ifndef DMQ_LOG_LINE_SIZE
+    #define DMQ_LOG_LINE_SIZE               128
+#endif
+
+// Native priority of each dmq::os::ThreadPriority band on the RTOS ports
+// (Thread::SetPriority()). DMQ_PRIORITY_BAND_AUTO: the port spreads the bands
+// across its own range (see port/os/common/ThreadPriority.h). The desktop ports
+// ignore these.
+#ifndef DMQ_PRIORITY_BAND_AUTO
+    #define DMQ_PRIORITY_BAND_AUTO          (-2147483647 - 1)
+#endif
+#ifndef DMQ_PRIORITY_BAND_IDLE
+    #define DMQ_PRIORITY_BAND_IDLE          DMQ_PRIORITY_BAND_AUTO
+#endif
+#ifndef DMQ_PRIORITY_BAND_LOWEST
+    #define DMQ_PRIORITY_BAND_LOWEST        DMQ_PRIORITY_BAND_AUTO
+#endif
+#ifndef DMQ_PRIORITY_BAND_BELOW_NORMAL
+    #define DMQ_PRIORITY_BAND_BELOW_NORMAL  DMQ_PRIORITY_BAND_AUTO
+#endif
+#ifndef DMQ_PRIORITY_BAND_NORMAL
+    #define DMQ_PRIORITY_BAND_NORMAL        DMQ_PRIORITY_BAND_AUTO
+#endif
+#ifndef DMQ_PRIORITY_BAND_ABOVE_NORMAL
+    #define DMQ_PRIORITY_BAND_ABOVE_NORMAL  DMQ_PRIORITY_BAND_AUTO
+#endif
+#ifndef DMQ_PRIORITY_BAND_HIGHEST
+    #define DMQ_PRIORITY_BAND_HIGHEST       DMQ_PRIORITY_BAND_AUTO
+#endif
+#ifndef DMQ_PRIORITY_BAND_TIME_CRITICAL
+    #define DMQ_PRIORITY_BAND_TIME_CRITICAL DMQ_PRIORITY_BAND_AUTO
+#endif
+
 // Fallback queue size (maxQueueSize == 0) for the desktop stdlib/Win32/POSIX/Qt Thread ports
 // only. Unlike DMQ_DEFAULT_QUEUE_SIZE (sized for real RTOS RAM constraints), these
 // ports back their queue with a plain std::deque, so maxQueueSize == 0 otherwise
@@ -146,9 +185,12 @@
     #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 #endif
 
-// STM32 UART transport: RX ring buffer bytes, max payload per frame, blocking
-// transmit timeout per frame, and the most it waits for the rest of a frame
-// once its marker has arrived.
+// Framed stream transports (FramedStreamTransport: Stm32UartTransport,
+// SerialTransport, any UART/USB-CDC link): RX ring buffer bytes
+// (IsrByteStream), max payload per frame, blocking transmit timeout per frame,
+// the most it waits for the rest of a frame once its marker has arrived, and
+// how long Receive() waits for a frame to start before returning
+// RECEIVE_NO_DATA.
 #ifndef DMQ_UART_RX_RING_SIZE
     #define DMQ_UART_RX_RING_SIZE           1024
 #endif
@@ -160,6 +202,22 @@
 #endif
 #ifndef DMQ_UART_FRAME_TIMEOUT_MS
     #define DMQ_UART_FRAME_TIMEOUT_MS       100
+#endif
+#ifndef DMQ_UART_RECV_TIMEOUT_MS
+    #define DMQ_UART_RECV_TIMEOUT_MS        100
+#endif
+
+// Shared-memory ring transport (ShmRingTransport): slots per direction (a
+// power of 2), max payload bytes per message (both sides must agree), and the
+// most Receive() waits for data when an IShmSignal is set.
+#ifndef DMQ_SHM_SLOT_COUNT
+    #define DMQ_SHM_SLOT_COUNT              16
+#endif
+#ifndef DMQ_SHM_MAX_PAYLOAD
+    #define DMQ_SHM_MAX_PAYLOAD             256
+#endif
+#ifndef DMQ_SHM_RECV_TIMEOUT_MS
+    #define DMQ_SHM_RECV_TIMEOUT_MS         100
 #endif
 
 // Maximum number of distinct fixed-block allocator buckets (heap-blocks mode only).
@@ -217,6 +275,44 @@
 // Override per-instantiation via NetworkNode's MaxTopics template parameter.
 #ifndef DMQ_NETWORK_NODE_MAX_TOPICS
     #define DMQ_NETWORK_NODE_MAX_TOPICS     16
+#endif
+
+// ServiceLink (request/reply): requests in flight at once per link; a request
+// past it fails with RequestStatus::TABLE_FULL. Each takes a dmq::Semaphore.
+#ifndef DMQ_SERVICE_MAX_PENDING
+    #define DMQ_SERVICE_MAX_PENDING         8
+#endif
+
+// ServiceLink: services (AddService()) per link
+#ifndef DMQ_SERVICE_MAX_SERVICES
+    #define DMQ_SERVICE_MAX_SERVICES        8
+#endif
+
+// ServiceLink: routes (AddRoute(), one per peer) per link
+#ifndef DMQ_SERVICE_MAX_ROUTES
+    #define DMQ_SERVICE_MAX_ROUTES          4
+#endif
+
+// Default SpyReporter send queue: DataBus messages waiting to go to dmq-spy.
+// When it's full, new ones are dropped (counted, reported by
+// SpyReporter::OnDropped). Override per instance via SpyReporter's constructor.
+#ifndef DMQ_SPY_REPORTER_QUEUE_SIZE
+    #define DMQ_SPY_REPORTER_QUEUE_SIZE       64
+#endif
+
+// Default NodeReporter send queue: heartbeat ticks and thread statistics
+// waiting to go to dmq-monitor / dmq-thread. When it's full, new ones are
+// dropped (counted, reported by NodeReporter::OnDropped). Override per
+// instance via NodeReporter's constructor.
+#ifndef DMQ_NODE_REPORTER_QUEUE_SIZE
+    #define DMQ_NODE_REPORTER_QUEUE_SIZE      16
+#endif
+
+// Default NodeReporter heartbeat period (ms): how often a node sends its
+// heartbeat and health counters to dmq-monitor. Override per instance via
+// NodeReporter::Start().
+#ifndef DMQ_NODE_REPORTER_HEARTBEAT_MS
+    #define DMQ_NODE_REPORTER_HEARTBEAT_MS    1000
 #endif
 
 // Max messages drained per NetworkNode::ReceiverThread() tick (applies to both

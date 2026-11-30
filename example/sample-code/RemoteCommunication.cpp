@@ -106,7 +106,8 @@ namespace Example
 
             m_thread.CreateThread();
 
-            m_sendTimerConn = m_sendTimer.OnExpired.Connect(MakeDelegate(shared_from_this(), &Sender::Send, m_thread));
+            // MakeTimerDelegate: at most one tick in flight, so a slow Send() can't flood the queue
+            m_sendTimerConn = m_sendTimer.OnExpired.Connect(MakeTimerDelegate(shared_from_this(), &Sender::Send, m_thread));
             m_sendTimer.Start(std::chrono::milliseconds(100));
         }
 
@@ -169,7 +170,7 @@ namespace Example
 
             m_thread.CreateThread();
 
-            m_recvTimerConn = m_recvTimer.OnExpired.Connect(MakeDelegate(shared_from_this(), &Receiver::Poll, m_thread));
+            m_recvTimerConn = m_recvTimer.OnExpired.Connect(MakeTimerDelegate(shared_from_this(), &Receiver::Poll, m_thread));
             m_recvTimer.Start(std::chrono::milliseconds(50));
         }
 
@@ -226,7 +227,7 @@ namespace Example
         receiver->Init();
 
         // Wait while sender and receiver communicate
-        this_thread::sleep_for(chrono::seconds(2));
+        this_thread::sleep_for(chrono::milliseconds(500));
 
         // Quiesce sender and receiver BEFORE transport goes out of scope. The timer
         // dispatches Send()/Poll() through async delegates that lock a shared_ptr to

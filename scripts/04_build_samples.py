@@ -19,8 +19,8 @@ Key Features:
        03_generate_samples.py on Linux), proving DelegateMQ isolates app code
        from the RTOS choice.
     6. Pumptron: builds the desktop build (GUI + FreeRTOS-simulator
-       controller) and, if 03_generate_samples.py configured it, the STM32F4
-       firmware in example/pumptron/build/f4.
+       controller) and, if 03_generate_samples.py configured them, the
+       STM32F4 and NUCLEO-H755 firmware.
     7. Full suite (--full): also builds the extra unit-test builds in test/
        (full_suite.TEST_VARIANTS). A project that should have been configured
        but wasn't is then a failure, not a skip; samples --full doesn't cover
@@ -31,8 +31,8 @@ and os/freertos-bare-metal (full_suite.QEMU_TARGET_SAMPLES) that
 03_generate_samples.py configured (targets whose toolchain is installed).
 
 Skip List (always excluded):
-    - boards/stm32-freertos          Embedded STM32 target, requires cross-compiler
     - boards/esp32s3-devkitc         ESP32-S3 board, built with PlatformIO or idf.py
+    - boards/stm32h755-nucleo        Dual-core STM32H755, cross-compiled, needs the STM32Cube H7 package
     - system-architecture/python  Python-only client, no C++ build
 
 Windows-only (skipped on Linux):
@@ -61,8 +61,6 @@ import full_suite
 # ---------------------------------------------------------------------------
 
 SKIP_ALWAYS = {
-    "boards/stm32-freertos",
-    "boards/esp32s3-devkitc",
     "system-architecture/python",
 }
 
@@ -77,6 +75,9 @@ WINDOWS_ONLY = {
     "databus/freertos",        # server uses FreeRTOS Win32 simulator (32-bit); full pair only meaningful on Windows
     "os/freertos-bare-metal",
     "os/win32",                # DMQ_THREAD_WIN32 port
+    "boards/stm32-freertos",   # STM32F4 firmware + PC client; the board's tools (FW_F4) are on the Windows side
+    "boards/stm32h755-nucleo", # both cores' firmware; FW_H7 and the board are on the Windows side
+    "boards/esp32s3-devkitc",  # PlatformIO build; the board is on the Windows side
 }
 
 LINUX_ONLY = {
@@ -257,6 +258,29 @@ def build_nuttx(sample_dir, repo_root, passed, failed, skipped):
         failed.append(name)
 
 
+def build_esp32s3_board(sample_dir, passed, failed, skipped):
+    """boards/esp32s3-devkitc: a PlatformIO build (pio run, into the sample's
+    .pio/), which 05 flashes when the board is connected. PlatformIO downloads
+    ESP-IDF and the toolchain on its first build."""
+    label = full_suite.ESP32S3_BOARD_SAMPLE
+    pio = full_suite.find_pio()
+    if not pio:
+        print(f"[SKIPPED] {label} -- PlatformIO (pio) not found")
+        skipped.append((label, "PlatformIO (pio) not found"))
+        return
+    print(f"[BUILDING] {label}  (PlatformIO)", flush=True)
+    r = subprocess.run([pio, "run"], cwd=sample_dir, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode == 0:
+        print("   ok")
+        passed.append(label)
+    else:
+        print("   FAILED")
+        for line in (r.stdout + r.stderr).strip().splitlines()[-15:]:
+            print(f"   {line}")
+        failed.append(label)
+
+
 def build_esp32(sample_dir, passed, failed, skipped):
     """os/freertos-esp32: build in ESP-IDF's environment, then merge the
     bootloader, partition table and app into the 4 MB flash image QEMU boots
@@ -417,13 +441,15 @@ def build_samples(use_clang=False, full=False):
             if os.path.isdir(zephyr_dir):
                 targets.append(("zephyr", zephyr_dir))
         if project_name == "pumptron":
-            f4_dir = full_suite.build_dir(target_dir, "f4")
-            if os.path.isdir(f4_dir):
-                if pumptron_f4_toolchain_present(f4_dir):
-                    targets.append(("f4", f4_dir))
-                else:
-                    print("[SKIPPED] pumptron/f4 -- ARM toolchain from its configure is no longer available")
-                    skipped.append(("pumptron/f4", "ARM toolchain not found"))
+            # The STM32F4 and NUCLEO-H755 firmware, each a cross-compiled tree
+            for fw in ("f4", "h755"):
+                fw_dir = full_suite.build_dir(target_dir, fw)
+                if os.path.isdir(fw_dir):
+                    if pumptron_f4_toolchain_present(fw_dir):
+                        targets.append((fw, fw_dir))
+                    else:
+                        print(f"[SKIPPED] pumptron/{fw} -- ARM toolchain from its configure is no longer available")
+                        skipped.append((f"pumptron/{fw}", "ARM toolchain not found"))
         if targets:
             project_failed = False
             for label, build_dir in targets:
@@ -479,6 +505,10 @@ def build_samples(use_clang=False, full=False):
                 build_esp32(project_dir, passed, failed, skipped)
                 continue
 
+            if project_name == full_suite.ESP32S3_BOARD_SAMPLE:
+                build_esp32s3_board(project_dir, passed, failed, skipped)
+                continue
+
             if project_name == full_suite.NUTTX_SAMPLE:
                 build_nuttx(project_dir, repo_root, passed, failed, skipped)
                 continue
@@ -492,6 +522,8 @@ def build_samples(use_clang=False, full=False):
             # left from before a toolchain was removed would call a missing compiler
             extra = ([f"build-{t}" for t in qemu_targets
                       if not full_suite.bare_metal_missing(t, project_name)] if bare_metal else None)
+            if project_name == full_suite.STM32_FREERTOS_SAMPLE:
+                extra = ["build-network"]   # the server's network-demo firmware (03)
             if project_name == full_suite.CROSS_ENDIAN_SAMPLE and not IS_WINDOWS:
                 extra = [full_suite.CROSS_ENDIAN_BUILD]   # client/server for the big-endian CPU
             if project_name in full_suite.ZEPHYR_QEMU_TARGETS and not IS_WINDOWS:

@@ -4,6 +4,10 @@
 
 #include "DelegateMQ.h" 
 #include "../../../../test/portable/StartGatePortableTest.h"
+#include "../../../../test/portable/StackPortableTest.h"
+#include "../../../../test/portable/ClockPortableTest.h"
+#include "../../../../test/portable/PriorityPortableTest.h"
+#include "../../../../test/portable/CountingSemaphorePortableTest.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -174,7 +178,7 @@ static void NoHeapTarget(int value) { s_noHeapCalls++; s_noHeapSum += static_cas
 static int NoHeapSquare(int value) { return value * value; }
 static void NoHeapTick() { s_noHeapCalls++; }
 
-// Test 15: the watchdog hook (dmq::os::SetWatchdogHook()). Two threads hang:
+// Test 16: the watchdog hook (dmq::os::SetWatchdogHook()). Two threads hang:
 // one blocked forever on a semaphore (as in a deadlock), one spinning in
 // SpinForever(). A checker task calls Thread::WatchdogCheckAll(). The hook
 // records each hung thread and the program counter FreeRTOS saved for it, which
@@ -189,12 +193,22 @@ static SemaphoreHandle_t s_neverGiven = nullptr;
 __attribute__((noinline)) static void SpinForever() { while (s_spin) { } }
 static void BlockForever() { xSemaphoreTake(s_neverGiven, portMAX_DELAY); }
 
-// The PC a suspended task resumes at. FreeRTOS ARM_CM3 port: the TCB starts with
-// pxTopOfStack, where PendSV saved r4-r11 below the exception frame (r0-r3, r12,
-// lr, pc, xPSR), so the PC is word 8 + 6.
+// The PC a suspended task resumes at. The TCB starts with pxTopOfStack, where
+// PendSV saved the task's registers below the exception frame (r0-r3, r12, lr,
+// pc, xPSR: the PC is its word 6).
+// - ARM_CM3 port: r4-r11 (8 words), then the exception frame.
+// - ARM_CM4F port (Cortex-M4F/M7, e.g. the NUCLEO-H755): r4-r11 and EXC_RETURN
+//   (9 words); if the task had used the FPU (EXC_RETURN bit 4 clear), s16-s31
+//   (16 words) come next, then the exception frame.
 static uint32_t SavedPc(TaskHandle_t task) {
     const uint32_t* sp = *reinterpret_cast<uint32_t* const*>(task);
+#if defined(__ARM_FP)
+    const uint32_t excReturn = sp[8];
+    const uint32_t* frame = sp + 9 + ((excReturn & 0x10u) ? 0 : 16);
+    return frame[6];
+#else
     return sp[8 + 6];
+#endif
 }
 
 // The watchdog hook: runs in the checker task, under the watchdog list lock.
@@ -713,6 +727,21 @@ void ExecuteAllTests() {
         }
         printf("  -> the fixed-block pools' peak use so far (xalloc_print_pool_config()):\n");
         xalloc_print_pool_config();
+        // The same numbers as a node reports them (xalloc_get_pool_stats(),
+        // NodeReporter -> dmq-monitor): every static pool has a capacity, and
+        // no peak reached past it
+        XallocPoolStats pools[dmq::XALLOC_MAX_POOLS];
+        const size_t poolCount = xalloc_get_pool_stats(pools, dmq::XALLOC_MAX_POOLS);
+        DMQ_ASSERT_TRUE(poolCount > 0);
+        for (size_t i = 0; i < poolCount; i++) {
+            printf("  -> pool %4lu B: peak %lu of %lu blocks\n",
+                   static_cast<unsigned long>(pools[i].blockSize),
+                   static_cast<unsigned long>(pools[i].peakBlocks),
+                   static_cast<unsigned long>(pools[i].capacity));
+            DMQ_ASSERT_TRUE(pools[i].capacity > 0);
+            DMQ_ASSERT_TRUE(pools[i].blocksInUse <= pools[i].peakBlocks);
+            DMQ_ASSERT_TRUE(pools[i].peakBlocks <= pools[i].capacity);
+        }
         DMQ_ASSERT_TRUE(waitOk == 50);
         DMQ_ASSERT_TRUE(s_noHeapCalls >= 1000 + 100 + 10);  // async + signal, ISR posts, some ticks
         DMQ_ASSERT_TRUE(s_noHeapSum == expectSum);           // every async, signal and ISR call ran once
@@ -720,8 +749,32 @@ void ExecuteAllTests() {
         worker.ExitThread();
     }
 
-    // --- TEST 15: Watchdog hook (last: a watchdog expiry ends the run) ---
-    printf("\n[Test 15] Watchdog hook: two hung threads reported, then one fault:\n");
+    // --- TEST 15: Stack high-water mark ---
+    // On a real Cortex-M stack: going deeper must lower the reading
+    printf("\n[Test 15] Stack high-water mark (GetStackSize(), GetStackFreeMin()):\n");
+    StackPortableTest::Run(/*realStacks=*/true);
+    printf("  -> stack high-water mark tracked\n");
+
+    // --- TEST 15b: HighResClock and sleep_until() ---
+    // On Cortex-M, HighResClock is the tick plus SysTick's progress: it must
+    // resolve a span under 1 ms (the tick is 1 ms)
+    printf("\n[Test 15b] HighResClock (tick + SysTick) and ThisThread::sleep_until():\n");
+    ClockPortableTest::Run(/*highRes=*/true);
+    printf("  -> sub-millisecond time and drift-free periodic sleep\n");
+
+    // --- TEST 15c: Thread priority bands ---
+    // One core: of two threads made ready together, the more urgent band runs first
+    printf("\n[Test 15c] Thread priority bands (SetPriority()):\n");
+    PriorityPortableTest::Run(/*priorityOrder=*/true);
+    printf("  -> bands map to FreeRTOS priorities, in order\n");
+
+    // --- TEST 15d: Counting semaphore (FreeRTOS's own, xSemaphoreCreateCountingStatic) ---
+    printf("\n[Test 15d] Counting semaphore (dmq::CountingSemaphore):\n");
+    CountingSemaphorePortableTest::Run();
+    printf("  -> counts to max and back; a pool of 3 waits for a token from another task\n");
+
+    // --- TEST 16: Watchdog hook (last: a watchdog expiry ends the run) ---
+    printf("\n[Test 16] Watchdog hook: two hung threads reported, then one fault:\n");
     {
         static Thread blocked("HungBlocked");
         static Thread spinning("HungSpin");
@@ -751,6 +804,12 @@ void ExecuteAllTests() {
     // This safely unregisters the Timer before the task is deleted.
 }
 
+#if defined(BSP_TARGET)
+// A target with checks of its own before the suite defines BspBeforeTests()
+// (bsp.h); the others run none
+extern "C" __attribute__((weak)) int BspBeforeTests(void) { return 0; }
+#endif
+
 static void PrintAllTestsPassed() {
     printf("\n=========================================\n");
     printf("           ALL TESTS PASSED              \n");
@@ -761,6 +820,13 @@ static void PrintAllTestsPassed() {
 // TEST RUNNER TASK
 // --------------------------------------------------------------------------
 void RunTestsTask(void* pvParameters) {
+
+#if defined(BSP_TARGET)
+    // The target's own checks first, if any (bsp.h)
+    const int status = BspBeforeTests();
+    if (status != 0)
+        BspExit(status);
+#endif
 
     // Run all tests in a function to ensure stack unwinding happens
     ExecuteAllTests();
@@ -782,7 +848,16 @@ extern "C" void main_delegate(void)
     xSystemTimer = xTimerCreate("SysTimer", mainTIMER_FREQUENCY_MS, pdTRUE, NULL, TimerCallback);
     xTimerStart(xSystemTimer, 0);
 
-    xTaskCreate(RunTestsTask, "MainTask", 2048, NULL, 2, NULL);
+    // The tests keep several Threads on this stack: with static allocation each
+    // holds its task's, queue's and semaphores' control blocks. About 12 KB
+    // covers the Cortex-M3 (-fstack-usage: ExecuteAllTests() 5.9 KB, plus 2.8 KB
+    // for 15c's three Threads). A FreeRTOSConfig.h with configUSE_NEWLIB_REENTRANT
+    // puts newlib's struct _reent in every task's control block, so a Thread is
+    // 1320 bytes, not 700: the NUCLEO-H755 sets MAIN_TASK_STACK_WORDS higher.
+#ifndef MAIN_TASK_STACK_WORDS
+#define MAIN_TASK_STACK_WORDS 3072
+#endif
+    xTaskCreate(RunTestsTask, "MainTask", MAIN_TASK_STACK_WORDS, NULL, 2, NULL);
 
     // Test 9: a gated thread created before the scheduler starts
     static StartGate earlyGate;

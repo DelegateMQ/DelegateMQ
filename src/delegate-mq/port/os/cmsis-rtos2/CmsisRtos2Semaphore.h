@@ -12,7 +12,7 @@
 /// @details
 /// CMSIS-RTOS2 has no dmq::ConditionVariable port (no DMQ_HAS_CV) -- and no
 /// native condition-variable primitive to build one from, unlike Zephyr's
-/// k_condvar. It does have a native binary semaphore (osSemaphore), which
+/// k_condvar. It does have a native semaphore (osSemaphore), which
 /// is a direct fit for what dmq::Semaphore actually needs: no need to build
 /// one out of a mutex + condition variable when the RTOS already has a real
 /// one. DelegateOpt.h resolves dmq::Semaphore to this type on CMSIS-RTOS2;
@@ -33,23 +33,26 @@
 
 #include "cmsis_os2.h"
 #include "CmsisRtos2Ticks.h"
-#include <cassert>
 #include <chrono>
+#include <cstdint>
 
 namespace dmq::os {
 
     // =========================================================================
     // CmsisRtos2Semaphore
-    // Binary semaphore (max count 1), matching the semantics of the generic
-    // dmq::Semaphore this replaces: Signal() when already signaled is a
-    // no-op (not a counting semaphore), and Wait() consumes exactly one
-    // pending signal.
+    // An osSemaphore with a maximum count: 1 (the default) is binary, like
+    // the generic dmq::Semaphore (Signal() when already signaled returns
+    // false); more is dmq::CountingSemaphore. Wait() takes one.
     // =========================================================================
     class CmsisRtos2Semaphore {
     public:
-        CmsisRtos2Semaphore() {
-            m_id = osSemaphoreNew(1, 0, nullptr);
-            assert(m_id != nullptr);
+        /// @param initial count to start with
+        /// @param max highest count; 1 (the default) is a binary semaphore,
+        ///        more is a counting one (dmq::CountingSemaphore)
+        explicit CmsisRtos2Semaphore(uint32_t initial = 0, uint32_t max = 1) {
+            DMQ_ASSERT_TRUE(max >= 1 && initial <= max);
+            m_id = osSemaphoreNew(max, initial, nullptr);
+            DMQ_ASSERT_TRUE(m_id != nullptr);
         }
 
         ~CmsisRtos2Semaphore() {
@@ -66,8 +69,10 @@ namespace dmq::os {
         }
 
         /// Called to signal a semaphore.
-        void Signal() {
-            if (m_id) osSemaphoreRelease(m_id);
+        /// @return false if the count was already at max (unchanged)
+        bool Signal() {
+            // osErrorResource at max; ISR-callable
+            return m_id != nullptr && osSemaphoreRelease(m_id) == osOK;
         }
 
         CmsisRtos2Semaphore(const CmsisRtos2Semaphore&) = delete;

@@ -153,6 +153,7 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                                       pinned ? K_FOREVER : K_NO_WAIT);
 
         DMQ_ASSERT_TRUE(tid != nullptr);
+        m_stackWatermark.Start();   // GetStackFreeMin() may query the thread now
 
         // Optional: Set thread name for debug
         k_thread_name_set(tid, THREAD_NAME.c_str());
@@ -285,6 +286,9 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // teardown takes -- there is no risk of deadlock.
         k_thread_join(&m_thread, K_FOREVER);
 
+        // The thread is done: its last stack reading, before the stack is freed below
+        m_stackWatermark.Finish(MeasureStackFree(), [] { k_sleep(K_MSEC(1)); });
+
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
         // ExitThread() waits for it is still reported.
@@ -318,6 +322,24 @@ void ZephyrThread::SetThreadPriority(int priority)
 }
 
 //----------------------------------------------------------------------------
+// SetPriority
+//----------------------------------------------------------------------------
+bool ZephyrThread::SetPriority(ThreadPriority band, int step)
+{
+    // Lower is more urgent: the bands span the preemptible priorities, IDLE at
+    // the lowest application priority, TIME_CRITICAL at K_PRIO_PREEMPT(0). A
+    // step above TIME_CRITICAL, or the config, may reach the cooperative ones.
+    // With no preemptible priorities (CONFIG_NUM_PREEMPT_PRIORITIES 0), the
+    // bands span the cooperative ones instead.
+    const int least = K_LOWEST_APPLICATION_THREAD_PRIO;
+    const int top = least >= 0 ? K_PRIO_PREEMPT(0) : K_HIGHEST_APPLICATION_THREAD_PRIO;
+    auto bands = detail::SpreadPriorityBands(least, (least + top) / 2, top);
+    bands.most = K_HIGHEST_APPLICATION_THREAD_PRIO;
+    SetThreadPriority(detail::PriorityToNative(bands, band, step));
+    return true;
+}
+
+//----------------------------------------------------------------------------
 // GetThreadId
 //----------------------------------------------------------------------------
 k_tid_t ZephyrThread::GetThreadId()
@@ -339,6 +361,24 @@ k_tid_t ZephyrThread::GetCurrentThreadId()
 bool ZephyrThread::IsCurrentThread()
 {
     return GetThreadId() == GetCurrentThreadId();
+}
+
+//----------------------------------------------------------------------------
+// Stack high-water mark
+//----------------------------------------------------------------------------
+uint32_t ZephyrThread::MeasureStackFree()
+{
+#if defined(CONFIG_INIT_STACKS) && defined(CONFIG_THREAD_STACK_INFO)
+    size_t unused = 0;
+    if (k_thread_stack_space_get(&m_thread, &unused) == 0)
+        return static_cast<uint32_t>(unused);
+#endif
+    return dmq::STACK_UNKNOWN;
+}
+
+uint32_t ZephyrThread::GetStackFreeMin()
+{
+    return m_stackWatermark.Get([this] { return MeasureStackFree(); });
 }
 
 //----------------------------------------------------------------------------
@@ -365,7 +405,7 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     if (!threadMsg)
         BAD_ALLOC();
 #if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(Timer::GetNow());
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
     // 2. Send pointer to queue
@@ -383,7 +423,7 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             printf("[Thread] CRITICAL: Queue full on thread '%s'! TRIGGERING FAULT.\n", THREAD_NAME.c_str());
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
-            printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", THREAD_NAME.c_str());
+            DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(GetQueueSize());
         } else { // DROP
@@ -598,7 +638,7 @@ void ZephyrThread::Run()
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
-                dmq::Duration latency = Timer::GetNow() - msg->GetEnqueueTime();
+                const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
                     k_mutex_lock(&m_statMutex, K_FOREVER);
                     m_latencyTotalWindow += latency;
@@ -616,7 +656,7 @@ void ZephyrThread::Run()
                 DMQ_ASSERT_TRUE(invoker);
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::TimePoint start = Timer::GetNow();
+                const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
                 bool success = false;
@@ -654,7 +694,7 @@ void ZephyrThread::Run()
                 }
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::Duration invokeTime = Timer::GetNow() - start;
+                const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
                     k_mutex_lock(&m_statMutex, K_FOREVER);
                     m_invokeTotalWindow += invokeTime;
@@ -721,16 +761,18 @@ ZephyrThread::ThreadStats ZephyrThread::SnapshotStats()
     stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
 
     // Reset windowed stats
     m_queueDepthMaxWindow = 0;
-    m_latencyTotalWindow = Duration(0);
+    m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     m_latencyCountWindow = 0;
-    m_latencyMaxWindow = Duration(0);
+    m_latencyMaxWindow = dmq::HighResClock::duration::zero();
 
-    m_invokeTotalWindow = Duration(0);
+    m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     m_invokeCountWindow = 0;
-    m_invokeMaxWindow = Duration(0);
+    m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     k_mutex_unlock(&m_statMutex);
     return stats;

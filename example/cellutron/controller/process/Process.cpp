@@ -16,11 +16,11 @@ Process::~Process() { Shutdown(); }
 void Process::Initialize()
 {
     dmq::util::ThreadMonitor::Register(&m_thread);
-    m_thread.SetThreadPriority(PRIORITY_PROCESS);
+    m_thread.SetPriority(PRIORITY_PROCESS);
     m_thread.CreateThread(WATCHDOG_TIMEOUT);
     m_pumpProcess.SetThread(m_thread);
     m_cellProcess.SetThread(m_thread);
-    printf("Process: Subsystem initialized.\n");
+    DMQ_LOG_INF("Process", "Subsystem initialized.");
 }
 
 void Process::Shutdown() { m_thread.ExitThread(); }

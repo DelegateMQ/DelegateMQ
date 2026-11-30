@@ -5,7 +5,10 @@
  * Usage:
  *   pumptron_gui --serial <port> [--baud <rate>]   Real STM32F4 Discovery over RS-232
  *   pumptron_gui --udp                             FreeRTOS simulator on localhost
+ *   pumptron_gui --udp <address>                   ESP32-S3 controller over Wi-Fi
  *   Add --selftest to run a headless end-to-end check instead of the UI.
+ *   Add --monitor to report this node, its link health and its threads to
+ *   dmq-monitor and dmq-thread (multicast 239.1.1.1:9998).
  *   Add --spy to mirror all DataBus traffic, including messages received over
  *   the link, to dmq-spy (see PUMPTRON.md, "Monitoring with dmq-spy").
  *   Add --mqtt <broker-uri> to publish pump status/telemetry/alarms to MQTT, and
@@ -20,6 +23,8 @@
 #include "selftest/SelfTest.h"
 #include "util/Constants.h"
 #include "SpyBridge.h"
+#include "extras/databus/SpyLogSink.h"
+#include "NodeBridge.h"
 #if defined(PUMPTRON_HAVE_MQTT)
 #include "system/MqttGateway.h"
 #include "JsonTopics.h"
@@ -36,6 +41,10 @@ using namespace pumptron;
 
 /// dmq-spy's default listen port.
 static constexpr int SPY_DEFAULT_PORT = 9999;
+
+/// Where dmq-monitor and dmq-thread listen (both on one port, so multicast).
+static constexpr const char* MONITOR_GROUP = "239.1.1.1";
+static constexpr uint16_t MONITOR_PORT = 9998;
 
 struct SpyOptions {
     bool enabled = false;
@@ -55,9 +64,12 @@ static void PrintUsage(const char* exe)
     printf("Usage:\n");
     printf("  %s --serial <port> [--baud <rate>]   STM32F4 Discovery over RS-232 (default %d baud)\n", exe, SERIAL_BAUD);
     printf("  %s --udp                             FreeRTOS simulator (pumptron_controller) on localhost\n", exe);
+    printf("  %s --udp <address>                   ESP32-S3 controller over Wi-Fi\n", exe);
     printf("  Add --selftest to run a headless end-to-end check of the controller instead of the UI.\n");
     printf("  Add --spy [--spy-address <host:port>] to mirror DataBus traffic to dmq-spy (default 127.0.0.1:%d).\n",
            SPY_DEFAULT_PORT);
+    printf("  Add --monitor to report to dmq-monitor and dmq-thread (multicast %s:%u).\n", MONITOR_GROUP,
+           static_cast<unsigned>(MONITOR_PORT));
 #if defined(PUMPTRON_HAVE_MQTT)
     printf("  Add --mqtt <broker-uri> [--mqtt-prefix <name>] [--mqtt-control] to publish pump data to MQTT\n");
     printf("    (e.g. tcp://127.0.0.1:1883, prefix \"pumptron\"); --mqtt-control also accepts pump commands.\n\n");
@@ -92,7 +104,7 @@ static bool ParseSpyAddress(const std::string& addr, SpyOptions& spy)
 }
 
 static bool ParseArgs(int argc, char* argv[], System::Options& options, bool& selfTest, SpyOptions& spy,
-                      MqttOptions& mqtt)
+                      bool& monitor, MqttOptions& mqtt)
 {
     bool haveLink = false;
     options.baud = SERIAL_BAUD;
@@ -111,6 +123,8 @@ static bool ParseArgs(int argc, char* argv[], System::Options& options, bool& se
             spy.enabled = true;
             if (!ParseSpyAddress(argv[++i], spy))
                 return false;
+        } else if (!strcmp(argv[i], "--monitor")) {
+            monitor = true;
         } else if (!strcmp(argv[i], "--mqtt") && i + 1 < argc) {
             mqtt.brokerUri = argv[++i];
         } else if (!strcmp(argv[i], "--mqtt-prefix") && i + 1 < argc) {
@@ -119,6 +133,9 @@ static bool ParseArgs(int argc, char* argv[], System::Options& options, bool& se
             mqtt.allowControl = true;
         } else if (!strcmp(argv[i], "--udp")) {
             options.link = System::LinkType::UDP;
+            // Optional controller address (the ESP32-S3); default localhost (the simulator)
+            if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0)
+                options.udpHost = argv[++i];
             haveLink = true;
         } else {
             return false;
@@ -136,13 +153,22 @@ static void OnWatchdog()
     }
 }
 
+/// Stop sending to dmq-spy: log lines first (SpyBridge::Stop() destroys the
+/// reporter they go to), then the bridge
+static void StopSpy()
+{
+    dmq::databus::SpyLogSink::Detach();
+    SpyBridge::Stop();
+}
+
 int main(int argc, char* argv[])
 {
     System::Options options;
     bool selfTest = false;
     SpyOptions spy;
     MqttOptions mqtt;
-    if (!ParseArgs(argc, argv, options, selfTest, spy, mqtt)) {
+    bool monitor = false;
+    if (!ParseArgs(argc, argv, options, selfTest, spy, monitor, mqtt)) {
         PrintUsage(argv[0]);
         return 1;
     }
@@ -164,16 +190,43 @@ int main(int argc, char* argv[])
     // including every message received from the controller, which the link
     // re-publishes locally. Started before the full-screen UI, since it logs
     // a line to stdout.
-    if (spy.enabled)
+    if (spy.enabled) {
         SpyBridge::Start(spy.host, static_cast<uint16_t>(spy.port), "GUI");
+        // DMQ_LOG_* lines (the link, the library) to dmq-spy as "log/<level>/<tag>";
+        // not to the console, which the full-screen UI owns
+        if (auto* reporter = SpyBridge::GetReporter())
+            dmq::databus::SpyLogSink::Attach(*reporter);
+    }
+
+    // Subscribe to controller topics before System::Initialize() opens the link,
+    // so early packets from an already-running board never arrive unhandled.
+    if (selfTest)
+        gui::SubscribeSelfTest();
+    else
+        gui::UI::GetInstance().Subscribe();
+
+    auto cleanupSubscribers = [selfTest] {
+        if (selfTest)
+            gui::UnsubscribeSelfTest();
+        else
+            gui::UI::GetInstance().Shutdown();
+    };
 
     std::string error;
     if (!System::GetInstance().Initialize(options, error)) {
         fprintf(stderr, "Pumptron GUI: %s\n", error.c_str());
         if (spy.enabled)
-            SpyBridge::Stop();
+            StopSpy();
         System::GetInstance().Shutdown();
+        cleanupSubscribers();
         return 1;
+    }
+
+    // --monitor: this node, its link health and its threads to dmq-monitor and
+    // dmq-thread, which share port 9998 on the multicast group
+    if (monitor) {
+        NodeBridge::StartMulticast("GUI", MONITOR_GROUP, MONITOR_PORT);
+        System::GetInstance().StartNodeMonitor();
     }
 
 #if defined(PUMPTRON_HAVE_MQTT)
@@ -201,8 +254,9 @@ int main(int argc, char* argv[])
         if (!StartMqttGateway(gatewayOptions)) {
             fprintf(stderr, "Pumptron GUI: could not start the MQTT gateway for %s\n", mqtt.brokerUri.c_str());
             if (spy.enabled)
-                SpyBridge::Stop();
+                StopSpy();
             System::GetInstance().Shutdown();
+            cleanupSubscribers();
             return 1;
         }
         mqttStarted = true;
@@ -227,8 +281,13 @@ int main(int argc, char* argv[])
     mqttEventConn.Disconnect();
 #endif
     if (spy.enabled)
-        SpyBridge::Stop();
+        StopSpy();
+    if (monitor) {
+        dmq::util::ThreadMonitor::Disable();
+        NodeBridge::Stop();
+    }
     System::GetInstance().Shutdown();
+    cleanupSubscribers();
 
     // The watchdog thread never returns from OnWatchdog(); skip static
     // destructors that would try to join it.

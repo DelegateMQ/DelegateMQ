@@ -43,7 +43,8 @@ Each sample checks DelegateMQ's delegate types (sync, async, async-wait, multica
 
 | Sample | Description | Threading (`dmq::IThread`) | Platform / Toolchain |
 | :--- | :--- | :--- | :--- |
-| **[boards/stm32-freertos](./boards/stm32-freertos/README.md)** | FreeRTOS on an STM32F4 Discovery board, talking to a PC client over a UART. | FreeRTOS | STM32CubeIDE / ARM GCC |
+| **[boards/stm32-freertos](./boards/stm32-freertos/README.md)** | FreeRTOS on an STM32F4 Discovery board, talking to a PC client over a UART. | FreeRTOS | STM32CubeIDE, or CMake + ARM GCC |
+| **[boards/stm32h755-nucleo](./boards/stm32h755-nucleo/README.md)** | Both cores of a NUCLEO-H755ZI-Q (STM32H755, Cortex-M7 and Cortex-M4) from one CMake build, each core with its own FreeRTOS: remote delegates between them over `ShmRingTransport` in shared SRAM (hardware-semaphore interrupts as the doorbell), and the FreeRTOS test suite of `os/freertos-bare-metal` on the Cortex-M7. | FreeRTOS | ARM GCC, CMake, STM32Cube FW_H7 |
 | **[boards/esp32s3-devkitc](./boards/esp32s3-devkitc/README.md)** | ESP-IDF's FreeRTOS on both cores of an ESP32-S3-DevKitC-1 (N8R8): a worker thread owning the RGB LED, a `Timer`, and the BOOT button's interrupt through an `IsrDelegate`. A starting point. | FreeRTOS (ESP-IDF) | PlatformIO or ESP-IDF 5.4.1 |
 
 ## transport/
@@ -54,6 +55,7 @@ Remote delegates invoke a target function that runs in another processor or proc
 | :--- | :--- | :--- | :--- | :--- |
 | **[transport/serializer](./transport/serializer/README.md)** | Remote delegate sender/receiver app, built for the transport and serializer you choose (`-DSAMPLE_TRANSPORT`, `-DSAMPLE_SERIALIZER`): UDP or TCP sockets (with acknowledgments and retries), a Windows named pipe or a Linux Unix domain socket with no third-party library; UDP over the lwIP stack (Linux), or ZeroMQ or NNG; the built-in serializer, Bitsery, Cereal, MessagePack or RapidJSON. | `std::thread` | built-in, Bitsery, Cereal, MessagePack, RapidJSON | UDP, TCP, Windows pipe, Unix domain socket, lwIP UDP, ZeroMQ, NNG |
 | **[transport/in-process](./transport/in-process/main.cpp)** | The smallest remote delegate: sender and receiver in one process, the "transport" a shared `std::stringstream`. Windows or Linux. | `std::thread` | `operator<<` / `operator>>` | `std::stringstream` |
+| **[transport/shm-ring](./transport/shm-ring/README.md)** | Remote delegates between two processes over shared memory (`Win32ShmTransport` / `LinuxShmTransport` over `ShmRingTransport`): the desktop version of two cores on an AMP MCU. Side A starts side B itself. Windows or Linux. | `std::thread` | `raw::Serializer` | shared memory (file mapping / `shm_open`) |
 | **[transport/serialport](./transport/serialport/README.md)** | Remote delegate over a serial port, using libserialport. | `std::thread` | `dmq::Serializer` class | `libserialport` |
 | **[transport/mqtt](./transport/mqtt/README.md)** | Remote delegate over MQTT with RapidJSON (publisher and subscriber apps, and a broker). | `std::thread` | RapidJSON | MQTT |
 | **[transport/zephyr-udp](./transport/zephyr-udp/README.md)** | Remote delegate over Zephyr's native UDP sockets (BSD Socket API) on `native_sim`, loopback only. Needs a Zephyr workspace. Linux only. | Zephyr | `dmq::Serializer` class | Zephyr UDP Socket |
@@ -65,6 +67,7 @@ See [databus/README.md](./databus/README.md).
 
 | Sample | Description | Threading (`dmq::IThread`) | Serialization (`dmq::ISerializer`) | Transport (`dmq::IDispatcher`) |
 | :--- | :--- | :--- | :--- | :--- |
+| **[databus/local](./databus/local/README.md)** | Single-process `dmq::databus::DataBus` across three threads (LVC/lifespan, sync vs. async, rate limiting, filtering, deadline monitoring, `dmq-spy`). | `std::thread` | None between threads (`SpyBridge` to `dmq-spy`: built-in) | None between threads (`SpyBridge` to `dmq-spy`: UDP, optional) |
 | **[databus/basic](./databus/basic/README.md)** | Distributed sensor/actuator system using `dmq::databus::DataBus` over UDP. | `std::thread` | `dmq::Serializer` class | UDP Socket |
 | **[databus/multicast](./databus/multicast/README.md)** | One-to-many distribution over UDP multicast. | `std::thread` | `dmq::Serializer` class | UDP Multicast |
 | **[databus/relay](./databus/relay/README.md)** | Three nodes across two different links: sensor ↔ gateway over UDP, gateway ↔ monitor over local IPC. The gateway relays topics both ways with `AddRelayTopic` and uses two transports in one process. Windows: named pipe / Linux: Unix domain socket. | `std::thread` | `dmq::Serializer` class | UDP Socket + Win32 Pipe / Unix Domain Socket |

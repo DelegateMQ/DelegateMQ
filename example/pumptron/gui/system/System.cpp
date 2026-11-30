@@ -1,4 +1,6 @@
 #include "System.h"
+#include "NodeBridge.h"
+#include "extras/util/ThreadMonitor.h"
 #include "util/Topology.h"
 #include "messages/HeartbeatMsg.h"
 #include "CoreDumpFile.h"
@@ -58,19 +60,41 @@ bool System::Initialize(const Options& options, std::string& error)
         m_udp.emplace();
         ConfigureGuiLink(*m_udp);
         ConnectLinkSignals(*m_udp);
+        // Add the peer before Start() so an immediate QUERY sent in response to
+        // the first incoming heartbeat already has an outbound route.
+        m_udp->AddPeer("Controller", options.udpHost.c_str(), CONTROLLER_UDP_PORT);
         if (!m_udp->Start("GUI", GUI_UDP_PORT)) {
             error = "could not open UDP port " + std::to_string(GUI_UDP_PORT);
             m_udp.reset();
             return false;
         }
-        m_udp->AddPeer("Controller", "127.0.0.1", CONTROLLER_UDP_PORT);
-        m_linkDescription = "UDP localhost:" + std::to_string(CONTROLLER_UDP_PORT) + " (simulator)";
+        if (options.udpHost == "127.0.0.1")
+            m_linkDescription = "UDP localhost:" + std::to_string(CONTROLLER_UDP_PORT) + " (simulator)";
+        else
+            m_linkDescription = "UDP " + options.udpHost + ":" + std::to_string(CONTROLLER_UDP_PORT);
     }
 
     m_heartbeatConn = m_heartbeatTimer.OnExpired.Connect(
         util::MakeTimerDelegate(this, &System::OnHeartbeatTick, m_thread));
     m_heartbeatTimer.Start(HEARTBEAT_PERIOD);
     return true;
+}
+
+void System::StartNodeMonitor()
+{
+    dmq::util::ThreadMonitor::Register(&m_thread);
+#if defined(PUMPTRON_HAVE_SERIAL)
+    if (m_serial) {
+        dmq::util::ThreadMonitor::Register(&m_serial->GetSendThread());
+        dmq::util::ThreadMonitor::Register(&m_serial->GetRecvThread());
+        NodeBridge::Watch(*m_serial);
+    }
+#endif
+    if (m_udp) {
+        dmq::util::ThreadMonitor::Register(m_udp->GetThread());
+        NodeBridge::Watch(*m_udp);
+    }
+    dmq::util::ThreadMonitor::Enable();
 }
 
 void System::Shutdown()

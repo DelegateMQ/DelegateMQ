@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 ///
-/// @brief dmq::Semaphore backing for FreeRTOS: one native binary semaphore,
+/// @brief dmq::Semaphore backing for FreeRTOS: one native semaphore,
 /// instead of the generic dmq::ConditionVariable + dmq::Mutex implementation
 /// in delegate/Semaphore.h.
 ///
@@ -23,8 +23,10 @@
 /// when configSUPPORT_STATIC_ALLOCATION is 1, so it takes no heap. Otherwise
 /// (e.g. STM32duino FreeRTOS) it comes from the heap (xSemaphoreCreateBinary()).
 ///
-/// Semantics match the generic class: Signal() when already signaled is a
-/// no-op (binary, not counting), and Wait() consumes one pending signal.
+/// With max 1 (the default) it is a binary semaphore, like the generic class:
+/// Signal() when already signaled returns false, and Wait() takes the one
+/// pending signal. With more, it is a FreeRTOS counting semaphore
+/// (dmq::CountingSemaphore; needs configUSE_COUNTING_SEMAPHORES 1).
 /// Signal() is safe from an interrupt (xSemaphoreGiveFromISR()), detected
 /// the same way as FreeRTOSCriticalSection.
 ///
@@ -41,13 +43,36 @@ namespace dmq::os {
 
     class FreeRTOSSemaphore {
     public:
-        FreeRTOSSemaphore() {
+        /// @param initial count to start with
+        /// @param max highest count; 1 (the default) is a binary semaphore,
+        ///        more is a counting one (dmq::CountingSemaphore)
+        explicit FreeRTOSSemaphore(uint32_t initial = 0, uint32_t max = 1) {
+            DMQ_ASSERT_TRUE(max >= 1 && initial <= max);
+            if (max == 1) {
+                // Binary: no configUSE_COUNTING_SEMAPHORES needed
 #if (configSUPPORT_STATIC_ALLOCATION == 1)
-            m_sem = xSemaphoreCreateBinaryStatic(&m_buffer);
+                m_sem = xSemaphoreCreateBinaryStatic(&m_buffer);
 #else
-            m_sem = xSemaphoreCreateBinary();
+                m_sem = xSemaphoreCreateBinary();
 #endif
-            configASSERT(m_sem != NULL);
+                if (m_sem != NULL && initial == 1)
+                    xSemaphoreGive(m_sem);
+            } else {
+                // Counting: FreeRTOS compiles it only with
+                // configUSE_COUNTING_SEMAPHORES == 1 (its default is 0)
+#if defined(configUSE_COUNTING_SEMAPHORES) && (configUSE_COUNTING_SEMAPHORES == 1)
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+                m_sem = xSemaphoreCreateCountingStatic(max, initial, &m_buffer);
+#else
+                m_sem = xSemaphoreCreateCounting(max, initial);
+#endif
+#else
+                // dmq::CountingSemaphore needs configUSE_COUNTING_SEMAPHORES 1
+                // in FreeRTOSConfig.h
+                DMQ_ASSERT();
+#endif
+            }
+            DMQ_ASSERT_TRUE(m_sem != NULL);
         }
 
         ~FreeRTOSSemaphore() {
@@ -66,21 +91,22 @@ namespace dmq::os {
             return xSemaphoreTake(m_sem, ToTicks(timeout)) == pdTRUE;
         }
 
-        /// Signal the semaphore (task or interrupt context).
-        void Signal() {
+        /// Signal the semaphore (task or interrupt context): add one to the count.
+        /// @return false if the count was already at max (unchanged)
+        bool Signal() {
             if (!m_sem)
-                return;
+                return false;
 #if defined(_WIN32) || defined(WIN32) || defined(__linux__)
             // Simulator ports (Windows/Linux): no hardware interrupt to detect
-            xSemaphoreGive(m_sem);
+            return xSemaphoreGive(m_sem) == pdTRUE;
 #else
             if (detail::IsInsideFreeRTOSInterrupt() != pdFALSE) {
                 BaseType_t higherPriorityTaskWoken = pdFALSE;
-                xSemaphoreGiveFromISR(m_sem, &higherPriorityTaskWoken);
+                const BaseType_t given = xSemaphoreGiveFromISR(m_sem, &higherPriorityTaskWoken);
                 portYIELD_FROM_ISR(higherPriorityTaskWoken);
-            } else {
-                xSemaphoreGive(m_sem);
+                return given == pdTRUE;
             }
+            return xSemaphoreGive(m_sem) == pdTRUE;
 #endif
         }
 

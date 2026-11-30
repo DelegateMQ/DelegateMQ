@@ -102,13 +102,34 @@ FREERTOS_QEMU_TARGETS = {
         "tools": ["arm-none-eabi-gcc", "qemu-system-arm"],
         "qemu":  ["qemu-system-arm", "-M", "mps2-an385", "-cpu", "cortex-m3"],
     },
+    # The same CPU with no FreeRTOS heap (configSUPPORT_DYNAMIC_ALLOCATION 0,
+    # no heap_x.c): main_static.cpp, static threads, queues and semaphores
+    "arm-m3-static": {
+        "bm_target": "arm-m3",
+        "cmake_args": ["-DFREERTOS_STATIC_ONLY=ON"],
+        "tools": ["arm-none-eabi-gcc", "qemu-system-arm"],
+        "qemu":  ["qemu-system-arm", "-M", "mps2-an385", "-cpu", "cortex-m3"],
+    },
 }
 
-# Samples with QEMU targets (build-<target> each, -DBM_TARGET=<target>)
+# Samples with QEMU targets (build-<target> each, -DBM_TARGET=<target>, or
+# the spec's bm_target and cmake_args for a variant of one)
+# example/sample-projects/bare-metal/databus-local: DataBus in a bare-metal
+# super loop (local topics, DMQ_THREAD_NONE), on bare-metal/qemu's targets.
+# The one build of DataBus without threads.
+DATABUS_LOCAL_SAMPLE = "bare-metal/databus-local"
+DATABUS_LOCAL_TARGETS = {
+    "arm-m4": BARE_METAL_TARGETS["arm-m4"],
+}
+
 QEMU_TARGET_SAMPLES = {
     BARE_METAL_SAMPLE: BARE_METAL_TARGETS,
     FREERTOS_QEMU_SAMPLE: FREERTOS_QEMU_TARGETS,
+    DATABUS_LOCAL_SAMPLE: DATABUS_LOCAL_TARGETS,
 }
+
+# QEMU targets only: nothing else to configure, build or run
+QEMU_ONLY_SAMPLES = {BARE_METAL_SAMPLE, DATABUS_LOCAL_SAMPLE}
 
 # Skip reason for a bare-metal target on Windows whose toolchain or QEMU isn't
 # installed: the Linux run (docker/run.sh, which has them all) covers it.
@@ -142,6 +163,7 @@ MQTT_SUCCESS = "Data Message"
 TRANSPORT_SAMPLE = "transport/serializer"
 TRANSPORT_COMBOS = [
     ("udp", "builtin"), ("tcp", "builtin"), ("pipe", "builtin"), ("uds", "builtin"),
+    ("shm", "builtin"),
     ("lwip", "builtin"), ("lwip-netconn", "builtin"),
     ("zeromq", "builtin"), ("zeromq", "bitsery"), ("zeromq", "cereal"),
     ("zeromq", "msgpack"), ("zeromq", "rapidjson"), ("nng", "bitsery"),
@@ -157,6 +179,41 @@ TRANSPORT_SUCCESS = "Data Message:"
 # what the tables in these scripts use.
 SAMPLE_GROUPS = {"os", "bare-metal", "boards", "transport", "databus",
                  "system-architecture", "integration", "patterns"}
+
+
+# example/sample-projects/boards/stm32-freertos: a PC client (an ordinary
+# desktop build) and the STM32F4 Discovery firmware in server/ (a CMake
+# cross-build beside its STM32CubeIDE project), both built on Windows, never
+# run here (the firmware needs the board).
+STM32_FREERTOS_SAMPLE = "boards/stm32-freertos"
+
+# example/sample-projects/boards/stm32h755-nucleo: firmware for both cores of
+# the NUCLEO-H755ZI-Q, cross-built on Windows (where STM32CubeMX puts the FW_H7
+# package). When the board is connected (its run.py --check finds an ST-LINK
+# named NUCLEO-H755ZI-Q), 05_run_samples.py flashes it and runs the FreeRTOS
+# test suite through run.py; otherwise the run is skipped (PENDING).
+STM32H755_SAMPLE = "boards/stm32h755-nucleo"
+STM32H755_TIMEOUT = 300     # flash both banks and run the suite (about 90 s)
+
+# The other two boards are run the same way, each through its own run.py
+# (--check, then a run that exits 0 on a pass), Windows only:
+# - boards/stm32-freertos: flash the server firmware into the STM32F4
+#   Discovery and run the PC client against it over COM3 (USART6).
+# - boards/esp32s3-devkitc: built with PlatformIO (pio run), then flashed;
+#   the firmware runs os/freertos-esp32's test suite, then its demo.
+STM32_FREERTOS_TIMEOUT = 200
+ESP32S3_BOARD_SAMPLE = "boards/esp32s3-devkitc"
+ESP32S3_BOARD_TIMEOUT = 600
+
+
+def find_pio():
+    """PlatformIO's pio, on the PATH or in its default install, or None."""
+    for candidate in (shutil.which("pio"),
+                      os.path.expanduser("~/.platformio/penv/Scripts/pio.exe"),
+                      os.path.expanduser("~/.platformio/penv/bin/pio")):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 def sample_name(path):
@@ -379,6 +436,10 @@ TEST_VARIANTS = [
     # Without RTTI (-fno-rtti, /GR-): DelegateMQ's DMQ_NO_RTTI
     {"suffix": "build-no-rtti", "clang": False, "linux": False,
      "cmake": ["-DNO_RTTI=ON"], "env": {}, "success": "Success!"},
+    # C++20: the default builds are C++17, where example/sample-code's C++20
+    # samples (Coroutine.cpp, CountdownLatch.cpp) compile to nothing
+    {"suffix": "build-cpp20", "clang": False, "linux": False,
+     "cmake": ["-DCMAKE_CXX_STANDARD=20"], "env": {}, "success": "Success!"},
     {"suffix": "build-stress", "clang": False, "linux": False,
      "cmake": ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS=-DSTRESS_TESTS"],
      "env": {}, "success": None},
@@ -438,8 +499,9 @@ def test_variants():
 
 # Samples --full doesn't cover yet: name -> what it needs.
 PENDING = {
-    "boards/stm32-freertos":         "hardware: needs an STM32 board",
-    "boards/esp32s3-devkitc":        "hardware: needs an ESP32-S3 board",
+    "boards/stm32-freertos":         "hardware: built (firmware and PC client); runs when the STM32F4 Discovery and COM3 are connected",
+    "boards/esp32s3-devkitc":        "hardware: built with PlatformIO; runs when the ESP32-S3 board is connected",
+    "boards/stm32h755-nucleo":       "hardware: built (both cores); runs when a NUCLEO-H755ZI-Q is connected",
 }
 
 # Folders with nothing to build or run at that step: name -> why.

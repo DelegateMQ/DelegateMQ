@@ -13,17 +13,29 @@
 
 #include "Constants.h"
 #include "Serializers.h"
+#include "extras/databus/NetworkNode.h"   // dmq::databus::Delivery
 
 namespace pumptron {
 
-/// Controller side: publishes status/telemetry/alarms, receives commands.
+/// Request/reply services, registered the same on both sides (each a remote
+/// ID with its request and reply serializers; see ServiceLink.h)
 template <typename Link>
-void ConfigureControllerLink(Link& link)
+void ConfigureServices(Link& link)
+{
+    link.Services().template AddService<StatusRequestMsg, PumpStatusMsg>(RID_GET_STATUS, serStatusRequest, serStatus);
+}
+
+/// Controller side: publishes status/telemetry/alarms, receives commands.
+/// @param delivery LOCAL on the controller. A gateway between the GUI and the
+///        controller (the NUCLEO-H755's Cortex-M7) wires its GUI link this way
+///        with RELAY, so commands from the GUI go on to the controller.
+template <typename Link>
+void ConfigureControllerLink(Link& link, dmq::databus::Delivery delivery = dmq::databus::Delivery::LOCAL)
 {
     using Rel = dmq::databus::Reliability;
 
-    link.template Receive<PumpCommandMsg>(topics::CMD,    RID_CMD,    serCommand);
-    link.template Receive<HeartbeatMsg>  (topics::HB_GUI, RID_HB_GUI, serHeartbeat);
+    link.template Receive<PumpCommandMsg>(topics::CMD,    RID_CMD,    serCommand,   delivery);
+    link.template Receive<HeartbeatMsg>  (topics::HB_GUI, RID_HB_GUI, serHeartbeat, delivery);
 
     // State changes, alarms: must arrive -> ACK + retry.
     link.template Send<PumpStatusMsg>(topics::STATUS,        RID_STATUS,        serStatus,    Rel::RELIABLE);
@@ -32,22 +44,30 @@ void ConfigureControllerLink(Link& link)
     // High-rate or self-healing: newest value wins -> fire-and-forget.
     link.template Send<TelemetryMsg> (topics::TELEMETRY,     RID_TELEMETRY,     serTelemetry, Rel::UNRELIABLE);
     link.template Send<HeartbeatMsg> (topics::HB_CONTROLLER, RID_HB_CONTROLLER, serHeartbeat, Rel::UNRELIABLE);
+
+    // Request/reply: the GUI asks for the status, the controller answers
+    // (PumpController::Serve() installs the handler)
+    ConfigureServices(link);
 }
 
 /// GUI side: the mirror image of ConfigureControllerLink().
+/// @param delivery LOCAL on the GUI. A gateway wires its controller link this
+///        way with RELAY, so the controller's topics go on to the GUI.
 template <typename Link>
-void ConfigureGuiLink(Link& link)
+void ConfigureGuiLink(Link& link, dmq::databus::Delivery delivery = dmq::databus::Delivery::LOCAL)
 {
     using Rel = dmq::databus::Reliability;
 
-    link.template Receive<PumpStatusMsg>(topics::STATUS,        RID_STATUS,        serStatus);
-    link.template Receive<AlarmMsg>     (topics::ALARM,         RID_ALARM,         serAlarm);
-    link.template Receive<TelemetryMsg> (topics::TELEMETRY,     RID_TELEMETRY,     serTelemetry);
-    link.template Receive<HeartbeatMsg> (topics::HB_CONTROLLER, RID_HB_CONTROLLER, serHeartbeat);
-    link.template Receive<CoreDumpMsg>  (topics::CORE_DUMP,     RID_CORE_DUMP,     serCoreDump);
+    link.template Receive<PumpStatusMsg>(topics::STATUS,        RID_STATUS,        serStatus,    delivery);
+    link.template Receive<AlarmMsg>     (topics::ALARM,         RID_ALARM,         serAlarm,     delivery);
+    link.template Receive<TelemetryMsg> (topics::TELEMETRY,     RID_TELEMETRY,     serTelemetry, delivery);
+    link.template Receive<HeartbeatMsg> (topics::HB_CONTROLLER, RID_HB_CONTROLLER, serHeartbeat, delivery);
+    link.template Receive<CoreDumpMsg>  (topics::CORE_DUMP,     RID_CORE_DUMP,     serCoreDump,  delivery);
 
     link.template Send<PumpCommandMsg>(topics::CMD,    RID_CMD,    serCommand,   Rel::RELIABLE);
     link.template Send<HeartbeatMsg>  (topics::HB_GUI, RID_HB_GUI, serHeartbeat, Rel::UNRELIABLE);
+
+    ConfigureServices(link);
 }
 
 } // namespace pumptron

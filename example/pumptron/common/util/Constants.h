@@ -83,6 +83,9 @@ namespace pumptron {
     static constexpr dmq::DelegateRemoteId RID_HB_CONTROLLER = 204;
     static constexpr dmq::DelegateRemoteId RID_HB_GUI        = 205;
     static constexpr dmq::DelegateRemoteId RID_CORE_DUMP     = 206;
+    /// Request/reply service (not a topic): GUI asks, controller answers with
+    /// its current PumpStatusMsg. Request and reply share the ID.
+    static constexpr dmq::DelegateRemoteId RID_GET_STATUS    = 207;
 
     // -----------------------------------------------------------------------
     // Controller thread priorities (FreeRTOS: higher number = more urgent).

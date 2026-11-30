@@ -172,6 +172,8 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                                TX_DONT_START);
 
         if (ret == TX_SUCCESS) {
+            m_stackWatermark.Start();   // GetStackFreeMin() may scan the stack now
+
             // Register before resuming: the thread must never be able to run
             // (and call Process()) before its registry entry exists.
             {
@@ -240,6 +242,18 @@ void ThreadXThread::SetThreadPriority(UINT priority)
         UINT oldPriority;
         tx_thread_priority_change(&m_thread, m_priority, &oldPriority);
     }
+}
+
+//----------------------------------------------------------------------------
+// SetPriority
+//----------------------------------------------------------------------------
+bool ThreadXThread::SetPriority(ThreadPriority band, int step)
+{
+    // 0 is most urgent: IDLE at TX_MAX_PRIORITIES - 1, TIME_CRITICAL at 0
+    const int least = static_cast<int>(TX_MAX_PRIORITIES) - 1;
+    const auto bands = detail::SpreadPriorityBands(least, least / 2, 0);
+    SetThreadPriority(static_cast<UINT>(detail::PriorityToNative(bands, band, step)));
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -336,6 +350,13 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
+        // The thread is done: its last stack reading, before the control block
+        // is cleared below (its stack pointers go with it)
+        m_stackWatermark.Finish(MeasureStackFree(), [currentThread] {
+            if (currentThread != nullptr)
+                tx_thread_sleep(1);
+        });
+
         tx_thread_terminate(&m_thread);
         tx_thread_delete(&m_thread);
 
@@ -353,6 +374,39 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         memset(&m_thread, 0, sizeof(m_thread));
         m_selfExited.store(false);
     }
+}
+
+//----------------------------------------------------------------------------
+// Stack high-water mark
+//----------------------------------------------------------------------------
+uint32_t ThreadXThread::MeasureStackFree() const
+{
+#if defined(TX_DISABLE_STACK_FILLING)
+    return dmq::STACK_UNKNOWN;
+#else
+    // tx_thread_create() filled the stack with TX_STACK_FILL; the stack grows
+    // down, so the fill bytes still intact at its low end were never used
+#if defined(TX_ENABLE_RANDOM_NUMBER_STACK_FILLING) && defined(TX_ENABLE_STACK_CHECKING)
+    const UCHAR fill = static_cast<UCHAR>(m_thread.tx_thread_stack_fill_value & 0xFFu);
+#else
+    const UCHAR fill = static_cast<UCHAR>(0xEFu);
+#endif
+    const UCHAR* p = static_cast<const UCHAR*>(m_thread.tx_thread_stack_start);
+    const UCHAR* end = static_cast<const UCHAR*>(m_thread.tx_thread_stack_end);
+    if (p == nullptr || end == nullptr)
+        return dmq::STACK_UNKNOWN;
+    uint32_t free = 0;
+    while (p <= end && *p == fill) {
+        ++p;
+        ++free;
+    }
+    return free;
+#endif
+}
+
+uint32_t ThreadXThread::GetStackFreeMin()
+{
+    return m_stackWatermark.Get([this] { return MeasureStackFree(); });
 }
 
 //----------------------------------------------------------------------------
@@ -404,7 +458,7 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     if (!threadMsg)
         BAD_ALLOC();
 #if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(Timer::GetNow());
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
     // Compute wait option based on policy.
@@ -425,7 +479,7 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             printf("[Thread] CRITICAL: Queue full on thread '%s'! TRIGGERING FAULT.\n", THREAD_NAME.c_str());
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
-            printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", THREAD_NAME.c_str());
+            DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(GetQueueSize());
         } else { // DROP
@@ -663,7 +717,7 @@ void ThreadXThread::Run()
         {
 #if defined(DMQ_DATABUS_TOOLS)
             // Update latency stats before invoking
-            dmq::Duration latency = Timer::GetNow() - msg->GetEnqueueTime();
+            const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
             {
                 tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
                 m_latencyTotalWindow += latency;
@@ -681,7 +735,7 @@ void ThreadXThread::Run()
             DMQ_ASSERT_TRUE(invoker);
 
 #if defined(DMQ_DATABUS_TOOLS)
-            dmq::TimePoint start = Timer::GetNow();
+            const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
             bool success = false;
@@ -719,7 +773,7 @@ void ThreadXThread::Run()
             }
 
 #if defined(DMQ_DATABUS_TOOLS)
-            dmq::Duration invokeTime = Timer::GetNow() - start;
+            const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
             {
                 tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
                 m_invokeTotalWindow += invokeTime;
@@ -788,13 +842,13 @@ ThreadXThread::ThreadStats ThreadXThread::SnapshotStats()
 
     // Reset windowed stats
     m_queueDepthMaxWindow = 0;
-    m_latencyTotalWindow = Duration(0);
+    m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     m_latencyCountWindow = 0;
-    m_latencyMaxWindow = Duration(0);
+    m_latencyMaxWindow = dmq::HighResClock::duration::zero();
 
-    m_invokeTotalWindow = Duration(0);
+    m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     m_invokeCountWindow = 0;
-    m_invokeMaxWindow = Duration(0);
+    m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     tx_mutex_put(&m_statMutex);
     return stats;

@@ -21,7 +21,7 @@ namespace Example
     // A random std::async thread from the pool is unacceptable and causes cross-threading.
     static size_t send_data(const std::string& data)
     {
-        std::this_thread::sleep_for(std::chrono::seconds(2));  // Simulate sending
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));  // Simulate sending
         return data.size();  // Return the 'bytes_sent' sent result
     }
 
@@ -40,7 +40,7 @@ namespace Example
         std::cout << "Doing other work in main thread while data is sent...\n";
 
         // Continue other work in the main thread while the task runs asynchronously
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
         // Get bytes sent. This will block until send_data() completes.
         size_t bytes_sent = result.get();

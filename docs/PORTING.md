@@ -6,30 +6,6 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
 
 ---
 
-## Table of Contents
-
-- [Porting Checklist](#porting-checklist)
-- [Embedded Systems](#embedded-systems)
-- [Interfaces](#interfaces)
-  - [`dmq::IThread`](#dmqithread)
-    - [Send `dmq::DelegateMsg`](#send-dmqdelegatemsg)
-    - [Receive `dmq::DelegateMsg`](#receive-dmqdelegatemsg)
-  - [`dmq::ISerializer`](#dmqiserializer)
-  - [`dmq::IDispatcher`](#dmqidispatcher)
-- [Thread Implementations](#thread-implementations)
-  - [Thread Priority and Latency](#thread-priority-and-latency)
-  - [Core Affinity](#core-affinity)
-  - [Message Queueing](#message-queueing)
-    - [dmq::FullPolicy (Back Pressure / Drop)](#dmqfullpolicy-back-pressure--drop)
-    - [dmq::ExitPolicy (Shutdown)](#dmqexitpolicy-shutdown)
-  - [Start, Exit and Idle Handlers](#start-exit-and-idle-handlers)
-  - [Start Gate (Synchronized Start)](#start-gate-synchronized-start)
-  - [Watchdog Integration](#watchdog-integration)
-  - [Performance Monitoring](#performance-monitoring)
-  - [Current Thread](#current-thread)
-
----
-
 ## Porting Checklist
 
 1. **Search for `@TODO`** — marks the port-specific decisions in the source:
@@ -49,7 +25,7 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
    - Implement `dmq::ISerializer` only for a new serialization format, and `dmq::IDispatcher` only to bypass `ITransport`.
    - *Optional:* `dmq::util::TransportMonitor`, `RetryMonitor` and `ReliableTransport` add ACKs and retries over an unreliable transport.
    - See [Sample Projects](../example/sample-projects/README.md).
-5. **Provide a clock** — `DelegateOpt.h` selects `dmq::Clock` per port: `std::chrono::steady_clock` on desktop, the port's own clock on an RTOS (e.g. `port/os/freertos/FreeRTOSClock.h`).
+5. **Provide a clock** — `DelegateOpt.h` selects `dmq::Clock` per port: `std::chrono::steady_clock` on desktop, the port's own clock on an RTOS (e.g. `port/os/freertos/FreeRTOSClock.h`). Also `dmq::HighResClock` (a finer clock for timing short spans, e.g. a hardware cycle counter; the tick clock itself if there is none) and `ThisThread::sleep_until()` (the kernel's absolute delay, if it has one). `test/portable/ClockPortableTest.h` checks both.
 6. **Call `dmq::util::Timer::ProcessTimers()` periodically** (main loop or a high-priority task), and `Thread::WatchdogCheckAll()` if you use [watchdogs](#watchdog-integration), feeding the MCU's [hardware watchdog](#hardware-watchdog) right after it. On an RTOS call it from a task, not an ISR (it takes OS mutexes). Only bare metal (`DMQ_THREAD_NONE`) may call it from a timer ISR, and then: connect or disconnect a timer's `OnExpired` only while that timer is stopped (a signal's subscriber list has no lock on bare metal), keep each timer to at most `DMQ_SIGNAL_SBO_COUNT` (8) subscribers (more allocate inside the ISR), and keep synchronous callbacks ISR-safe; otherwise call it from the main loop (see "Bare Metal: ProcessTimers() in an ISR" in `Timer.h`). For low power, a task can instead wait for `Timer::GetNextExpiry()` and call it only when a timer is due (see "Event-driven processing" in [llms.txt](../llms.txt)).
 7. **Set build options** in `CMakeLists.txt`, e.g. `DMQ_ASSERTS`, `DMQ_ALLOCATOR` (fixed-block allocator instead of `new`/`delete`), `DMQ_FORCE_OPTIMIZE_DEBUG` (smaller debug templates). To tune constants (`DMQ_MAX_TIMER_EXPIRED`, `DMQ_DEFAULT_QUEUE_SIZE`, ...), copy `DelegateMQConfig_Template.h` into your project and set `-DDMQ_USER_CONFIG="DelegateMQConfig.h"`; defaults are in `delegate/DelegateMQConfig_Default.h`.
 8. **Route faults** — to record a failure (a log, a core dump, the hung thread's PC) before the default handler halts, set `dmq::util::SetFaultHook()` and `dmq::os::SetWatchdogHook()` ([Capturing the Failure](#capturing-the-failure-watchdog-and-fault-hooks)). To replace the handlers entirely, define `DMQ_CUSTOM_FAULT_HANDLER` and provide `FaultHandler()` and `WatchdogHandler()`; don't edit `port/fault/Fault.cpp`.
@@ -106,7 +82,7 @@ if (thread)
     thread->DispatchDelegate(msg);  // target thread later calls Invoke()
 ```
 
-**Adding a new OS port.** Name the class `<Platform>Thread` in `port/os/<platform>/<Platform>Thread.h/.cpp` and end the header with `using Thread = <Platform>Thread;` in `namespace dmq::os`, so all code keeps using `dmq::os::Thread`. Use the shared `port/os/common/ThreadMsg.h` for queue messages (all ports but Qt); don't copy it.
+**Adding a new OS port.** Name the class `<Platform>Thread` in `port/os/<platform>/<Platform>Thread.h/.cpp` and end the header with `using Thread = <Platform>Thread;` in `namespace dmq::os`, so all code keeps using `dmq::os::Thread`. Use the shared `port/os/common/ThreadMsg.h` for queue messages (all ports but Qt); don't copy it. Give it `bool SetPriority(dmq::os::ThreadPriority band, int step = 0)`: describe the kernel's range as a `detail::PriorityBands` (`detail::SpreadPriorityBands(least, normal, most)`, or a table of named levels as on CMSIS-RTOS2) and pass `detail::PriorityToNative(bands, band, step)` to the port's native setter, which applies the config's `DMQ_PRIORITY_BAND_*` and checks the step (see [Thread Priority and Latency](#thread-priority-and-latency)).
 
 Handle a full queue per `FullPolicy` (aliased into `dmq::os`). With a lockable queue (stdlib, Win32), check space before allocating; with an atomic RTOS queue (FreeRTOS, Zephyr, ...), allocate, send, and delete on failure.
 
@@ -250,6 +226,30 @@ Each OS port provides a `dmq::os::Thread` (`StdlibThread`, `Win32Thread`, `Posix
 ### Thread Priority and Latency
 
 A dispatched delegate waits in the target thread's queue, so dispatch latency depends mostly on that thread's OS priority and scheduler wake-up time. Give time-critical work (commands, emergency stops) high-priority threads, general logic medium, and telemetry or logging low.
+
+`SetPriority(band, step)` sets a thread's priority the same way on every port, before or after `CreateThread()`. The bands, least urgent first, are `dmq::os::ThreadPriority::IDLE`, `LOWEST`, `BELOW_NORMAL`, `NORMAL`, `ABOVE_NORMAL`, `HIGHEST` and `TIME_CRITICAL` (the Win32 names; `HIGH` and `LOW` are Arduino macros). Each port turns a band into its kernel's own number, whichever way the kernel counts:
+
+```cpp
+controlThread.SetPriority(dmq::os::ThreadPriority::ABOVE_NORMAL);
+motorThread.SetPriority(dmq::os::ThreadPriority::HIGHEST, +1);   // just above other HIGHEST threads
+logThread.SetPriority(dmq::os::ThreadPriority::BELOW_NORMAL);
+```
+
+| Port | Bands (IDLE ... TIME_CRITICAL) | A step of +1 |
+| :--- | :--- | :--- |
+| `FreeRTOSThread` | spread from `tskIDLE_PRIORITY` to `configMAX_PRIORITIES - 1` (7 levels: 0 to 6; 25 on ESP-IDF: 0, 4, 8, 12, 16, 20, 24) | one number higher |
+| `ThreadXThread` | spread from `TX_MAX_PRIORITIES - 1` to 0 (32 levels: 31, 26, 21, 15, 10, 5, 0) | one number lower |
+| `ZephyrThread` | the preemptible priorities, `K_LOWEST_APPLICATION_THREAD_PRIO` to `K_PRIO_PREEMPT(0)`; a step above `TIME_CRITICAL` may reach the cooperative ones (with `CONFIG_NUM_PREEMPT_PRIORITIES=0`, the bands span the cooperative ones) | one number lower |
+| `CmsisRtos2Thread` | `osPriorityLow`, `osPriorityLow4`, `osPriorityBelowNormal`, `osPriorityNormal`, `osPriorityAboveNormal`, `osPriorityHigh`, `osPriorityRealtime` | the next named level (`osPriorityNormal1` ...) |
+| `NuttXThread` | `SCHED_FIFO`, `SCHED_PRIORITY_MIN` to `SCHED_PRIORITY_MAX` with `NORMAL` at `SCHED_PRIORITY_DEFAULT` (1, 34, 67, 100, 151, 203, 255) | one number higher |
+| `Win32Thread`, `StdlibThread` (Windows) | `THREAD_PRIORITY_IDLE` ... `THREAD_PRIORITY_TIME_CRITICAL` | ignored |
+| `PosixThread`, `StdlibThread`, `QtThread` (Linux) | the thread's nice value, 19, 10, 5, 0, -5, -10, -20 | ignored |
+
+- **A step stays within its band.** It orders threads inside a band without needing their numbers; one that would reach the next band's level, or pass the end of the range, faults (`DMQ_ASSERT`), so the bands keep their order. With few levels (FreeRTOS's 7) the bands use every level and a step has no room.
+- **The project places the bands.** `DMQ_PRIORITY_BAND_IDLE` ... `DMQ_PRIORITY_BAND_TIME_CRITICAL` in `DelegateMQConfig.h` give a band's native number, e.g. to keep `HIGHEST` below an ESP-IDF Wi-Fi task or a vendor stack. Unset bands keep the port's spread. Bands out of order or outside the port's range fault on the first `SetPriority()`.
+- **The native call stays.** `SetThreadPriority()` on each RTOS port takes the kernel's own number, for a thread that needs one exact level; whichever call comes last wins. A thread that never calls either keeps the port's default (`DMQ_THREADX_THREAD_PRIORITY` and the like), as before.
+- **Desktop.** Raising a thread on Linux, also back to `NORMAL` after lowering it, needs `CAP_SYS_NICE` (or `RLIMIT_NICE`); without it `SetPriority()` on a running thread returns false and the thread keeps its priority. A band set before `CreateThread()` applies as the thread starts, best effort. macOS: any band but `NORMAL` returns false. The desktop ports ignore a step and the `DMQ_PRIORITY_BAND_*` values. Don't call `SetPriority()` while another thread runs `ExitThread()` on the same thread: the OS may reuse an exited thread's id.
+- **Tested** by `test/portable/PriorityPortableTest.h` on every port: the band arithmetic, every band set before and after `CreateThread()`, and on the single-core RTOS samples (FreeRTOS simulator, Zephyr, CMSIS-RTOS2, NuttX, and `os/freertos-bare-metal` on QEMU's Cortex-M3) that of two threads made ready together, the more urgent band runs first. The portable tests' consumer threads use `SetPriority(LOWEST)`, which replaced each sample's own priority numbers.
 
 ### Core Affinity
 
@@ -522,7 +522,7 @@ static void OnHungThread(const dmq::os::WatchdogInfo& info)
 }
 ```
 
-`os/freertos-bare-metal`'s Test 15 runs this on a Cortex-M3: one thread blocked forever on a semaphore and one spinning, both reported, and the saved PCs resolve to `xQueueSemaphoreTake` and the spinning function. On ESP-IDF, a hook can start a core dump of every task instead (`esp_core_dump`, configured in menuconfig).
+`os/freertos-bare-metal`'s Test 16 runs this on a Cortex-M3: one thread blocked forever on a semaphore and one spinning, both reported, and the saved PCs resolve to `xQueueSemaphoreTake` and the spinning function. On ESP-IDF, a hook can start a core dump of every task instead (`esp_core_dump`, configured in menuconfig).
 
 **The fault hook** gets the file and line of the failed `DMQ_ASSERT`. The default `FaultHandler()` calls it after printing and before halting. A watchdog expiry calls only the watchdog hook, not both (on desktop the default `WatchdogHandler()` ends through `DMQ_ASSERT()` for its stack traces, with the fault hook cleared first). A custom `FaultHandler()` (`DMQ_CUSTOM_FAULT_HANDLER`) owns the whole path; it can call `dmq::util::RunFaultHook(file, line)` to keep the hook.
 
@@ -577,6 +577,8 @@ Thread::ThreadStats Thread::SnapshotStats()
 ```
 
 Update the window counters on every dispatch and message under the same lock `SnapshotStats()` uses.
+
+4. **Stack:** `GetStackSize()` and `GetStackFreeMin()` (the high-water mark: the least free stack the thread has had), both in bytes, filled into `stats.stack_size` and `stats.stack_free_min`. A port that can't tell returns `dmq::STACK_UNKNOWN` (the desktop ports do). Measure with the kernel's own API (FreeRTOS `uxTaskGetStackHighWaterMark()`, Zephyr `k_thread_stack_space_get()`, CMSIS-RTOS2 `osThreadGetStackSpace()`) or by scanning the fill pattern the kernel writes into a new stack (ThreadX). The thread's control block or stack may be freed while another thread asks, so wrap the measurement in `dmq::os::detail::StackWatermark` (`port/os/common/StackWatermark.h`): `Start()` after creating the thread, `Get()` for each query, and `Finish()` with a last reading before the memory can go away. That is on the thread itself just before it exits, if the kernel frees it on self-delete (FreeRTOS, CMSIS-RTOS2), or in `ExitThread()`'s cleanup before the free (ThreadX, Zephyr). `test/portable/StackPortableTest.h` checks a port; set `PortableTests::Options::realStacks` on real hardware or QEMU.
 
 ### Current Thread
 

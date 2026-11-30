@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include "port/os/common/ThreadHooks.h"
 #include "port/os/common/CoreAffinity.h"
+#include "port/os/common/DesktopPriority.h"
 #include "extras/util/Fault.h"
 #include <new>
 
@@ -184,7 +185,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                 {
                     size_t depth = m_highQueue.size() + m_normalQueue.size();
                     LeaveCriticalSection(&m_cs);
-                    printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", THREAD_NAME.c_str());
+                    DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
                     if (m_droppedHandler)
                         m_droppedHandler(depth);
                     return false;
@@ -196,7 +197,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // If using XALLOCATOR explicit operator new required. See xallocator.h.
     auto threadMsg = xmake_shared<ThreadMsg>(MSG_DISPATCH_DELEGATE, msg);
     #if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(Timer::GetNow());
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
     #endif
 
     // If we woke up because of exit (or exit happened while waiting), abort
@@ -247,6 +248,9 @@ void Win32Thread::Process()
 
     // Pin to the cores set by SetCoreAffinity(), before any user code runs here
     DMQ_ASSERT_TRUE(dmq::os::detail::SetCurrentThreadCoreAffinity(m_coreMask));
+
+    // Record the OS id for SetPriority(), and apply a band set before CreateThread()
+    dmq::os::detail::StartDesktopPriority(m_nativeThreadId, m_priorityBand, m_priorityBandSet);
 
     if (m_startHandler)
         m_startHandler();
@@ -352,7 +356,7 @@ void Win32Thread::Process()
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
-                dmq::Duration latency = Timer::GetNow() - msg->GetEnqueueTime();
+                const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
                     EnterCriticalSection(&m_cs);
                     m_latencyTotalWindow += latency;
@@ -370,7 +374,7 @@ void Win32Thread::Process()
                 DMQ_ASSERT_TRUE(invoker);
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::TimePoint start = Timer::GetNow();
+                const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
                 try {
@@ -406,7 +410,7 @@ void Win32Thread::Process()
                     return;
                 }
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::Duration invokeTime = Timer::GetNow() - start;
+                const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 if (!selfExit) {
                     EnterCriticalSection(&m_cs);
                     m_invokeTotalWindow += invokeTime;
@@ -438,10 +442,22 @@ void Win32Thread::Process()
 }
 
 //----------------------------------------------------------------------------
+// SetPriority
+//----------------------------------------------------------------------------
+bool Win32Thread::SetPriority(ThreadPriority band, int /*step*/)
+{
+    return dmq::os::detail::SetDesktopPriority(m_nativeThreadId, m_priorityBand, m_priorityBandSet, band);
+}
+
+//----------------------------------------------------------------------------
 // ExitThread
 //----------------------------------------------------------------------------
 void Win32Thread::ExitThread(ExitPolicy policy)
 {
+    // Stop SetPriority() from reaching this thread's OS id first, while the
+    // thread still holds it: once it ends, the OS may reuse the id
+    m_nativeThreadId.store(0);
+
     if (m_hThread == NULL) return;
 
     // Messages taken off the queues without being invoked; canceled outside the lock
@@ -646,16 +662,18 @@ Win32Thread::ThreadStats Win32Thread::SnapshotStats()
     stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
 
     // Reset windowed stats
     m_queueDepthMaxWindow = 0;
-    m_latencyTotalWindow = dmq::Duration(0);
+    m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     m_latencyCountWindow = 0;
-    m_latencyMaxWindow = dmq::Duration(0);
+    m_latencyMaxWindow = dmq::HighResClock::duration::zero();
 
-    m_invokeTotalWindow = dmq::Duration(0);
+    m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     m_invokeCountWindow = 0;
-    m_invokeMaxWindow = dmq::Duration(0);
+    m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     LeaveCriticalSection(&m_cs);
     return stats;

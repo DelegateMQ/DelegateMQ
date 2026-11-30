@@ -20,7 +20,14 @@ NetworkMgr::NetworkMgr()
     , m_reliableTransport(m_transport, m_retryMonitor)
 {
 #if defined(DMQ_TRANSPORT_STM32_UART) && defined(DMQ_THREAD_FREERTOS)
-    m_dispatcher.GetThread().SetStackMem(g_networkThreadStack, 2048);
+    // RemoteDispatcher creates its thread in its constructor, and a stack can
+    // only be given to a thread that isn't running (SetStackMem() faults
+    // otherwise). Nothing has been sent to it yet: end it, give it the static
+    // stack, and create it again.
+    dmq::os::Thread& thread = m_dispatcher.GetThread();
+    thread.ExitThread();
+    thread.SetStackMem(g_networkThreadStack, 2048);
+    thread.CreateThread();
 #endif
     m_dispatcher.SetCloseHandler(MakeDelegate(this, &NetworkMgr::CloseTransports));
 

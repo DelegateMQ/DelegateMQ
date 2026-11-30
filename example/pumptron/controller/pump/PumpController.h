@@ -8,6 +8,7 @@
 #include "messages/PumpStatusMsg.h"
 #include "messages/AlarmMsg.h"
 #include "messages/HeartbeatMsg.h"
+#include "messages/StatusRequestMsg.h"
 #include <array>
 #include <atomic>
 #include <optional>
@@ -46,6 +47,10 @@ public:
     /// Exposed so an RTOS target can set priority/stack before Start().
     dmq::os::Thread& GetThread() { return m_thread; }
 
+    /// Answer the link's GetStatus requests (RID_GET_STATUS) on this
+    /// controller's thread. Call once, after ConfigureControllerLink().
+    void Serve(dmq::databus::ServiceLink& services);
+
     /// Create the thread, subscribe to the DataBus and start the control loop.
     bool Start(std::optional<dmq::Duration> watchdog = std::nullopt);
 
@@ -78,6 +83,7 @@ private:
     void OnGuiLinkLost();
     void HandleLinkError();
     void HandleResync();
+    dmq::databus::RequestResult<PumpStatusMsg> GetStatus(const StatusRequestMsg& req);
 
     // --- State machine helpers ---
     void EnterState(PumpState state, AlarmCode fault = AlarmCode::NONE);

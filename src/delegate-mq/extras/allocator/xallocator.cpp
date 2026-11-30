@@ -112,6 +112,7 @@ struct BlockHeader {
 	#define MAX_ALLOCATORS  DMQ_XALLOCATOR_MAX_ALLOCATORS
 	static Allocator* _allocators[MAX_ALLOCATORS];
 #endif	// DMQ_XALLOCATOR_STATIC_POOLS
+	static_assert(MAX_ALLOCATORS == dmq::XALLOC_MAX_POOLS, "dmq::XALLOC_MAX_POOLS (DelegateOpt.h) must match");
 
 // For C++ applications, must define AUTOMATIC_XALLOCATOR_INIT_DESTROY to 
 // correctly ensure allocators are initialized before any static user C++ 
@@ -384,8 +385,6 @@ extern "C" void *xmalloc(size_t size)
 	dmq::Allocator* allocator = xallocator_get_allocator(size);
 	if (allocator == NULL)
 		return NULL;
-	size_t blockSize = allocator->GetBlockSize();
-
 	void* blockMemoryPtr = NULL;
 
 #if defined(DMQ_XALLOCATOR_STATIC_POOLS)
@@ -408,7 +407,7 @@ extern "C" void *xmalloc(size_t size)
 		// with standard library internal locks (e.g., MSVC _Lockit in debug builds).
 		// nothrow: an exception must not leave this extern "C" function (see
 		// CLAUDE.md). Callers (XALLOCATOR, stl_allocator) report NULL with BAD_ALLOC().
-		blockMemoryPtr = (void*)new (std::nothrow) char[blockSize];
+		blockMemoryPtr = (void*)new (std::nothrow) char[allocator->GetBlockSize()];
 		if (blockMemoryPtr != NULL)
 		{
 			dmq::get_mutex().lock();
@@ -517,6 +516,43 @@ extern "C" void xalloc_print_pool_config()
 		}
 	}
 	dmq::get_mutex().unlock();
+}
+
+/// Usage of each block size, smallest first (see xallocator.h)
+extern "C" size_t xalloc_get_pool_stats(XallocPoolStats* stats, size_t maxPools)
+{
+	if (stats == NULL || maxPools == 0)
+		return 0;
+	dmq::get_mutex().lock();
+#if defined(DMQ_XALLOCATOR_STATIC_POOLS)
+	// As xallocator_get_allocator() does: report the pools even before the
+	// first allocation, or after xalloc_destroy(), in a manual-init build
+	dmq::init_static_pools();
+#endif
+	size_t largest = 0;
+	for (int i=0; i<MAX_ALLOCATORS && dmq::_allocators[i]; i++)
+	{
+		if (dmq::_allocators[i]->GetBlockSize() > largest)
+			largest = dmq::_allocators[i]->GetBlockSize();
+	}
+	size_t n = 0;
+	// By size, as xalloc_print_pool_config() does (heap-blocks mode creates
+	// allocators in first-use order)
+	for (size_t size = 1; size != 0 && size <= largest && n < maxPools; size <<= 1)
+	{
+		dmq::Allocator* allocator = dmq::find_allocator(size);
+		if (allocator == NULL)
+			continue;
+		// A block over 4 GB (only a direct xmalloc() can ask for one) reads as UINT32_MAX
+		const size_t blockSize = allocator->GetBlockSize();
+		stats[n].blockSize = static_cast<uint64_t>(blockSize) > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(blockSize);
+		stats[n].blocksInUse = allocator->GetBlocksInUse();
+		stats[n].peakBlocks = allocator->GetBlockCount();
+		stats[n].capacity = allocator->GetMaxBlocks();
+		n++;
+	}
+	dmq::get_mutex().unlock();
+	return n;
 }
 
 /// Output xallocator usage statistics

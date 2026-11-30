@@ -8,6 +8,7 @@
 #include "messages/AlarmMsg.h"
 #include "messages/HeartbeatMsg.h"
 #include "messages/CoreDumpMsg.h"
+#include "messages/StatusRequestMsg.h"
 
 namespace pumptron {
 
@@ -19,6 +20,7 @@ extern dmq::serialization::serializer::Serializer<void(TelemetryMsg)>   serTelem
 extern dmq::serialization::serializer::Serializer<void(AlarmMsg)>       serAlarm;
 extern dmq::serialization::serializer::Serializer<void(HeartbeatMsg)>   serHeartbeat;
 extern dmq::serialization::serializer::Serializer<void(CoreDumpMsg)>    serCoreDump;
+extern dmq::serialization::serializer::Serializer<void(StatusRequestMsg)> serStatusRequest;
 
 } // namespace pumptron
 

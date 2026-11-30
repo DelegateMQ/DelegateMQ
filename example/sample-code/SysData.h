@@ -6,7 +6,8 @@
 #include "SysDataTypes.h"
 
 /// @brief SysData stores common data accessible by any system thread. This class
-/// is thread-safe.
+/// is thread-safe: a mutex guards the data, and subscribers are called after it
+/// is released (see SetSystemMode()). Compare SysDataNoLock, which needs no lock.
 class SysData
 {
 public:

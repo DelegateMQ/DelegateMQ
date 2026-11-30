@@ -44,6 +44,8 @@
 #include "extras/util/Timer.h"
 #include "port/os/common/ThreadMsg.h"
 #include "port/os/common/StartGate.h"
+#include "port/os/common/StackWatermark.h"
+#include "port/os/common/ThreadPriority.h"
 #include "CmsisRtos2DelegateQueue.h"
 #include "cmsis_os2.h"
 #include <string>
@@ -79,6 +81,8 @@ public:
         float invoke_max_window_ms;  // Max execution since last snapshot
         float invoke_max_all_ms;     // All-time max execution
         uint64_t dispatch_count;      // Total dispatches (all-time)
+        uint32_t stack_size;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
+        uint32_t stack_free_min;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
     };
 #endif
 
@@ -119,6 +123,15 @@ public:
     /// Returns true if the calling thread is this thread
     virtual bool IsCurrentThread() override;
 
+    /// Set the priority as a portable band (port/os/common/ThreadPriority.h),
+    /// placed across this kernel's range, or where DMQ_PRIORITY_BAND_* in the
+    /// config puts it. Can be called before or after CreateThread().
+    /// @param band the band
+    /// @param step native levels within the band: +1 more urgent, -1 less.
+    /// A step that would reach the next band faults (DMQ_ASSERT).
+    /// @return true
+    bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
+
     /// Set the thread priority.
     /// Can be called before or after CreateThread().
     void SetThreadPriority(osPriority_t priority);
@@ -131,9 +144,64 @@ public:
     /// Get current queue size
     size_t GetQueueSize();
 
+    /// The thread's stack size in bytes: what the kernel gave it
+    /// (osThreadGetStackSize()), which can be more than the
+    /// DMQ_CMSIS_RTOS2_STACK_BYTES requested (Zephyr's CMSIS-RTOS2 layer takes
+    /// stacks from a pool of CONFIG_CMSIS_V2_THREAD_MAX_STACK_SIZE). The
+    /// requested size before CreateThread() or if the kernel doesn't say.
+    uint32_t GetStackSize() const { return m_stackSize.load(); }
+
+    /// The least free stack the thread has had, in bytes (its high-water mark):
+    /// how close it came to overflowing. Callable from any thread, also after the
+    /// thread has exited (its last value). From osThreadGetStackSpace(), which
+    /// needs the kernel's stack watermarking (Keil RTX: OS_STACK_WATERMARK;
+    /// Zephyr: CONFIG_INIT_STACKS and CONFIG_THREAD_STACK_INFO). It returns 0
+    /// without it, which this reports as dmq::STACK_UNKNOWN, as before
+    /// CreateThread().
+    uint32_t GetStackFreeMin();
+
     /// Sleep for a duration.
     /// @param[in] timeout - the duration to sleep.
     static void Sleep(dmq::Duration timeout);
+
+    /// Optional: the thread's stack from the application instead of the
+    /// kernel's allocator (osThreadAttr_t::stack_mem). Call before CreateThread().
+    /// Its alignment is the implementation's: 8 bytes on Keil RTX5; on Zephyr,
+    /// define it with K_THREAD_STACK_DEFINE() and pass K_THREAD_STACK_SIZEOF().
+    /// The control blocks (thread, queues, semaphores) still come from the
+    /// implementation: Keil RTX5's object pools and Zephyr's slabs are static.
+    /// @param stackBuffer the stack, outliving the thread
+    /// @param stackSizeBytes its size in bytes
+    /// @note With an application stack, deleting this Thread from its own
+    /// callback faults (DMQ_ASSERT): the thread still runs on that stack. Exit it
+    /// from its callback, and delete it from another thread.
+    void SetStackMem(void* stackBuffer, uint32_t stackSizeBytes);
+
+    /// Bytes SetQueueMem() needs for a queue of maxQueueSize messages (the
+    /// constructor's; 0 is dmq::DEFAULT_QUEUE_SIZE, as there): two lanes of
+    /// bytesPerMessage each, each rounded up to 8 bytes. bytesPerMessage is the implementation's storage
+    /// for one pointer-sized message: sizeof(void*) on Zephyr and the FreeRTOS
+    /// CMSIS-RTOS2 wrapper; osRtxMessageQueueMemSize(1, sizeof(void*)) (16) on
+    /// Keil RTX5, which adds a header to each message.
+    static constexpr uint32_t QueueMemSize(size_t maxQueueSize = 0, uint32_t bytesPerMessage = sizeof(void*))
+    {
+        return CmsisRtos2DelegateQueue::MemSize(maxQueueSize == 0 ? dmq::DEFAULT_QUEUE_SIZE : maxQueueSize,
+                                                bytesPerMessage);
+    }
+
+    /// Optional: the message queue's storage from the application instead of
+    /// the kernel's allocator (osMessageQueueAttr_t::mq_mem; Zephyr's
+    /// CMSIS-RTOS2 layer otherwise takes it from the heap). Call before
+    /// CreateThread().
+    /// @code
+    /// alignas(8) static uint8_t queueMem[dmq::os::Thread::QueueMemSize(16)];
+    /// dmq::os::Thread worker("Worker", 16);
+    /// worker.SetQueueMem(queueMem, sizeof(queueMem));
+    /// @endcode
+    /// @param queueBuffer at least QueueMemSize(maxQueueSize) bytes, 8-byte
+    ///        aligned, outliving the thread
+    /// @param bytes its size; split evenly between the two lanes
+    void SetQueueMem(void* queueBuffer, uint32_t bytes);
 
     virtual bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg) override;
 
@@ -233,6 +301,30 @@ private:
     /// @return true if expired, with the time since the thread was last alive in stalledFor.
     bool WatchdogExpired(dmq::Duration& stalledFor);
 
+    /// Free stack of thread in bytes (osThreadGetStackSpace()), or STACK_UNKNOWN
+    static uint32_t MeasureStackFree(osThreadId_t thread);
+
+    /// Record the thread's final stack reading; on this thread, before it can exit
+    void FinishStackWatermark();
+
+    /// Wait for a thread on an application stack to leave Run() and park (see
+    /// Process()), then terminate it, so its stack can be reused or freed
+    void ReapUserStackThread(osThreadId_t thread);
+
+    // SetStackMem(): the application's stack, or nullptr (the kernel's)
+    void* m_stackMem = nullptr;
+    uint32_t m_stackMemSize = 0;
+    // The running thread is on m_stackMem. It doesn't end itself (osThreadExit()
+    // could leave it on that stack after ExitThread() returns): once Run()
+    // returns it parks, and ExitThread() (or, after a self-exit, the next
+    // CreateThread() or the destructor) terminates it from another thread.
+    bool m_userStack = false;
+    std::atomic<bool> m_threadParked{false};    // it has left Run() for good
+    osThreadId_t m_parkedThread = NULL;         // exited itself, not yet terminated
+
+    detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()
+    std::atomic<uint32_t> m_stackSize{0};      // GetStackSize(); set by the constructor and CreateThread()
+
     /// Get registry head using the "Immortal" Pattern
     static CmsisRtos2Thread*& GetWatchdogHead();
 
@@ -246,7 +338,8 @@ private:
     const dmq::Duration m_dispatchTimeout;
     osPriority_t m_priority;
 
-    osThreadId_t m_thread = NULL;
+    // Atomic: another thread polls it (GetThreadId()) while a self-exit clears it
+    std::atomic<osThreadId_t> m_thread{NULL};
     CmsisRtos2DelegateQueue m_queue;
 
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)
@@ -288,15 +381,15 @@ private:
     size_t m_queueDepthMaxWindow = 0;
     size_t m_queueDepthMaxAll = 0;
 
-    dmq::Duration m_latencyTotalWindow = dmq::Duration(0);
+    dmq::HighResClock::duration m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     uint32_t m_latencyCountWindow = 0;
-    dmq::Duration m_latencyMaxWindow = dmq::Duration(0);
-    dmq::Duration m_latencyMaxAll = dmq::Duration(0);
+    dmq::HighResClock::duration m_latencyMaxWindow = dmq::HighResClock::duration::zero();
+    dmq::HighResClock::duration m_latencyMaxAll = dmq::HighResClock::duration::zero();
 
-    dmq::Duration m_invokeTotalWindow = dmq::Duration(0);
+    dmq::HighResClock::duration m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     uint32_t m_invokeCountWindow = 0;
-    dmq::Duration m_invokeMaxWindow = dmq::Duration(0);
-    dmq::Duration m_invokeMaxAll = dmq::Duration(0);
+    dmq::HighResClock::duration m_invokeMaxWindow = dmq::HighResClock::duration::zero();
+    dmq::HighResClock::duration m_invokeMaxAll = dmq::HighResClock::duration::zero();
 
     uint64_t m_dispatchCountAll = 0;
 #endif

@@ -201,9 +201,47 @@ namespace dmq
     using Duration = typename Clock::duration;
     using TimePoint = typename Clock::time_point;
 
-    // --- THIS_THREAD (sleep_for / yield / GetCurrent) SELECTION ---
-    // Portable equivalents of std::this_thread::sleep_for()/yield() for the
-    // calling thread, plus GetCurrent(): the dmq::IThread whose worker is the
+    // --- HIGH-RESOLUTION CLOCK SELECTION ---
+    /// @brief A monotonic clock for timing short spans: microseconds or better
+    /// where the platform has a source, where dmq::Clock (an RTOS tick, often
+    /// 1 ms) shows a sub-millisecond span as 0. The threads time ThreadStats'
+    /// dispatch latency and run time with it. Its time points are a separate
+    /// type from dmq::TimePoint (a different epoch): use it for durations
+    /// (now() - start), not deadlines or timers. ISR-safe on every port. Source:
+    /// | Port | Source |
+    /// |---|---|
+    /// | Desktop (stdlib, Win32, Qt, POSIX) | std::chrono::steady_clock |
+    /// | FreeRTOS | ESP-IDF: esp_timer_get_time(); Win32/POSIX simulators: steady_clock; Cortex-M: tick + SysTick progress (port/os/common/SysTickInterpolation.h); else tick resolution |
+    /// | ThreadX | Linux/Win32 simulation: steady_clock; Cortex-M: tick + SysTick progress; else tick resolution |
+    /// | Zephyr | the hardware cycle counter (k_cycle_get_64/32) |
+    /// | CMSIS-RTOS2 | the kernel system timer (osKernelGetSysTimerCount()) |
+    /// | NuttX | CLOCK_MONOTONIC (dmq::Clock itself) |
+    /// | Bare metal | dmq::Clock (g_ticks) |
+#if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
+    using HighResClock = std::chrono::steady_clock;
+#elif defined(DMQ_THREAD_FREERTOS)
+    using HighResClock = dmq::os::FreeRTOSHighResClock;
+#elif defined(DMQ_THREAD_THREADX)
+    using HighResClock = dmq::os::ThreadXHighResClock;
+#elif defined(DMQ_THREAD_ZEPHYR)
+    using HighResClock = dmq::os::ZephyrHighResClock;
+#elif defined(DMQ_THREAD_CMSIS_RTOS2)
+    using HighResClock = dmq::os::CmsisRtos2HighResClock;
+#elif defined(DMQ_THREAD_NUTTX)
+    using HighResClock = dmq::os::NuttXClock;
+#else
+    using HighResClock = dmq::os::BareMetalClock;
+#endif
+
+    // --- THIS_THREAD (sleep_for / sleep_until / yield / GetCurrent) SELECTION ---
+    // Portable equivalents of std::this_thread::sleep_for()/sleep_until()/yield()
+    // for the calling thread. sleep_until() takes a dmq::TimePoint (a time
+    // point of another clock doesn't compile) and wakes at that absolute time,
+    // so a periodic loop (next += period; sleep_until(next)) doesn't drift by
+    // its own run time; it uses the kernel's absolute wake where there is one
+    // (FreeRTOS xTaskDelayUntil, CMSIS-RTOS2 osDelayUntil, Zephyr
+    // K_TIMEOUT_ABS_MS, NuttX clock_nanosleep TIMER_ABSTIME). Plus
+    // GetCurrent(): the dmq::IThread whose worker is the
     // calling thread, or nullptr (registered by dmq::CurrentThreadScope in
     // IThread.h). Exists so library internals that need to delay or yield
     // (e.g. RetryMonitor backoff) aren't forced to pull in a full
@@ -306,6 +344,12 @@ namespace dmq
     inline constexpr size_t CMSIS_RTOS2_STACK_BYTES = DMQ_CMSIS_RTOS2_STACK_BYTES;
     inline constexpr size_t NUTTX_STACK_BYTES = DMQ_NUTTX_STACK_BYTES;
 
+    /// @brief What Thread::GetStackSize() and GetStackFreeMin() return when the
+    /// port can't tell: the desktop ports, and RTOS builds without the kernel
+    /// option that tracks stack use (see each port's GetStackFreeMin()).
+    /// Never a real size, and never 0, which would read as an overflow.
+    inline constexpr uint32_t STACK_UNKNOWN = 0xFFFFFFFFu;
+
     /// @brief Default dmq::os::Thread priority on the ThreadX, Zephyr (passed to
     /// K_PRIO_PREEMPT()) and NuttX (SCHED_FIFO) ports. SetThreadPriority()
     /// overrides it per thread.
@@ -314,6 +358,25 @@ namespace dmq
     inline constexpr int THREADX_THREAD_PRIORITY = DMQ_THREADX_THREAD_PRIORITY;
     inline constexpr int ZEPHYR_THREAD_PRIORITY = DMQ_ZEPHYR_THREAD_PRIORITY;
     inline constexpr int NUTTX_THREAD_PRIORITY = DMQ_NUTTX_THREAD_PRIORITY;
+
+    /// @brief The most detailed log level compiled in (0 none, 1 errors,
+    /// 2 warnings, 3 info, 4 debug) and the longest log line in bytes with the
+    /// NUL (extras/util/Log.h).
+    /// Override via DMQ_LOG_LEVEL and DMQ_LOG_LINE_SIZE in delegatemqconfig.h.
+    inline constexpr int LOG_LEVEL = DMQ_LOG_LEVEL;
+    inline constexpr size_t LOG_LINE_SIZE = DMQ_LOG_LINE_SIZE;
+    static_assert(DMQ_LOG_LINE_SIZE >= 2, "DMQ_LOG_LINE_SIZE must be at least 2 (one character and the NUL)");
+
+    /// @brief Native priority of each dmq::os::ThreadPriority band on the RTOS
+    /// ports, least urgent first (IDLE ... TIME_CRITICAL); PRIORITY_BAND_AUTO
+    /// lets the port place that band itself. Desktop ports ignore these.
+    /// Override via DMQ_PRIORITY_BAND_IDLE ... DMQ_PRIORITY_BAND_TIME_CRITICAL
+    /// in delegatemqconfig.h.
+    inline constexpr int PRIORITY_BAND_AUTO = DMQ_PRIORITY_BAND_AUTO;
+    inline constexpr int PRIORITY_BANDS[7] = {
+        DMQ_PRIORITY_BAND_IDLE, DMQ_PRIORITY_BAND_LOWEST, DMQ_PRIORITY_BAND_BELOW_NORMAL,
+        DMQ_PRIORITY_BAND_NORMAL, DMQ_PRIORITY_BAND_ABOVE_NORMAL, DMQ_PRIORITY_BAND_HIGHEST,
+        DMQ_PRIORITY_BAND_TIME_CRITICAL };
 
     /// @brief Fallback queue size (maxQueueSize == 0) for the desktop
     /// stdlib/Win32 Thread ports only, which back their queue with a plain
@@ -342,6 +405,15 @@ namespace dmq
     /// Override via DMQ_MAX_PARTICIPANTS in delegatemqconfig.h.
     inline constexpr size_t MAX_PARTICIPANTS = DMQ_MAX_PARTICIPANTS;
 
+    /// @brief Most entries xalloc_get_pool_stats() can fill: the fixed-block
+    /// allocator's block sizes (11 static pools with DMQ_XALLOCATOR_STATIC_POOLS,
+    /// else DMQ_XALLOCATOR_MAX_ALLOCATORS). Size an XallocPoolStats array with it.
+#if defined(DMQ_XALLOCATOR_STATIC_POOLS)
+    inline constexpr size_t XALLOC_MAX_POOLS = 11;
+#else
+    inline constexpr size_t XALLOC_MAX_POOLS = DMQ_XALLOCATOR_MAX_ALLOCATORS;
+#endif
+
     /// @brief serialize (msg_serialize.h) limits: max string length, max container
     /// element count and max nesting depth of serialize::I objects.
     /// Override via DMQ_SERIALIZE_MAX_STRING_SIZE, DMQ_SERIALIZE_MAX_CONTAINER_SIZE
@@ -362,6 +434,33 @@ namespace dmq
     /// Override via DMQ_NETWORK_NODE_MAX_TOPICS in delegatemqconfig.h, or per-instantiation
     /// via NetworkNode's MaxTopics template parameter.
     inline constexpr size_t NETWORK_NODE_MAX_TOPICS = DMQ_NETWORK_NODE_MAX_TOPICS;
+
+    /// @brief ServiceLink: requests in flight at once per link (fixed table).
+    /// Override via DMQ_SERVICE_MAX_PENDING in delegatemqconfig.h.
+    inline constexpr size_t SERVICE_MAX_PENDING = DMQ_SERVICE_MAX_PENDING;
+
+    /// @brief ServiceLink: services per link (AddService()).
+    /// Override via DMQ_SERVICE_MAX_SERVICES in delegatemqconfig.h.
+    inline constexpr size_t SERVICE_MAX_SERVICES = DMQ_SERVICE_MAX_SERVICES;
+
+    /// @brief ServiceLink: routes per link (AddRoute(), one per peer).
+    /// Override via DMQ_SERVICE_MAX_ROUTES in delegatemqconfig.h.
+    inline constexpr size_t SERVICE_MAX_ROUTES = DMQ_SERVICE_MAX_ROUTES;
+
+    /// @brief Default SpyReporter send queue size (messages waiting to go to dmq-spy).
+    /// Override via DMQ_SPY_REPORTER_QUEUE_SIZE in delegatemqconfig.h, or per
+    /// instance via SpyReporter's constructor.
+    inline constexpr size_t SPY_REPORTER_QUEUE_SIZE = DMQ_SPY_REPORTER_QUEUE_SIZE;
+
+    /// @brief Default NodeReporter send queue size.
+    /// Override via DMQ_NODE_REPORTER_QUEUE_SIZE in delegatemqconfig.h, or per
+    /// instance via NodeReporter's constructor.
+    inline constexpr size_t NODE_REPORTER_QUEUE_SIZE = DMQ_NODE_REPORTER_QUEUE_SIZE;
+
+    /// @brief Default NodeReporter heartbeat period.
+    /// Override via DMQ_NODE_REPORTER_HEARTBEAT_MS in delegatemqconfig.h, or per
+    /// instance via NodeReporter::Start().
+    inline constexpr std::chrono::milliseconds NODE_REPORTER_HEARTBEAT{DMQ_NODE_REPORTER_HEARTBEAT_MS};
 
     /// @brief Max messages drained per NetworkNode::ReceiverThread() tick.
     /// Override via DMQ_NETWORK_NODE_MAX_WORK in delegatemqconfig.h.
@@ -405,13 +504,23 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
 
-    /// @brief STM32 UART transport sizes and timeouts.
+    /// @brief Framed stream (UART) transport sizes and timeouts.
     /// Override via DMQ_UART_RX_RING_SIZE / DMQ_UART_MAX_PAYLOAD /
-    /// DMQ_UART_TX_TIMEOUT_MS / DMQ_UART_FRAME_TIMEOUT_MS in delegatemqconfig.h.
+    /// DMQ_UART_TX_TIMEOUT_MS / DMQ_UART_FRAME_TIMEOUT_MS /
+    /// DMQ_UART_RECV_TIMEOUT_MS in delegatemqconfig.h.
     inline constexpr size_t UART_RX_RING_SIZE = DMQ_UART_RX_RING_SIZE;
     inline constexpr size_t UART_MAX_PAYLOAD = DMQ_UART_MAX_PAYLOAD;
     inline constexpr std::chrono::milliseconds UART_TX_TIMEOUT{ DMQ_UART_TX_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UART_FRAME_TIMEOUT{ DMQ_UART_FRAME_TIMEOUT_MS };
+    inline constexpr std::chrono::milliseconds UART_RECV_TIMEOUT{ DMQ_UART_RECV_TIMEOUT_MS };
+
+    /// @brief Shared-memory ring transport (ShmRingTransport) defaults: slots per
+    /// direction, max payload per message, and the receive wait with a doorbell.
+    /// Override via DMQ_SHM_SLOT_COUNT / DMQ_SHM_MAX_PAYLOAD /
+    /// DMQ_SHM_RECV_TIMEOUT_MS in delegatemqconfig.h.
+    inline constexpr size_t SHM_SLOT_COUNT = DMQ_SHM_SLOT_COUNT;
+    inline constexpr size_t SHM_MAX_PAYLOAD = DMQ_SHM_MAX_PAYLOAD;
+    inline constexpr std::chrono::milliseconds SHM_RECV_TIMEOUT{ DMQ_SHM_RECV_TIMEOUT_MS };
 
     // --- MUTEX / LOCK SELECTION ---
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
@@ -653,18 +762,10 @@ namespace dmq
     }
 #endif
 
-// @TODO: Select the desired logging (see Port.cmake).
-#ifdef DMQ_LOG
-    #include <spdlog/spdlog.h>
-    #define LOG_INFO(...)    spdlog::info(__VA_ARGS__)
-    #define LOG_DEBUG(...)   spdlog::debug(__VA_ARGS__)
-    #define LOG_ERROR(...)   spdlog::error(__VA_ARGS__)
-#else
-    // No-op macros when logging disabled
-    #define LOG_INFO(...)    do {} while(0)
-    #define LOG_DEBUG(...)   do {} while(0)
-    #define LOG_ERROR(...)   do {} while(0)
-#endif
+// Logging: dmq::Log(), DMQ_LOG_ERR/WRN/INF/DBG and dmq::SetLogHandler(), on
+// every port (extras/util/Log.h). With DMQ_LOG (spdlog, desktop) the handler
+// starts as spdlog.
+#include "extras/util/Log.h"
 
 // @TODO: Select the desired template optimization level.
 // Enable DMQ_FORCE_OPTIMIZE_DEBUG in your build system (e.g. CMake) to force

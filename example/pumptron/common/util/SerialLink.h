@@ -84,6 +84,10 @@ public:
     dmq::os::Thread& GetSendThread() { return m_sendThread; }
     dmq::os::Thread& GetRecvThread() { return m_recvThread; }
 
+    /// Request/reply on this link (see ServiceLink.h), as NetworkNode::Services():
+    /// set up before or after Start(); requests and replies go out RELIABLE.
+    dmq::databus::ServiceLink& Services() { return m_services; }
+
     /// @brief Wire the reliability stack, register with DataBus and start threads.
     /// @param peerName  Name of the remote end, used in status signals.
     /// @param mode      Who drives the receive side (see class notes).
@@ -128,6 +132,13 @@ public:
             m_inTopics[i].adder(m_inTopics[i].serializer, m_inTopics[i].topic,
                                 m_inTopics[i].remoteId, *m_rxParticipant,
                                 m_inTopics[i].delivery);
+
+        // Request/reply: in on the receive participant, out (to the one peer)
+        // reliable
+        m_services.Attach(*m_rxParticipant);
+        m_services.AddRoute(0, m_reliable);
+        if (mode == RecvMode::INTERNAL_THREAD)
+            m_services.SetReceiveThread(&m_recvThread);
         for (size_t i = 0; i < m_outCount; ++i)
             ApplyOutgoing(m_outTopics[i]);
 
@@ -161,6 +172,13 @@ public:
     /// @brief Stop threads, unregister from DataBus and close the transport.
     void Stop()
     {
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (!m_running) return;
+        }
+        // First, with no lock held (it waits for a request or reply being
+        // handled): requests in flight complete with CANCELLED
+        m_services.Detach();
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (!m_running) return;
@@ -261,7 +279,11 @@ private:
     }
 
     void PollTick() { Poll(); }
-    void ProcessMonitor() { m_monitor.Process(); }
+    void ProcessMonitor()
+    {
+        m_monitor.Process();
+        m_services.ProcessTimeouts();   // async requests past their deadline
+    }
 
     void HandleCapExceeded(size_t n) { OnPeerCapExceeded(m_peerName, n); }
     void HandlePendingExceeded(size_t n) { OnPeerPendingExceeded(m_peerName, n); }
@@ -303,6 +325,9 @@ private:
     bool                    m_started = false;  ///< Set once by Start(); never cleared
     bool                    m_running = false;
     dmq::RecursiveMutex     m_mutex;
+
+    // Last: destroyed first, while the participants and transports it uses exist
+    dmq::databus::ServiceLink m_services;
 };
 
 } // namespace pumptron

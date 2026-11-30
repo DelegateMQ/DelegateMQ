@@ -32,23 +32,33 @@
 /// relative duration -- this computes that deadline from clock_gettime()
 /// plus the caller's relative timeout, the standard POSIX idiom.
 
+#include <nuttx/arch.h>
+#include <nuttx/irq.h>
+#include <limits.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <time.h>
 #include <chrono>
+#include <cstdint>
 
 namespace dmq::os {
 
     // =========================================================================
     // NuttXSemaphore
-    // Binary semaphore (max count 1), matching the semantics of the generic
-    // dmq::Semaphore this replaces: Signal() when already signaled is a
-    // no-op (not a counting semaphore), and Wait() consumes exactly one
-    // pending signal.
+    // A sem_t with a maximum count: 1 (the default) is binary, like the
+    // generic dmq::Semaphore (Signal() when already signaled returns false);
+    // more is dmq::CountingSemaphore. Wait() takes one.
     // =========================================================================
     class NuttXSemaphore {
     public:
-        NuttXSemaphore() {
-            sem_init(&m_sem, 0, 0);
+        /// @param initial count to start with
+        /// @param max highest count, at most SEM_VALUE_MAX; 1 (the default) is
+        ///        a binary semaphore, more is a counting one (dmq::CountingSemaphore)
+        explicit NuttXSemaphore(uint32_t initial = 0, uint32_t max = 1) : m_max(static_cast<int>(max)) {
+            DMQ_ASSERT_TRUE(max >= 1 && initial <= max && max <= static_cast<uint32_t>(SEM_VALUE_MAX));
+            const int err = sem_init(&m_sem, 0, initial);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         ~NuttXSemaphore() {
@@ -78,16 +88,25 @@ namespace dmq::os {
         }
 
         /// Called to signal a semaphore.
-        void Signal() {
+        /// @return false if the count was already at max (unchanged). sem_t
+        /// has no ceiling, so the check and the sem_post() run with
+        /// interrupts masked (up_irq_save(), as NuttXCriticalSection): no
+        /// thread or ISR can signal in between, so the count never passes max.
+        /// From a thread, the scheduler is locked too, so a waiter sem_post()
+        /// wakes runs after interrupts are back on, not inside the masked span.
+        bool Signal() {
+            const bool inIsr = up_interrupt_context();
+            if (!inIsr)
+                sched_lock();
+            const irqstate_t flags = up_irq_save();
             int val = 0;
-            if (sem_getvalue(&m_sem, &val) == 0) {
-                if (val <= 0) {
-                    sem_post(&m_sem);
-                }
-            } else {
-                // Fallback if sem_getvalue fails
-                sem_post(&m_sem);
-            }
+            bool ok = false;
+            if (!(sem_getvalue(&m_sem, &val) == 0 && val >= m_max))
+                ok = sem_post(&m_sem) == 0;
+            up_irq_restore(flags);
+            if (!inIsr)
+                sched_unlock();
+            return ok;
         }
 
         NuttXSemaphore(const NuttXSemaphore&) = delete;
@@ -95,6 +114,7 @@ namespace dmq::os {
 
     private:
         sem_t m_sem;
+        const int m_max;
     };
 
 } // namespace dmq::os

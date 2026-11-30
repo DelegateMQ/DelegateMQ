@@ -17,6 +17,7 @@ Description:
 Usage:
     > python run_databus_relay.py                 # run until Ctrl+C
     > python run_databus_relay.py --duration 30   # each node exits after 30 s
+    > python run_databus_relay.py --shm           # gateway <-> monitor over shared memory
     > python run_databus_relay.py --config Debug
 """
 
@@ -100,28 +101,46 @@ def main():
         default=0,
         help="Seconds each node runs before exiting on its own (default: 0 = until Ctrl+C)."
     )
+    parser.add_argument(
+        "--shm",
+        action="store_true",
+        help="Gateway <-> monitor over shared memory instead of the named pipe / Unix socket."
+    )
     args = parser.parse_args()
 
     base_path = os.path.dirname(os.path.abspath(__file__))
     other_config = "Debug" if args.config == "Release" else "Release"
 
+    # build_all.py (scripts/03-05) builds outside the source tree, in
+    # out/<platform>/<project path>/<variant> (see scripts/full_suite.py):
+    # out/windows/example/sample-projects/databus/relay/gateway/default/Release/...
+    # A manual build goes in each node's build/. Both are searched; the newest wins.
+    repo_root = os.path.normpath(os.path.join(base_path, "..", "..", "..", ".."))
+    out_platform = os.environ.get("DMQ_OUT_PLATFORM") or ("windows" if IS_WINDOWS else "linux")
+    out_base = os.path.join(repo_root, "out", out_platform,
+                            os.path.relpath(base_path, repo_root))
+
     to_launch = []
     for node in NODES:
         exe = node["exe"] + EXE_SUFFIX
+        build_dirs = [os.path.join(base_path, node["dir"], "build"),
+                      os.path.join(out_base, node["dir"], "default")]
         # Preferred config first; the other config (or a single-config build) only as fallback.
-        exe_path = get_newest_exe(base_path, [f"{node['dir']}/build/{args.config}/{exe}"])
+        exe_path = get_newest_exe(base_path, [os.path.join(d, args.config, exe) for d in build_dirs])
         if not exe_path:
-            exe_path = get_newest_exe(base_path, [
-                f"{node['dir']}/build/{other_config}/{exe}",
-                f"{node['dir']}/build/{exe}",
-            ])
+            exe_path = get_newest_exe(base_path,
+                [os.path.join(d, other_config, exe) for d in build_dirs] +
+                [os.path.join(d, exe) for d in build_dirs])
         if not exe_path:
-            print(f"ERROR: {node['name']} ({exe}) not found under {node['dir']}/build/. Build the sample first.")
+            print(f"ERROR: {node['name']} ({exe}) not found. Searched under:")
+            for d in build_dirs:
+                print(f"  {d}")
+            print("Build the sample first.")
             sys.exit(1)
         to_launch.append((node["name"], exe_path))
 
     print("--- Starting DataBus Relay Sample ---")
-    ipc = "named pipe" if IS_WINDOWS else "Unix socket"
+    ipc = "shared memory" if args.shm else ("named pipe" if IS_WINDOWS else "Unix socket")
     print(f"  sensor (A) <--- UDP ---> gateway (B) <--- {ipc} ---> monitor (C)")
     print(f"  Duration: {args.duration} s" if args.duration > 0 else "  Duration: until Ctrl+C")
 
@@ -129,8 +148,10 @@ def main():
     processes = []
     for name, exe_path in to_launch:
         print(f"Launching {name}: {exe_path}")
-        processes.append(launch_process(exe_path, node_args, os.path.dirname(exe_path)))
-        time.sleep(1.0)  # Windows: gateway must create the pipe before the monitor connects
+        # --shm: only the gateway and monitor are on the shared-memory hop
+        extra = ["--shm"] if args.shm and name in ("Gateway", "Monitor") else []
+        processes.append(launch_process(exe_path, node_args + extra, os.path.dirname(exe_path)))
+        time.sleep(1.0)  # gateway must create the pipe (Windows) or shared memory before the monitor attaches
 
     print("\nAll nodes started.")
     print("Terminate this script (Ctrl+C) to stop all processes.")

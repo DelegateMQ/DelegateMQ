@@ -1,80 +1,130 @@
+/// @file
+/// @brief Publishing and subscribing to DataBus topics, in the shape
+/// docs/APP-GUIDE.md recommends: a component that owns its thread, subscribes
+/// in Start() with a two-argument MakeDelegate plus &m_thread, handles
+/// `const T&`, stores its connections, and drains its thread in Stop().
+///
+/// Also shows a synchronous subscriber, the error signal, and the last-value
+/// cache (a subscriber that joins late gets the newest value at once).
+
 #include "DataBus.h"
 #include "DelegateMQ.h"
+#include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <string>
-#include <atomic>
-#include <thread>
 
 #if defined(DMQ_DATABUS)
 
-using namespace std;
+using namespace dmq;
 using namespace dmq::os;
+using namespace dmq::databus;
+using namespace std;
 
 namespace Example
 {
+    // Topic names and their types in one place. In an application this is a
+    // header shared by every publisher and subscriber: one C++ type per topic.
+    namespace Topics
+    {
+        constexpr const char* TEMP   = "example/sensor/temp";     // TempMsg
+        constexpr const char* STATUS = "example/system/status";   // std::string
+    }
+
+    struct TempMsg
+    {
+        uint32_t seq = 0;
+        float celsius = 0.0f;
+    };
+
+    // -------------------------------------------------------------------------
+    // A subscriber component: its handlers run on its own thread
+    // -------------------------------------------------------------------------
+    class TempMonitor
+    {
+    public:
+        explicit TempMonitor(const char* name) : m_name(name), m_thread(name) {}
+        ~TempMonitor() { Stop(); }
+
+        void Start()
+        {
+            m_thread.CreateThread();
+
+            // The thread goes to Subscribe() as a pointer, not into MakeDelegate()
+            m_tempConn = DataBus::Subscribe<TempMsg>(Topics::TEMP,
+                MakeDelegate(this, &TempMonitor::OnTemp), &m_thread);
+
+            // Last-value cache: if a status was published before this subscribe
+            // (and the cache is on for the topic), it is delivered right away
+            QoS qos;
+            qos.lastValueCache = true;
+            m_statusConn = DataBus::Subscribe<std::string>(Topics::STATUS,
+                MakeDelegate(this, &TempMonitor::OnStatus), &m_thread, qos);
+        }
+
+        void Stop()
+        {
+            m_tempConn.Disconnect();
+            m_statusConn.Disconnect();
+            m_thread.ExitThread();      // runs what is still queued, while members are alive
+        }
+
+        int TempCount() const { return m_tempCount; }
+
+    private:
+        void OnTemp(const TempMsg& msg)          // on m_thread
+        {
+            m_tempCount++;
+            cout << "[" << m_name << "] temp #" << msg.seq << ": " << msg.celsius << " C\n";
+        }
+
+        void OnStatus(const std::string& status) // on m_thread
+        {
+            cout << "[" << m_name << "] status: " << status << "\n";
+        }
+
+        const char* m_name;
+        Thread m_thread;
+        ScopedConnection m_tempConn;
+        ScopedConnection m_statusConn;
+        std::atomic<int> m_tempCount{ 0 };
+    };
+
     void DataBusExample()
     {
         cout << "DataBusExample" << endl;
 
-        // Reset the DataBus to a clean state
-        dmq::databus::DataBus::ResetForTesting();
+        // Report errors (a type mismatch, a failed remote send) from the start
+        auto errorConn = DataBus::SubscribeError([](const dmq::xstring& topic, DelegateError err) {
+            cout << "[DataBus] error " << static_cast<int>(err) << " on " << topic.c_str() << "\n";
+        });
 
-        // 1. Simple Synchronous Subscription
-        {
-            // Subscribe to "sensor/temp" topic
-            auto conn = dmq::databus::DataBus::Subscribe<float>("sensor/temp", [](float value) {
-                cout << "Received temp: " << value << " C" << endl;
-            });
+        TempMonitor monitor("TempMonitor");
+        monitor.Start();
 
-            // Publish to "sensor/temp" topic
-            dmq::databus::DataBus::Publish<float>("sensor/temp", 25.5f);
-        }
+        // A synchronous subscriber (no thread) runs on the publisher's thread.
+        // Fine for a short handler that is safe on every thread that publishes.
+        auto syncConn = DataBus::Subscribe<TempMsg>(Topics::TEMP, [](const TempMsg& msg) {
+            if (msg.celsius > 30.0f)
+                cout << "[sync] over 30 C, on the publisher's thread\n";
+        });
 
-        // 2. Different types on different topics
-        {
-            // Subscribe to "system/status" topic
-            auto conn = dmq::databus::DataBus::Subscribe<string>("system/status", [](string status) {
-                cout << "System status: " << status << endl;
-            });
+        // Publish: every subscriber gets a copy
+        DataBus::Publish<std::string>(Topics::STATUS, "OK");
+        for (uint32_t i = 1; i <= 3; i++)
+            DataBus::Publish<TempMsg>(Topics::TEMP, TempMsg{ i, 20.0f + 5.0f * i });
 
-            // Publish to "system/status" topic
-            dmq::databus::DataBus::Publish<string>("system/status", "OK");
-        }
-        
-        // 3. Multiple subscribers
-        {
-            auto conn1 = dmq::databus::DataBus::Subscribe<int>("count", [](int c) { cout << "Sub 1 count: " << c << endl; });
-            auto conn2 = dmq::databus::DataBus::Subscribe<int>("count", [](int c) { cout << "Sub 2 count: " << c << endl; });
+        // A subscriber that joins late gets the cached status at once, then
+        // only the temperatures published from now on
+        TempMonitor lateJoiner("LateJoiner");
+        lateJoiner.Start();
+        DataBus::Publish<TempMsg>(Topics::TEMP, TempMsg{ 4, 22.5f });
 
-            dmq::databus::DataBus::Publish<int>("count", 1);
-        }
-
-        // 4. Asynchronous Subscription on a worker thread
-        {
-            cout << "Testing Async Subscription on worker thread..." << endl;
-            
-            // Create and start a worker thread
-            Thread workerThread("DataBusWorker");
-            workerThread.CreateThread();
-
-            atomic<bool> received{false};
-
-            // Subscribe to "async/topic" and specify the worker thread for callback execution
-            auto conn = dmq::databus::DataBus::Subscribe<int>("async/topic", [&](int val) {
-                cout << "Async callback received value: " << val << " on thread: " << Thread::GetCurrentThreadId() << endl;
-                received = true;
-            }, &workerThread);
-
-            // Publish to "async/topic"
-            dmq::databus::DataBus::Publish<int>("async/topic", 123);
-
-            // Wait for the callback to be processed on the worker thread
-            while (!received) {
-                this_thread::sleep_for(chrono::milliseconds(10));
-            }
-
-            workerThread.ExitThread();
-        }
+        // Shut down: stop the subscribers (each drains its thread), then the rest
+        monitor.Stop();
+        lateJoiner.Stop();
+        cout << "TempMonitor got " << monitor.TempCount() << " temps, LateJoiner got "
+             << lateJoiner.TempCount() << " (expected 4 and 1)" << endl;
     }
 }
 

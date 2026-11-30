@@ -6,8 +6,50 @@
 #include <atomic>
 #include <list>
 #include <new>
+#include <type_traits>
 
 namespace dmq::util {
+
+namespace detail {
+/// A lock that is never destroyed (it must outlive the last Timer destructor
+/// at shutdown) and, where it can be taken in an interrupt, needs no run-time
+/// initialization either.
+///
+/// Every embedded port's dmq::CriticalSection is trivially destructible, with
+/// constant member initializers: a plain static is then constant-initialized,
+/// so the compiler emits no thread-safe-static guard. That matters in an ISR:
+/// ESP-IDF's GCC calls __cxa_guard_acquire() on every pass through a guarded
+/// static, and that takes a FreeRTOS semaphore. An interrupt calling
+/// Timer::Start() hit it and the interrupt watchdog fired (found on an
+/// ESP32-S3, boards/esp32s3-devkitc).
+///
+/// A desktop lock (std::recursive_mutex) has a destructor and no ISR to worry
+/// about: built in static storage on first use, never destroyed.
+template <class Lock, bool = std::is_trivially_destructible_v<Lock>>
+struct ImmortalLock
+{
+    static Lock& Get()
+    {
+        alignas(Lock) static char storage[sizeof(Lock)];
+        static Lock* lock = new (storage) Lock();
+        return *lock;
+    }
+};
+
+template <class Lock>
+struct ImmortalLock<Lock, true>
+{
+    static Lock& Get()
+    {
+#if defined(__cpp_constinit)
+        constinit static Lock lock;     // a compile error if it needed run-time init
+#else
+        static Lock lock;               // constant-initialized: no guard
+#endif
+        return lock;
+    }
+};
+} // namespace detail
 
 /// @brief A thread-safe timer class that provides periodic or one-shot callbacks.
 ///
@@ -151,7 +193,8 @@ private:
     Timer& operator=(const Timer&);
 
     /// Called to check for expired timers and callback registered clients.
-    bool CheckExpired();
+    /// @param[out] fellBehind set if a periodic timer missed whole periods
+    bool CheckExpired(bool& fellBehind);
 
     /// Get list head using the "Immortal" Pattern
     static Timer*& GetTimersHead()
@@ -170,11 +213,10 @@ private:
     /// (see GetProcessLock()).
     static dmq::CriticalSection& GetLock()
     {
-        // Static storage, constructed on first use and NEVER destroyed: the lock
-        // must outlive the last Timer destructor at app shutdown. Not the heap.
-        alignas(dmq::CriticalSection) static char storage[sizeof(dmq::CriticalSection)];
-        static dmq::CriticalSection* lock = new (storage) dmq::CriticalSection();
-        return *lock;
+        // NEVER destroyed: the lock must outlive the last Timer destructor at
+        // app shutdown. Not the heap. On the embedded ports also no run-time
+        // initialization, so an ISR can take it (see detail::ImmortalLock)
+        return detail::ImmortalLock<dmq::CriticalSection>::Get();
     }
 
     /// Held by ProcessTimers() from finding the expired timers until their

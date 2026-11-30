@@ -183,6 +183,10 @@
     #warning "Serialize implementation not found."
 #endif
 
+// Raw-copy serializer, alongside whichever serializer is selected above: no
+// dependencies, for peers that share an ABI (e.g. two cores over shared memory)
+#include "port/serialize/raw/RawSerializer.h"
+
 #if defined(DMQ_TRANSPORT_ZEROMQ)
     #include "extras/dispatcher/Dispatcher.h"
     #include "port/transport/zeromq/ZeroMqTransport.h"
@@ -269,6 +273,10 @@
 // IsrDelegate needs only dmq::CriticalSection too: every port, bare metal included
 #include "extras/util/IsrDelegate.h"
 
+// SpscRing: lock-free single-producer/single-consumer ring, plain 32-bit
+// atomic loads and stores only: every port, bare metal included
+#include "extras/util/SpscRing.h"
+
 // TimerDelegate/AsyncInvoke/TransportMonitor/ThreadMonitor/RetryMonitor/
 // ReliableTransport/RemoteDispatcher all take or operate on a dmq::IThread&
 // (RetryMonitor/ReliableTransport indirectly, via TransportMonitor), which
@@ -286,6 +294,7 @@
 // DMQ_TRANSPORT_* guard here.
 #if !defined(DMQ_THREAD_NONE)
     #include "extras/util/TimerDelegate.h"
+    #include "extras/util/OneShotTimer.h"
     #include "extras/util/AsyncInvoke.h"
     #include "extras/util/TransportMonitor.h"
     #include "extras/util/ThreadMonitor.h"
@@ -298,6 +307,9 @@
     #include "extras/databus/DataBus.h"
     #include "extras/databus/Participant.h"
     #include "extras/databus/DeadlineSubscription.h"
+    #if defined(DMQ_HAS_THREADING)
+        #include "extras/databus/ServiceLink.h"     // request/reply on a DataBus link
+    #endif
 #endif
 
 

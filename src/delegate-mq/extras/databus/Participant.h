@@ -17,6 +17,8 @@
 
 namespace dmq::databus {
 
+namespace detail { class ServiceLinkState; }
+
 // A Participant represents a remote node in the DataBus network.
 // It manages the transport and the remote channels for different signatures.
 //
@@ -25,6 +27,7 @@ namespace dmq::databus {
 class Participant {
     XALLOCATOR
     friend class DataBus;
+    friend class detail::ServiceLinkState;     // AttachInvoker()/DetachInvoker() (ServiceLink.h)
 public:
     Participant(dmq::transport::ITransport& transport) : m_transport(&transport) {}
 
@@ -283,6 +286,28 @@ public:
     }
 
 private:
+    /// Handle remoteId with a raw invoker instead of a RemoteChannel (a
+    /// ServiceLink's request/reply envelope). owner keeps the invoker alive
+    /// through a ProcessIncoming() that already looked it up. typeKey guards
+    /// the ID against a topic of another type. false: the ID is taken.
+    bool AttachInvoker(dmq::DelegateRemoteId remoteId, std::shared_ptr<void> owner,
+                       dmq::IRemoteInvoker* invoker, dmq::TypeKey typeKey) {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        if (m_channels.find(remoteId) != m_channels.end())
+            return false;
+        m_channels[remoteId] = { std::move(owner), invoker };
+        m_channelTypes.emplace(remoteId, typeKey);
+        return true;
+    }
+
+    /// Undo AttachInvoker(). A ProcessIncoming() already past the lookup keeps
+    /// the owner alive until its call returns.
+    void DetachInvoker(dmq::DelegateRemoteId remoteId) {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        m_channels.erase(remoteId);
+        m_channelTypes.erase(remoteId);
+    }
+
     // Get the remote ID for a topic.
     bool GetRemoteId(const dmq::xstring& topic, dmq::DelegateRemoteId& remoteId) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);

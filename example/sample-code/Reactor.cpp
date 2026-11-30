@@ -75,7 +75,7 @@ namespace Example
         void dispatchEvents() {
             // Simulate a simple event dispatch loop
             while (true) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));  // Wait for events
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));  // Wait for events
 
                 // For demonstration, just call each handler in the event map
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -84,24 +84,31 @@ namespace Example
                 }
 
                 // Exit the loop after some number of iterations (to avoid an infinite loop in this example)
-                static int count = 0;
-                if (++count > 5) break;
+                if (++count_ >= 3) break;
             }
         }
 
     private:
         std::map<EventType, DelegateMemberSp<EventHandler, void(void)>> eventHandlers_;
         std::mutex mutex_;
+        int count_ = 0;
     };
 
 
     void ReactorExample() {
         Reactor reactor;
 
+        // The reactor's delegates hold weak_ptrs: the caller owns the handlers
+        // and keeps them alive while events are dispatched. A handler destroyed
+        // meanwhile is skipped, not called through a dangling pointer.
+        auto timerHandler = xmake_shared<TimerEventHandler>();
+        auto readHandler = xmake_shared<IOReadEventHandler>();
+        auto writeHandler = xmake_shared<IOWriteEventHandler>();
+
         // Register event handlers
-        reactor.registerEvent(EventType::Timer, std::make_shared<TimerEventHandler>());
-        reactor.registerEvent(EventType::IORead, std::make_shared<IOReadEventHandler>());
-        reactor.registerEvent(EventType::IOWrite, std::make_shared<IOWriteEventHandler>());
+        reactor.registerEvent(EventType::Timer, timerHandler);
+        reactor.registerEvent(EventType::IORead, readHandler);
+        reactor.registerEvent(EventType::IOWrite, writeHandler);
 
         // Start the reactor to dispatch events
         reactor.dispatchEvents();

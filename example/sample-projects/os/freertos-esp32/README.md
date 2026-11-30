@@ -52,8 +52,9 @@ QEMU keeps running after the tests (`Ctrl+A X` quits). On a real ESP32 board, `i
 
 ## Files
 
-- `main/main.cpp`: the tests and the ESP-IDF entry point (`app_main`)
-- `main/CMakeLists.txt`: the app component: `main.cpp`, DelegateMQ through `src/DelegateMQ.cpp` (the one file that compiles what the `DMQ_*` options select), the portable tests, and the options (`DMQ_THREAD_FREERTOS`)
+- `main/main.cpp`: the ESP-IDF entry point (`app_main`): the `Timer::ProcessTimers()` timer and the test task
+- `main/EspTests.cpp`, `EspTests.h`: the tests (`RunEspTests()`). `boards/esp32s3-devkitc` runs the same file on a real ESP32-S3 before its demo; `EspTests.h` lists what a caller sets up
+- `main/CMakeLists.txt`: the app component: `main.cpp`, `EspTests.cpp`, DelegateMQ through `src/DelegateMQ.cpp` (the one file that compiles what the `DMQ_*` options select), the portable tests, and the options (`DMQ_THREAD_FREERTOS`)
 - `sdkconfig.defaults`: RTTI on (optional: DelegateMQ also builds without it; C++ exceptions stay off, so DelegateMQ faults instead of throwing), the timer service task's priority and stack, ISR dispatch for `esp_timer`, halt on panic
 - `CMakeLists.txt`: the ESP-IDF project
 

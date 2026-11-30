@@ -21,9 +21,14 @@ namespace dmq::os {
         FreeRTOSConditionVariable() 
         { 
             // Binary semaphore is sufficient for signaling state changes
-            m_sem = xSemaphoreCreateBinary(); 
+            // In this object when static allocation is on: no heap
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+            m_sem = xSemaphoreCreateBinaryStatic(&m_buffer);
+#else
+            m_sem = xSemaphoreCreateBinary();
+#endif
             
-            // Critical check: Ensure heap was sufficient
+            // Without static allocation: the FreeRTOS heap ran out
             configASSERT(m_sem != NULL);
         }
 
@@ -129,6 +134,9 @@ namespace dmq::os {
 
     private:
         SemaphoreHandle_t m_sem = NULL;
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        StaticSemaphore_t m_buffer;
+#endif
     };
 } // namespace dmq::os
 

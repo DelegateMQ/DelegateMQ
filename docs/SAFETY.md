@@ -6,22 +6,6 @@ This document is an informational self-assessment — a snapshot of how the libr
 
 ---
 
-## Table of Contents
-
-- [Table of Contents](#table-of-contents)
-- [Scope](#scope)
-- [What's Already Handled Well](#whats-already-handled-well)
-- [Areas of Concern](#areas-of-concern)
-  - [RTTI Is Optional (`DMQ_NO_RTTI`)](#rtti-is-optional-dmq_no_rtti)
-  - [No Heap After Startup (Static Pools)](#no-heap-after-startup-static-pools)
-  - [C-Style Casts](#c-style-casts)
-  - [Dynamic Memory Details](#dynamic-memory-details)
-  - [Global State](#global-state)
-- [Findings Table](#findings-table)
-- [Notes for Safety-Conscious Integrators](#notes-for-safety-conscious-integrators)
-
----
-
 ## Scope
 
 This assessment covers `src/delegate-mq/**` — the library itself, not `example/` or `test/`. It was produced by reviewing the codebase against categories drawn from MISRA C++ (dynamic memory, RTTI, casts, recursion, banned standard-library functions, global state, undefined-behavior-prone patterns, `extern "C"`/exception boundaries, format strings). Every finding below cites the actual file(s) it came from rather than a general impression.
@@ -77,13 +61,28 @@ Many safety standards and coding rules (MISRA C++, DO-178C and IEC 61508 practic
    #define DMQ_XALLOC_POOL_64     7
    ```
 3. Add headroom and put the lines in `DelegateMQConfig.h`. Every DelegateMQ block now comes from static memory (visible in the linker map); the heap is never used. A size set to 0 takes no memory. A full pool, or a size with no pool, faults through `BAD_ALLOC()`, so an undersized pool fails loudly rather than corrupting memory (the [fault hook](PORTING.md#capturing-the-failure-watchdog-and-fault-hooks) can record it).
-4. For a certification argument, the peak can also be bounded by calculation rather than only measured: with a bounded queue (`maxQueueSize`, `FullPolicy`), each thread holds at most that many messages in flight, each a fixed number of blocks.
+4. Watch the headroom once deployed: `xalloc_get_pool_stats()` gives each pool's peak and size at run time, and `NodeReporter` sends the fullest pool to `dmq-monitor`, which warns at 90% (see [TOOLS.md](../tools/TOOLS.md#link-health)).
+5. For a certification argument, the peak can also be bounded by calculation rather than only measured: with a bounded queue (`maxQueueSize`, `FullPolicy`), each thread holds at most that many messages in flight, each a fixed number of blocks.
 
 **What static pools don't cover:** allocations that don't go through DelegateMQ's allocator. A lambda whose captures exceed `std::function`'s small inline buffer allocates from the global heap (member-function delegates never do), and so does any application or third-party code. Check it rather than assume it: link with `-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc`, count the calls in the wrappers (C++ `new` calls `malloc`), and check the count doesn't change once the system runs. `os/freertos-bare-metal` (`targets/arm-m3/main.c`, Test 14) does exactly that.
 
-**Verified:** `os/freertos-bare-metal` on a Cortex-M3 (QEMU) runs all its tests with static pools: 8 × 16 B, 48 × 32 B, 12 × 64 B, 4 × 128 B and 2 × 512 B blocks, 3,968 bytes. In its Test 14, async calls, signal emits, async-wait calls, `IsrDelegate` posts and timer ticks make zero heap calls. That check found one: `AsyncWaitResultLock()` created its mutex with `new` on the first async-wait call. The library's immortal locks are now all constructed in static storage instead.
+**Verified:** `os/freertos-bare-metal` on a Cortex-M3 (QEMU) runs all its tests with static pools: 8 × 16 B, 48 × 32 B, 12 × 64 B, 8 × 128 B, 4 × 256 B and 2 × 1024 B blocks, 6,528 bytes (the 1024-byte blocks are one test's `new Thread`). In its Test 14, async calls, signal emits, async-wait calls, `IsrDelegate` posts and timer ticks make zero heap calls. That check found one: `AsyncWaitResultLock()` created its mutex with `new` on the first async-wait call. The library's immortal locks are now all constructed in static storage instead. It also missed one, because it counts only `malloc`: each async-wait call created its mutex from the FreeRTOS heap. With `configSUPPORT_STATIC_ALLOCATION` the FreeRTOS port's mutexes now live inside their objects, and the build below has no FreeRTOS heap to call.
 
-Startup still allocates: OS objects (thread stacks and queues, through the RTOS's own allocator), DataBus registrations, and the delegates the application creates. That's the "allocate during startup" part of the rule.
+**RTOS objects without the RTOS heap.** On FreeRTOS, `Thread::SetStackMem()` and `SetQueueMem()` give a thread a static stack and queue; with `configSUPPORT_STATIC_ALLOCATION` its control blocks, semaphores and every `dmq::Mutex` are inside their objects. A project can then build with `configSUPPORT_DYNAMIC_ALLOCATION = 0` and no `heap_x.c`, so a FreeRTOS allocation anywhere fails to compile or link, the evidence a certification review asks for:
+
+```cpp
+static StackType_t stack[1024];
+static uint8_t queueMem[dmq::os::Thread::QueueMemSize(16)];
+
+dmq::os::Thread worker("Worker", 16);
+worker.SetStackMem(stack, 1024);
+worker.SetQueueMem(queueMem, sizeof(queueMem));
+worker.CreateThread();      // no FreeRTOS heap: faults without the two calls above
+```
+
+`os/freertos-bare-metal`'s `arm-m3-static` target (`-DFREERTOS_STATIC_ONLY=ON`, `main_static.cpp`) is that build on a Cortex-M3 under QEMU: async, async-wait, signal and timer calls, threads exited and created again on the same memory (also after exiting themselves), and destroyed threads' memory reused by new ones, with no `malloc` call either. A thread on a static stack is deleted by the task that calls `ExitThread()`, so its stack and `Thread` object can be reused as soon as that returns; deleting the `Thread` from its own callback faults. CMSIS-RTOS2 has the same two calls (`stack_mem`, `mq_mem`); its control blocks come from the implementation (Keil RTX5's object pools, Zephyr's slabs). The ThreadX and Zephyr ports have no such calls yet: `CreateThread()` allocates the stack from the heap (`new`, Zephyr's aligned allocation), once per thread at startup.
+
+Startup still allocates: DataBus registrations and the delegates the application creates, from DelegateMQ's allocator (static pools above), and on a port or configuration without static RTOS objects, thread stacks and queues from the RTOS's own allocator. That's the "allocate during startup" part of the rule.
 
 ### C-Style Casts
 

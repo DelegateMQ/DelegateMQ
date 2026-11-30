@@ -252,14 +252,17 @@ if(DMQ_THREAD STREQUAL "DMQ_THREAD_FREERTOS")
                             "For a hardware target, set FREERTOS_PORT_DIR (e.g. GCC/ARM_CM4F).")
     endif()
 
+    # FREERTOS_HEAP "none": no heap_x.c, for configSUPPORT_DYNAMIC_ALLOCATION 0
     if(NOT DEFINED FREERTOS_HEAP)
         set(FREERTOS_HEAP "heap_5")
     endif()
 
     list(APPEND FREERTOS_SOURCES
         "${FREERTOS_ROOT_DIR}/portable/${FREERTOS_PORT_DIR}/port.c"
-        "${FREERTOS_ROOT_DIR}/portable/MemMang/${FREERTOS_HEAP}.c"
     )
+    if(NOT FREERTOS_HEAP STREQUAL "none")
+        list(APPEND FREERTOS_SOURCES "${FREERTOS_ROOT_DIR}/portable/MemMang/${FREERTOS_HEAP}.c")
+    endif()
 
     if(UNIX AND NOT APPLE AND FREERTOS_PORT_DIR STREQUAL "ThirdParty/GCC/Posix")
         file(GLOB POSIX_UTILS "${FREERTOS_ROOT_DIR}/portable/${FREERTOS_PORT_DIR}/utils/*.c")

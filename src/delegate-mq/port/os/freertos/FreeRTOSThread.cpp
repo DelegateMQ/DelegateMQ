@@ -48,6 +48,15 @@ FreeRTOSThread::~FreeRTOSThread()
 {
     ExitThread();
 
+    // A static task that exited itself still runs on m_tcb and its stack
+    // until it parks: wait for that, then delete it. Deleting this Thread from
+    // its own callback can't: the task would park on freed memory.
+    if (m_parkedTask != nullptr) {
+        DMQ_ASSERT_TRUE(m_parkedTask != xTaskGetCurrentTaskHandle());
+        ReapStaticTask(m_parkedTask);
+        m_parkedTask = nullptr;
+    }
+
     {
         const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
         FreeRTOSThread** pp = &GetWatchdogHead();
@@ -79,15 +88,76 @@ FreeRTOSThread::~FreeRTOSThread()
 //----------------------------------------------------------------------------
 void FreeRTOSThread::SetStackMem(StackType_t* stackBuffer, uint32_t stackSizeInWords)
 {
+    DMQ_ASSERT_TRUE(!IsThreadCreated());
+    DMQ_ASSERT_TRUE(stackBuffer == nullptr || stackSizeInWords > 0);
 #if (configSUPPORT_STATIC_ALLOCATION != 1)
     // A static stack needs xTaskCreateStatic(): set
     // configSUPPORT_STATIC_ALLOCATION to 1 in FreeRTOSConfig.h
     DMQ_ASSERT_TRUE(stackBuffer == nullptr);
+#elif (defined(ESP_PLATFORM) || (defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1))) && \
+      (!defined(INCLUDE_eTaskGetState) || (INCLUDE_eTaskGetState != 1))
+    // SMP: ReapStaticTask() needs eTaskGetState() to wait until the parked
+    // task is off the other core before deleting it. Set
+    // INCLUDE_eTaskGetState to 1 in FreeRTOSConfig.h (a fault here, not an
+    // #error, so SMP builds that use no static stack still compile)
+    DMQ_ASSERT_TRUE(stackBuffer == nullptr);
 #endif
-    if (stackBuffer && stackSizeInWords > 0) {
-        m_stackBuffer = stackBuffer;
-        m_stackSize = stackSizeInWords;
+    // A static task that exited itself may still be parked on the current
+    // stack: delete it before the application can reuse or free that stack
+    if (m_parkedTask != nullptr) {
+        DMQ_ASSERT_TRUE(m_parkedTask != xTaskGetCurrentTaskHandle());
+        ReapStaticTask(m_parkedTask);
+        m_parkedTask = nullptr;
     }
+    m_stackBuffer = stackBuffer;
+    m_stackSize = (stackBuffer != nullptr) ? stackSizeInWords : dmq::FREERTOS_STACK_WORDS;
+}
+
+//----------------------------------------------------------------------------
+// SetQueueMem (Static Queue Configuration)
+//----------------------------------------------------------------------------
+void FreeRTOSThread::SetQueueMem(uint8_t* queueBuffer, size_t bytes)
+{
+    DMQ_ASSERT_TRUE(!IsThreadCreated());
+    // Checked against the queue size here too, not only in CreateThread(),
+    // so a wrong size faults where it was given
+    DMQ_ASSERT_TRUE(queueBuffer == nullptr || bytes >= QueueMemSize(m_queueSize));
+    m_queue.SetStorage(queueBuffer, bytes);
+}
+
+//----------------------------------------------------------------------------
+// CreateBinarySem
+//----------------------------------------------------------------------------
+SemaphoreHandle_t FreeRTOSThread::CreateBinarySem(StaticSemaphore_t* storage)
+{
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+    return xSemaphoreCreateBinaryStatic(storage);
+#else
+    (void)storage;
+    return xSemaphoreCreateBinary();
+#endif
+}
+
+//----------------------------------------------------------------------------
+// ReapStaticTask
+//----------------------------------------------------------------------------
+void FreeRTOSThread::ReapStaticTask(TaskHandle_t task)
+{
+    // Process() sets m_taskParked as the task's last access to this object,
+    // then blocks for good. Not deleted before: the task may still be running
+    // its exit handler, or on its way out of Run().
+    while (!m_taskParked.load())
+        vTaskDelay(1);
+#if (defined(ESP_PLATFORM) || (defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1))) && (INCLUDE_eTaskGetState == 1)
+    // Another core may still be running it between the flag and its block.
+    // vTaskDelete() of a task running on another core would leave its control
+    // block (m_tcb) on the kernel's termination list until the idle task runs.
+    while (eTaskGetState(task) != eBlocked && eTaskGetState(task) != eSuspended)
+        vTaskDelay(1);
+#endif
+    // Not running: deleted at once. A static task's control block and stack
+    // are the application's, so the kernel frees nothing.
+    vTaskDelete(task);
 }
 
 //----------------------------------------------------------------------------
@@ -97,6 +167,15 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
     if (IsThreadCreated())
         return true;
+
+    // A static task that exited itself: delete it before m_tcb and its stack
+    // are used again. Not from that task itself (a callback that exited its
+    // thread and creates it again).
+    if (m_parkedTask != nullptr) {
+        DMQ_ASSERT_TRUE(m_parkedTask != xTaskGetCurrentTaskHandle());
+        ReapStaticTask(m_parkedTask);
+        m_parkedTask = nullptr;
+    }
 
     // Reset from a previous ExitThread(), so the thread can be created again
     m_exit.store(false);
@@ -109,7 +188,11 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
     // 1. Create Synchronization Semaphore (Critical for cleanup)
     if (!m_exitSem) {
-        m_exitSem = xSemaphoreCreateBinary();
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        m_exitSem = CreateBinarySem(&m_exitSemBuf);
+#else
+        m_exitSem = CreateBinarySem(nullptr);
+#endif
         DMQ_ASSERT_TRUE(m_exitSem != nullptr);
     }
 
@@ -117,7 +200,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // We must do this BEFORE creating the task so it's ready for immediate use.
     if (!m_queue.IsCreated()) {
         if (!m_queue.Create(m_queueSize)) {
-            printf("Error: Thread '%s' failed to create queue.\n", THREAD_NAME.c_str());
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
             m_startGate.OnCreateFailed();
             return false;
         }
@@ -156,9 +239,22 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // when the scheduler starts, still before any message is processed.
     m_startSync = (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED);
     if (m_startSync && !m_startSem) {
-        m_startSem = xSemaphoreCreateBinary();
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+        m_startSem = CreateBinarySem(&m_startSemBuf);
+#else
+        m_startSem = CreateBinarySem(nullptr);
+#endif
         DMQ_ASSERT_TRUE(m_startSem != nullptr);
     }
+
+    // Read by Process() as the task starts, so set before it exists
+    m_staticTask = (m_stackBuffer != nullptr);
+    m_taskParked.store(false);
+#if (configSUPPORT_DYNAMIC_ALLOCATION != 1)
+    // No FreeRTOS heap (configSUPPORT_DYNAMIC_ALLOCATION == 0): the task
+    // needs a static stack, SetStackMem()
+    DMQ_ASSERT_TRUE(m_staticTask);
+#endif
 
     // 3. Create Task, on the cores set by SetCoreAffinity()
 #if defined(ESP_PLATFORM)
@@ -203,18 +299,22 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     }
     else
 #endif  // configSUPPORT_STATIC_ALLOCATION; otherwise SetStackMem() faults, so always heap
+#if (configSUPPORT_DYNAMIC_ALLOCATION == 1)
     {
         // --- DYNAMIC ALLOCATION (Heap) ---
+        // Into a local: m_thread is atomic. Stored below, before Run() can use it
+        // (with the scheduler running, Run() waits for CreateThread()'s notify).
+        TaskHandle_t created = nullptr;
         // m_stackSize is the DMQ_FREERTOS_STACK_WORDS default here: SetStackMem()
         // changes it only together with a static buffer (the branch above).
 #if defined(ESP_PLATFORM)
         BaseType_t xReturn = xTaskCreatePinnedToCore(
             (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, &m_thread, coreId);
+            this, m_priority, &created, coreId);
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
         BaseType_t xReturn = xTaskCreateAffinitySet(
             (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, affinity, &m_thread);
+            this, m_priority, affinity, &created);
 #else
         BaseType_t xReturn = xTaskCreate(
             (TaskFunction_t)&FreeRTOSThread::Process,
@@ -222,18 +322,25 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             m_stackSize,
             this,
             m_priority,
-            &m_thread);
+            &created);
 #endif
 
         if (xReturn != pdPASS) {
-            printf("Error: Failed to create task '%s'. OOM?\n", THREAD_NAME.c_str());
+            DMQ_LOG_ERR("Thread", "failed to create task \'%s\' (out of memory?)", THREAD_NAME.c_str());
             m_watchdogTimeout.store(0);     // no task to refresh the heartbeat
             m_startGate.OnCreateFailed();
             return false;
         }
+        m_thread = created;
     }
+#else
+    {
+        // Unreachable: CreateThread() faulted above without a static stack
+    }
+#endif
 
     DMQ_ASSERT_TRUE(m_thread != nullptr);
+    m_stackWatermark.Start();   // GetStackFreeMin() may query the task now
 
     if (m_startSync) {
         // m_thread is now stored: let Run() proceed to the start handler (see Run()),
@@ -270,6 +377,11 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         if (xTaskGetCurrentTaskHandle() == m_thread) {
             if (m_selfExitPtr) { *m_selfExitPtr = true; m_selfExitPtr = nullptr; }
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
+            // The task deletes itself once Run() returns: no queries of it after this
+            FinishStackWatermark();
+            // A static task parks instead; deleted later from another task
+            if (m_staticTask)
+                m_parkedTask = m_thread;
         } else {
             ThreadMsg* msg = new (std::nothrow) ThreadMsg(MSG_EXIT_THREAD);
             if (!msg)
@@ -287,6 +399,11 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
             if (m_exitSem) {
                 xSemaphoreTake(m_exitSem, portMAX_DELAY);
             }
+
+            // A static task doesn't delete itself (it runs on m_tcb): delete
+            // it here, so m_tcb and the stack are free when this returns
+            if (m_staticTask)
+                ReapStaticTask(m_thread);
         }
 
         // The thread has finished (or, on a self-exit, is in its last handler):
@@ -329,13 +446,21 @@ void FreeRTOSThread::SetThreadPriority(int priority) {
     }
 }
 
+bool FreeRTOSThread::SetPriority(ThreadPriority band, int step) {
+    // IDLE at the idle task's level, TIME_CRITICAL at configMAX_PRIORITIES - 1
+    const int most = static_cast<int>(configMAX_PRIORITIES) - 1;
+    const auto bands = detail::SpreadPriorityBands(static_cast<int>(tskIDLE_PRIORITY), most / 2, most);
+    SetThreadPriority(detail::PriorityToNative(bands, band, step));
+    return true;
+}
+
 //----------------------------------------------------------------------------
 // DispatchDelegate
 //----------------------------------------------------------------------------
 bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     if (!m_queue.IsCreated()) {
-        printf("[Thread] Error: Dispatch called but queue is null (%s)\n", THREAD_NAME.c_str());
+        DMQ_LOG_ERR("Thread", "dispatch to \'%s\' before its queue exists", THREAD_NAME.c_str());
         return false;
     }
 
@@ -345,7 +470,7 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     if (threadMsg == nullptr)
         BAD_ALLOC();
 #if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(Timer::GetNow());
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
     // Compute send timeout based on policy.
@@ -365,7 +490,7 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             printf("[Thread] CRITICAL: Queue full on thread '%s'! TRIGGERING FAULT.\n", THREAD_NAME.c_str());
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
-            printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", THREAD_NAME.c_str());
+            DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(GetQueueSize());
         } else { // DROP
@@ -396,7 +521,18 @@ void FreeRTOSThread::Process(void* instance)
 {
     FreeRTOSThread* thread = static_cast<FreeRTOSThread*>(instance);
     DMQ_ASSERT_TRUE(thread != nullptr);
+    const bool staticTask = thread->m_staticTask;
     thread->Run();
+    if (staticTask) {
+        // Its control block (m_tcb) and stack are the application's: a task
+        // that deleted itself would stay on them until the idle task cleaned
+        // up, so they couldn't safely be reused or freed. Park instead;
+        // ReapStaticTask() deletes it from another task. The Thread outlives
+        // this: its destructor waits for the flag (and faults if run on this task).
+        thread->m_taskParked.store(true);
+        for (;;)
+            vTaskDelay(portMAX_DELAY);
+    }
     vTaskDelete(NULL);
 }
 
@@ -560,7 +696,7 @@ void FreeRTOSThread::Run()
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
-                dmq::Duration latency = Timer::GetNow() - msg->GetEnqueueTime();
+                const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 int64_t latNs = std::chrono::duration_cast<std::chrono::nanoseconds>(latency).count();
                 
                 {
@@ -579,7 +715,7 @@ void FreeRTOSThread::Run()
                 DMQ_ASSERT_TRUE(invoker);
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::TimePoint start = Timer::GetNow();
+                const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
                 bool success = false;
@@ -617,7 +753,7 @@ void FreeRTOSThread::Run()
                 }
 
 #if defined(DMQ_DATABUS_TOOLS)
-                dmq::Duration invokeTime = Timer::GetNow() - start;
+                const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 int64_t invokeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(invokeTime).count();
                 {
                     const dmq::LockGuard<dmq::RecursiveMutex> lock(m_statsLock);
@@ -644,11 +780,41 @@ void FreeRTOSThread::Run()
     currentScope.reset();
     exitGuard.Fire();
 
+    // Before signalling: Process() deletes the task (and the kernel may free its
+    // control block and stack) once Run() returns
+    FinishStackWatermark();
+
     // Clear before signalling: once ExitThread() returns, 'this' may be destroyed
     m_selfExitPtr = nullptr;
     if (m_exitSem) {
         xSemaphoreGive(m_exitSem);
     }
+}
+
+//----------------------------------------------------------------------------
+// Stack high-water mark
+//----------------------------------------------------------------------------
+uint32_t FreeRTOSThread::MeasureStackFree(TaskHandle_t task)
+{
+#if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
+    // Words on mainline FreeRTOS, bytes on ESP-IDF (StackType_t is uint8_t there)
+    return static_cast<uint32_t>(uxTaskGetStackHighWaterMark(task)) *
+           static_cast<uint32_t>(sizeof(StackType_t));
+#else
+    (void)task;
+    return dmq::STACK_UNKNOWN;
+#endif
+}
+
+void FreeRTOSThread::FinishStackWatermark()
+{
+    if (m_stackWatermark.IsLive())
+        m_stackWatermark.Finish(MeasureStackFree(nullptr), [] { vTaskDelay(1); });
+}
+
+uint32_t FreeRTOSThread::GetStackFreeMin()
+{
+    return m_stackWatermark.Get([this] { return MeasureStackFree(m_thread); });
 }
 
 #if defined(DMQ_DATABUS_TOOLS)
@@ -700,6 +866,8 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
         stats.dispatch_count = m_dispatchCountAll;
     }
 
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
     return stats;
 }
 #endif

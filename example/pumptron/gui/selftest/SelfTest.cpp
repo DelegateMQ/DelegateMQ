@@ -6,6 +6,7 @@
 #include "messages/TelemetryMsg.h"
 #include "messages/AlarmMsg.h"
 #include "messages/HeartbeatMsg.h"
+#include "messages/StatusRequestMsg.h"
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,12 @@ std::atomic<float>     g_rpm{0.0f};
 std::atomic<uint32_t>  g_telemetryCount{0};
 std::atomic<bool>      g_alarmActive[ALARM_CODE_COUNT];
 std::atomic<bool>      g_linkDegradedSeen{false};
+
+bool             g_subscribed = false;
+ScopedConnection g_hbConn;
+ScopedConnection g_statusConn;
+ScopedConnection g_telemetryConn;
+ScopedConnection g_alarmConn;
 
 int g_failures = 0;
 
@@ -64,28 +71,45 @@ bool RpmNear(float target) { return std::fabs(g_rpm.load() - target) < 25.0f; }
 
 } // namespace
 
-int RunSelfTest()
+void SubscribeSelfTest()
 {
-    using namespace std::chrono_literals;
+    if (g_subscribed)
+        return;
     for (auto& a : g_alarmActive) a = false;
 
-    auto hbConn = DataBus::Subscribe<HeartbeatMsg>(topics::HB_CONTROLLER,
+    g_hbConn = DataBus::Subscribe<HeartbeatMsg>(topics::HB_CONTROLLER,
         [](const HeartbeatMsg&) { g_heartbeats++; });
-    auto statusConn = DataBus::Subscribe<PumpStatusMsg>(topics::STATUS,
+    g_statusConn = DataBus::Subscribe<PumpStatusMsg>(topics::STATUS,
         [](const PumpStatusMsg& m) {
             g_state = m.state;
             g_fault = m.faultCode;
             g_setpoint = m.setpointRpm;
             g_statusCount++;
         });
-    auto telemetryConn = DataBus::Subscribe<TelemetryMsg>(topics::TELEMETRY,
+    g_telemetryConn = DataBus::Subscribe<TelemetryMsg>(topics::TELEMETRY,
         [](const TelemetryMsg& m) { g_rpm = m.rpm; g_telemetryCount++; });
-    auto alarmConn = DataBus::Subscribe<AlarmMsg>(topics::ALARM,
+    g_alarmConn = DataBus::Subscribe<AlarmMsg>(topics::ALARM,
         [](const AlarmMsg& m) {
             const auto i = static_cast<size_t>(m.code);
             if (i < std::size(g_alarmActive)) g_alarmActive[i] = m.active;
             if (m.code == AlarmCode::LINK_DEGRADED && m.active) g_linkDegradedSeen = true;
         });
+    g_subscribed = true;
+}
+
+void UnsubscribeSelfTest()
+{
+    g_hbConn.Disconnect();
+    g_statusConn.Disconnect();
+    g_telemetryConn.Disconnect();
+    g_alarmConn.Disconnect();
+    g_subscribed = false;
+}
+
+int RunSelfTest()
+{
+    using namespace std::chrono_literals;
+    SubscribeSelfTest();
 
     printf("Pumptron self-test over %s\n", System::GetInstance().GetLinkDescription().c_str());
 
@@ -119,6 +143,23 @@ int RunSelfTest()
     const uint32_t before = g_statusCount;
     Send(PumpCommand::QUERY);
     WaitFor("status reply to QUERY", 3s, [before] { return g_statusCount > before; });
+
+    // The same question over request/reply (GetStatus): one call, the answer
+    // (or why there's none) comes back to this thread
+    {
+        const auto timeout = std::chrono::milliseconds(static_cast<long long>(3000.0f * g_timeScale));
+        const auto start = Clock::now();
+        auto reply = System::GetInstance().Services().Request<StatusRequestMsg, PumpStatusMsg>(
+            RID_GET_STATUS, StatusRequestMsg{}, timeout);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        if (reply && reply.value->state == g_state.load() && reply.value->setpointRpm == g_setpoint.load()) {
+            printf("  PASS  %-48s (%lld ms)\n", "GetStatus request answered, matches pump/status", static_cast<long long>(ms));
+        } else {
+            printf("  FAIL  %-48s (%s)\n", "GetStatus request answered, matches pump/status",
+                   reply ? "reply differs from pump/status" : ToString(reply.status));
+            g_failures++;
+        }
+    }
     WaitFor("telemetry streaming", 2s, [] { return g_telemetryCount > 5; });
 
     // Leave any latched fault from a previous run.

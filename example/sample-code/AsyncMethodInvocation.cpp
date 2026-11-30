@@ -30,6 +30,12 @@ namespace Example
             workerThread.CreateThread();
         }
 
+        // Exit the thread explicitly: runs anything still queued while the
+        // object is whole (don't leave it to ~Thread())
+        ~AsyncExample() {
+            workerThread.ExitThread();
+        }
+
         // Asynchronous wrapper using delegates
         std::future<int> asyncFactorial(int n) {
             // Create a delegate that will invoke factorial on workerThread when called
@@ -42,7 +48,7 @@ namespace Example
     private:
         // Asynchronous factorial calculation
         int factorial(int n) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));  // Simulate long computation
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));  // Simulate long computation
             int result = 1;
             for (int i = 1; i <= n; ++i) {
                 result *= i;
@@ -61,7 +67,7 @@ namespace Example
 
         // While waiting for the result, the main thread can do other tasks
         std::cout << "Main thread is doing other tasks..." << std::endl;
-        std::this_thread::sleep_for(std::chrono::seconds(1));  // Simulate some work
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // Simulate some work
 
         // Wait for the result of the asynchronous operation
         int factorialResult = result.get();  // This will block if the result is not ready yet

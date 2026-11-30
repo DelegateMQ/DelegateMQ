@@ -19,6 +19,8 @@ DelegateMQ has two distinct patterns for talking across threads/processes/machin
 
 **Rule of thumb:** if you're asking "did that specific call succeed?" reach for RemoteDispatcher. If you're asking "who needs to know this happened?" reach for DataBus.
 
+**A call that returns a value** (read a parameter, a command confirmed with a result): `RemoteInvokeWait()` only confirms the message arrived. DataBus's request/reply, `ServiceLink` ([`extras/databus/ServiceLink.h`](../databus/ServiceLink.h), `NetworkNode::Services()`), returns the peer handler's reply or a status, on the same link as the DataBus topics. It's there rather than here because DataBus and `RemoteDispatcher` each own a link's receive loop, and the applications that need it already run DataBus.
+
 ## Overview
 
 `dmq::rpc::RemoteDispatcher` is designed to be held as a member (composition, not inheritance — matching `extras/databus`'s `Participant`/`NetworkNode` shape), and it owns the network thread and reliability plumbing ([`TransportMonitor`](../util/TransportMonitor.h), shared with `extras/databus`, not duplicated here) but never constructs or knows the concrete transport type. The owning, application-specific manager owns its own transport (e.g. `Win32UdpTransport`, `ZeroMqTransport`), optionally wraps it in [`ReliableTransport`](../util/ReliableTransport.h)+[`RetryMonitor`](../util/RetryMonitor.h) for ACK/retry reliability, and hands the result to `Attach()`. `RemoteDispatcher` only ever sees `dmq::transport::ITransport`, so it works with any transport that implements it — not a fixed list — and carries no per-transport branching itself.

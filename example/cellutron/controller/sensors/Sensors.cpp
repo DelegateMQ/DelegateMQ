@@ -18,7 +18,7 @@ Sensors::~Sensors() {
 void Sensors::Initialize() {
     // 1. Register for monitoring and start thread
     ThreadMonitor::Register(&m_thread);
-    m_thread.SetThreadPriority(PRIORITY_HARDWARE);
+    m_thread.SetPriority(PRIORITY_HARDWARE);
     m_thread.CreateThread(WATCHDOG_TIMEOUT);
 
     // 2. Initialize simulated sensors
@@ -28,7 +28,7 @@ void Sensors::Initialize() {
     m_pollTimerConn = m_pollTimer.OnExpired.Connect(dmq::util::MakeTimerDelegate(this, &Sensors::Poll, m_thread));
     m_pollTimer.Start(std::chrono::milliseconds(50));
 
-    printf("Sensors: Subsystem initialized.\n");
+    DMQ_LOG_INF("Sensors", "Subsystem initialized.");
 }
 
 void Sensors::Shutdown() {

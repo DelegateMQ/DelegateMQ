@@ -33,6 +33,11 @@ public:
         return instance;
     }
 
+    /// Start the UI worker thread and subscribe to controller topics. Call
+    /// before System::Initialize() opens the link so early packets from an
+    /// already-running board never arrive unhandled.
+    void Subscribe();
+
     /// Run the UI event loop (blocks until the operator quits).
     /// @param linkDescription Shown in the header.
     void Run(const std::string& linkDescription);

@@ -2,66 +2,6 @@
 
 The DelegateMQ C++ library enables function invocations on any callable, either synchronously, asynchronously, or on a remote endpoint.
 
-# Table of Contents
-
-- [Delegates in C++](#delegates-in-c)
-- [Table of Contents](#table-of-contents)
-- [Introduction](#introduction)
-- [Background](#background)
-- [Overview](#overview)
-  - [Mental Model](#mental-model)
-  - [Invocation Modes](#invocation-modes)
-    - [Synchronous](#synchronous)
-    - [Asynchronous — Non-Blocking (Fire-and-Forget)](#asynchronous--non-blocking-fire-and-forget)
-    - [Asynchronous — Blocking (Wait for Result)](#asynchronous--blocking-wait-for-result)
-    - [Lambdas](#lambdas)
-  - [Publish / Subscribe with Signal](#publish--subscribe-with-signal)
-  - [Remote Delegate](#remote-delegate)
-  - [DataBus](#databus)
-  - [Performance Monitoring](#performance-monitoring)
-  - [Async Public API Pattern](#async-public-api-pattern)
-  - [Delegate Invocation Semantics](#delegate-invocation-semantics)
-- [Usage](#usage)
-  - [Delegates](#delegates)
-  - [Delegate Containers](#delegate-containers)
-  - [Synchronous Delegates](#synchronous-delegates)
-  - [Asynchronous Delegates](#asynchronous-delegates)
-    - [Non-Blocking](#non-blocking)
-    - [Blocking](#blocking)
-    - [Message Priority](#message-priority)
-  - [Remote Delegates](#remote-delegates)
-  - [Error Handling](#error-handling)
-  - [Debug Logging](#debug-logging)
-  - [Object Lifetime and Async Delegates](#object-lifetime-and-async-delegates)
-    - [The Risk: Raw Pointers](#the-risk-raw-pointers)
-    - [The Solution: Shared Pointers](#the-solution-shared-pointers)
-  - [Register and Unregister](#register-and-unregister)
-    - [Init/Term Pattern](#initterm-pattern)
-    - [RAII Pattern](#raii-pattern)
-    - [Object Lifetime Usage Guide](#object-lifetime-usage-guide)
-- [Design Details](#design-details)
-  - [Library Dependencies](#library-dependencies)
-  - [Fixed-Block Memory Allocator](#fixed-block-memory-allocator)
-  - [Function Argument Copy](#function-argument-copy)
-  - [Caution Using `std::bind`](#caution-using-stdbind)
-  - [Alternatives Considered](#alternatives-considered)
-    - [`std::function`](#stdfunction)
-    - [`std::async` and `std::future`](#stdasync-and-stdfuture)
-    - [`DelegateMQ` vs. `std::async` Feature Comparisons](#delegatemq-vs-stdasync-feature-comparisons)
-- [Library](#library)
-  - [Heap Template Parameter Pack](#heap-template-parameter-pack)
-    - [Argument Heap Copy](#argument-heap-copy)
-    - [Bypassing Argument Heap Copy](#bypassing-argument-heap-copy)
-    - [Array Argument Heap Copy](#array-argument-heap-copy)
-- [Interfaces](#interfaces)
-- [Cross-Language Interoperability](#cross-language-interoperability)
-    - [Key Features](#key-features)
-    - [Synchronization](#synchronization)
-- [Porting Guide](#porting-guide)
-- [Tests](#tests)
-  - [Unit Tests](#unit-tests)
-  - [Stress Tests](#stress-tests)
-
 # Introduction
 
 DelegateMQ is a C++ library, with a header-only core, for invoking any callable (e.g., function, method, lambda):
@@ -702,21 +642,21 @@ The DelegateMQ library uses dynamic memory to send asynchronous delegate message
 
 Remote delegate error handling is captured by registering a callback with  `SetErrorHandler()`. A transport monitor (`dmq::transport::ITransportMonitor`) is optional and provides message timeout callbacks using message sequence numbers and acknowledgments.
 
-## Debug Logging 
+## Logging
 
-Optionally enable debug log output using [spdlog](https://github.com/gabime/spdlog) C++ logging library. Enabled within CMake:
-
-```text
-set(DMQ_LOG "ON")
-```
-
-Runtime log macro output:
+Library and application code log through one handler, on every port (`extras/util/Log.h`), so portable code needs no `printf()`, `ESP_LOGI()` or `printk()` of its own:
 
 ```cpp
-LOG_INFO("Dispatcher::Dispatch id={} seqNum={} err={}", header.GetId(), header.GetSeqNum(), err);
+#include "extras/util/LogSinks.h"
+
+dmq::SetLogHandler(&dmq::log::StdioSink);        // or EspLogSink, ZephyrSink, NuttXSink, your own
+DMQ_LOG_INF("Pump", "speed %d rpm", rpm);         // printf-style; also DMQ_LOG_ERR, _WRN, _DBG
 ```
 
-Log output can be directed to multiple sinks, such as files, consoles, or custom handlers.
+- Until a handler is set, each line goes to `printf()` as `[INF] Pump: speed 1200 rpm`; with `DMQ_LOG` (spdlog, desktop) to spdlog. `SetLogHandler(nullptr)` silences it.
+- `DMQ_LOG_LEVEL` (default 3: errors, warnings, info) compiles out the levels above it. A line is formatted into a `DMQ_LOG_LINE_SIZE` (128) byte buffer on the caller's stack, no heap; longer lines are truncated and counted.
+- `dmq::databus::SpyLogSink` (`extras/databus/SpyLogSink.h`) also sends each line to `dmq-spy` through a `SpyReporter`, as topic `log/<level>/<tag>`, so a target's log appears next to its DataBus traffic and `dmq-spy --log` captures it to disk.
+- The library's own messages (`RetryMonitor`, `TransportMonitor`, `NetworkNode`, `Timer`, the thread ports' queue warnings) use the same handler.
 
 ## Object Lifetime and Async Delegates
 

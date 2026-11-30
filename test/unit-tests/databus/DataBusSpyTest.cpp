@@ -1,4 +1,11 @@
 #include "DelegateMQ.h"
+#if defined(DMQ_DATABUS)
+#include "extras/databus/SpyReporter.h"
+#include "extras/databus/SpyLogSink.h"
+#endif
+#include <condition_variable>
+#include <mutex>
+#include <vector>
 #include <iostream>
 #include <string>
 #include <atomic>
@@ -10,6 +17,66 @@
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::databus;
+
+namespace {
+
+/// Records what SpyReporter sends. Hold(true) blocks Send() (to fill the bridge's
+/// queue); Fail(true) makes it return an error.
+class SpyCaptureTransport : public dmq::transport::ITransport {
+public:
+    int Send(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header) override {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_entered = true;
+        m_cv.notify_all();
+        m_cv.wait(lock, [this] { return !m_hold; });
+        m_headers.push_back(header);
+        m_payloads.emplace_back(os.data(), os.size());
+        m_cv.notify_all();
+        return m_fail ? -1 : 0;
+    }
+
+    int Receive(dmq::ByteReader& is, dmq::transport::DmqHeader&) override {
+        is.assign(nullptr, 0);
+        return -1;
+    }
+
+    void Hold(bool hold) { std::lock_guard<std::mutex> lock(m_mutex); m_hold = hold; m_cv.notify_all(); }
+    void Fail(bool fail) { std::lock_guard<std::mutex> lock(m_mutex); m_fail = fail; }
+
+    size_t Count() { std::lock_guard<std::mutex> lock(m_mutex); return m_payloads.size(); }
+
+    bool WaitForSends(size_t n) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(2), [&] { return m_payloads.size() >= n; });
+    }
+
+    bool WaitForEntered() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(2), [&] { return m_entered; });
+    }
+
+    /// The i-th message: its header and the SpyPacket decoded from its payload
+    bool Get(size_t i, dmq::transport::DmqHeader& header, SpyPacket& packet) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (i >= m_payloads.size()) return false;
+        header = m_headers[i];
+        serialize ms;
+        dmq::ByteReader is(m_payloads[i].data(), m_payloads[i].size());
+        ms.read(is, packet);
+        return is.good();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::vector<dmq::transport::DmqHeader> m_headers;
+    std::vector<std::string> m_payloads;
+    bool m_hold = false;
+    bool m_fail = false;
+    bool m_entered = false;
+};
+
+} // namespace
 
 int DataBusSpyTestMain() {
     std::cout << "Starting DataBusSpyTest..." << std::endl;
@@ -77,6 +144,163 @@ int DataBusSpyTestMain() {
         DMQ_ASSERT_TRUE(calledOnWorker == true);
 
         monThread.ExitThread();
+    }
+
+    // 3. SpyReporter: each DataBus message goes out through the transport as one
+    //    message with remote ID SPY_REMOTE_ID, carrying a SpyPacket with this
+    //    node's name.
+    {
+        DataBus::ResetForTesting();
+        DataBus::RegisterStringifier<int>("spy/bridge", dmq::MakeDelegate([](int val) -> dmq::xstring {
+            char text[16];
+            snprintf(text, sizeof(text), "%d", val);
+            return text;
+        }));
+
+        SpyCaptureTransport transport;
+        SpyReporter bridge;
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "NodeA"));
+
+        DataBus::Publish<int>("spy/bridge", 42);
+        DMQ_ASSERT_TRUE(transport.WaitForSends(1));
+
+        dmq::transport::DmqHeader header;
+        SpyPacket packet;
+        DMQ_ASSERT_TRUE(transport.Get(0, header, packet));
+        DMQ_ASSERT_TRUE(header.GetId() == SPY_REMOTE_ID);
+        DMQ_ASSERT_TRUE(packet.topic == "spy/bridge");
+        DMQ_ASSERT_TRUE(packet.value == "42");
+        DMQ_ASSERT_TRUE(packet.nodeId == "NodeA");
+        DMQ_ASSERT_TRUE(packet.timestamp_us > 0);
+        // The bridge counts a send after Send() returns, on its own thread, so the
+        // transport can see the message before the count changes: wait for it
+        const auto sentDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (bridge.GetSent() < 1 && std::chrono::steady_clock::now() < sentDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        DMQ_ASSERT_TRUE(bridge.GetSent() == 1);
+        DMQ_ASSERT_TRUE(bridge.GetDropped() == 0);
+
+        // Stopped: nothing more goes out
+        bridge.Stop();
+        DataBus::Publish<int>("spy/bridge", 43);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        DMQ_ASSERT_TRUE(transport.Count() == 1);
+    }
+
+    // 4. SpyReporter never stalls the publisher: while the transport is stuck,
+    //    messages beyond the queue are dropped, counted and reported.
+    {
+        DataBus::ResetForTesting();
+
+        SpyCaptureTransport transport;
+        transport.Hold(true);
+        SpyReporter bridge(2);
+        std::atomic<uint32_t> lastReported{0};
+        auto dropConn = bridge.OnDropped.Connect(dmq::MakeDelegate([&](uint32_t total) {
+            lastReported = total;
+        }));
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "NodeB"));
+
+        // The first message blocks the bridge's thread inside Send()
+        DataBus::Publish<int>("spy/drop", 0);
+        DMQ_ASSERT_TRUE(transport.WaitForEntered());
+
+        constexpr int MORE = 10;
+        for (int i = 1; i <= MORE; ++i)
+            DataBus::Publish<int>("spy/drop", i);   // returns at once: never waits for the bridge
+
+        // A queue of 2 can't hold 10
+        DMQ_ASSERT_TRUE(bridge.GetDropped() > 0);
+        DMQ_ASSERT_TRUE(lastReported.load() == bridge.GetDropped());
+
+        transport.Hold(false);
+        const uint32_t total = 1 + MORE;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (bridge.GetSent() + bridge.GetDropped() < total && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        DMQ_ASSERT_TRUE(bridge.GetSent() + bridge.GetDropped() == total);
+        bridge.Stop();
+    }
+
+    // 5. A failed send is a drop too
+    {
+        DataBus::ResetForTesting();
+
+        SpyCaptureTransport transport;
+        transport.Fail(true);
+        SpyReporter bridge;
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "NodeC", std::chrono::seconds(5)));   // with a watchdog
+        DataBus::Publish<int>("spy/fail", 1);
+        DMQ_ASSERT_TRUE(transport.WaitForSends(1));
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (bridge.GetDropped() < 1 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        DMQ_ASSERT_TRUE(bridge.GetDropped() == 1);
+        DMQ_ASSERT_TRUE(bridge.GetSent() == 0);
+        bridge.Stop();
+    }
+
+    // 6. SpyLogSink: a log line reaches dmq-spy as "log/<level>/<tag>", from
+    //    this node, stamped by dmq::Clock, and the next handler gets it too
+    {
+        DataBus::ResetForTesting();
+        const dmq::LogHandler saved = dmq::GetLogHandler();
+
+        static std::atomic<int> nextCalls{0};
+        nextCalls = 0;
+        SpyCaptureTransport transport;
+        SpyReporter bridge;
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "Logger"));
+        SpyLogSink::Attach(bridge, [](dmq::LogLevel, const char*, const char*) { nextCalls++; });
+
+        const uint64_t before = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            dmq::Clock::now().time_since_epoch()).count());
+        DMQ_LOG_ERR("Pump", "sensor %d failed", 3);
+        dmq::Log(dmq::LogLevel::WRN, "Valve", "slow to open");
+        DMQ_ASSERT_TRUE(transport.WaitForSends(2));
+        DMQ_ASSERT_TRUE(nextCalls.load() == 2);
+
+        dmq::transport::DmqHeader header;
+        SpyPacket packet;
+        DMQ_ASSERT_TRUE(transport.Get(0, header, packet));
+        DMQ_ASSERT_TRUE(header.GetId() == SPY_REMOTE_ID);
+        DMQ_ASSERT_TRUE(packet.topic == "log/ERR/Pump");
+        DMQ_ASSERT_TRUE(packet.value == "sensor 3 failed");
+        DMQ_ASSERT_TRUE(packet.nodeId == "Logger");
+        DMQ_ASSERT_TRUE(packet.timestamp_us >= before);
+        DMQ_ASSERT_TRUE(transport.Get(1, header, packet));
+        DMQ_ASSERT_TRUE(packet.topic == "log/WRN/Valve");
+        DMQ_ASSERT_TRUE(packet.value == "slow to open");
+
+        // Detach(): the next handler takes over, nothing more goes to dmq-spy
+        SpyLogSink::Detach();
+        DMQ_ASSERT_TRUE(dmq::GetLogHandler() != &SpyLogSink::Handler);
+        DMQ_LOG_ERR("Pump", "after detach");
+        DMQ_ASSERT_TRUE(nextCalls.load() == 3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        DMQ_ASSERT_TRUE(transport.Count() == 2);
+        bridge.Stop();
+
+        // Before Start() (or after Stop()), a line is dropped and counted. A
+        // line logged from the drop report itself (inside the sink) is skipped
+        // and counted, not sent again: logging can't loop
+        SpyReporter idle;
+        auto droppedConn = idle.OnDropped.Connect(dmq::MakeDelegate(
+            +[](uint32_t total) { DMQ_LOG_WRN("Spy", "%u dropped", static_cast<unsigned>(total)); }));
+        SpyLogSink::Attach(idle);
+        const uint32_t skippedBefore = SpyLogSink::GetSkipped();
+        DMQ_LOG_ERR("Pump", "nobody listening");
+        DMQ_ASSERT_TRUE(idle.GetDropped() == 1);
+        DMQ_ASSERT_TRUE(SpyLogSink::GetSkipped() == skippedBefore + 1);
+
+        // Attach() with the sink's own handler as next keeps the current next
+        // (chaining to itself would recurse forever)
+        SpyLogSink::Attach(idle, dmq::GetLogHandler());
+        DMQ_LOG_ERR("Pump", "still no loop");
+        SpyLogSink::Detach();
+        droppedConn.Disconnect();
+
+        dmq::SetLogHandler(saved);
     }
 
     std::cout << "DataBusSpyTest PASSED!" << std::endl;

@@ -380,6 +380,9 @@ language.settings.xml
 # Generated Doxygen HTML output (regenerate locally with `doxygen Doxyfile`)
 docs/html/
 
+# MkDocs local build output
+/site/
+
 # Pumptron GUI crash dumps received from the controller
 dump_*.txt
 
@@ -394,3 +397,9 @@ dump_*.txt
 
 # PlatformIO
 .pio/
+
+# VS Code workspace settings (PlatformIO generates launch.json etc. per project)
+.vscode/
+
+# Local developer environment notes (host IPs, COM ports, tool paths)
+/LOCAL-ENV.md

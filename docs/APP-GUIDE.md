@@ -4,23 +4,6 @@ Rules and patterns for writing an application **with** DelegateMQ. It's short on
 
 [CLAUDE.md](../CLAUDE.md) holds the rules for changing the library itself (`src/delegate-mq/`). Most of them **don't** apply to application code. See [Library Rules That Don't Apply](#library-rules-that-dont-apply-to-application-code).
 
-## Table of Contents
-- [Start From the Nearest Sample](#start-from-the-nearest-sample)
-- [Setup](#setup)
-- [Threads](#threads)
-- [Connections Must Be Stored](#connections-must-be-stored)
-- [Timers](#timers)
-- [Interrupts](#interrupts)
-- [Failure Capture](#failure-capture)
-- [Shutdown and Object Lifetime](#shutdown-and-object-lifetime)
-- [DataBus](#databus)
-- [Remote DataBus](#remote-databus)
-- [Remote RPC](#remote-rpc)
-- [Diagnostics and Interop](#diagnostics-and-interop)
-- [Pitfalls](#pitfalls)
-- [Library Rules That Don't Apply to Application Code](#library-rules-that-dont-apply-to-application-code)
-- [Checklist](#checklist)
-
 ## Start From the Nearest Sample
 
 Most applications are a small step from an existing sample. Copy its structure, CMake file and shutdown sequence, then change it.
@@ -28,7 +11,8 @@ Most applications are a small step from an existing sample. Copy its structure, 
 | You want | Start from |
 |---|---|
 | Async delegates and signals between threads, one process | `example/sample-code/` (`ActiveObject.cpp`, `SysDataNoLock.cpp`), `delegate_app` |
-| DataBus pub/sub between threads and processes on a PC | `example/sample-projects/databus/basic` |
+| DataBus pub/sub between threads in one process (no transport, no serializer) | `example/sample-projects/databus/local` |
+| DataBus pub/sub between processes on a PC (UDP) | `example/sample-projects/databus/basic` |
 | Two DelegateMQ apps over a specific transport and serializer | `example/sample-projects/transport/serializer`, built for the transport and serializer you choose (`-DSAMPLE_TRANSPORT=zeromq -DSAMPLE_SERIALIZER=msgpack`) |
 | Client/server with managers, alarms and point-to-point RPC (`RemoteDispatcher`) | `example/sample-projects/system-architecture/full` (or `no-deps`, without external libraries) |
 | DataBus gateway relaying between two different links | `example/sample-projects/databus/relay` |
@@ -72,6 +56,7 @@ int v = w();                                        // blocks for the return val
 - **Arguments are copied** into the message. The data behind pointer and reference arguments is copied too, so out-parameters only work with blocking calls (`WAIT_INFINITE` or a timeout).
 - **Blocking calls with a timeout can fail.** Check `IsSuccess()` on the delegate before using the return value, or call `AsyncInvoke()`, which returns a `std::optional`. A timed-out call is abandoned, not run later.
 - **Priority:** `d.SetPriority(dmq::Priority::URGENT)` puts that delegate's messages ahead of `NORMAL` ones. Within a priority, order is FIFO.
+- **Thread priority:** `m_thread.SetPriority(dmq::os::ThreadPriority::ABOVE_NORMAL)` works on every port, with no `#ifdef`: each port maps the seven bands (`IDLE` ... `TIME_CRITICAL`) to its kernel's numbers. `SetPriority(band, +1)` puts a thread one level above the others in its band. A project places the bands with `DMQ_PRIORITY_BAND_*` in its config; `SetThreadPriority()` still takes a port's native number. See [Thread Priority and Latency](PORTING.md#thread-priority-and-latency).
 - **Exit:** `ExitThread()` runs everything queued by default (`ExitPolicy::DRAIN`). `ExitPolicy::DISCARD` drops the queue and cancels blocked senders instead.
 - **Synchronized start:** to hold several threads until the whole system is wired, give each a `dmq::os::StartGate` with `SetStartGate(&gate)` before `CreateThread()`, then `gate.Open()`. Not available on bare metal.
 - **Handlers must return.** A handler that loops forever (`while (true) { ...; Sleep(); }`) blocks `ExitThread()`, and a `Thread`'s destructor calls `ExitThread()`, so the program hangs at exit. Loop on a stop flag that shutdown clears, or use a `Timer`.
@@ -100,8 +85,31 @@ m_timer.Start(std::chrono::milliseconds(100));
 ```
 
 - Connect timers with `MakeTimerDelegate`, not `MakeDelegate`. It allows at most one tick in flight, so a slow handler can't flood the queue.
+- **One-shot (a timeout, a retry, debounce):** use `dmq::util::OneShotTimer`, one member instead of a `Timer`, a `ScopedConnection` and a delegate:
+
+```cpp
+dmq::util::OneShotTimer m_retry{ &m_thread };               // callback runs on m_thread
+m_retry.Start(200ms, dmq::MakeDelegate(this, &X::Retry));   // once, in 200 ms
+m_retry.Start(200ms);                                       // again before it fires: restarts (debounce)
+m_retry.Stop();
+```
+
+  After `Stop()` or a restart, the earlier expiry never runs the callback, even if it was already queued to the thread, so the callback needs no "is this still current?" check (a plain `Timer`'s queued callback would still run). Destroying it stops it. It still needs `ProcessTimers()`.
 - Call `ProcessTimers()` from a dedicated loop or task on desktop and RTOS ports. Only on bare metal may it run in a hardware ISR, and then: connect or disconnect a timer's `OnExpired` only while that timer is stopped (the subscriber list has no lock on bare metal), keep each timer to at most `DMQ_SIGNAL_SBO_COUNT` (8) subscribers (more allocate inside the ISR), and keep synchronous callbacks ISR-safe. If that doesn't fit, call it from the main loop instead. See "Bare Metal: ProcessTimers() in an ISR" in `Timer.h`. It must never block, so never connect a `DelegateAsyncWait` to `OnExpired`.
 - **Low power or precise timing:** instead of a fixed period, the loop can wait for `Timer::GetNextExpiry()`, woken early by `Timer::SetScheduleChangedHandler()` when a `Start()` adds a sooner deadline. Timers then fire on time and the CPU can sleep in between (tickless idle, `WFI`). See "Event-driven processing" in [llms.txt](../llms.txt).
+
+- **A periodic loop in its own thread** (a control loop, sensor sampling): sleep until an absolute time, not for a period, or the loop slips by its own run time every pass:
+
+```cpp
+auto next = dmq::Clock::now();
+for (;;) {
+    Sample();
+    next += std::chrono::milliseconds(10);
+    dmq::ThisThread::sleep_until(next);   // not sleep_for(10 ms)
+}
+```
+
+- **Measuring a short span** (a callback's run time): use `dmq::HighResClock`, not `dmq::Clock`. On an RTOS `dmq::Clock` is the tick (often 1 ms), so a span under a tick reads 0. `HighResClock` time points are a different type from `dmq::TimePoint`: use them only for durations.
 
 Details: the Timer and MakeTimerDelegate sections of [llms.txt](../llms.txt).
 
@@ -121,6 +129,21 @@ dmq::util::IsrDelegates::ProcessAll();                              // task or m
 - To call `ProcessAll()` as soon as something is posted, set a post handler (`IsrDelegates::SetPostHandler()`) that wakes the task, e.g. with `xSemaphoreGiveFromISR()`.
 
 Details: the IsrDelegate section of [llms.txt](../llms.txt).
+
+**Bulk data** (DMA, ADC, CAN, audio): one post per value is too slow. Push blocks into a `dmq::util::SpscRing<T, N>`, lock-free and allocation-free, and wake the consumer separately:
+
+```cpp
+dmq::util::SpscRing<int16_t, 1024> g_samples;      // one producer, one consumer; N a power of 2
+dmq::Semaphore g_dataReady;
+
+void DMA_IRQHandler() { g_samples.PushN(half, 256); g_dataReady.Signal(); }   // ISR
+// consumer thread: g_dataReady.Wait(...); while (size_t n = g_samples.PopN(buf, 256)) Process(buf, n);
+```
+
+- One producer (an ISR or one thread) and one consumer; `T` trivially copyable. No lock and no read-modify-write atomics, so it works on a Cortex-M0.
+- A full ring drops what doesn't fit and counts it (`GetDroppedCount()`): size it for the longest the consumer can fall behind.
+
+**Counting resources** (N DMA buffers, N connection slots): `dmq::CountingSemaphore pool(N, N)` on each port's native semaphore. `Wait()` takes one, `Signal()` gives one back (from an interrupt too, on the RTOS ports) and returns false if the count was already at its maximum. `dmq::Semaphore` stays binary: `Signal()` on an already signaled one returns false.
 
 ## Failure Capture
 
@@ -303,6 +326,7 @@ Details: [extras/rpc](../src/delegate-mq/extras/rpc/README.md), [DETAILS: Remote
 ## Diagnostics and Interop
 
 - **Watch the bus:** link `SpyBridge` (`tools/bridge/spy`) and register a stringifier per topic with `DataBus::RegisterStringifier<T>(topic, func)`, then run `dmq-spy` (build with `DMQ_TOOLS=ON`). `NodeBridge` feeds `dmq-monitor` and `dmq-thread`. These are desktop tools; the bridges send UDP from the node.
+- **Log:** write `DMQ_LOG_ERR/WRN/INF/DBG("Tag", "fmt", ...)` instead of `printf()`, and pick where lines go once at startup with `dmq::SetLogHandler()`: `dmq::log::StdioSink`, `EspLogSink`, `ZephyrSink` or `NuttXSink` (`extras/util/LogSinks.h`), or your own function. The library's own messages use the same handler. `dmq::databus::SpyLogSink::Attach(spy, &dmq::log::StdioSink)` also sends every line to `dmq-spy` (topic `log/<level>/<tag>`), where `--log` captures it to disk. Not from an interrupt. See [Logging](DETAILS.md#logging).
 - **MQTT and JSON:** declare topics once with `JsonTopics::Expose<T>()` / `Accept<T>()` and link `MqttBridge`. Don't write per-topic bridge code. See `databus/mqtt-gateway`.
 - **Python and C#:** peers use `interop/python` or `interop/csharp` over the `DmqInterop` C API. Messages crossing languages use MessagePack (`MSGPACK_DEFINE` on the C++ type), with the same topic names and remote IDs on both sides.
 
@@ -318,8 +342,11 @@ Mistakes that compile (or used to) and then misbehave quietly. Each was hit whil
 - **Polling a UDP SUB socket stalls the thread.** `Receive()` waits up to the socket's receive timeout when nothing arrives: 2 s for a SUB socket (`DMQ_UDP_SUB_RECV_TIMEOUT_MS`), so its thread can check for exit. A thread that also does other work (a timer, a loop draining ACKs, `Participant::ProcessIncoming()` from a tick) stalls 2 s on every idle poll. Call the transport's `SetRecvTimeout()` with a few milliseconds after `Create()`.
 - **A restarted sender's messages are dropped as duplicates.** A `Participant` drops a message whose sequence number it saw from the same sender recently: that's how retries are filtered. A sender that restarts numbers from the start again, so for the history window its new messages look like retries. Set `SetSeqHistoryExpiry()` to the sender's retry window (ACK timeout times retries), no longer; subscribe to `OnDuplicateDropped` (or read `DuplicatesDropped()`) to see drops; and give messages that must survive a restart their own session or sequence field (`example/sensor-node`'s `MessageBase`, checked with `MonotonicGuard`).
 - **Stack sizes on ESP-IDF are bytes.** `FreeRTOSThread`'s stack size (`DMQ_FREERTOS_STACK_WORDS`, `SetStackMem()`) counts `StackType_t` units: words on mainline FreeRTOS, bytes on ESP-IDF. 4096 is a 16 KB stack on an STM32 and 4 KB on an ESP32.
+- **A blocking request/reply call can wait on the wrong thread.** `ServiceLink::Request()` (`NetworkNode::Services()`) blocks until the reply or its timeout. On the link's receive thread it returns `WOULD_DEADLOCK` (the reply could never arrive), and on a GUI or watchdog-monitored thread a slow peer stalls it: use `RequestAsync()` there. A server handler that takes long belongs on its own thread (`Serve(..., &thread)`), or it holds up everything else the link receives. A request sent again after a `TIMEOUT` runs the server's handler again: make commands set a state, not toggle one. With several requesters on one server, give each node an ID (`DmqHeader::SetLocalNodeId()`, `AddPeer(..., nodeId)`); an ambiguous reply route fails with `NO_ROUTE`.
+- **A thread on a static stack can't delete its own `Thread`.** With `SetStackMem()` (FreeRTOS, CMSIS-RTOS2) the thread runs on memory the application owns, so it doesn't end itself: `ExitThread()` from another thread ends it, and the stack can be reused when that returns. A thread may still exit itself from its callback; the next `CreateThread()` or the destructor, from another thread, ends it. Deleting the `Thread` from its own callback faults. For no FreeRTOS heap at all (`configSUPPORT_DYNAMIC_ALLOCATION = 0`), give every thread `SetStackMem()` and `SetQueueMem()`; see [SAFETY.md](SAFETY.md#no-heap-after-startup-static-pools). With static pools on FreeRTOS, the port's mutexes are inside their objects, so blocks holding one are a size larger: measure the pools on the target.
 - **One `std::cout` brings back all of iostreams.** DelegateMQ's library code uses no iostreams, but a single `std::cout`, `std::stringstream` or `<<` to a stream anywhere in the firmware links them all in, with their locale code: about 160 KB on an STM32F407 and 200 KB on an ESP32-S3. On an MCU, print with `printf` and format with `snprintf`.
 - **Messages have a size cap.** A remote message larger than `DMQ_MAX_MESSAGE_SIZE` (65535; 4096 under `DMQ_ALLOCATOR`) isn't sent: the error handler gets `ERR_MESSAGE_TOO_LARGE`. Raise the cap in your config if you need to (at most 8181 under `DMQ_ALLOCATOR`), or split the data.
+- **Shared memory has a start order, and a full ring fails the send.** With `ShmRingTransport` (and `Win32ShmTransport` / `LinuxShmTransport`), side A's `Create()` sets up the region and empties both rings: create side A first (side B's `Create()` fails until then, so retry it), and don't restart side A while side B is running. Build both sides with the same `DMQ_SHM_SLOT_COUNT` and `DMQ_SHM_MAX_PAYLOAD`; side B's `Create()` fails on a mismatch. `Send()` never waits: when the peer falls behind and its ring fills, or a message is larger than a slot, the send fails and the error handler gets `ERR_DISPATCH` with `SHM_ERR_RING_FULL` or `SHM_ERR_TOO_LARGE` as the aux code. Size the ring for your bursts, or retry. With a signal set, `Receive()` sleeps up to `DMQ_SHM_RECV_TIMEOUT_MS` (100 ms) on an empty ring; a thread that polls between other work, or a task under the FreeRTOS Windows/POSIX simulator, needs `SetRecvTimeout(0)`.
 - **A discarded connection disconnects at once.** See [Connections Must Be Stored](#connections-must-be-stored).
 
 ## Library Rules That Don't Apply to Application Code

@@ -12,7 +12,7 @@
 /// @details
 /// Zephyr has no dmq::ConditionVariable port (no DMQ_HAS_CV), so the
 /// generic Semaphore implementation isn't available here -- but Zephyr
-/// already provides a native binary semaphore, which is a more direct fit
+/// already provides a native semaphore, which is a more direct fit
 /// anyway (no need to build one out of a mutex + condition variable when
 /// the RTOS already has a real one). DelegateOpt.h resolves dmq::Semaphore
 /// to this type on Zephyr; see the "Semaphore" comment next to
@@ -29,20 +29,26 @@
 
 #include <zephyr/kernel.h>
 #include <chrono>
+#include <cstdint>
 
 namespace dmq::os {
 
     // =========================================================================
     // ZephyrSemaphore
-    // Binary semaphore (max count 1), matching the semantics of the generic
-    // dmq::Semaphore this replaces: Signal() when already signaled is a
-    // no-op (not a counting semaphore), and Wait() consumes exactly one
-    // pending signal.
+    // A k_sem with a maximum count: 1 (the default) is binary, like the
+    // generic dmq::Semaphore (Signal() when already signaled returns false);
+    // more is dmq::CountingSemaphore. Wait() takes one.
     // =========================================================================
     class ZephyrSemaphore {
     public:
-        ZephyrSemaphore() {
-            k_sem_init(&m_sem, 0, 1);
+        /// @param initial count to start with
+        /// @param max highest count; 1 (the default) is a binary semaphore,
+        ///        more is a counting one (dmq::CountingSemaphore)
+        explicit ZephyrSemaphore(uint32_t initial = 0, uint32_t max = 1) : m_max(max) {
+            DMQ_ASSERT_TRUE(max >= 1 && initial <= max);
+            const int err = k_sem_init(&m_sem, initial, max);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         ~ZephyrSemaphore() = default;
@@ -61,8 +67,14 @@ namespace dmq::os {
         }
 
         /// Called to signal a semaphore.
-        void Signal() {
+        /// @return false if the count was already at max (unchanged)
+        /// k_sem_give() caps the count at max by itself, silently; the check
+        /// before it reports that (exact unless two threads give at once).
+        bool Signal() {
+            if (k_sem_count_get(&m_sem) >= m_max)
+                return false;
             k_sem_give(&m_sem);
+            return true;
         }
 
         ZephyrSemaphore(const ZephyrSemaphore&) = delete;
@@ -70,6 +82,7 @@ namespace dmq::os {
 
     private:
         struct k_sem m_sem;
+        const unsigned int m_max;
     };
 
 } // namespace dmq::os

@@ -28,6 +28,7 @@
 #include "timers.h"
 
 #include "DelegateMQ.h"
+#include "extras/util/LogSinks.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/SerialLink.h"
@@ -112,7 +113,9 @@ static void Error_Handler();
 // ---------------------------------------------------------------------------
 
 /// Drains incoming frames. Stm32UartTransport::Receive() sleeps on a semaphore
-/// given by the USART6 RX interrupt, so this task costs nothing while idle.
+/// given by the USART6 RX interrupt, waking at least every
+/// DMQ_UART_RECV_TIMEOUT_MS with no data, so this task costs almost nothing
+/// while idle.
 static void LinkRxTask(void*)
 {
     for (;;)
@@ -142,6 +145,7 @@ static void StartupTask(void*)
     }
 
     ConfigureControllerLink(link);
+    pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.GetSendThread().SetStackMem(s_linkTxStack, LINK_TX_STACK_WORDS);
     link.GetSendThread().SetThreadPriority(PRIORITY_LINK);
     link.Start("GUI", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT);
@@ -215,6 +219,8 @@ int main()
         BlinkCrashLed();
 
     Logger_Init();
+    // DMQ_LOG_* lines (the pump, the link, the library) to printf(): SWV ITM
+    dmq::SetLogHandler(&dmq::log::StdioSink);
 
     printf("Pumptron controller starting (STM32F4 Discovery)...\n");
     if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST))

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include "extras/util/Fault.h"
 #include "port/os/common/CoreAffinity.h"
+#include "port/os/common/DesktopPriority.h"
 #include <new>
 #include <QDebug>
 #include <limits>
@@ -58,7 +59,7 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
         auto invoker = msg->GetInvoker();
         if (invoker) {
 #if defined(DMQ_DATABUS_TOOLS)
-            dmq::TimePoint start = Timer::GetNow();
+            const dmq::HighResClock::time_point start = dmq::HighResClock::now();
 #endif
 #if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
             try {
@@ -91,7 +92,7 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
 #endif
 #if defined(DMQ_DATABUS_TOOLS)
             if (m_thread) {
-                dmq::Duration invokeTime = Timer::GetNow() - start;
+                const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 m_thread->UpdateInvokeStats(invokeTime);
             }
 #endif
@@ -228,6 +229,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
              watchdog = m_watchdogTimeout.load(), coreMask = m_coreMask]() {
                 worker->BeginCurrentScope(self);
                 DMQ_ASSERT_TRUE(dmq::os::detail::SetCurrentThreadCoreAffinity(coreMask));
+                dmq::os::detail::StartDesktopPriority(qt->m_nativeThreadId, qt->m_priorityBand, qt->m_priorityBandSet);
                 if (startHandler)
                     startHandler();
                 if (idleHandler)
@@ -377,10 +379,22 @@ dmq::RecursiveMutex& QtThread::GetWatchdogLock()
 }
 
 //----------------------------------------------------------------------------
+// SetPriority
+//----------------------------------------------------------------------------
+bool QtThread::SetPriority(ThreadPriority band, int /*step*/)
+{
+    return dmq::os::detail::SetDesktopPriority(m_nativeThreadId, m_priorityBand, m_priorityBandSet, band);
+}
+
+//----------------------------------------------------------------------------
 // ExitThread
 //----------------------------------------------------------------------------
 void QtThread::ExitThread(ExitPolicy policy)
 {
+    // Stop SetPriority() from reaching this thread's OS id first, while the
+    // thread still holds it: once it ends, the OS may reuse the id
+    m_nativeThreadId.store(0);
+
     if (m_thread)
     {
         // Under m_mutex: DispatchDelegate() checks m_exiting and emits under it,
@@ -514,7 +528,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                     {
                         size_t depth = m_queueSize.load();
                         m_mutex.unlock();
-                        printf("[Thread] WARNING: Queue post timed out on '%s' — possible deadlock. Message dropped.\n", m_threadName.c_str());
+                        DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", m_threadName.c_str());
                         if (m_droppedHandler)
                             m_droppedHandler(depth);
                         return false;
@@ -557,7 +571,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 //----------------------------------------------------------------------------
 // UpdateInvokeStats
 //----------------------------------------------------------------------------
-void QtThread::UpdateInvokeStats(dmq::Duration invokeTime)
+void QtThread::UpdateInvokeStats(dmq::HighResClock::duration invokeTime)
 {
     m_mutex.lock();
     m_invokeTotalWindow += invokeTime;
@@ -596,16 +610,18 @@ QtThread::ThreadStats QtThread::SnapshotStats()
     stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
 
     // Reset windowed stats
     m_queueDepthMaxWindow = 0;
-    m_latencyTotalWindow = Duration(0);
+    m_latencyTotalWindow = dmq::HighResClock::duration::zero();
     m_latencyCountWindow = 0;
-    m_latencyMaxWindow = Duration(0);
+    m_latencyMaxWindow = dmq::HighResClock::duration::zero();
 
-    m_invokeTotalWindow = Duration(0);
+    m_invokeTotalWindow = dmq::HighResClock::duration::zero();
     m_invokeCountWindow = 0;
-    m_invokeMaxWindow = Duration(0);
+    m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     m_mutex.unlock();
     return stats;

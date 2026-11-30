@@ -63,6 +63,11 @@
 #define configUSE_TASK_NOTIFICATIONS			1
 #define configTASK_NOTIFICATION_ARRAY_ENTRIES		5
 #define configSUPPORT_STATIC_ALLOCATION			1
+/* -DFREERTOS_STATIC_ONLY=ON (CMakeLists.txt): no FreeRTOS heap at all, so
+ * every RTOS object must be static (main_static.cpp). */
+#if defined( FREERTOS_STATIC_ONLY )
+	#define configSUPPORT_DYNAMIC_ALLOCATION	0
+#endif
 #define configINITIAL_TICK_COUNT				( ( TickType_t ) 0 ) /* For test. */
 #define configSTREAM_BUFFER_TRIGGER_LEVEL_TEST_MARGIN 1 /* As there are a lot of tasks running. */
 
