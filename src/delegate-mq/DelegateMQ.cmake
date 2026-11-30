@@ -51,6 +51,7 @@ set(DMQ_COMPILE_OPTIONS "")
 
 set_and_check(DMQ_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set_and_check(DMQ_INCLUDE_DIR "${DMQ_ROOT_DIR}")
+set_and_check(DMQ_LIBSTDCXX_SHIM_DIR "${DMQ_ROOT_DIR}/port/os/common/libstdcxx")
 
 # DMQ_DEPS_DIR: third-party repos fetched by 01_fetch_repos.py
 check("${DMQ_ROOT_DIR}/DepsDir.cmake")

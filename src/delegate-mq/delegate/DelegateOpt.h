@@ -61,10 +61,36 @@
 #include <chrono>
 #include "DelegateCast.h"       // dynamic_cast, or its replacement under DMQ_NO_RTTI
 #if defined(DMQ_HAS_THREADING)
+    #include <memory>
     #include <mutex>
     #if !defined(__cpp_lib_scoped_lock)
         // No std::scoped_lock on this toolchain; see dmq::ScopedLock below.
         #include "port/os/common/PortableScopedLock.h"
+    #endif
+
+    // arm-none-eabi-g++ ships libstdc++ built with --enable-threads=single
+    // (bits/gthr-single.h), making std::shared_ptr / std::weak_ptr use
+    // non-atomic refcounting (_S_single) even on Cortex-M3/M4/M7. Under an
+    // RTOS, concurrent copies/destructions across tasks corrupt refcounts.
+    // Guard every required piece of the atomic-refcount shim:
+    //   1. libstdc++ >= 11 (older ext/atomicity.h ignores <sys/single_threaded.h>)
+    //   2. lock-free 32-bit atomics (Armv7-M/v8-M; rejects Armv6-M / Cortex-M0+)
+    //   3. -D__GTHREADS=1 AND DelegateMQ's <sys/single_threaded.h> on the
+    //      global include path (defines DMQ_LIBSTDCXX_ATOMIC_SHIM)
+    #if defined(__GLIBCXX__) && defined(_GLIBCXX_GCC_GTHR_SINGLE_H)
+        #if !defined(_GLIBCXX_RELEASE) || (_GLIBCXX_RELEASE < 11)
+            #error "DelegateMQ: libstdc++ < 11 with gthr-single uses non-atomic std::shared_ptr refcounts " \
+                   "and ignores <sys/single_threaded.h>. Upgrade to GCC >= 11 (see docs/PORTING.md)."
+        #elif !defined(__GCC_ATOMIC_INT_LOCK_FREE) || (__GCC_ATOMIC_INT_LOCK_FREE < 2)
+            #error "DelegateMQ: RTOS builds on Armv6-M (e.g. Cortex-M0/M0+/RP2040) or targets without " \
+                   "lock-free 32-bit atomics cannot enable libstdc++ _S_atomic std::shared_ptr refcounts " \
+                   "(see docs/PORTING.md)."
+        #elif !defined(__GTHREADS) || !defined(DMQ_LIBSTDCXX_ATOMIC_SHIM)
+            #error "DelegateMQ: libstdc++ uses gthr-single (non-atomic std::shared_ptr refcounts) under " \
+                   "an RTOS. Call dmq_enable_libstdcxx_atomics() in CMake, or pass -D__GTHREADS=1 and " \
+                   "-I<dmq>/port/os/common/libstdcxx to EVERY C++ file in the image. Under PlatformIO, " \
+                   "set DMQ_THREAD_* in build_flags so the library script can detect it (see docs/PORTING.md)."
+        #endif
     #endif
 #endif
 

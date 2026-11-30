@@ -57,6 +57,7 @@
   "build": {
     "srcDir": "src/delegate-mq",
     "includeDir": "src/delegate-mq",
+    "extraScript": "src/delegate-mq/port/os/common/libstdcxx/pio_atomic_shared_ptr.py",
     "flags": [
       "-std=gnu++17",
       "-Wno-psabi"

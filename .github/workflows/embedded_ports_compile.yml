@@ -48,6 +48,7 @@ jobs:
           src/delegate-mq/port/os/freertos/FreeRTOSThread.cpp \
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_MAX_TIMER_EXPIRED=8 \
+          -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
           -I src/delegate-mq \
           -I example/sample-projects/boards/stm32-freertos/server/Inc \
@@ -64,6 +65,54 @@ jobs:
           echo "::error::freertos_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
           exit 1
         fi
+        if arm-none-eabi-nm -C /tmp/freertos_thread.o | grep "_Lock_policy)0"; then
+          echo "::error::freertos_thread.o contains non-atomic std::shared_ptr (_Lock_policy)0)"
+          exit 1
+        fi
+
+    # Negative tests: DelegateOpt.h must #error when gthr-single libstdc++ is
+    # built under an RTOS without both -D__GTHREADS=1 and the shim header, or
+    # on Armv6-M (Cortex-M0+) without lock-free 32-bit atomics.
+    - name: Verify gthr-single guard rejects unshimmed RTOS builds
+      run: |
+        COMMON_ARGS=(
+          src/delegate-mq/port/os/freertos/FreeRTOSThread.cpp
+          -mthumb -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_MAX_TIMER_EXPIRED=8
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit
+          -I src/delegate-mq
+          -I example/sample-projects/boards/stm32-freertos/server/Inc
+          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include
+          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable
+          -o /tmp/freertos_guard_fail.o
+        )
+        if arm-none-eabi-g++ -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard "${COMMON_ARGS[@]}" 2>/tmp/guard1.err; then
+          echo "::error::DelegateOpt.h guard failed to reject FreeRTOS build without shim/flags"
+          exit 1
+        fi
+        if ! grep -q "DelegateMQ:" /tmp/guard1.err; then
+          echo "::error::Guard check 1 failed for an unexpected reason:"
+          cat /tmp/guard1.err
+          exit 1
+        fi
+        if arm-none-eabi-g++ -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard -D__GTHREADS=1 "${COMMON_ARGS[@]}" 2>/tmp/guard2.err; then
+          echo "::error::DelegateOpt.h guard failed to reject FreeRTOS build with -D__GTHREADS=1 alone (missing shim header)"
+          exit 1
+        fi
+        if ! grep -q "DelegateMQ:" /tmp/guard2.err; then
+          echo "::error::Guard check 2 failed for an unexpected reason:"
+          cat /tmp/guard2.err
+          exit 1
+        fi
+        if arm-none-eabi-g++ -mcpu=cortex-m0plus -mfloat-abi=soft -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx "${COMMON_ARGS[@]}" 2>/tmp/guard3.err; then
+          echo "::error::DelegateOpt.h guard failed to reject Cortex-M0+ (Armv6-M) RTOS build"
+          exit 1
+        fi
+        if ! grep -q "DelegateMQ:" /tmp/guard3.err; then
+          echo "::error::Guard check 3 failed for an unexpected reason:"
+          cat /tmp/guard3.err
+          exit 1
+        fi
+        echo "All 3 negative guard checks rejected by DelegateOpt.h as expected."
 
   threadx:
     name: ThreadX (Cortex-M4)
@@ -99,6 +148,7 @@ jobs:
           src/delegate-mq/port/os/threadx/ThreadXThread.cpp \
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_THREADX -DDMQ_MAX_TIMER_EXPIRED=8 \
+          -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
           -I src/delegate-mq \
           -I /tmp/threadx/common/inc \
@@ -162,6 +212,7 @@ jobs:
           src/delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Thread.cpp \
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_CMSIS_RTOS2 -DDMQ_MAX_TIMER_EXPIRED=8 \
+          -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -D__PROGRAM_START=1 \
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
           -I src/delegate-mq \

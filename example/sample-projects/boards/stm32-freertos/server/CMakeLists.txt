@@ -104,6 +104,7 @@ set(DMQ_ASSERTS    "ON")
 set(DMQ_UTIL       "ON")
 set(FREERTOS_PORT_DIR "GCC/ARM_CM4F")   # unused: the sample's own FreeRTOS copy is built below
 include("${DMQ_REPO_DIR}/src/delegate-mq/DelegateMQ.cmake")
+dmq_enable_libstdcxx_atomics()
 
 # Only the .c/.cpp files from DelegateMQ's source lists need compiling
 set(DMQ_COMPILED_SOURCES ${DMQ_LIB_SOURCES} ${DMQ_PORT_SOURCES})
@@ -189,3 +190,4 @@ add_custom_command(TARGET stm32_freertos_server POST_BUILD
     COMMAND ${CMAKE_SIZE} $<TARGET_FILE:stm32_freertos_server>
     COMMENT "Creating stm32_freertos_server.hex / .bin"
 )
+dmq_check_atomic_shared_ptr(stm32_freertos_server)

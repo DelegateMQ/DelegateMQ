@@ -122,6 +122,43 @@ def check_boot_option_bytes(cli):
                      f"Set it with: STM32_Programmer_CLI -c port=SWD sn={PROBE_SN} -ob {name}=1")
 
 
+def find_arm_nm():
+    exe = "arm-none-eabi-nm.exe" if os.name == "nt" else "arm-none-eabi-nm"
+    on_path = shutil.which(exe)
+    if on_path:
+        return on_path
+    patterns = [
+        r"C:\ST\STM32CubeIDE*\STM32CubeIDE\plugins\*gnu-tools-for-stm32*\tools\bin",
+        r"C:\Program Files (x86)\Arm GNU Toolchain*\*\bin",
+        os.path.expanduser("~/.platformio/packages/toolchain-gccarmnoneeabi/bin"),
+        "/opt/st/stm32cubeide*/plugins/*gnu-tools-for-stm32*/tools/bin",
+    ]
+    for pattern in patterns:
+        for d in sorted(glob.glob(pattern), reverse=True):
+            candidate = os.path.join(d, exe)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def check_atomic_shared_ptr(elf):
+    """Fail if any C++ TU in the linked ELF used non-atomic _Lock_policy)0."""
+    nm = find_arm_nm()
+    if not nm:
+        print(f"Warning: arm-none-eabi-nm not found; skipping _Lock_policy)0 check on {elf}")
+        return
+    res = subprocess.run([nm, "-C", elf], capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        sys.exit(f"{nm} -C {elf} failed ({res.returncode}): {res.stderr}")
+    bad = [line for line in res.stdout.splitlines() if "_Lock_policy)0" in line]
+    if bad:
+        sample = "\n  ".join(bad[:5])
+        sys.exit(
+            f"ELF {elf} contains {len(bad)} non-atomic std::shared_ptr (_Lock_policy)0) symbols.\n"
+            f"Ensure -D__GTHREADS=1 and DelegateMQ's <sys/single_threaded.h> apply to every C++ file:\n  {sample}"
+        )
+
+
 def find_vcp(probe_sn):
     """The virtual COM port of the same ST-LINK: its USB serial number is the
     probe's."""
@@ -180,6 +217,7 @@ def main():
         for image in images:
             if not os.path.isfile(image):
                 sys.exit(f"{image} not found: build first (cmake --build build)")
+            check_atomic_shared_ptr(image)
         # -v verifies the -w before it
         writes = [arg for image in images for arg in ("-w", image, "-v")]
         console.reset_input_buffer()
