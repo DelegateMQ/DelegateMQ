@@ -26,15 +26,6 @@
 /// single native blocking receive. This class owns no policy decisions of
 /// its own (FullPolicy, timeout computation, and stats stay in Thread.cpp)
 /// -- it only knows how to move ThreadMsg* pointers through the two queues.
-///
-/// @warning Unverified: written against the documented Zephyr k_msgq/k_poll
-/// API but never compiled or run against a real Zephyr SDK/west workspace
-/// (none is available in this development environment). The k_poll()-based
-/// dual-queue wait is more novel API surface than the plain k_msgq_put/get
-/// calls used elsewhere in this port, so review this file with extra care
-/// and exercise it on a real target or simulator before relying on it in
-/// production -- consistent with the existing caveat on this port's
-/// CriticalSection implementation.
 
 #include <zephyr/kernel.h>
 #include "port/os/common/ThreadMsg.h"
