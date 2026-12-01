@@ -163,4 +163,4 @@ On a desktop OS the round trips (typically a few µs to a few tens of µs) depen
 
 ## A Note on Polling the Sockets
 
-`NetThread` polls its sockets from a 10 ms timer tick, and also publishes. A UDP SUB socket's default receive timeout (2 s) suits a thread that only receives; here it would stall `NetThread` for 2 s whenever no command is waiting, past its watchdog. The PUB socket, which receives the PC's ACKs, defaults to 2 ms on the desktop but 50 ms on lwIP. The node sets both to 1 ms (`SetRecvTimeout()`), so a poll returns at once.
+`NetThread` polls its sockets from a 10 ms timer tick, and also publishes. A UDP SUB socket's default receive timeout (2 s) suits a thread that only receives; here it would stall `NetThread` for 2 s whenever no command is waiting, past its watchdog. The PUB socket, which receives the PC's ACKs, defaults to 2 ms (`DMQ_UDP_PUB_RECV_TIMEOUT_MS`). The node sets both to 1 ms (`SetRecvTimeout()`), so a poll returns at once.

@@ -42,7 +42,7 @@ Details: [BUILD](BUILD.md).
 
 ## Threads
 
-The library creates no threads of its own, except the receive thread inside `NetworkNode`/`RemoteDispatcher`. Each `dmq::os::Thread` is one worker with a message queue:
+The core library creates no threads of its own; opt-in link and reporter helpers (`NetworkNode`, `LinkNode`, `RemoteDispatcher`, `SpyReporter`, `NodeReporter`) create explicit threads that are exposed for priority/stack/watchdog setup. Each `dmq::os::Thread` is one worker with a message queue:
 
 ```cpp
 dmq::os::Thread m_thread{"Worker"};                 // name, queue size, FullPolicy, ...

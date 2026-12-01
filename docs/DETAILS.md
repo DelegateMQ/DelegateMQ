@@ -279,7 +279,7 @@ Target callable invocation and argument handling based on the delegate type.
 | Blocking Behavior¹ | Yes. | No. | Yes. | No. |
 | Arguments (In) | Stack Access. Passed directly via registers/stack. | Copied. By-value arguments are stored in the message; data behind reference/pointer arguments is copied to the heap. | Stack Reference. References point to caller's stack (safe because caller blocks). | Serialization. Arguments marshaled to a stream and sent via external transport.|
 | Arguments (Out) | Supported. | Not Supported.	| Supported. Target writes directly to caller's stack reference variables. | Not supported. |
-| Return Value | Yes. Immediate. | No. Ignored. | Yes. Returned after target callable completes. | No. Not supported. |
+| Return Value | Yes. Immediate. | No. Ignored. | Yes. Returned after target callable completes. | No on `DelegateRemote`/`RemoteChannel`; for remote request/reply with a typed return value, use DataBus `ServiceLink` (`NetworkNode::Services()` / `LinkNode::Services()`). |
 
 ¹ Yes means caller blocks until the bound target callable completes.
 
@@ -1081,17 +1081,12 @@ del(sp);
 Array function arguments are adjusted to a pointer per the C standard. In short, any function parameter declared as `T a[]` or `T a[N]` is treated as though it were declared as `T *a`. Since the array size is not known, the library cannot copy the entire array. For instance, the function below:
 
 ```cpp
-void ArrayFunc(char a[]) {}
+void ArrayFunc(int a[]) {}
 ```
 
-Requires a delegate argument `char*` because the `char a[]` was "adjusted" to `char *a`.
+Requires a delegate argument `int*` because `int a[]` is adjusted to `int* a`, so a non-blocking async call would copy only a single `int` (`a[0]`), not the array. (`char*` and `const char*` in non-blocking async calls are rejected at compile time by `static_assert` unless `DMQ_ALLOW_ASYNC_CHAR_PTR` is defined — use `std::string` / `dmq::xstring` instead.)
 
-```cpp
-auto delegateArrayFunc = dmq::MakeDelegate(&ArrayFunc, workerThread1);
-delegateArrayFunc(cArray);
-```
-
-There is no way to asynchronously pass a C-style array by value. Avoid C-style arrays if possible when using asynchronous delegates to avoid confusion and mistakes.
+There is no way to asynchronously pass a C-style array by value. Pass `std::array<T, N>`, `std::vector<T>`, or `std::string` instead when using asynchronous delegates.
 
 # Interfaces
 
@@ -1139,7 +1134,7 @@ Building and executing `delegate_app` (the `test/` project) automatically runs a
 
 ## Stress Tests
 
-Three long-running stress tests are available in `test/stress-tests/`.
+Three long-running desktop stress tests are available in `test/stress-tests/`, plus standalone hardware stress harnesses under `test/stress-tests/esp32s3/`, `test/stress-tests/h755/`, and `test/stress-tests/stm32f4/`.
 
 | File | What it tests |
 | :--- | :--- |

@@ -13,7 +13,7 @@ The samples are grouped by what they show. Each group folder has a README listin
 | [integration/](./integration/README.md) | Bringing DelegateMQ into your own build |
 | [patterns/](./patterns/README.md) | Application designs, such as an active-object state machine and a library on its own thread |
 
-The test scripts (`scripts/build_all.py`) name a sample by its folder, e.g. `os/threadx` or `databus/relay`.
+The test runner (`build_all.py` at the repository root) names a sample by its folder, e.g. `os/threadx` or `databus/relay`.
 
 ## os/
 
@@ -37,6 +37,7 @@ Each sample checks DelegateMQ's delegate types (sync, async, async-wait, multica
 | Sample | Description | Threading (`dmq::IThread`) | Platform / Toolchain |
 | :--- | :--- | :--- | :--- |
 | **[bare-metal/qemu](./bare-metal/qemu/README.md)** | No RTOS: one set of self-checking tests (delegates, signals, a timer fired by a real hardware interrupt) built for several targets, all run on QEMU: Cortex-M4 and Cortex-M0 (ARM GCC, newlib), Cortex-M3 (ATfE clang, picolibc), RV32IMC (xPack RISC-V GCC). | None | ARM GCC, ATfE Clang, xPack RISC-V GCC |
+| **[bare-metal/databus-local](./bare-metal/databus-local/README.md)** | Local DataBus topics in a bare-metal super loop (`DMQ_THREAD_NONE`, `DMQ_DATABUS=ON`), with LVC and rate-limited subscribers, on Cortex-M4 under QEMU. | None | ARM GCC + QEMU |
 | **[bare-metal/keil](./bare-metal/keil/README.md)** | Bare-metal example for ARM Cortex-M4. | None | Keil MDK (ARMCLANG) |
 
 ## boards/

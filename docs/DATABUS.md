@@ -95,8 +95,8 @@ A bridge to a remote entity. Maps topic strings to numeric IDs and uses an `ITra
 ### Transport (`dmq::transport::ITransport`)
 Low-level communication interface (e.g., UDP, Serial, TCP).
 
-### NetworkNode (`dmq::databus::NetworkNode`)
-A helper template that bundles the transports, the participants (one receive participant, plus a reliable and an unreliable one per peer), ACK/retry reliability and a receive thread into a simple `Send()`/`Receive()` API.
+### NetworkNode (`dmq::databus::NetworkNode`) & LinkNode (`dmq::databus::LinkNode`)
+Helper templates that bundle transports, participants (one receive participant, plus reliable and unreliable outbound participants), ACK/retry reliability, and `ServiceLink` behind one `Send()`/`Receive()` API. `NetworkNode` manages multiple UDP-style peers on one receive thread; `LinkNode` wraps a single-peer full-duplex transport (UART, shared memory, or RPMsg) with a send thread and either an internal receive thread (`INTERNAL_THREAD`) or caller-driven `Poll()` (`EXTERNAL_POLL`).
 
 ## Internal Data Flow
 
@@ -225,7 +225,7 @@ Routine `ITransport::RECEIVE_NO_DATA` returns during `NetworkNode`'s short-timeo
 
 ## Design Philosophy
 
-- **No Hidden Threads**: `DataBus` and `Participant` create no threads; all work happens on application threads. `NetworkNode` is the exception: it owns one receive thread, created by `Start()`.
+- **No Hidden Threads**: `DataBus` and `Participant` create no threads; all work happens on application threads. Opt-in link helpers are the exceptions: `NetworkNode` owns one receive thread, and `LinkNode` owns one send thread plus an optional receive thread (`RecvMode::INTERNAL_THREAD`), created by `Start()` and exposed for priority/stack/affinity configuration.
 - **Minimal Metadata**: Each remote message carries only a small `DmqHeader` (marker, node ID, version, remote ID, sequence number, payload length). No timestamps go on the wire; the application adds what it needs.
 - **Data-Centric**: Focused on the **State** of the system.
 
@@ -287,9 +287,9 @@ Pumptron's GUI self-test asks the controller for its status this way (`GetStatus
 
 ## Threading and Performance
 
-- **No hidden threads**: You control the CPU via application threads (`NetworkNode` owns its one receive thread).
-- **No threads at all**: on bare metal (`DMQ_THREAD_NONE`, with `DMQ_DATABUS` `ON`, off by default there) local topics work in a super loop: every `Publish()` runs its subscribers before it returns. [`bare-metal/databus-local`](../example/sample-projects/bare-metal/databus-local/README.md) runs modules joined only by topics, with a late subscriber and a rate-limited one, on a Cortex-M4 under QEMU. `NetworkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
-- **Publishing**: Runs on the caller's thread. Synchronous subscribers are called there, async subscribers are queued to their own thread, and remote sends happen there too unless the participant has a send thread (`NetworkNode` sets one).
+- **No hidden threads**: You control the CPU via application threads (`NetworkNode` owns one receive thread; `LinkNode` owns a send thread plus an optional receive thread).
+- **No threads at all**: on bare metal (`DMQ_THREAD_NONE`, with `DMQ_DATABUS` `ON`, off by default there) local topics work in a super loop: every `Publish()` runs its subscribers before it returns. [`bare-metal/databus-local`](../example/sample-projects/bare-metal/databus-local/README.md) runs modules joined only by topics, with a late subscriber and a rate-limited one, on a Cortex-M4 under QEMU. `NetworkNode`, `LinkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
+- **Publishing**: Runs on the caller's thread. Synchronous subscribers are called there, async subscribers are queued to their own thread, and remote sends happen there too unless the participant has a send thread (`NetworkNode` and `LinkNode` set one).
 - **Receiving**: Polled via `Participant::ProcessIncoming()`.
 - **Latency**: Dominated by transport timeouts and OS scheduler wake-ups.
 - **Queue Policy**: Configurable `FullPolicy` (FAULT, DROP, TIMEOUT) for async subscribers.

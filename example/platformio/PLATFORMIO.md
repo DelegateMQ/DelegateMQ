@@ -103,7 +103,7 @@ Options and capacities go in a `DelegateMQConfig.h` (copy `src/delegate-mq/deleg
 #endif
 ```
 
-The thread port (`DMQ_THREAD_*`) can go here or in `build_flags`. The example uses `build_flags`, so one `DelegateMQConfig.h` serves every board.
+The thread port (`DMQ_THREAD_*`) can go here or in `build_flags` on most boards, **except** `arm-none-eabi-g++` RTOS builds (e.g. STM32 + FreeRTOS), where `DMQ_THREAD_*` **must** be in `build_flags` so `pio_atomic_shared_ptr.py` detects it and enables atomic `std::shared_ptr` refcounting (`-D__GTHREADS=1` + `<sys/single_threaded.h>`). Putting `DMQ_THREAD_*` in `build_flags` is the recommended pattern so one `DelegateMQConfig.h` serves every board.
 
 ## Thread Ports
 

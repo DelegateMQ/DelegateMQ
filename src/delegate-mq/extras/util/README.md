@@ -4,37 +4,42 @@ This directory contains concrete utility classes and helper functions that compl
 
 While the core library (`namespace dmq`) provides the fundamental mechanism for delegates and threading interfaces, this directory provides the **"batteries included"** implementations required to build real-world applications (Timers, Reliability, Networking logic, etc.).
 
-> **Note:** Code in this directory resides in the **`dmq::util`** namespace. 
+> **Note:** Most classes here reside in **`dmq::util`**. `Error.h` (`dmq::SetErrorHandler`) and `Log.h` (`dmq::SetLogHandler`) reside in **`dmq`**, `LogSinks.h` in **`dmq::log`**, and `ByteWriter.h`/`ByteReader.h` in **`dmq`**.
 
 ## Functional Modules
 
-### 1. Asynchronous Helpers
-* **`dmq::util::AsyncInvoke.h`**: A powerful template helper that allows you to fire any function (lambda, member, free) onto any thread in a single line of code.
-    * *Example:* `dmq::util::AsyncInvoke(myFunc, workerThread, 1s, arg1);`
+### 1. Asynchronous & Interrupt Helpers
+* **`AsyncInvoke.h`** (`dmq::util`): One-line fire-and-forget or blocking cross-thread invocation without storing a delegate (`dmq::util::AsyncInvoke(myFunc, workerThread, 1s, arg1)`).
+* **`IsrDelegate.h`** (`dmq::util`): ISR-safe interrupt-to-thread (or bare-metal main loop) post queue with fixed storage and drop counting (`IsrDelegate<Sig>`, `IsrDelegates::ProcessAll()`).
+* **`SpscRing.h`** (`dmq::util`): Lock-free single-producer/single-consumer ring buffer (`Push`/`PushN`/`Pop`/`PopN`, zero-copy `TryAcquirePush`/`CommitPush`, `TryPeekPop`/`CommitPop`) using plain 32-bit atomics (Cortex-M0 and RV32 safe).
 
 ### 2. Timing & Scheduling
-* **`dmq::util::Timer.h`**: A complete software timer system capable of one-shot and periodic callbacks via delegates. Supports millisecond and microsecond precision depending on the platform clock. `Timer::GetNextExpiry()` and `Timer::SetScheduleChangedHandler()` let a driver call `ProcessTimers()` only when a timer is due, so the CPU can sleep between deadlines (tickless idle, `WFI`).
-* **`dmq::util::TimerDelegate.h`**: A stateful delegate wrapper that prevents thread queue flooding. It ensures at most one timer message is in the target thread's queue at any time, providing safe backpressure for high-frequency timers.
+* **`Timer.h`** (`dmq::util`): Software timer system supporting one-shot and periodic delegate callbacks, plus `Timer::GetNextExpiry()` and `Timer::SetScheduleChangedHandler()` for tickless idle (`WFI`).
+* **`TimerDelegate.h`** (`dmq::util`): Stateful delegate wrapper capping in-flight timer ticks per thread to 1.
+* **`OneShotTimer.h`** (`dmq::util`): Single-member thread-affine one-shot timer for debounce and timeouts with generation-checked `Stop()`.
 
 ### 3. Reliability Layer (QoS)
-These classes provide transport-layer reliability (ACKs and Retries) over unreliable media (like UDP or Serial).
-* **`dmq::util::TransportMonitor.h`**: Tracks outgoing messages and handles sequence numbers.
-* **`dmq::util::RetryMonitor.h`**: Logic to detect lost packets and trigger re-transmissions.
-* **`dmq::util::ReliableTransport.h`**: A composite transport that wraps a raw transport (e.g., UDP) and adds reliability logic transparently.
+These classes provide transport-layer reliability (ACKs and Retries) over unreliable media (like UDP, UART, or shared memory).
+* **`TransportMonitor.h`** (`dmq::util`): Tracks outgoing messages and ACK timeouts by sequence number.
+* **`RetryMonitor.h`** (`dmq::util`): Detects timed-out packets and triggers bounded re-transmissions (`OnDeliveryFailed`).
+* **`ReliableTransport.h`** (`dmq::util`): Composite transport wrapping a raw `ITransport` with `RetryMonitor`.
 
-### 4. Networking Logic
-* **`dmq::util::NetworkConnect.h`**: Platform-specific socket initialization helpers (e.g., `dmq::util::NetworkContext`) to handle networking boilerplate like `WSAStartup`.
+### 4. Networking & Serialization Buffers
+* **`NetworkConnect.h`** (`dmq::util`): Platform-specific socket initialization helpers (e.g., `dmq::util::NetworkContext` for `WSAStartup`).
+* **`ByteWriter.h`** / **`ByteReader.h`** (`dmq`): Bounded binary buffers (`DMQ_MAX_MESSAGE_SIZE`) replacing `<iostream>`/`<sstream>`.
 
-> **`RemoteDispatcher`/`RemoteEndpoint`** (the point-to-point RPC pattern) moved to [`extras/rpc`](../rpc/README.md). They still use this directory's `TransportMonitor`/`RetryMonitor`/`ReliableTransport` as shared reliability plumbing.
+> **`RemoteDispatcher`/`RemoteEndpoint`** (the point-to-point RPC pattern) live in [`extras/rpc`](../rpc/README.md). They share this directory's `TransportMonitor`/`RetryMonitor`/`ReliableTransport` reliability plumbing.
 
 ### 5. Monotonic Messaging and Time
-These utilities help handle message ordering and timestamping in distributed systems.
-* **`dmq::util::ClockHelper.h`**: Simplified functions to get monotonic timestamps (`TimestampMs()`, `TimestampUs()`) across all supported platforms.
-* **`dmq::util::MonotonicGuard.h`**: A generic template class to filter out-of-order or stale messages. Handles 32-bit rollover logic automatically and provides simple 64-bit monotonic checks.
+* **`ClockHelper.h`** (`dmq::util`): Monotonic timestamp helpers (`TimestampMs()`, `TimestampUs()`) across all supported platforms.
+* **`MonotonicGuard.h`** (`dmq::util`): Filters out-of-order or stale messages with 32-bit wraparound handling and 64-bit monotonic checks.
 
-### 6. System Utilities
-* **`dmq::util::Fault.h`**: Assertions and fault trapping macros (`DMQ_ASSERT_TRUE`, `dmq::util::FaultHandler`) used throughout the library examples.
-* **`dmq::util::crc16.h`**: Checksum utility for data integrity in serial/UDP headers.
+### 6. System, Diagnostics & Faults
+* **`Error.h`** (`dmq`): Global recoverable error hook (`dmq::SetErrorHandler()`, `dmq::ReportError()`, `dmq::ErrorEvent`) with zero subsystem dependencies.
+* **`Log.h`** (`dmq`) & **`LogSinks.h`** (`dmq::log`): Portable zero-iostream logging (`DMQ_LOG_ERR/WRN/INF/DBG`, `dmq::SetLogHandler()`) with ready-made stdio, ESP-IDF, Zephyr, and NuttX sinks.
+* **`ThreadMonitor.h`** (`dmq::util`): Periodic per-thread queue depth, dispatch latency, and stack high-water-mark publisher (`DMQ_DATABUS_TOOLS`).
+* **`Fault.h`** (`dmq::util`): Assertions and fault trapping macros (`DMQ_ASSERT_TRUE`, `dmq::util::FaultHandler`, `SetFaultHook()`).
+* **`crc16.h`** (`dmq::util`): CRC-16 checksum utility for framed stream transports.
 
 ## Usage
 

@@ -68,6 +68,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 
 | Feature / Macro | What it does | Availability |
 | :--- | :--- | :--- |
+| `dmq::Init()` | Optional, idempotent startup initializer that eagerly constructs all enabled library singletons and internal locks (`xallocator`, `Timer`, `IsrDelegates`, `Thread`, `DataBus`, `ThreadMonitor`) after RTOS kernel init | Always (`DelegateMQ.h`) |
 | `DMQ_ALLOCATOR` (`xallocator`, `XALLOCATOR`, `xmap`, `xlist`, `xstring`, `xmake_shared`) | Fixed-block pool allocator replacing system heap for all library containers and messages; eliminates fragmentation | Opt-in (`-DDMQ_ALLOCATOR=ON`) |
 | `DMQ_XALLOCATOR_STATIC_POOLS` + `DMQ_XALLOC_POOL_*` | Places every allocator pool in static `.bss` (zero heap calls after startup; size pools with `xalloc_print_pool_config()`) | With `DMQ_ALLOCATOR` |
 | `Thread::SetStackMem()` / `SetQueueMem()` | Static task stacks and queues (FreeRTOS / CMSIS-RTOS2; allows `configSUPPORT_DYNAMIC_ALLOCATION = 0`) | FreeRTOS, CMSIS-RTOS2 |

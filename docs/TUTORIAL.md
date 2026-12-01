@@ -197,7 +197,7 @@ dispatcher.Start();  // incoming MOTOR_SPEED_ID messages now invoke Motor::SetSp
 ```
 
 ### Catching Errors
-A remote call can fail where a local one can't: the serializer can fail, a frame can arrive corrupt, or the message ID can have no receiver. These errors don't throw. Each is reported as a `dmq::DelegateError` to an error handler, so register one on each side.
+A remote call can fail where a local one can't: the serializer can fail, a frame can arrive corrupt, or the message ID can have no receiver. On builds with C++ exceptions enabled, an unhandled error on a `RemoteChannel` / `DelegateRemote` throws `std::runtime_error` (on `DMQ_ASSERTS` / `-fno-exceptions` builds it is recorded in `GetError()` instead). Registering a per-channel error handler suppresses the throw and reports each failure as a `dmq::DelegateError` (and `dmq::SetErrorHandler()` can also observe all recoverable library errors globally):
 
 ```cpp
 // Sender: catch errors raised while sending on this channel

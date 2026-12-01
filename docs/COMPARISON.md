@@ -172,7 +172,7 @@ These libraries are good for in-thread event wiring where every subscriber runs 
 
 **Data Model — One Type Per Topic**: Like DDS, `dmq::databus::DataBus` enforces the data-centric constraint that each topic carries exactly one typed value (`void(T)`). A topic represents the *current state* of something in the system; a publish is a single snapshot of that state. This is intentional — it mirrors `DataWriter::write(const T& data)` in real DDS and encourages well-typed data modeling. When you need to call a remote function with multiple arguments (RPC semantics), use `dmq::RemoteChannel` directly rather than routing through `dmq::databus::DataBus`. See [Pub/Sub vs. RPC](../docs/DATABUS.md#pubsub-vs-rpc) in DATABUS.md for the full comparison.
 
-Additionally, the `dmq::databus::DataBus` supports **UDP Multicast**, allowing a single publisher to reach an unlimited number of subscribers with zero extra CPU or network overhead per client—ideal for high-frequency telemetry and monitoring tools like the [DelegateMQ Spy](#unified-api-the-core-differentiator).
+Additionally, the `dmq::databus::DataBus` supports **UDP Multicast**, allowing a single publisher to reach an unlimited number of subscribers with zero extra CPU or network overhead per client—ideal for high-frequency telemetry and monitoring tools like [DelegateMQ Spy](../tools/TOOLS.md).
 
 ---
 
@@ -280,11 +280,11 @@ private:
 | Thread dispatch on receive | Manual (listener on DDS thread → queue → your thread) | Automatic (Poll runs on your thread) |
 | Discovery | Automatic (multicast/unicast, topic matching) | Partial (via Multicast group) |
 | QoS policies | Rich (reliability, durability, history, lifespan, ...) | LVC, Lifespan, Min Separation, Deadline Monitoring, Fixed-block, Reliable/Best-Effort |
-| Transport | RTPS over UDP/TCP, multicast, secure | Pluggable `dmq::transport::ITransport` — built-in: UDP (Win32/Linux/Zephyr/LwIP/NetX), TCP (Win32/Linux), ZeroMQ, NNG, MQTT, UART, Serial, Win32 Pipe, Linux Unix socket |
+| Transport | RTPS over UDP/TCP, multicast, secure | Pluggable `dmq::transport::ITransport` — built-in: UDP (Win32/Linux/Zephyr/LwIP/NetX), TCP (Win32/Linux), ZeroMQ, NNG, MQTT, UART, Serial, Win32 Pipe, Linux Unix socket, shared memory (`ShmRingTransport` / `Win32ShmTransport` / `LinuxShmTransport`), OpenAMP / Linux RPMsg |
 | IDL / build tool required | Yes | No |
 | Embedded / RTOS support | Limited | Yes |
 | Interoperability standard | RTPS (vendor-interoperable) | No standard |
-| Forwarding between networks/transports | Separate router product, set up by configuration, type-agnostic | `DataBus::AddRelayTopic` in a gateway node, set up in code, one call per topic, type compiled in |
+| Forwarding between networks/transports | Separate router product, set up by configuration, type-agnostic | `Delivery::RELAY` on `NetworkNode`/`LinkNode` (or `DataBus::AddRelayTopic`), set up in code, one call per topic, type compiled in |
 
 **Bridging and routing between networks:**
 
@@ -292,7 +292,7 @@ Forwarding data from one network or transport to another (Ethernet ↔ serial, L
 
 | | DDS router | DelegateMQ relay node |
 |---|---|---|
-| Setup | Configuration file, no application code | `AddRelayTopic` + `AddRemoteTopic` per topic in a gateway node's code |
+| Setup | Configuration file, no application code | `Receive(..., Delivery::RELAY)` + `Send(...)` on `NetworkNode`/`LinkNode` (or `AddRelayTopic` + `AddRemoteTopic`) per topic in a gateway node's code |
 | Message types | Not needed: types come from discovery (XTypes) | Compiled into the gateway, with a serializer per type |
 | Topics | Lists or wildcards; new topics need no rebuild | Fixed list; a new topic needs a code change |
 | Discovery across the bridge | Yes | No: peers and remote IDs are configured per hop |
@@ -317,7 +317,7 @@ A full DDS middleware creates a significant number of threads automatically on b
 
 RTI Connext typically spawns **10–15 threads** per `DomainParticipant`. CycloneDDS is leaner at **3–5**. FastDDS sits in the middle at **4–8**. These threads exist regardless of application complexity and are largely opaque to the developer.
 
-`dmq::databus::DataBus` creates **zero library threads**. The application owns one polling thread that calls `dmq::databus::Participant::ProcessIncoming()` in a loop (or uses `NetworkNode`, which owns exactly one receive thread). Every thread in the system is visible, named, and under application control — a critical requirement for RTOS environments with fixed thread budgets and deterministic scheduling.
+`dmq::databus::DataBus` creates **zero library threads**. The application owns one polling thread that calls `dmq::databus::Participant::ProcessIncoming()` in a loop (or uses opt-in `NetworkNode`, which owns one receive thread, or `LinkNode`, which owns one send thread and an optional receive thread or external poll). Every thread in the system is visible, named, and under application control — a critical requirement for RTOS environments with fixed thread budgets and deterministic scheduling.
 
 | | DDS (RTI Connext) | DDS (CycloneDDS) | DelegateMQ DataBus |
 |---|---|---|---|
@@ -342,7 +342,7 @@ Key points:
 - **Header-only core**: the delegates and DataBus are templates in headers; the OS port, allocator, fault handler and a few utilities are a small set of `.cpp` files built with your application. Compiled code size scales with the templates instantiated — topics and serializers you don't use contribute zero code.
 - **Predictable allocation**: Per-topic overhead is a `dmq::Signal<>` and a small `xmap` entry. No hidden history queues or discovery tables consume memory in the background.
 - **Fixed-block allocator**: Building with `DMQ_ALLOCATOR=ON` replaces `new`/`delete` with a fixed-block pool, eliminating heap fragmentation; with static pools it never touches the heap. General-purpose DDS implementations allocate at run time.
-- **Bare-metal proof**: The `bare-metal/qemu` sample runs on Cortex-M0, Cortex-M3, Cortex-M4, Cortex-M33 and RISC-V (RV32) with no OS and no transport, driven by real hardware timer interrupts (delegates allocate from a minimal `_sbrk` heap; `DMQ_ALLOCATOR` can replace it with fixed-block pools). The Cortex-M0 target builds with `-fno-rtti` — demonstrating the lower bound of the footprint.
+- **Bare-metal proof**: The `bare-metal/qemu` sample runs on Cortex-M0, Cortex-M3, Cortex-M4, Cortex-M33 and RISC-V (RV32) with no OS and no transport, driven by real hardware timer interrupts (delegates allocate from a minimal `_sbrk` heap; `DMQ_ALLOCATOR` can replace it with fixed-block pools). Bare-metal Cortex-M0 builds fit under 20 KB flash and 1 KB static RAM at `-Os` (with `-fno-rtti`, `-fno-exceptions`, zero libatomic RMWs, and zero `__cxa_guard_*` statics) — demonstrating the lower bound of the footprint.
 
 Micro XRCE-DDS is the embedded-targeted DDS variant and achieves a much smaller footprint (~100 KB flash, ~20 KB RAM) but at the cost of requiring a full DDS broker/agent process on the other end of the connection and losing most standard QoS policies.
 
@@ -437,7 +437,7 @@ DelegateMQ can use ZeroMQ or NNG as its `dmq::transport::ITransport` backend, ad
 | Embedded / RTOS support | Limited | No | Limited | Yes |
 | Transport agnostic | No (RTPS) | No (HTTP/2) | Yes (core) | Yes (`dmq::transport::ITransport`) |
 | Automatic discovery | Yes | Via service mesh | No | No |
-| Blocking remote call (return value) | No (DDS) | Yes | No | Blocks until ACK (`RemoteDispatcher::RemoteInvokeWait`); no remote return value |
+| Blocking remote call (return value) | No (DDS) | Yes | No | Yes via DataBus `ServiceLink` (`NetworkNode::Services()` / `LinkNode::Services()` returning `RequestResult<Rep>`); `RemoteDispatcher::RemoteInvokeWait` also blocks until ACK without a return value |
 | External runtime dependencies | Yes | Yes | Yes | None (core) |
 
 ---
@@ -573,7 +573,7 @@ Each row is a problem a connected embedded app runs into, usually only after it 
 | A retry arrives after the original was received | Sequence numbers and a recent-history table per sender | `Participant` drops a repeated transport sequence number within the sender's retry window (`SetSeqHistoryExpiry()`) |
 | An old retry arrives after a newer command | Per-message sequence numbers and a "newer than last" rule that survives wraparound | `dmq::util::MonotonicGuard` (with a `MessageBase` sequence, as in the Cellutron and Pumptron examples) |
 | A message can't be delivered at all | Give-up logic and a way to tell the application | `RetryMonitor::OnDeliveryFailed`; each timeout through `TransportMonitor::OnSendStatus` |
-| Serialization or dispatch fails | Error codes threaded through every layer | `DataBus::SubscribeError`, `SetErrorHandler` (`DelegateError` codes) |
+| Serialization or dispatch fails | Error codes threaded through every layer | Global `dmq::SetErrorHandler()` (`ErrorEvent`), plus `DataBus::SubscribeError` and `DelegateRemote::SetErrorHandler()` (`DelegateError` codes) |
 | A slow consumer fills a thread's queue | A policy per queue, and counters | `FullPolicy` (`FAULT`, `DROP`, `TIMEOUT`) and a dropped-message handler on every thread |
 | A thread hangs | Heartbeats, a monitor task, a report of which thread and where | `CreateThread(timeout)`, `Thread::WatchdogCheckAll()`, `SetWatchdogHook()` for failure capture |
 | An interrupt must hand work to a thread | `FromISR` queue calls and a drain loop per source | `IsrDelegate`: no heap or mutex in the interrupt |

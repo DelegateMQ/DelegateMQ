@@ -32,7 +32,8 @@ How messages cross between processes and processors. Not needed between threads 
 | :--- | :--- | :--- |
 | Threads in one process | none | Async delegates and the DataBus |
 | Processes on one machine | Named pipe (`WIN32_PIPE`), Unix socket (`LINUX_UDS`), or shared memory (`Win32ShmTransport`, `LinuxShmTransport`) | Shared memory is the fastest; both sides must use the same `DMQ_SHM_SLOT_COUNT` and `DMQ_SHM_MAX_PAYLOAD`. Pair it with `raw::Serializer` when both sides are the same build. Sample: [transport/shm-ring](../example/sample-projects/transport/shm-ring/README.md) |
-| Cores of a dual-core MCU (AMP) | `ShmRingTransport` | No OS calls; you supply the chip's wake-up (`IShmSignal`), the linker placement and cache setup |
+| Cores of a dual-core MCU (AMP) | `ShmRingTransport` | No OS calls; uses an `IShmSignal` doorbell (`Stm32HsemSignal` is built in for STM32H7; supply your own on other chips) plus linker placement and cache setup |
+| Linux (Cortex-A) ⇄ MCU (Cortex-M) AMP | `OpenAmpRpmsgTransport` (MCU) + `LinuxRpmsgTransport` (Linux `/dev/rpmsgX`) | Header-only RPMsg pair; unit-tested with mock/socketpair, not yet hardware-validated |
 | Ethernet or Wi-Fi, desktop | UDP (`WIN32_UDP`, `LINUX_UDP`), TCP (`WIN32_TCP`, `LINUX_TCP`) | TCP for reliable, ordered delivery with no retry layer. UDP for low latency or multicast, with `ReliableTransport` for ACK and retry where needed |
 | Ethernet or Wi-Fi, MCU | lwIP (`ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`), NetX Duo (`THREADX_UDP`), Zephyr sockets (`ZEPHYR_UDP`) | lwIP also covers ESP-IDF |
 | Serial port / UART | `SERIAL_PORT` (PC, libserialport), `STM32_UART` (STM32 HAL) | Framed and CRC-checked. Another MCU's UART, USB-CDC or RS-485: a small adapter on `FramedStreamTransport` (`port/transport/framed-stream`), same frames |
@@ -40,7 +41,7 @@ How messages cross between processes and processors. Not needed between threads 
 | Messaging library already in use | ZeroMQ (`ZEROMQ`), NNG (`NNG`) | |
 | Anything else | your `ITransport` | `Send()` and `Receive()`; see [the transport README](../src/delegate-mq/port/transport/README.md) |
 
-The shared-memory transports have no `DMQ_TRANSPORT_*` option: include their header directly, beside whichever transport is selected (`DMQ_TRANSPORT_NONE` if there is no other).
+The shared-memory and RPMsg transports have no `DMQ_TRANSPORT_*` option: include their header directly, beside whichever transport is selected (`DMQ_TRANSPORT_NONE` if there is no other).
 
 Every transport: [port/transport/README.md](../src/delegate-mq/port/transport/README.md). Samples: [transport/](../example/sample-projects/transport/README.md).
 
@@ -66,7 +67,7 @@ How the pieces combine. Every row uses the same `Publish`/`Subscribe` (or remote
 | Your system | Use | Sample |
 | :--- | :--- | :--- |
 | One processor, many threads | Async delegates, signals, DataBus; no transport | [databus/local](../example/sample-projects/databus/local/README.md) |
-| Two nodes (PC ⇄ PC, PC ⇄ MCU) | DataBus with `NetworkNode` (UDP) or a `Participant` on any transport; or remote delegates (`RemoteChannel`) for point-to-point calls | [databus/basic](../example/sample-projects/databus/basic/README.md), [Pumptron](../example/pumptron/PUMPTRON.md) |
+| Two nodes (PC ⇄ PC, PC ⇄ MCU) | DataBus with `NetworkNode` (UDP), `LinkNode<Transport>` (full-duplex UART, shared memory, or RPMsg), or a bare `Participant` on any transport; or remote delegates (`RemoteChannel`) for point-to-point calls | [databus/basic](../example/sample-projects/databus/basic/README.md), [Pumptron](../example/pumptron/PUMPTRON.md) |
 | One publisher, many subscribers | DataBus over UDP multicast | [databus/multicast](../example/sample-projects/databus/multicast/README.md) |
 | Several nodes on one network | `NetworkNode` with a peer per node | [Cellutron](../example/cellutron/CELLUTRON.md) (three nodes) |
 | Nodes on different links | A gateway node on both links relays topics between them (`AddRelayTopic`, `Delivery::RELAY`) | [databus/relay](../example/sample-projects/databus/relay/README.md) |
