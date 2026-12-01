@@ -17,7 +17,7 @@
 /// call is implemented exactly once.
 
 #include <zephyr/kernel.h>
-#include "ZephyrMutex.h"
+#include "ZephyrCriticalSection.h"
 #include "ZephyrClock.h"
 #include "port/os/common/CurrentThreadStorage.h"
 #include <chrono>
@@ -31,7 +31,7 @@ namespace dmq::os {
         return reinterpret_cast<uintptr_t>(k_current_get());
     }
 
-    struct ZephyrThisThread : RegistryCurrentThread<ZephyrCurrentThreadKey, ZephyrMutex> {
+    struct ZephyrThisThread : RegistryCurrentThread<ZephyrCurrentThreadKey, ZephyrCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);

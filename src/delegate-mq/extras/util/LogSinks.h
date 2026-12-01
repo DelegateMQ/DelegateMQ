@@ -47,9 +47,8 @@ inline void StdioSink(dmq::LogLevel level, const char* tag, const char* msg)
     // dmq::Mutex allocates from the kernel's heap, set up later by the app),
     // and never destroyed: a static destructor that logs at exit still finds
     // it. Placement new into static storage, no heap.
-    alignas(dmq::Mutex) static char storage[sizeof(dmq::Mutex)];
-    static dmq::Mutex* lock = new (storage) dmq::Mutex();
-    dmq::LockGuard<dmq::Mutex> guard(*lock);
+    static dmq::detail::Immortal<dmq::Mutex> s_lock;
+    dmq::LockGuard<dmq::Mutex> guard(s_lock.Get());
     printf("[%s] %s: %s\n", dmq::LogLevelName(level), tag ? tag : "", msg ? msg : "");
     fflush(stdout);
 }

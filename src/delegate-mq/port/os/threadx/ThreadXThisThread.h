@@ -17,7 +17,7 @@
 /// call is implemented exactly once.
 
 #include <tx_api.h>
-#include "ThreadXMutex.h"
+#include "ThreadXCriticalSection.h"
 #include "ThreadXClock.h"
 #include "port/os/common/CurrentThreadStorage.h"
 #include <chrono>
@@ -33,7 +33,7 @@ namespace dmq::os {
         return reinterpret_cast<uintptr_t>(tx_thread_identify());
     }
 
-    struct ThreadXThisThread : RegistryCurrentThread<ThreadXCurrentThreadKey, ThreadXMutex> {
+    struct ThreadXThisThread : RegistryCurrentThread<ThreadXCurrentThreadKey, ThreadXCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);

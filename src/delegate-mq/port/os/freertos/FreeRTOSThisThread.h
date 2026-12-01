@@ -38,11 +38,16 @@ namespace dmq::os {
         return reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle());
     }
 
-    struct FreeRTOSThisThread : RegistryCurrentThread<FreeRTOSCurrentThreadKey, FreeRTOSMutex> {
+    struct FreeRTOSThisThread : RegistryCurrentThread<FreeRTOSCurrentThreadKey, FreeRTOSCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            vTaskDelay(pdMS_TO_TICKS(ms.count()));
+            TickType_t ticks = pdMS_TO_TICKS(ms.count());
+            // Round up so a sub-tick sleep (e.g. 1 ms at 100 Hz) yields for at
+            // least one tick rather than calling vTaskDelay(0).
+            if (ticks == 0 && ms.count() > 0)
+                ticks = 1;
+            vTaskDelay(ticks);
         }
 
         /// @brief Sleep until the tick dmq::Clock reaches t; returns at once if
@@ -56,7 +61,11 @@ namespace dmq::os {
                 std::chrono::ceil<FreeRTOSClock::duration>(t.time_since_epoch()).count());
             if (raw <= 0)
                 return;     // before the clock's start: already past
-            const uint64_t target = static_cast<uint64_t>(raw);
+            const uint64_t ms = static_cast<uint64_t>(raw);
+            const uint64_t tps = configTICK_RATE_HZ;
+            const uint64_t target = (tps == 1000u)
+                ? ms
+                : ((ms / 1000u) * tps + ((ms % 1000u) * tps + 999u) / 1000u);
             // The longest single delay TickType_t can express without
             // ambiguity; a longer wait goes in steps
             constexpr uint64_t MAX_STEP = static_cast<uint64_t>(portMAX_DELAY) / 2u;

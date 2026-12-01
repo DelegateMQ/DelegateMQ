@@ -693,10 +693,8 @@ PosixThread*& PosixThread::GetWatchdogHead()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& PosixThread::GetWatchdogLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 #if defined(DMQ_DATABUS_TOOLS)

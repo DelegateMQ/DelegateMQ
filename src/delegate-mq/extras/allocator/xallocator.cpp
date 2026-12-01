@@ -164,9 +164,8 @@ static dmq::Mutex& get_mutex()
 	// sequence; any static destructor that runs afterward and calls xalloc_*
 	// would then use a destroyed mutex. Static storage rather than new: the
 	// allocator itself must not need the heap (DMQ_XALLOCATOR_STATIC_POOLS).
-	alignas(dmq::Mutex) static char storage[sizeof(dmq::Mutex)];
-	static dmq::Mutex* _mutex = new (storage) dmq::Mutex();
-	return *_mutex;
+	static dmq::detail::Immortal<dmq::Mutex> s_mutex;
+	return s_mutex.Get();
 }
 
 #ifdef CHECK_ALIGNMENT

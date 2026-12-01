@@ -1164,6 +1164,48 @@ static void CoreAffinity_PinnedThreadRunsOnItsCore()
 }
 #endif
 
+static void Immortal_ConcurrentFirstUseRunsConstructorOnce()
+{
+    static std::atomic<int> s_ctorCalls{0};
+    s_ctorCalls.store(0);
+
+    struct SlowInit {
+        int magic = 0;
+        SlowInit() {
+            s_ctorCalls.fetch_add(1);
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(15));
+            magic = 0x5A5A1234;
+        }
+    };
+
+    dmq::detail::Immortal<SlowInit> holder;
+    constexpr int N = 8;
+    std::atomic<bool> go{false};
+    std::array<SlowInit*, N> ptrs{};
+    std::array<int, N> magics{};
+    std::vector<std::thread> threads;
+    threads.reserve(N);
+
+    for (int i = 0; i < N; ++i) {
+        threads.emplace_back([&, i]() {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            SlowInit& obj = holder.Get();
+            ptrs[i] = &obj;
+            magics[i] = obj.magic;
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads)
+        t.join();
+
+    DMQ_ASSERT_TRUE(s_ctorCalls.load() == 1);
+    for (int i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(ptrs[i] == ptrs[0]);
+        DMQ_ASSERT_TRUE(magics[i] == 0x5A5A1234);
+    }
+}
+
 void DelegateThreadsTests()
 {
     workerThread1.CreateThread();
@@ -1217,4 +1259,5 @@ void DelegateThreadsTests()
     ClockPortableTest::Run();
     PriorityPortableTest::Run(/*priorityOrder=*/false);   // desktop: several cores
     CountingSemaphorePortableTest::Run();
+    Immortal_ConcurrentFirstUseRunsConstructorOnce();
 }

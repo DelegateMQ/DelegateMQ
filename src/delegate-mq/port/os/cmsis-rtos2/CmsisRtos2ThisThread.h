@@ -39,7 +39,7 @@ namespace dmq::os {
         return reinterpret_cast<uintptr_t>(osThreadGetId());
     }
 
-    struct CmsisRtos2ThisThread : RegistryCurrentThread<CmsisRtos2CurrentThreadKey, CmsisRtos2Mutex> {
+    struct CmsisRtos2ThisThread : RegistryCurrentThread<CmsisRtos2CurrentThreadKey, CmsisRtos2CriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
             osDelay(CmsisRtos2ToTicks(d));  // kernel ticks, rounded up

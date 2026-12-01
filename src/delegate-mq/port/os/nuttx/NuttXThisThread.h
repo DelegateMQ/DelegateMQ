@@ -18,7 +18,7 @@
 
 #include <time.h>
 #include <sched.h>
-#include "NuttXMutex.h"
+#include "NuttXCriticalSection.h"
 #include "NuttXClock.h"
 #include <errno.h>
 #include <nuttx/arch.h>
@@ -36,7 +36,7 @@ namespace dmq::os {
         return static_cast<uintptr_t>(pthread_self()) + 1;
     }
 
-    struct NuttXThisThread : RegistryCurrentThread<NuttXCurrentThreadKey, NuttXMutex> {
+    struct NuttXThisThread : RegistryCurrentThread<NuttXCurrentThreadKey, NuttXCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);

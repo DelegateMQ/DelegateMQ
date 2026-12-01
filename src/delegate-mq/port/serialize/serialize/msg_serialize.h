@@ -212,9 +212,8 @@ public:
     /// @return Returns true if little-endian.
     static bool LE()
     {
-        const static int n = 1;
-        const static bool le = (*reinterpret_cast<const char*>(&n) == 1);
-        return le;
+        const uint16_t n = 1;
+        return (*reinterpret_cast<const uint8_t*>(&n) == 1);
     }
 
     /// Read endian from the byte reader.

@@ -117,15 +117,15 @@ namespace trait
 
 #if defined(DMQ_NO_RTTI)
 namespace detail {
+    struct FunctionBindIdLockTag {};
+
     /// @brief A new nonzero ID for a DelegateFunction's bound target (see
     /// DelegateFunction::Equal()). A critical section, not std::atomic, so it
     /// also builds where atomic read-modify-write needs libatomic (Cortex-M0).
     inline uint32_t NextFunctionBindId() {
-        // Static storage, not the heap: constructed on first use, never destroyed
-        alignas(dmq::CriticalSection) static char storage[sizeof(dmq::CriticalSection)];
-        static dmq::CriticalSection* lock = new (storage) dmq::CriticalSection();
+        auto& lock = ImmortalLock<dmq::CriticalSection, FunctionBindIdLockTag>::Get();
         static uint32_t next = 0;
-        dmq::LockGuard<dmq::CriticalSection> guard(*lock);
+        dmq::LockGuard<dmq::CriticalSection> guard(lock);
         if (++next == 0)
             ++next;     // 0 means empty
         return next;

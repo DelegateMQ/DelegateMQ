@@ -422,6 +422,8 @@ private:
         m_topicQos[topic].lastValueCache = enabled;
     }
 
+    friend class dmq::detail::Immortal<DataBus>;
+
     DataBus() = default;
     ~DataBus() = default;
 
@@ -429,8 +431,10 @@ private:
     DataBus& operator=(const DataBus&) = delete;
 
     static DataBus& GetInstance() {
-        static DataBus instance;
-        return instance;
+        // Immortal singleton: safe under gthr-single / -fno-threadsafe-statics
+        // and outlives any static ScopedConnection destructors at process exit.
+        static dmq::detail::Immortal<DataBus> s_instance;
+        return s_instance.Get();
     }
 
     template <typename T>

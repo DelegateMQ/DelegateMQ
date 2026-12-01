@@ -684,6 +684,9 @@ namespace dmq
 #endif
 }
 
+// Thread-safe immortal singleton helpers (depend on CriticalSection, LockGuard, ThisThread)
+#include "delegate/Immortal.h"
+
 // Detect if exceptions are disabled at the compiler level
 #if !defined(__cpp_exceptions)
     #ifndef DMQ_ASSERTS

@@ -50,12 +50,14 @@ public:
     static void Disable();
 
 private:
+    friend class dmq::detail::Immortal<ThreadMonitor>;
+
     ThreadMonitor() = default;
     ~ThreadMonitor();
 
     static ThreadMonitor& GetInstance() {
-        static ThreadMonitor instance;
-        return instance;
+        static dmq::detail::Immortal<ThreadMonitor> s_instance;
+        return s_instance.Get();
     }
 
     void MonitorLoop();
