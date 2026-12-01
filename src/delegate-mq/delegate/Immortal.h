@@ -68,12 +68,18 @@ struct ImmortalInitLockTag {};
 /// static storage (.bss). Declare one `static dmq::detail::Immortal<T> s_obj;`
 /// per singleton site and call `s_obj.Get()`.
 ///
+/// @note Whenever a new `Immortal<T>` site is added to the library, also add
+/// it to `dmq::Init()` (`DelegateMQ.h`) so eager startup initialization stays
+/// complete.
+///
 /// Hot path is a single acquire load of a 1-byte state (no critical section,
 /// no atomic RMW, no __cxa_guard). Cold path claims initialization under
 /// dmq::CriticalSection, runs `T()` OUTSIDE the critical section (so creating
 /// RTOS mutexes or allocating is safe), and publishes completion with release
-/// semantics. Concurrent waiters sleep 1 ms rather than yielding so a
-/// higher-priority waiter never starves a lower-priority initializer.
+/// semantics. If `T()` throws (desktop builds with exceptions), an RAII guard
+/// resets the state to NOT_STARTED so subsequent callers do not hang.
+/// Concurrent waiters sleep 1 ms rather than yielding so a higher-priority
+/// waiter never starves a lower-priority initializer.
 template <class T>
 class Immortal
 {
@@ -114,9 +120,28 @@ private:
 
             if (shouldConstruct)
             {
+                // If T() throws (desktop builds with exceptions enabled), reset
+                // state to NOT_STARTED on stack unwind so waiters don't hang
+                // forever. Compiles away under -fno-exceptions; no try/catch.
+                struct ResetOnUnwind
+                {
+                    dmq::CriticalSection& lock;
+                    std::atomic<uint8_t>& state;
+                    bool committed = false;
+                    ~ResetOnUnwind()
+                    {
+                        if (!committed)
+                        {
+                            dmq::LockGuard<dmq::CriticalSection> g(lock);
+                            state.store(NOT_STARTED, std::memory_order_release);
+                        }
+                    }
+                } unwindGuard{cs, m_state};
+
                 // Construct outside the critical section: creating an RTOS
                 // mutex or allocating inside a critical section is illegal.
                 ::new (static_cast<void*>(m_storage)) T();
+                unwindGuard.committed = true;
                 m_state.store(DONE, std::memory_order_release);
                 return *std::launder(reinterpret_cast<T*>(m_storage));
             }

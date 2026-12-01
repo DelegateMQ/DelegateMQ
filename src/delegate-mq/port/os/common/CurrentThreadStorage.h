@@ -143,6 +143,9 @@ private:
         return nullptr;
     }
 
+    // RTOS ports pass CriticalSection here: constant-initialized (no __cxa_guard
+    // or OS mutex) and held only to scan/claim one of Capacity slots on thread
+    // start/exit (bounded, no allocation or blocking).
     static Lock& GetLock()
     {
         static Lock lock;

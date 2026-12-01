@@ -1206,6 +1206,44 @@ static void Immortal_ConcurrentFirstUseRunsConstructorOnce()
     }
 }
 
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+static void Immortal_ThrowingConstructorResetsState()
+{
+    static int s_attempts = 0;
+    s_attempts = 0;
+
+    struct ThrowOnce {
+        int value = 0;
+        ThrowOnce() {
+            if (++s_attempts == 1)
+                throw std::runtime_error("transient ctor failure");
+            value = 0x12345678;
+        }
+    };
+
+    dmq::detail::Immortal<ThrowOnce> holder;
+    bool threw = false;
+    try {
+        (void)holder.Get();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    DMQ_ASSERT_TRUE(threw);
+    DMQ_ASSERT_TRUE(s_attempts == 1);
+
+    // Second call must not hang: state was reset to NOT_STARTED on unwind
+    ThrowOnce& obj = holder.Get();
+    DMQ_ASSERT_TRUE(s_attempts == 2);
+    DMQ_ASSERT_TRUE(obj.value == 0x12345678);
+    DMQ_ASSERT_TRUE(&holder.Get() == &obj);
+    DMQ_ASSERT_TRUE(s_attempts == 2);
+
+    // Also verify dmq::Init() is idempotent
+    dmq::Init();
+    dmq::Init();
+}
+#endif
+
 void DelegateThreadsTests()
 {
     workerThread1.CreateThread();
@@ -1260,4 +1298,7 @@ void DelegateThreadsTests()
     PriorityPortableTest::Run(/*priorityOrder=*/false);   // desktop: several cores
     CountingSemaphorePortableTest::Run();
     Immortal_ConcurrentFirstUseRunsConstructorOnce();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    Immortal_ThrowingConstructorResetsState();
+#endif
 }
