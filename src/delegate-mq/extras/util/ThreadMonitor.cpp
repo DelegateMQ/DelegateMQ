@@ -15,6 +15,12 @@
 namespace dmq::util {
 // ... rest of namespace dmq::util content ...
 
+namespace detail {
+void InitThreadMonitor() {
+    ThreadMonitor::Init();
+}
+} // namespace detail
+
 ThreadMonitor::~ThreadMonitor() {
     Disable();
 }

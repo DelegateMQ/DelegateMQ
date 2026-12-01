@@ -312,6 +312,14 @@
     #endif
 #endif
 
+#if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
+namespace dmq::util::detail {
+    // Defined in ThreadMonitor.cpp; forward-declared here because ThreadMonitor.h
+    // includes DelegateMQ.h before declaring class ThreadMonitor.
+    void InitThreadMonitor();
+} // namespace dmq::util::detail
+#endif
+
 namespace dmq {
 
 /// @brief Optional, idempotent eager initialization of DelegateMQ's internal
@@ -347,8 +355,8 @@ inline void Init()
 #if defined(DMQ_DATABUS)
     dmq::databus::DataBus::Init();
 #endif
-#if defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS) && !defined(DMQ_THREAD_NONE)
-    dmq::util::ThreadMonitor::Init();
+#if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
+    dmq::util::detail::InitThreadMonitor();
 #endif
 }
 
