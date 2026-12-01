@@ -167,6 +167,16 @@ public:
         return true;
     }
 
+    /// @brief Discard all pending unacknowledged entries without firing status callbacks.
+    /// @return Number of pending entries discarded.
+    size_t Clear()
+    {
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
+        const size_t count = m_pending.size();
+        m_pending.clear();
+        return count;
+    }
+
     /// @brief The ACK timeout: how long a message waits for its ACK before
     /// TIMEOUT is reported.
     dmq::Duration GetTimeout() const { return TRANSPORT_TIMEOUT; }

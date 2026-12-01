@@ -277,10 +277,19 @@ public:
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
         Route* free = nullptr;
         size_t noIdCount = 0;
-        for (auto& r : m_routes) {
+        for (size_t i = 0; i < m_routes.size(); ++i) {
+            auto& r = m_routes[i];
             // A node's route is replaced; node-0 routes (no ID) accumulate,
             // one per transport
-            if (r.used && r.node == nodeId && (nodeId != 0 || r.transport == &out)) { r.transport = &out; return true; }
+            if (r.used && r.node == nodeId && (nodeId != 0 || r.transport == &out)) {
+                if (r.transport != &out) {
+                    r.transport = &out;
+                    ++r.gen;
+                    dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
+                    m_sendRouteGen[i] = r.gen;
+                }
+                return true;
+            }
             if (r.used && r.node == 0) noIdCount++;
             if (!r.used && free == nullptr) free = &r;
         }
@@ -293,7 +302,9 @@ public:
             DMQ_ASSERT_TRUE(!faultWhenFull);
             return false;
         }
-        *free = Route{ true, nodeId, &out };
+        free->used = true;
+        free->node = nodeId;
+        free->transport = &out;
         return true;
     }
 
@@ -505,12 +516,26 @@ public:
         WaitIdle(onReceiveThread, /*blockedToo=*/true);
     }
 
-    /// Forget every route (the peers' transports are going away)
+    /// Forget every route (the peers' transports are going away) and complete
+    /// any pending requests on those routes with NO_ROUTE.
     void ClearRoutes()
     {
-        dmq::LockGuard<dmq::Mutex> lock(m_lock);
-        for (auto& r : m_routes)
-            r = Route{};
+        (void)RemoveRoutes(nullptr, 0, /*clearAll=*/true);
+    }
+
+    /// Remove any route targeting `out`, wait for any in-flight Send() on it
+    /// to finish so `out` can be safely closed or reused, and complete any
+    /// pending requests waiting on that route with NO_ROUTE.
+    bool RemoveRoute(dmq::transport::ITransport& out)
+    {
+        return RemoveRoutes(&out, 0, /*clearAll=*/false);
+    }
+
+    /// Remove any route for `nodeId` (non-zero node IDs; for node 0 use RemoveRoute(ITransport&)),
+    /// completing any pending requests waiting on that route with NO_ROUTE.
+    bool RemoveRoute(uint8_t nodeId)
+    {
+        return RemoveRoutes(nullptr, nodeId, /*clearAll=*/false);
     }
 
     /// The link is being destroyed: stop receiving and sending, cancel every
@@ -596,13 +621,19 @@ public:
                    WriteFn write, void* serializer, const void* value)
     {
         dmq::transport::ITransport* route = nullptr;
+        size_t routeIdx = 0;
+        uint32_t routeGen = 0;
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
             // Detached or shutting down (a handler thread finishing late):
             // nothing to send, nothing to report
             if (m_in == nullptr || !m_alive)
                 return;
-            route = FindRouteLocked(requestEnv.node, /*forRequest=*/false);
+            if (Route* r = FindRouteLocked(requestEnv.node, /*forRequest=*/false)) {
+                route = r->transport;
+                routeIdx = static_cast<size_t>(r - m_routes.data());
+                routeGen = r->gen;
+            }
         }
         if (route == nullptr) {
             Drop(id, requestEnv.requestId, RequestStatus::NO_ROUTE);
@@ -613,7 +644,7 @@ public:
         env.node = requestEnv.node;
         env.kind = ServiceKind::REPLY;
         env.status = status;
-        const RequestStatus st = Send(route, id, env, write, serializer, value);
+        const RequestStatus st = Send(route, routeIdx, routeGen, id, env, write, serializer, value);
         // CANCELLED: the link is shutting down, nothing to report
         if (st != RequestStatus::OK && st != RequestStatus::CANCELLED)
             Drop(id, requestEnv.requestId, st);
@@ -625,6 +656,7 @@ private:
         bool used = false;
         uint8_t node = 0;                       // 0: any node
         dmq::transport::ITransport* transport = nullptr;
+        uint32_t gen = 0;                       // bumped when this slot is cleared or replaced
     };
 
     struct Service
@@ -643,6 +675,7 @@ private:
     {
         RequestId id = 0;                       // 0: free
         dmq::DelegateRemoteId service = 0;
+        dmq::transport::ITransport* route = nullptr; // route transport this request was sent on
         bool blocking = false;
         // Blocking: the caller waits on sem; the reply is read into out
         bool done = false;
@@ -659,6 +692,7 @@ private:
         {
             id = 0;
             service = 0;
+            route = nullptr;
             blocking = false;
             done = false;
             status = RequestStatus::OK;
@@ -674,9 +708,68 @@ private:
     {
         RequestId requestId = 0;
         dmq::transport::ITransport* route = nullptr;
+        size_t routeIdx = 0;
+        uint32_t routeGen = 0;
         void* reqSer = nullptr;
         void* repSer = nullptr;
     };
+
+    bool RemoveRoutes(dmq::transport::ITransport* byTransport, uint8_t byNode, bool clearAll)
+    {
+        std::array<std::shared_ptr<AsyncCompletionBase>, dmq::SERVICE_MAX_PENDING> cancelled;
+        size_t cancelCount = 0;
+        bool removed = false;
+        {
+            dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            std::array<dmq::transport::ITransport*, dmq::SERVICE_MAX_ROUTES> removedTransports{};
+            size_t removedCount = 0;
+            for (size_t i = 0; i < m_routes.size(); ++i) {
+                auto& r = m_routes[i];
+                if (!r.used) continue;
+                const bool match = clearAll ||
+                    (byTransport != nullptr ? (r.transport == byTransport) : (r.node == byNode));
+                if (match) {
+                    removedTransports[removedCount++] = r.transport;
+                    r.used = false;
+                    r.node = 0;
+                    r.transport = nullptr;
+                    ++r.gen;
+                    removed = true;
+                }
+            }
+            if (removed) {
+                {
+                    // Lock order: m_lock, then m_sendLock (matching Attach()).
+                    // Taking m_sendLock waits for any active Send() on the removed
+                    // route to finish and invalidates only the removed slot(s).
+                    dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
+                    for (size_t i = 0; i < m_routes.size(); ++i)
+                        m_sendRouteGen[i] = m_routes[i].gen;
+                }
+                for (auto& p : m_pending) {
+                    if (p.id == 0) continue;
+                    bool matchPending = clearAll;
+                    if (!matchPending) {
+                        for (size_t i = 0; i < removedCount; ++i) {
+                            if (p.route == removedTransports[i]) {
+                                matchPending = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchPending) {
+                        std::shared_ptr<AsyncCompletionBase> completion;
+                        CancelLocked(p, completion, RequestStatus::NO_ROUTE);
+                        if (completion)
+                            cancelled[cancelCount++] = std::move(completion);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < cancelCount; ++i)
+            cancelled[i]->Complete(RequestStatus::NO_ROUTE, nullptr, nullptr);
+        return removed;
+    }
 
     Service* FindServiceLocked(dmq::DelegateRemoteId id)
     {
@@ -697,7 +790,7 @@ private:
     /// The route to node: its own (node != 0); else the one route without an
     /// ID, if there's exactly one; else, for node 0, the only route there is.
     /// Ambiguous (several candidates): none, so nothing is ever misrouted.
-    dmq::transport::ITransport* FindRouteLocked(uint8_t node, bool forRequest)
+    Route* FindRouteLocked(uint8_t node, bool forRequest)
     {
         Route* noId = nullptr;
         size_t noIdCount = 0;
@@ -707,13 +800,13 @@ private:
             if (!r.used) continue;
             used++;
             only = &r;
-            if (node != 0 && r.node == node) return r.transport;
+            if (node != 0 && r.node == node) return &r;
             if (r.node == 0) { noId = &r; noIdCount++; }
         }
-        if (noIdCount == 1) return noId->transport;
+        if (noIdCount == 1) return noId;
         // A request to "the peer" goes to the only route; a reply to an
         // unidentified requester never goes to a known node's route
-        if (forRequest && node == 0 && used == 1) return only->transport;
+        if (forRequest && node == 0 && used == 1) return only;
         return nullptr;
     }
 
@@ -767,9 +860,12 @@ private:
             if (current != nullptr && current == m_recvThread)
                 return RequestStatus::WOULD_DEADLOCK;
         }
-        b.route = FindRouteLocked(peer, /*forRequest=*/true);
-        if (b.route == nullptr)
+        Route* r = FindRouteLocked(peer, /*forRequest=*/true);
+        if (r == nullptr)
             return RequestStatus::NO_ROUTE;
+        b.route = r->transport;
+        b.routeIdx = static_cast<size_t>(r - m_routes.data());
+        b.routeGen = r->gen;
         for (auto& p : m_pending) {
             if (p.id == 0) { slot = &p; break; }
         }
@@ -792,6 +888,7 @@ private:
         b.repSer = s->repSer;
         slot->id = b.requestId;
         slot->service = id;
+        slot->route = b.route;
         return RequestStatus::OK;
     }
 
@@ -802,19 +899,22 @@ private:
         env.node = dmq::transport::DmqHeader::GetLocalNodeId();
         env.kind = ServiceKind::REQUEST;
         env.status = RequestStatus::OK;
-        return Send(b.route, id, env, write, b.reqSer, req);
+        return Send(b.route, b.routeIdx, b.routeGen, id, env, write, b.reqSer, req);
     }
 
     /// The value (when write is set), then the envelope after it, then the
     /// transport. The envelope is a trailer because serializers start their
     /// Write() with os.reset(). Under m_sendLock: one ByteWriter for the link,
-    /// and no send after Shutdown().
-    RequestStatus Send(dmq::transport::ITransport* route, dmq::DelegateRemoteId id, const ServiceEnvelope& env,
+    /// and no send after Shutdown() or after a route removal invalidated that slot's routeGen.
+    RequestStatus Send(dmq::transport::ITransport* route, size_t routeIdx, uint32_t routeGen,
+                       dmq::DelegateRemoteId id, const ServiceEnvelope& env,
                        WriteFn write, void* serializer, const void* value)
     {
         dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
         if (!m_sendAlive)
             return RequestStatus::CANCELLED;
+        if (routeIdx >= m_sendRouteGen.size() || routeGen != m_sendRouteGen[routeIdx])
+            return RequestStatus::NO_ROUTE;
         m_writer.reset();
         if (write != nullptr)
             write(serializer, m_writer, value);
@@ -830,15 +930,16 @@ private:
         return (m_dispatcher.Dispatch(m_writer, id) == 0) ? RequestStatus::OK : RequestStatus::SEND_FAILED;
     }
 
-    /// Cancel p. A blocking request is woken (its caller frees the slot); an
+    /// Cancel p with `status`. A blocking request is woken (its caller frees the slot); an
     /// async one is freed here, and its completion handed back to be called
     /// outside the lock. Returns false for a blocking one.
-    bool CancelLocked(Pending& p, std::shared_ptr<AsyncCompletionBase>& completion)
+    bool CancelLocked(Pending& p, std::shared_ptr<AsyncCompletionBase>& completion,
+                      RequestStatus status = RequestStatus::CANCELLED)
     {
         if (p.blocking) {
             if (!p.done) {
                 p.done = true;
-                p.status = RequestStatus::CANCELLED;
+                p.status = status;
                 p.sem->Signal();
             }
             return false;
@@ -925,6 +1026,7 @@ private:
     dmq::Dispatcher m_dispatcher;
     bool m_alive = true;                        // under m_lock: messages handled, drops reported
     bool m_sendAlive = true;                    // under m_sendLock: sends allowed
+    std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> m_sendRouteGen{}; // under m_sendLock: mirrored from m_routes[i].gen
     size_t m_inMessage = 0;                     // OnMessage() calls in progress
     std::array<Route, dmq::SERVICE_MAX_ROUTES> m_routes{};
     std::array<Service, dmq::SERVICE_MAX_SERVICES> m_services{};
@@ -1047,7 +1149,19 @@ public:
     void Detach() { m_state->Detach(); }
 
     /// @brief Forget every route, e.g. when the peers' transports close.
+    /// Pending requests on those routes complete immediately with NO_ROUTE.
     void ClearRoutes() { m_state->ClearRoutes(); }
+
+    /// @brief Remove any route using transport `out`, waiting for any in-flight
+    ///        send on it to finish so `out` may be closed safely, and completing
+    ///        any pending requests waiting on that route with NO_ROUTE.
+    /// @return true if a matching route was removed.
+    bool RemoveRoute(dmq::transport::ITransport& out) { return m_state->RemoveRoute(out); }
+
+    /// @brief Remove any route registered for `nodeId`, completing any pending
+    ///        requests waiting on that route with NO_ROUTE.
+    /// @return true if a matching route was removed.
+    bool RemoveRoute(uint8_t nodeId) { return m_state->RemoveRoute(nodeId); }
 
     /// @brief Cancels every request (blocked callers return CANCELLED) and
     /// stops serving. Waits for blocked callers to leave.

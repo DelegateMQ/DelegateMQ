@@ -434,6 +434,145 @@ int NetworkNodeTestMain() {
         DataBus::EnableContinuousErrors(false);
     }
 
+    // ------------------------------------------------------------------
+    // 8. NetworkNode::RemovePeer() + fixed-slot reuse + ServiceLink::RemoveRoute():
+    //    With MaxPeers=2, add Peer1 and Peer2, remove Peer1, verify traffic
+    //    and ServiceLink requests stop going to Peer1 (NO_ROUTE), then add
+    //    Peer3 into the freed slot and verify delivery + RPC resume to Peer3.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId PING_ID = 6100;
+
+        NetworkNode<NetworkNodeTestTransport, 2> hub;
+        NetworkNode<NetworkNodeTestTransport> peer1;
+        NetworkNode<NetworkNodeTestTransport> peer2;
+        NetworkNode<NetworkNodeTestTransport> peer3;
+
+        DMQ_ASSERT_TRUE(hub.Start("Hub", 15340));
+        DMQ_ASSERT_TRUE(peer1.Start("Peer1", 15341));
+        DMQ_ASSERT_TRUE(peer2.Start("Peer2", 15342));
+        DMQ_ASSERT_TRUE(peer3.Start("Peer3", 15343));
+
+        hub.Send<int>("nn/dyn", 6001, serializer, Reliability::UNRELIABLE);
+        peer1.Receive<int>("nn/dyn/p1", 6001, serializer);
+        peer2.Receive<int>("nn/dyn/p2", 6001, serializer);
+        peer3.Receive<int>("nn/dyn/p3", 6001, serializer);
+
+        hub.Services().AddService<int, int>(PING_ID, serializer, serializer);
+        peer1.Services().AddService<int, int>(PING_ID, serializer, serializer);
+        peer3.Services().AddService<int, int>(PING_ID, serializer, serializer);
+        peer1.AddPeer("Hub", "127.0.0.1", 15340, 0);
+        peer3.AddPeer("Hub", "127.0.0.1", 15340, 0);
+        peer1.Services().Serve<int, int>(PING_ID, MakeDelegate(+[](const int& v) {
+            return RequestResult<int>(v + 10);
+        }));
+        peer3.Services().Serve<int, int>(PING_ID, MakeDelegate(+[](const int& v) {
+            return RequestResult<int>(v + 30);
+        }));
+
+        std::atomic<int> p1Count{0}, p2Count{0}, p3Count{0};
+        auto c1 = DataBus::Subscribe<int>("nn/dyn/p1", [&](int) { p1Count++; });
+        auto c2 = DataBus::Subscribe<int>("nn/dyn/p2", [&](int) { p2Count++; });
+        auto c3 = DataBus::Subscribe<int>("nn/dyn/p3", [&](int) { p3Count++; });
+
+        DMQ_ASSERT_TRUE(hub.GetPeerCount() == 0);
+        DMQ_ASSERT_TRUE(!hub.RemovePeer(nullptr));
+        DMQ_ASSERT_TRUE(!hub.RemovePeer("NonExistent"));
+        DMQ_ASSERT_TRUE(!hub.AddPeer("", "127.0.0.1", 15341, 1));
+
+        DMQ_ASSERT_TRUE(hub.AddPeer("Peer1", "127.0.0.1", 15341, 1));
+        // Duplicate active peer name must be rejected rather than silently shadowing.
+        DMQ_ASSERT_TRUE(!hub.AddPeer("Peer1", "127.0.0.1", 15349, 9));
+        DMQ_ASSERT_TRUE(hub.AddPeer("Peer2", "127.0.0.1", 15342, 2));
+        DMQ_ASSERT_TRUE(hub.GetPeerCount() == 2);
+
+        DataBus::Publish<int>("nn/dyn", 1);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return p1Count.load() >= 1 && p2Count.load() >= 1; },
+                                std::chrono::milliseconds(2000)));
+
+        auto r1 = hub.Services().Request<int, int>(1, PING_ID, 5, std::chrono::seconds(2));
+        DMQ_ASSERT_TRUE(r1 && *r1.value == 15);
+
+        // Remove Peer1: frees slot, participants, and ServiceLink route.
+        DMQ_ASSERT_TRUE(hub.RemovePeer("Peer1"));
+        DMQ_ASSERT_TRUE(!hub.RemovePeer("Peer1")); // second remove returns false
+        DMQ_ASSERT_TRUE(hub.GetPeerCount() == 1);
+
+        // ServiceLink request to removed node 1 must fail with NO_ROUTE.
+        auto rGone = hub.Services().Request<int, int>(1, PING_ID, 5, std::chrono::seconds(1));
+        DMQ_ASSERT_TRUE(rGone.status == RequestStatus::NO_ROUTE);
+
+        // Reuse the freed slot (MaxPeers == 2) for Peer3.
+        DMQ_ASSERT_TRUE(hub.AddPeer("Peer3", "127.0.0.1", 15343, 3));
+        DMQ_ASSERT_TRUE(hub.GetPeerCount() == 2);
+
+        const int p1Before = p1Count.load();
+        const int p2Before = p2Count.load();
+        DataBus::Publish<int>("nn/dyn", 2);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return p2Count.load() > p2Before && p3Count.load() >= 1; },
+                                std::chrono::milliseconds(2000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        DMQ_ASSERT_TRUE(p1Count.load() == p1Before); // Peer1 received nothing after removal
+
+        // An in-flight async ServiceLink request to Peer2 must complete immediately
+        // with NO_ROUTE when Peer2 is removed (without waiting out its 30s timeout),
+        // while Peer3's route remains unaffected.
+        std::atomic<bool> p2AsyncDone{false};
+        std::atomic<int> p2AsyncStatus{static_cast<int>(RequestStatus::OK)};
+        RequestId p2ReqId = hub.Services().RequestAsync<int, int>(
+            2, PING_ID, 7, std::chrono::seconds(30),
+            MakeDelegate([&](RequestResult<int> res) {
+                p2AsyncStatus.store(static_cast<int>(res.status));
+                p2AsyncDone.store(true);
+            }));
+        DMQ_ASSERT_TRUE(p2ReqId != 0);
+
+        DMQ_ASSERT_TRUE(hub.RemovePeer("Peer2"));
+        DMQ_ASSERT_TRUE(p2AsyncDone.load());
+        DMQ_ASSERT_TRUE(p2AsyncStatus.load() == static_cast<int>(RequestStatus::NO_ROUTE));
+
+        auto r3 = hub.Services().Request<int, int>(3, PING_ID, 5, std::chrono::seconds(2));
+        DMQ_ASSERT_TRUE(r3 && *r3.value == 35);
+
+        // RemovePeer() invoked from hub's own thread defers socket close and slot
+        // release behind queued sends without self-deadlock.
+        std::atomic<bool> selfRemoved{false};
+        MakeDelegate([&] {
+            selfRemoved.store(hub.RemovePeer("Peer3"));
+        }, *hub.GetThread(), WAIT_INFINITE).AsyncInvoke();
+        DMQ_ASSERT_TRUE(selfRemoved.load());
+        DMQ_ASSERT_TRUE(hub.GetPeerCount() == 0);
+        // Drain one more tick on hub's thread so FinishDeferredPeerRemoval runs.
+        (void)MakeDelegate(+[] {}, *hub.GetThread(), WAIT_INFINITE).AsyncInvoke();
+
+        // Discarding pending RELIABLE entries on RemovePeer() reports via dmq::ReportError().
+        hub.Send<int>("nn/dyn/rel", 6002, serializer, Reliability::RELIABLE);
+        DMQ_ASSERT_TRUE(hub.AddPeer("Ghost", "127.0.0.1", 15349, 9));
+        DataBus::Publish<int>("nn/dyn/rel", 42);
+        // Drain hub's thread so the RELIABLE send is actually queued in RetryMonitor.
+        (void)MakeDelegate(+[] {}, *hub.GetThread(), WAIT_INFINITE).AsyncInvoke();
+
+        static std::atomic<int> s_discardReports{0};
+        static std::atomic<int> s_discardAux{0};
+        s_discardReports.store(0);
+        s_discardAux.store(0);
+        auto prevErrHandler = dmq::GetErrorHandler();
+        dmq::SetErrorHandler([](const dmq::ErrorEvent& ev) {
+            if (ev.source == dmq::ErrorSource::RELIABILITY &&
+                ev.code == static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED) &&
+                ev.name != nullptr && std::strcmp(ev.name, "Ghost") == 0) {
+                s_discardAux.store(ev.aux);
+                s_discardReports.fetch_add(1);
+            }
+        });
+        DMQ_ASSERT_TRUE(hub.RemovePeer("Ghost"));
+        dmq::SetErrorHandler(prevErrHandler);
+        DMQ_ASSERT_TRUE(s_discardReports.load() >= 1);
+        DMQ_ASSERT_TRUE(s_discardAux.load() >= 1);
+        DMQ_ASSERT_TRUE(hub.GetPeerCount() == 0);
+    }
+
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif
     return 0;

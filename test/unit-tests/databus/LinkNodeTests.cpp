@@ -166,8 +166,6 @@ int LinkNodeTestMain() {
         linkB.Stop();
 
         DMQ_ASSERT_TRUE(!linkA.IsRunning());
-        // One-shot contract: Start() after Stop() returns false.
-        DMQ_ASSERT_TRUE(!linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
         // Poll() after Stop() returns -1 so EXTERNAL_POLL loops can stop/sleep.
         DMQ_ASSERT_TRUE(linkA.Poll() == -1);
     }
@@ -531,6 +529,90 @@ int LinkNodeTestMain() {
 
         link.GetTransport().Unblock();
         link.Stop();
+    }
+
+    // ------------------------------------------------------------------
+    // 9. Restart after Stop(): re-open transport and call Start() again on
+    //    the same LinkNode instances — topics (RELIABLE/UNRELIABLE) and
+    //    Services() registrations survive across reconnects, and RecvMode
+    //    can change between sessions.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId ADD_ONE_ID = 8100;
+
+        LinkNode<TestShm> linkA("RecA");
+        LinkNode<TestShm> linkB("RecB");
+
+        linkA.Send<int>("ln/reconn", 8001, serializer, Reliability::RELIABLE);
+        linkB.Receive<int>("ln/reconn/rx", 8001, serializer);
+        linkA.Services().AddService<int, int>(ADD_ONE_ID, serializer, serializer);
+        linkB.Services().AddService<int, int>(ADD_ONE_ID, serializer, serializer);
+        linkB.Services().Serve<int, int>(ADD_ONE_ID, MakeDelegate(+[](const int& v) {
+            return RequestResult<int>(v + 1);
+        }));
+
+        std::atomic<int> rxLast{0};
+        std::atomic<int> rxCount{0};
+        auto subConn = DataBus::Subscribe<int>("ln/reconn/rx", [&](int v) {
+            rxLast = v;
+            rxCount++;
+        });
+
+        // Session 1: both INTERNAL_THREAD
+        {
+            TestShm::ControlBlock block1;
+            DMQ_ASSERT_TRUE(linkA.GetTransport().Create(block1, TestShm::Side::A) == 0);
+            DMQ_ASSERT_TRUE(linkB.GetTransport().Create(block1, TestShm::Side::B) == 0);
+            DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+            DMQ_ASSERT_TRUE(linkB.Start("PeerA", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+            DataBus::Publish<int>("ln/reconn", 10);
+            DMQ_ASSERT_TRUE(WaitFor([&] { return rxCount.load() == 1; }, std::chrono::milliseconds(2000)));
+            DMQ_ASSERT_TRUE(rxLast.load() == 10);
+
+            auto r1 = linkA.Services().Request<int, int>(ADD_ONE_ID, 41, std::chrono::seconds(2));
+            DMQ_ASSERT_TRUE(r1 && *r1.value == 42);
+
+            linkA.Stop();
+            linkB.Stop();
+            DMQ_ASSERT_TRUE(!linkA.IsRunning());
+            DMQ_ASSERT_TRUE(!linkB.IsRunning());
+        }
+
+        // Session 2: reconnect on a fresh shared block, switching linkB to EXTERNAL_POLL
+        {
+            TestShm::ControlBlock block2;
+            DMQ_ASSERT_TRUE(linkA.GetTransport().Create(block2, TestShm::Side::A) == 0);
+            DMQ_ASSERT_TRUE(linkB.GetTransport().Create(block2, TestShm::Side::B) == 0);
+            DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+            DMQ_ASSERT_TRUE(linkB.Start("PeerA", LinkNode<TestShm>::RecvMode::EXTERNAL_POLL));
+            DMQ_ASSERT_TRUE(linkA.IsRunning());
+            DMQ_ASSERT_TRUE(linkB.IsRunning());
+
+            DataBus::Publish<int>("ln/reconn", 20);
+            DMQ_ASSERT_TRUE(WaitFor([&] {
+                (void)linkB.Poll();
+                return rxCount.load() == 2;
+            }, std::chrono::milliseconds(2000)));
+            DMQ_ASSERT_TRUE(rxLast.load() == 20);
+
+            // Drive linkB.Poll() on a helper thread so blocking Request() completes
+            std::atomic<bool> pollStop{false};
+            std::thread poller([&] {
+                while (!pollStop.load()) {
+                    if (linkB.Poll() <= 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+            auto r2 = linkA.Services().Request<int, int>(ADD_ONE_ID, 99, std::chrono::seconds(2));
+            pollStop.store(true);
+            poller.join();
+            DMQ_ASSERT_TRUE(r2 && *r2.value == 100);
+
+            linkA.Stop();
+            linkB.Stop();
+        }
     }
 
     std::cout << "LinkNodeTest PASSED!" << std::endl;

@@ -53,8 +53,9 @@
 ///     task; suited to transports whose `Receive()` blocks until an interrupt
 ///     or doorbell wakes it (e.g. `Stm32UartTransport`, `ShmRingTransport`).
 ///     `Poll()` returns `-1` when the link is not running (before `Start()` or
-///     after `Stop()`), so the polling task can exit or sleep instead of
-///     spinning; `>= 0` is the number of frames processed (`0` = idle).
+///     after `Stop()`), so the polling task can sleep and retry (if the link
+///     will be restarted) or exit (and be restarted alongside the next `Start()`)
+///     instead of spinning; `>= 0` is the number of frames processed (`0` = idle).
 ///
 /// Participant budget: each `LinkNode` registers two outbound participants
 /// (reliable and unreliable) with `DataBus` out of `dmq::MAX_PARTICIPANTS`.
@@ -199,10 +200,13 @@ public:
     /// @param recvPollPeriod  Poll interval for INTERNAL_THREAD mode (ignored in EXTERNAL_POLL).
     /// @param monitorPeriod   Interval for TransportMonitor::Process() and ServiceLink timeout sweeps.
     /// @return true if the link is running.
-    /// @note One-shot: a LinkNode starts at most once. Calling Start() again while
-    ///       running returns true; calling it after a failed Start() or during/after
-    ///       Stop() returns false. If Start() fails, partial registrations are unwound
-    ///       and the underlying transport is closed; create a new LinkNode to retry.
+    /// @note Restartable: calling Start() again while running returns true; calling it
+    ///       while Stop() is still in progress returns false. After Stop() returns (or
+    ///       after a failed Start()), re-open the transport via GetTransport().Create(...)
+    ///       and call Start() again to reconnect — all Send()/Receive() topics and
+    ///       Services() registrations are preserved and re-applied automatically.
+    ///       If Start() fails, partial registrations are unwound and the underlying
+    ///       transport is closed.
     bool Start(const char* peerName,
                RecvMode mode,
                std::optional<dmq::Duration> watchdog = std::nullopt,
@@ -212,15 +216,16 @@ public:
         bool startFailed = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (m_started) return m_running;
-            m_started = true;
+            if (m_running) return true;
+            if (m_stoppingInProgress) return false;
 
             m_peerName = peerName ? peerName : "";
             m_stopping.store(false, std::memory_order_release);
 
             // Reliability stack: raw transport <- TransportMonitor <- RetryMonitor <- ReliableTransport.
-            // The raw transport's Receive() removes ACKed sequence numbers from the
-            // monitor and auto-ACKs incoming data frames.
+            // Clear any leftover state from a previous session before wiring.
+            (void)m_retry.Clear();
+            (void)m_monitor.Clear();
             m_transport.SetTransportMonitor(&m_monitor);
             m_retry.Init(m_transport, m_monitor);
             m_reliable.Init(m_transport, m_retry);
@@ -302,18 +307,13 @@ public:
     }
 
     /// @brief Stop threads, unregister from DataBus, and close the transport.
+    /// @details Safe to call repeatedly. Pending retries/unacked messages are
+    ///          discarded, logged via DMQ_LOG_WRN, and reported via
+    ///          dmq::ReportError() (ReliabilityError::DELIVERY_FAILED with aux =
+    ///          dropped count). After Stop() returns, the link may be restarted
+    ///          by re-opening GetTransport() and calling Start() again.
     void Stop()
     {
-        {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (!m_running) return;
-        }
-
-        // Detach services first with no lock held (waits for an active handler
-        // and completes in-flight requests with CANCELLED).
-        m_services.Detach();
-        m_services.ClearRoutes();
-
         std::shared_ptr<Participant> reliablePart;
         std::shared_ptr<Participant> unreliablePart;
         bool ownRecv = false;
@@ -321,6 +321,7 @@ public:
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (!m_running) return;
             m_running = false;
+            m_stoppingInProgress = true;
             m_stopping.store(true, std::memory_order_release);
             if (m_rxParticipant)
                 m_rxParticipant->SetStopping(true);
@@ -329,7 +330,13 @@ public:
             reliablePart   = m_reliableParticipant;
             unreliablePart = m_unreliableParticipant;
             ownRecv        = m_ownRecvThread;
+            m_ownRecvThread = false;
         }
+
+        // Detach services with no lock held (waits for an active handler
+        // and completes in-flight requests with CANCELLED).
+        m_services.Detach();
+        m_services.ClearRoutes();
 
         // Remove outbound participants from DataBus before exiting m_sendThread
         // so new Publish() calls stop queueing work while the send thread drains.
@@ -346,6 +353,9 @@ public:
         m_recvConn.Disconnect();
         m_monitorConn.Disconnect();
 
+        dmq::xstring peerName;
+        size_t droppedRetries = 0;
+        size_t droppedPending = 0;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (m_reliableParticipant)
@@ -358,6 +368,9 @@ public:
             m_pendingConn.Disconnect();
             m_sendStatusConn.Disconnect();
             m_deliveryFailedConn.Disconnect();
+            droppedRetries = m_retry.Clear();
+            droppedPending = m_monitor.Clear();
+            peerName = m_peerName;
             m_rxParticipant.reset();
             m_reliableParticipant.reset();
             m_unreliableParticipant.reset();
@@ -366,6 +379,23 @@ public:
         // Close outside m_mutex: Close() may wake or synchronize with an in-flight
         // Receive() on an EXTERNAL_POLL caller without risking lock inversion.
         m_transport.Close();
+
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            m_stoppingInProgress = false;
+        }
+
+        if (droppedRetries > 0 || droppedPending > 0) {
+            const size_t dropped = (droppedRetries > droppedPending) ? droppedRetries : droppedPending;
+            DMQ_LOG_WRN("LinkNode", "[%s] discarded %lu pending retry / %lu unacked message(s) on stop",
+                        peerName.c_str(),
+                        static_cast<unsigned long>(droppedRetries),
+                        static_cast<unsigned long>(droppedPending));
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY,
+                             static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED),
+                             static_cast<int>(dropped), 0, 0,
+                             peerName.empty() ? nullptr : peerName.c_str());
+        }
     }
 
     /// @brief Process up to `maxFrames` incoming frames.
@@ -375,7 +405,9 @@ public:
     /// @return Number of frames successfully processed (`>= 0`; `0` means idle /
     ///         no data), or `-1` if the link is not running (before `Start()` or
     ///         after `Stop()`). An `EXTERNAL_POLL` loop should check for `< 0`
-    ///         (or `IsRunning()`) to exit or sleep instead of busy-spinning.
+    ///         (or `IsRunning()`) instead of busy-spinning: sleep and retry if
+    ///         the link will be restarted, or exit and restart the polling task
+    ///         along with the next `Start()`.
     int Poll(int maxFrames = dmq::NETWORK_NODE_MAX_WORK)
     {
         std::shared_ptr<Participant> rxParticipant;
@@ -487,6 +519,8 @@ private:
         m_pendingConn.Disconnect();
         m_sendStatusConn.Disconnect();
         m_deliveryFailedConn.Disconnect();
+        (void)m_retry.Clear();
+        (void)m_monitor.Clear();
         m_rxParticipant.reset();
         m_reliableParticipant.reset();
         m_unreliableParticipant.reset();
@@ -581,8 +615,8 @@ private:
     dmq::ScopedConnection   m_deliveryFailedConn;
 
     dmq::xstring            m_peerName;
-    bool                    m_started = false;  ///< Set once by Start(); never cleared
     bool                    m_running = false;
+    bool                    m_stoppingInProgress = false;
     mutable dmq::RecursiveMutex m_mutex;
 
     // Last: destroyed first, while the participants and transports it uses exist.

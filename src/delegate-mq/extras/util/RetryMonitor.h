@@ -89,6 +89,16 @@ public:
         m_retryStore.clear();
     }
 
+    /// @brief Discard all stored retry entries without firing OnDeliveryFailed.
+    /// @return Number of stored retry entries discarded.
+    size_t Clear()
+    {
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
+        const size_t count = m_retryStore.size();
+        m_retryStore.clear();
+        return count;
+    }
+
     /// @brief Resends after the first attempt before a message is abandoned.
     int GetMaxRetries() const { return m_maxRetries; }
 

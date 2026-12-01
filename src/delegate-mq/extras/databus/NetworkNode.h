@@ -246,9 +246,9 @@ public:
         // arrive on the receive participant, and go out on each peer's
         // reliable transport, routed by the peer's node ID (AddPeer())
         m_services.Attach(*m_recvParticipant);
-        for (size_t i = 0; i < m_peerCount; ++i)
-            if (m_peers[i].active)
-                AddServiceRoute(m_peers[i].nodeId, m_peers[i].reliableTransport, m_peers[i].name);
+        for (auto& peer : m_peers)
+            if (peer.active)
+                AddServiceRoute(peer.nodeId, peer.reliableTransport, peer.name);
 
         // Apply incoming topics registered before Start().
         for (size_t i = 0; i < m_inCount; ++i)
@@ -323,129 +323,306 @@ public:
         // once Stop() returns, so the NetworkNode can be destroyed safely.
         m_recvConn.Disconnect();
 
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        m_recvErrorConn.Disconnect();
-        m_dupDroppedConn.Disconnect();
-        m_recvParticipant.reset();
-        for (size_t i = m_peerCount; i > 0; --i) {
-            RemoteNode& node = m_peers[i - 1];
-            if (!node.active) continue;
-            DataBus::RemoveParticipant(node.reliableParticipant);
-            DataBus::RemoveParticipant(node.unreliableParticipant);
-            if (node.reliableParticipant) node.reliableParticipant->SetSendThread(nullptr);
-            if (node.unreliableParticipant) node.unreliableParticipant->SetSendThread(nullptr);
-            node.capConn.Disconnect();
-            node.pendingConn.Disconnect();
-            node.deliveryFailedConn.Disconnect();
-            node.sendStatusConn.Disconnect();
-            node.rawTransport.Close();
-            node.active = false;
+        struct DroppedPeer {
+            size_t retries = 0;
+            size_t pending = 0;
+            char name[sizeof(RemoteNode::name)] = {};
+        };
+        std::array<DroppedPeer, MaxPeers> droppedPeers{};
+        size_t droppedPeerCount = 0;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            m_recvErrorConn.Disconnect();
+            m_dupDroppedConn.Disconnect();
+            m_recvParticipant.reset();
+            for (size_t i = MaxPeers; i > 0; --i) {
+                RemoteNode& node = m_peers[i - 1];
+                if (!node.active && !node.deferredCleanup) continue;
+                if (node.active) {
+                    DataBus::RemoveParticipant(node.reliableParticipant);
+                    DataBus::RemoveParticipant(node.unreliableParticipant);
+                    if (node.reliableParticipant) node.reliableParticipant->SetSendThread(nullptr);
+                    if (node.unreliableParticipant) node.unreliableParticipant->SetSendThread(nullptr);
+                    node.reliableParticipant.reset();
+                    node.unreliableParticipant.reset();
+                    node.capConn.Disconnect();
+                    node.pendingConn.Disconnect();
+                    node.deliveryFailedConn.Disconnect();
+                    node.sendStatusConn.Disconnect();
+                }
+                node.rawTransport.Close();
+                const size_t droppedRetries = node.retryMonitor.Clear();
+                const size_t droppedPending = node.transportMonitor.Clear();
+                if (droppedRetries > 0 || droppedPending > 0) {
+                    DroppedPeer& dp = droppedPeers[droppedPeerCount++];
+                    dp.retries = droppedRetries;
+                    dp.pending = droppedPending;
+                    std::memcpy(dp.name, node.name, sizeof(dp.name));
+                }
+                node.active = false;
+                node.removing = false;
+                node.deferredCleanup = false;
+                node.nodeId = 0;
+                node.name[0] = '\0';
+            }
+            m_peerCount = 0;
         }
-        m_peerCount = 0;
+        for (size_t i = 0; i < droppedPeerCount; ++i)
+            ReportDiscardedReliable(droppedPeers[i].name, droppedPeers[i].retries, droppedPeers[i].pending, "stop");
+    }
+
+    /// @brief Number of currently active remote peers.
+    size_t GetPeerCount() const
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        return m_peerCount;
     }
 
     /// @brief Add a remote peer.
     ///
     /// Outgoing topics already registered via Send() are applied immediately.
-    /// May be called before or after Start().
+    /// May be called before or after Start(). Freed slots from RemovePeer()
+    /// are reused automatically.
     ///
-    /// @param name    Peer name (for logging, up to 47 chars).
+    /// @param name    Unique peer name (non-empty, for logging and RemovePeer(), up to 47 chars).
     /// @param addr    IP address of the peer.
     /// @param port    UDP port the peer listens on.
     /// @param nodeId  The peer's node ID (its DmqHeader::SetLocalNodeId()), for
     ///                request/reply (Services()): replies to its requests are
     ///                routed by it. 0: unknown; fine while it's the only such peer.
-    /// @return true if the peer transport was created and added; false on failure.
+    /// @return true if the peer transport was created and added; false if arguments
+    ///         are invalid, an active peer with the same name already exists, a
+    ///         slot removal is still draining when all other slots are full, or
+    ///         the transport failed to open. Faults (DMQ_ASSERT_TRUE) if all
+    ///         MaxPeers slots are active.
     bool AddPeer(const char* name, const char* addr, uint16_t port, uint8_t nodeId = 0)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        DMQ_ASSERT_TRUE(m_peerCount < MaxPeers);
+        if (!name || !*name || !addr)
+            return false;
 
-        RemoteNode& node = m_peers[m_peerCount];
-        size_t nameLen = strlen(name);
-        if (nameLen >= sizeof(node.name)) nameLen = sizeof(node.name) - 1;
-        memcpy(node.name, name, nameLen);
-        node.name[nameLen] = '\0';
+        char truncName[sizeof(RemoteNode::name)]{};
+        size_t nameLen = std::strlen(name);
+        if (nameLen >= sizeof(truncName)) nameLen = sizeof(truncName) - 1;
+        std::memcpy(truncName, name, nameLen);
+        truncName[nameLen] = '\0';
 
-        if (node.rawTransport.Create(Transport::Type::PUB, addr, port) != 0) {
-            DMQ_LOG_ERR("NetworkNode", "failed to connect to peer \'%s\' at %s:%u", name, addr, port);
+        bool duplicate = false;
+        bool removingBusy = false;
+        bool openFailed = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            bool hasRemoving = false;
+            RemoteNode* slot = nullptr;
+            for (auto& p : m_peers) {
+                if (p.active && std::strcmp(p.name, truncName) == 0) {
+                    duplicate = true;
+                    break;
+                }
+                if (p.removing) {
+                    hasRemoving = true;
+                } else if (!p.active && slot == nullptr) {
+                    slot = &p;
+                }
+            }
+
+            if (!duplicate) {
+                if (slot == nullptr) {
+                    if (!hasRemoving) {
+                        DMQ_ASSERT_TRUE(slot != nullptr);
+                    }
+                    removingBusy = true;
+                } else {
+                    RemoteNode& node = *slot;
+                    std::memcpy(node.name, truncName, sizeof(node.name));
+
+                    if (node.rawTransport.Create(Transport::Type::PUB, addr, port) != 0) {
+                        node.name[0] = '\0';
+                        openFailed = true;
+                    } else {
+                        // Clear any leftover reliability state before wiring a reused slot.
+                        (void)node.retryMonitor.Clear();
+                        (void)node.transportMonitor.Clear();
+
+                        // Wire the transport monitor so Send() calls TransportMonitor::Add(seqNum)
+                        // and incoming ACKs call TransportMonitor::Remove(seqNum). Without this,
+                        // m_pending stays empty, Process() never fires timeouts, and RetryMonitor
+                        // entries are never erased.
+                        node.rawTransport.SetTransportMonitor(&node.transportMonitor);
+
+                        // Allow Receive() to be called on the PUB socket so ReceiverThread can drain
+                        // ACKs. Remote peers send ACKs to our PUB socket's OS-assigned ephemeral port
+                        // (the source address they saw when the message arrived), not to our SUB listen
+                        // port. Without this, Remove() is never called and m_pending fills to cap.
+                        node.rawTransport.SetRecvTransport(&node.rawTransport);
+
+                        // Two-phase init: wire the reliability stack using stable member addresses.
+                        // RemoteNode is stored by value in std::array — elements never relocate.
+                        node.retryMonitor.Init(node.rawTransport, node.transportMonitor);
+                        node.reliableTransport.Init(node.rawTransport, node.retryMonitor);
+
+                        dmq::xstring peerName(truncName);
+                        node.capConn = node.transportMonitor.OnCapExceeded.Connect(
+                            dmq::MakeDelegate([this, peerName](size_t n) {
+                                DMQ_LOG_WRN("NetworkNode", "[%s] cap exceeded (%lu unacked messages)",
+                                       peerName.c_str(), static_cast<unsigned long>(n));
+                                this->OnPeerCapExceeded(peerName, n);
+                            }));
+                        node.pendingConn = node.transportMonitor.OnPendingExceeded.Connect(
+                            dmq::MakeDelegate([this, peerName](size_t n) {
+                                DMQ_LOG_WRN("NetworkNode", "[%s] pending exceeded (%lu entries remain)",
+                                       peerName.c_str(), static_cast<unsigned long>(n));
+                                this->OnPeerPendingExceeded(peerName, n);
+                            }));
+                        node.deliveryFailedConn = node.retryMonitor.OnDeliveryFailed.Connect(
+                            dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq) {
+                                DMQ_LOG_ERR("NetworkNode", "[%s] delivery failed id=%u seq=%u (retries exhausted)",
+                                       peerName.c_str(), id, seq);
+                                this->OnDeliveryFailed(peerName, id, seq);
+                            }));
+                        node.sendStatusConn = node.transportMonitor.OnSendStatus.Connect(
+                            dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
+                                // Only TIMEOUT is print-worthy here -- SUCCESS fires on every
+                                // acked RELIABLE message and would flood the log under normal load.
+                                if (status == TransportMonitor::Status::TIMEOUT) {
+                                    DMQ_LOG_WRN("NetworkNode", "[%s] send TIMEOUT id=%u seq=%u (retry pending)",
+                                           peerName.c_str(), id, seq);
+                                }
+                                this->OnPeerSendStatus(peerName, id, seq, status);
+                            }));
+
+                        node.reliableParticipant   = dmq::xmake_shared<Participant>(node.reliableTransport);
+                        node.unreliableParticipant = dmq::xmake_shared<Participant>(node.rawTransport);
+
+                        if (m_thread.has_value()) {
+                            node.reliableParticipant->SetSendThread(&*m_thread);
+                            node.unreliableParticipant->SetSendThread(&*m_thread);
+                        }
+
+                        DataBus::AddParticipant(node.reliableParticipant);
+                        DataBus::AddParticipant(node.unreliableParticipant);
+
+                        // Apply outgoing topics registered before this peer was added.
+                        for (size_t i = 0; i < m_outCount; ++i) {
+                            const OutgoingTopic& out = m_outTopics[i];
+                            if (out.reliability == Reliability::RELIABLE)
+                                node.reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+                            else
+                                node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+                        }
+
+                        node.nodeId = nodeId;
+                        node.active = true;
+                        m_peerCount++;
+
+                        if (m_running)
+                            AddServiceRoute(node.nodeId, node.reliableTransport, node.name);
+                    }
+                }
+            }
+        }
+
+        if (duplicate) {
+            DMQ_LOG_WRN("NetworkNode", "peer '%s' already exists", truncName);
             return false;
         }
+        if (removingBusy) {
+            DMQ_LOG_WRN("NetworkNode", "cannot add peer '%s': slot removal still draining", truncName);
+            return false;
+        }
+        if (openFailed) {
+            DMQ_LOG_ERR("NetworkNode", "failed to connect to peer '%s' at %s:%u", truncName, addr, port);
+            return false;
+        }
+        return true;
+    }
 
-        // Wire the transport monitor so Send() calls TransportMonitor::Add(seqNum)
-        // and incoming ACKs call TransportMonitor::Remove(seqNum). Without this,
-        // m_pending stays empty, Process() never fires timeouts, and RetryMonitor
-        // entries are never erased.
-        node.rawTransport.SetTransportMonitor(&node.transportMonitor);
+    /// @brief Remove a remote peer by name, freeing its participants, service
+    ///        route, reliability monitors, socket, and peer slot for reuse.
+    /// @details Safe to call before or after Start(), and safe to call while
+    ///          the node is actively publishing/receiving. Pending ServiceLink
+    ///          requests to the removed peer complete immediately with
+    ///          RequestStatus::NO_ROUTE. Any queued sends on this node's thread
+    ///          drain before the socket is closed and the slot is released (when
+    ///          called from the node's own thread, socket close and slot release
+    ///          are deferred to a message posted behind queued sends; during that
+    ///          window AddPeer() returns false if no other slot is free). Pending
+    ///          retries/unacked entries for the removed peer are discarded, logged
+    ///          via DMQ_LOG_WRN, and reported via dmq::ReportError()
+    ///          (ReliabilityError::DELIVERY_FAILED with aux = dropped count).
+    /// @param name Peer name previously passed to AddPeer().
+    /// @return true if a matching active peer was found and removed; false otherwise.
+    bool RemovePeer(const char* name)
+    {
+        if (!name || !*name)
+            return false;
 
-        // Allow Receive() to be called on the PUB socket so ReceiverThread can drain
-        // ACKs. Remote peers send ACKs to our PUB socket's OS-assigned ephemeral port
-        // (the source address they saw when the message arrived), not to our SUB listen
-        // port. Without this, Remove() is never called and m_pending fills to cap.
-        node.rawTransport.SetRecvTransport(&node.rawTransport);
-
-        // Two-phase init: wire the reliability stack using stable member addresses.
-        // RemoteNode is stored by value in std::array — elements never relocate.
-        node.retryMonitor.Init(node.rawTransport, node.transportMonitor);
-        node.reliableTransport.Init(node.rawTransport, node.retryMonitor);
-
-        dmq::xstring peerName(name);
-        node.capConn = node.transportMonitor.OnCapExceeded.Connect(
-            dmq::MakeDelegate([this, peerName](size_t n) {
-                DMQ_LOG_WRN("NetworkNode", "[%s] cap exceeded (%lu unacked messages)",
-                       peerName.c_str(), static_cast<unsigned long>(n));
-                this->OnPeerCapExceeded(peerName, n);
-            }));
-        node.pendingConn = node.transportMonitor.OnPendingExceeded.Connect(
-            dmq::MakeDelegate([this, peerName](size_t n) {
-                DMQ_LOG_WRN("NetworkNode", "[%s] pending exceeded (%lu entries remain)",
-                       peerName.c_str(), static_cast<unsigned long>(n));
-                this->OnPeerPendingExceeded(peerName, n);
-            }));
-        node.deliveryFailedConn = node.retryMonitor.OnDeliveryFailed.Connect(
-            dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq) {
-                DMQ_LOG_ERR("NetworkNode", "[%s] delivery failed id=%u seq=%u (retries exhausted)",
-                       peerName.c_str(), id, seq);
-                this->OnDeliveryFailed(peerName, id, seq);
-            }));
-        node.sendStatusConn = node.transportMonitor.OnSendStatus.Connect(
-            dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
-                // Only TIMEOUT is print-worthy here -- SUCCESS fires on every
-                // acked RELIABLE message and would flood the log under normal load.
-                if (status == TransportMonitor::Status::TIMEOUT) {
-                    DMQ_LOG_WRN("NetworkNode", "[%s] send TIMEOUT id=%u seq=%u (retry pending)",
-                           peerName.c_str(), id, seq);
+        RemoteNode* peerPtr = nullptr;
+        size_t peerIdx = MaxPeers;
+        std::shared_ptr<Participant> reliablePart;
+        std::shared_ptr<Participant> unreliablePart;
+        dmq::IThread* sendThread = nullptr;
+        bool wasRunning = false;
+        bool onNodeThread = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            for (size_t i = 0; i < MaxPeers; ++i) {
+                auto& node = m_peers[i];
+                if (node.active && std::strcmp(node.name, name) == 0) {
+                    peerPtr = &node;
+                    peerIdx = i;
+                    node.active = false;
+                    node.removing = true;
+                    --m_peerCount;
+                    node.capConn.Disconnect();
+                    node.pendingConn.Disconnect();
+                    node.deliveryFailedConn.Disconnect();
+                    node.sendStatusConn.Disconnect();
+                    reliablePart = std::move(node.reliableParticipant);
+                    unreliablePart = std::move(node.unreliableParticipant);
+                    node.nodeId = 0;
+                    wasRunning = m_running;
+                    if (m_thread.has_value()) {
+                        onNodeThread = m_thread->IsCurrentThread();
+                        if (m_running)
+                            sendThread = &*m_thread;
+                    }
+                    break;
                 }
-                this->OnPeerSendStatus(peerName, id, seq, status);
-            }));
-
-        node.reliableParticipant   = dmq::xmake_shared<Participant>(node.reliableTransport);
-        node.unreliableParticipant = dmq::xmake_shared<Participant>(node.rawTransport);
-
-        if (m_thread.has_value()) {
-            node.reliableParticipant->SetSendThread(&*m_thread);
-            node.unreliableParticipant->SetSendThread(&*m_thread);
+            }
         }
 
-        DataBus::AddParticipant(node.reliableParticipant);
-        DataBus::AddParticipant(node.unreliableParticipant);
+        if (!peerPtr)
+            return false;
 
-        // Apply outgoing topics registered before this peer was added.
-        for (size_t i = 0; i < m_outCount; ++i) {
-            const OutgoingTopic& out = m_outTopics[i];
-            if (out.reliability == Reliability::RELIABLE)
-                node.reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
-            else
-                node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+        // Unregister outside m_mutex to avoid lock inversion with DataBus / ServiceLink.
+        // RemoveRoute() also completes any in-flight ServiceLink requests to this peer with NO_ROUTE.
+        DataBus::RemoveParticipant(reliablePart);
+        DataBus::RemoveParticipant(unreliablePart);
+        m_services.RemoveRoute(peerPtr->reliableTransport);
+
+        if (onNodeThread) {
+            // Running on m_thread itself: queued Participant::Send calls for this peer
+            // may still sit behind the current message. Keep the slot in `removing`
+            // and defer Close()/Clear()/slot release behind them on m_thread (or to
+            // Stop() if the thread is already exiting).
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                peerPtr->deferredCleanup = true;
+            }
+            if (wasRunning && sendThread != nullptr) {
+                dmq::MakeDelegate(this, &NetworkNode::FinishDeferredPeerRemoval, *sendThread)
+                    .AsyncInvoke(peerIdx, std::move(reliablePart), std::move(unreliablePart));
+            }
+            return true;
         }
 
-        node.nodeId = nodeId;
-        node.active = true;
-        m_peerCount++;
+        // Drain any Participant::Send already queued on m_thread BEFORE closing the
+        // socket, clearing monitors, and returning the slot to the free pool.
+        if (wasRunning && sendThread != nullptr) {
+            (void)dmq::MakeDelegate(+[] {}, *sendThread, dmq::WAIT_INFINITE).AsyncInvoke();
+        }
 
-        if (m_running)
-            AddServiceRoute(node.nodeId, node.reliableTransport, node.name);
-
+        FinalizePeerRemoval(peerIdx, std::move(reliablePart), std::move(unreliablePart));
         return true;
     }
 
@@ -470,8 +647,7 @@ public:
         m_outTopics[m_outCount++] = {topic, remoteId, rel};
 
         // Apply to peers already added.
-        for (size_t i = 0; i < m_peerCount; ++i) {
-            RemoteNode& node = m_peers[i];
+        for (auto& node : m_peers) {
             if (!node.active) continue;
             if (rel == Reliability::RELIABLE)
                 node.reliableParticipant->AddRemoteTopic(topic, remoteId);
@@ -575,21 +751,21 @@ private:
         // the PUB socket calls TransportMonitor::Remove(seqNum) when an ACK arrives,
         // firing SUCCESS so RetryMonitor erases the entry. The 2 ms recv timeout on
         // PUB sockets keeps each poll fast when there is nothing to receive.
-        for (size_t i = 0; i < m_peerCount; ++i) {
-            if (!m_peers[i].active) continue;
+        for (auto& peer : m_peers) {
+            if (!peer.active) continue;
             for (int k = 0; k < MAX_WORK; ++k) {
                 dmq::transport::DmqHeader ackHeader;
                 dmq::ByteReader ackStream;
-                if (m_peers[i].rawTransport.Receive(ackStream, ackHeader) != 0) break;
+                if (peer.rawTransport.Receive(ackStream, ackHeader) != 0) break;
             }
         }
 
         // Throttled: run TransportMonitor::Process() at DMQ_NETWORK_NODE_MONITOR_PERIOD_MS.
         auto now = dmq::Clock::now();
         if (now - m_lastMonitorCheck >= std::chrono::milliseconds(dmq::NETWORK_NODE_MONITOR_PERIOD_MS)) {
-            for (size_t i = 0; i < m_peerCount; ++i) {
-                if (m_peers[i].active)
-                    m_peers[i].transportMonitor.Process();
+            for (auto& peer : m_peers) {
+                if (peer.active)
+                    peer.transportMonitor.Process();
             }
             m_lastMonitorCheck = now;
         }
@@ -616,9 +792,63 @@ private:
         std::shared_ptr<Participant> reliableParticipant;    // xmake_shared on construction
         std::shared_ptr<Participant> unreliableParticipant;  // xmake_shared on construction
         bool active = false;
+        bool removing = false;              // true while RemovePeer() drains outside m_mutex
+        bool deferredCleanup = false;       // true when RemovePeer() on m_thread deferred cleanup
         uint8_t nodeId = 0;                 // AddPeer(); routes replies to its requests
         char name[48] = {};
     };
+
+    static void ReportDiscardedReliable(const char* peerName, size_t retries, size_t pending, const char* reason)
+    {
+        const size_t dropped = (retries > pending) ? retries : pending;
+        DMQ_LOG_WRN("NetworkNode", "[%s] discarded %lu pending retry / %lu unacked message(s) on %s",
+                    peerName ? peerName : "",
+                    static_cast<unsigned long>(retries),
+                    static_cast<unsigned long>(pending),
+                    reason);
+        dmq::ReportError(dmq::ErrorSource::RELIABILITY,
+                         static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED),
+                         static_cast<int>(dropped), 0, 0,
+                         (peerName && *peerName) ? peerName : nullptr);
+    }
+
+    void FinalizePeerRemoval(size_t peerIdx,
+                             std::shared_ptr<Participant> reliablePart,
+                             std::shared_ptr<Participant> unreliablePart)
+    {
+        RemoteNode& peer = m_peers[peerIdx];
+        peer.rawTransport.Close();
+        const size_t droppedRetries = peer.retryMonitor.Clear();
+        const size_t droppedPending = peer.transportMonitor.Clear();
+
+        char peerName[sizeof(peer.name)]{};
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            std::memcpy(peerName, peer.name, sizeof(peerName));
+            if (reliablePart)
+                reliablePart->SetSendThread(nullptr);
+            if (unreliablePart)
+                unreliablePart->SetSendThread(nullptr);
+            peer.name[0] = '\0';
+            peer.removing = false;
+        }
+
+        if (droppedRetries > 0 || droppedPending > 0)
+            ReportDiscardedReliable(peerName, droppedRetries, droppedPending, "peer removal");
+    }
+
+    void FinishDeferredPeerRemoval(size_t peerIdx,
+                                   std::shared_ptr<Participant> reliablePart,
+                                   std::shared_ptr<Participant> unreliablePart)
+    {
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (peerIdx >= MaxPeers || !m_peers[peerIdx].deferredCleanup)
+                return;
+            m_peers[peerIdx].deferredCleanup = false;
+        }
+        FinalizePeerRemoval(peerIdx, std::move(reliablePart), std::move(unreliablePart));
+    }
 
     // Type-erased incoming-topic record. Avoids storing template arguments past
     // the Receive() call site while preserving type-safe AddIncomingTopic<T>.
