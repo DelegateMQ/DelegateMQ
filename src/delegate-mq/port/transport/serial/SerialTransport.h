@@ -29,7 +29,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <iostream>
 #include <mutex>
 
 namespace dmq::transport {
@@ -60,24 +59,23 @@ public:
         std::lock_guard<std::mutex> lock(m_portMutex);
         CloseLocked();    // a second Create() replaces the port instead of leaking it
         if (portName == nullptr || *portName == '\0') {
-            std::cerr << "SerialTransport: no port name" << std::endl;
+            DMQ_LOG_ERR("SerialTransport", "no port name");
             return -1;
         }
         sp_port* port = nullptr;
         if (sp_get_port_by_name(portName, &port) != SP_OK) {
-            std::cerr << "SerialTransport: Could not find port " << portName << std::endl;
+            DMQ_LOG_ERR("SerialTransport", "could not find port %s", portName);
             return -1;
         }
         if (sp_open(port, SP_MODE_READ_WRITE) != SP_OK) {
-            std::cerr << "SerialTransport: Could not open port " << portName << std::endl;
+            DMQ_LOG_ERR("SerialTransport", "could not open port %s", portName);
             sp_free_port(port);
             return -1;
         }
         if (sp_set_baudrate(port, baudRate) != SP_OK || sp_set_bits(port, 8) != SP_OK ||
             sp_set_parity(port, SP_PARITY_NONE) != SP_OK || sp_set_stopbits(port, 1) != SP_OK ||
             sp_set_flowcontrol(port, SP_FLOWCONTROL_NONE) != SP_OK) {
-            std::cerr << "SerialTransport: Could not set " << portName << " to " << baudRate
-                      << " 8N1 without flow control" << std::endl;
+            DMQ_LOG_ERR("SerialTransport", "could not set %s to %d 8N1 without flow control", portName, baudRate);
             sp_close(port);
             sp_free_port(port);
             return -1;

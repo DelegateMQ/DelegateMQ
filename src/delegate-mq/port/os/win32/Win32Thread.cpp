@@ -162,6 +162,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         {
             size_t depth = m_highQueue.size() + m_normalQueue.size();
             LeaveCriticalSection(&m_cs);
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
             return false; // silently discard
@@ -186,6 +187,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                     size_t depth = m_highQueue.size() + m_normalQueue.size();
                     LeaveCriticalSection(&m_cs);
                     DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
+                    dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
                     if (m_droppedHandler)
                         m_droppedHandler(depth);
                     return false;

@@ -151,11 +151,13 @@ void DMA_IRQHandler() { g_samples.PushN(half, 256); g_dataReady.Signal(); }   //
 The default fault and watchdog handlers print and halt. To record a failure first (a log in RAM that survives the reset, a core dump, which thread hung and where), set hooks at startup:
 
 ```cpp
-dmq::util::SetFaultHook(&OnFault);          // a failed DMQ_ASSERT: file and line
-dmq::os::SetWatchdogHook(&OnHungThread);    // each hung thread, before the watchdog fault
+dmq::SetErrorHandler(&OnRecoverableError);  // runtime errors across DelegateMQ subsystems
+dmq::util::SetFaultHook(&OnFault);          // a failed DMQ_ASSERT: file and line (noreturn)
+dmq::os::SetWatchdogHook(&OnHungThread);    // each hung thread, before the watchdog fault (noreturn)
 ```
 
-Hooks only record: no allocation, locks, delegates, signals or DataBus, and no waiting on threads. A hardware watchdog keeps counting while they run. The watchdog hook runs in the checker task, so it reads the hung thread's saved context through `info.thread.GetThreadId()`. Details and a FreeRTOS example: [Capturing the Failure](PORTING.md#capturing-the-failure-watchdog-and-fault-hooks).
+- **Recoverable errors (`dmq::SetErrorHandler`, `extras/util/Error.h`):** a single plain function pointer receiving a POD `dmq::ErrorEvent` (`source`, `code`, `aux`, `id`, `seq`, `name`) for runtime errors across DataBus, Participant, DelegateRemote, RemoteDispatcher, TransportMonitor, RetryMonitor, ServiceLink, OS thread queue drops, Timer overruns, framing/SHM transports, and reporters. Zero heap/mutex and safe on Cortex-M0/bare metal; fires outside internal locks alongside local signals with a re-entrancy guard (`thread_local` on desktop; up to `DMQ_MAX_ACTIVE_ERROR_HANDLERS` — default 8 — concurrent RTOS tasks plus one ISR/pre-scheduler slot, with excess or recursive calls counted in `dmq::GetErrorSkippedCount()`). Events are **unlatched** and **layered**: rate-limit hot-path events such as `TimerError::FELL_BEHIND` (common on desktop OSes) rather than logging unconditionally, and do not sum raw counts across sources as distinct lost messages (one failure can report one event per layer it crosses). Not sent to this hook: counter-only paths (`IsrDelegate::GetDroppedCount()`, `SpscRing::GetDroppedCount()`, `GetLogTruncatedCount()`, `SpyLogSink::GetSkipped()`), `OnDuplicateDropped`, `NetworkNode::AddPeer()` setup failures (`false`), and posts to an exiting thread. On bare metal (`DMQ_THREAD_NONE`), if `Timer::ProcessTimers()` is driven from a hardware ISR, `ErrorSource::TIMER` events arrive in interrupt context — the handler must be ISR-safe for `TIMER` events in that setup (same caveat as `Log.h`).
+- **Fatal hooks (`SetFaultHook`, `SetWatchdogHook`):** only record — no allocation, locks, delegates, signals or DataBus, and no waiting on threads. A hardware watchdog keeps counting while they run. The watchdog hook runs in the checker task, so it reads the hung thread's saved context through `info.thread.GetThreadId()`. Details and a FreeRTOS example: [Capturing the Failure](PORTING.md#capturing-the-failure-watchdog-and-fault-hooks).
 
 ## Shutdown and Object Lifetime
 
@@ -223,6 +225,8 @@ timerThread.join();         // or ExitThread()
 ```
 
 `DataBus` and `ThreadMonitor` are immortal singletons (never destroyed at process exit), so static `ScopedConnection` destructors cannot race against a destroyed `DataBus`; however, `~ThreadMonitor()` does not run at exit, so always call `ThreadMonitor::Disable()` before `main()` returns if you enabled it.
+
+If you drive `Participant::ProcessIncoming()` directly (outside `NetworkNode`), call `participant.SetStopping(true)` before closing the transport so the final interrupted `Receive()` does not report a spurious `ERR_TRANSPORT_RECEIVE`.
 
 The samples follow this order. Pumptron's `System::Shutdown()` and the sender/receiver samples' `Stop()` plus `main` are good references.
 

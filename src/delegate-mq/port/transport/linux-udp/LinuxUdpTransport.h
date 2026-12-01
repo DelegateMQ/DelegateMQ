@@ -30,7 +30,6 @@
 #include "port/transport/common/DmqHeader.h"
 #include "port/transport/common/ITransportMonitor.h"
 
-#include <iostream>
 #include <cstring>
 #include <cstdlib>
 #include <unistd.h>
@@ -80,7 +79,7 @@ public:
         m_socket = socket(AF_INET, SOCK_DGRAM, 0);
         if (m_socket < 0)
         {
-            std::cerr << "Socket creation failed: " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdpTransport", "socket creation failed: %s", strerror(errno));
             return -1;
         }
 
@@ -98,7 +97,7 @@ public:
         {
             if (inet_aton(addr, &m_addr.sin_addr) == 0)
             {
-                std::cerr << "Invalid IP address format." << std::endl;
+                DMQ_LOG_ERR("LinuxUdpTransport", "invalid IP address format: %s", addr ? addr : "");
                 Close();
                 return -1;
             }
@@ -109,7 +108,7 @@ public:
 
             if (setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
             {
-                std::cerr << "setsockopt(SO_RCVTIMEO) failed: " << strerror(errno) << std::endl;
+                DMQ_LOG_ERR("LinuxUdpTransport", "setsockopt(SO_RCVTIMEO) failed: %s", strerror(errno));
                 Close();
                 return -1;
             }
@@ -123,7 +122,7 @@ public:
 
             if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
             {
-                std::cerr << "Bind failed: " << strerror(errno) << std::endl;
+                DMQ_LOG_ERR("LinuxUdpTransport", "bind failed: %s", strerror(errno));
                 Close();
                 return -1;
             }
@@ -134,7 +133,7 @@ public:
 
             if (setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
             {
-                std::cerr << "setsockopt(SO_RCVTIMEO) failed: " << strerror(errno) << std::endl;
+                DMQ_LOG_ERR("LinuxUdpTransport", "setsockopt(SO_RCVTIMEO) failed: %s", strerror(errno));
                 Close();
                 return -1;
             }
@@ -174,18 +173,18 @@ public:
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         // Allow ACKs on SUB sockets. Block only regular data.
         if (m_type == Type::SUB && header.GetId() != dmq::ACK_REMOTE_ID) {
-            std::cerr << "Send operation not allowed on SUB socket." << std::endl;
+            DMQ_LOG_ERR("LinuxUdpTransport", "cannot send non-ACK on SUB socket");
             return -1;
         }
 
         if (m_sendTransport != this) {
-            std::cerr << "Send operation not allowed (Receive only)." << std::endl;
+            DMQ_LOG_ERR("LinuxUdpTransport", "transport is receive-only");
             return -1;
         }
 
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            std::cerr << "Error: Payload too large for static buffer." << std::endl;
+            DMQ_LOG_ERR("LinuxUdpTransport", "payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
@@ -217,7 +216,7 @@ public:
         // that also drains its ACKs here) isn't held up for the receive timeout.
         const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         if (m_recvTransport != this) {
-            std::cerr << "Receive operation not allowed (Send only)." << std::endl;
+            DMQ_LOG_ERR("LinuxUdpTransport", "transport is send-only");
             return -1;
         }
         if (m_socket == -1)

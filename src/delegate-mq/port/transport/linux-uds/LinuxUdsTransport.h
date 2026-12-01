@@ -54,7 +54,6 @@
 #include "port/transport/common/ITransport.h"
 #include "port/transport/common/DmqHeader.h"
 
-#include <iostream>
 #include <cstring>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -99,15 +98,15 @@ public:
 
         if (localPath == nullptr || (type == Type::PUB && peerPath == nullptr))
         {
-            std::cerr << "LinuxUdsTransport: missing socket path." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "missing socket path");
             return -1;
         }
 
         if (!MakeAddr(localPath, m_localAddr) ||
             (peerPath && !MakeAddr(peerPath, m_peerAddr)))
         {
-            std::cerr << "LinuxUdsTransport: socket path too long (max "
-                      << sizeof(m_localAddr.sun_path) - 1 << " chars)." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "socket path too long (max %lu chars)",
+                        static_cast<unsigned long>(sizeof(m_localAddr.sun_path) - 1));
             return -1;
         }
         m_fixedPeer = (peerPath != nullptr);
@@ -116,7 +115,7 @@ public:
         m_socket = socket(AF_UNIX, SOCK_DGRAM, 0);
         if (m_socket < 0)
         {
-            std::cerr << "Socket creation failed: " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "socket creation failed: %s", strerror(errno));
             return -1;
         }
 
@@ -130,7 +129,7 @@ public:
         }
         if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_localAddr), sizeof(m_localAddr)) < 0)
         {
-            std::cerr << "Bind failed (" << m_localAddr.sun_path << "): " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "bind failed (%s): %s", m_localAddr.sun_path, strerror(errno));
             close(m_socket);
             m_socket = -1;
             return -1;
@@ -177,7 +176,7 @@ public:
 
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            std::cerr << "Error: Payload too large for static buffer." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
@@ -297,7 +296,7 @@ private:
         int probe = socket(AF_UNIX, SOCK_DGRAM, 0);
         if (probe < 0)
         {
-            std::cerr << "Socket creation failed: " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "socket creation failed: %s", strerror(errno));
             return false;
         }
         int rc = connect(probe, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr));
@@ -306,8 +305,7 @@ private:
 
         if (rc == 0)
         {
-            std::cerr << "LinuxUdsTransport: " << addr.sun_path
-                      << " is in use by another process." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "%s is in use by another process", addr.sun_path);
             return false;
         }
         if (err == ECONNREFUSED)

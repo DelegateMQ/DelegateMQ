@@ -180,6 +180,56 @@ int DataBusErrorTest() {
         }
     }
 
+    // Test 6: Participant::ProcessIncoming() reports ERR_TRANSPORT_RECEIVE on
+    // negative transport errors, ignores RECEIVE_NO_DATA, and suppresses errors
+    // when SetStopping(true) is active. Also verifies ForwardParticipantErrors()
+    // respects DataBus::EnableContinuousErrors() dynamically.
+    {
+        struct ScriptedRecvTransport : public dmq::transport::ITransport {
+            int nextResult = dmq::transport::ITransport::RECEIVE_NO_DATA;
+            int Send(const dmq::ByteWriter&, const dmq::transport::DmqHeader&) override { return 0; }
+            int Receive(dmq::ByteReader&, dmq::transport::DmqHeader&) override { return nextResult; }
+        };
+
+        DataBus::ResetForTesting();
+        DataBus::EnableContinuousErrors(false);
+        ScriptedRecvTransport transport;
+        auto participant = dmq::xmake_shared<Participant>(transport);
+        auto fwdConn = DataBus::ForwardParticipantErrors(*participant);
+
+        int errorCount = 0;
+        dmq::DelegateError lastError = dmq::DelegateError::SUCCESS;
+        auto conn = DataBus::SubscribeError([&](const dmq::xstring&, dmq::DelegateError error) {
+            lastError = error;
+            ++errorCount;
+        });
+
+        // RECEIVE_NO_DATA must NOT trigger an error
+        transport.nextResult = dmq::transport::ITransport::RECEIVE_NO_DATA;
+        DMQ_ASSERT_TRUE(participant->ProcessIncoming() == dmq::transport::ITransport::RECEIVE_NO_DATA);
+        DMQ_ASSERT_TRUE(errorCount == 0);
+
+        // Negative result MUST trigger ERR_TRANSPORT_RECEIVE (latched once by default)
+        transport.nextResult = -1;
+        DMQ_ASSERT_TRUE(participant->ProcessIncoming() == -1);
+        DMQ_ASSERT_TRUE(participant->ProcessIncoming() == -1);
+        DMQ_ASSERT_TRUE(errorCount == 1);
+        DMQ_ASSERT_TRUE(lastError == dmq::DelegateError::ERR_TRANSPORT_RECEIVE);
+
+        // EnableContinuousErrors(true) after ForwardParticipantErrors() takes effect dynamically
+        DataBus::EnableContinuousErrors(true);
+        DMQ_ASSERT_TRUE(participant->ProcessIncoming() == -1);
+        DMQ_ASSERT_TRUE(errorCount == 2);
+
+        // SetStopping(true) suppresses shutdown receive errors
+        participant->SetStopping(true);
+        DMQ_ASSERT_TRUE(participant->ProcessIncoming() == -1);
+        DMQ_ASSERT_TRUE(errorCount == 2);
+        DataBus::EnableContinuousErrors(false);
+
+        std::cout << "Test 6 Passed: ProcessIncoming negative error, RECEIVE_NO_DATA, SetStopping, ForwardParticipantErrors" << std::endl;
+    }
+
     std::cout << "DataBusErrorTest Finished Successfully!" << std::endl;
     return 0;
 }

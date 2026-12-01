@@ -367,6 +367,73 @@ int NetworkNodeTestMain() {
         DMQ_ASSERT_TRUE(status == static_cast<int>(RequestStatus::CANCELLED));
     }
 
+    // ------------------------------------------------------------------
+    // 7. Error reporting on NetworkNode:
+    //    - AddPeer() returns false on invalid IP address, true on valid peer.
+    //    - Inbound unknown remote ID surfaces via DataBus::SubscribeError
+    //      as ERR_NO_DISPATCHER.
+    //    - Duplicate incoming message (same remoteId + seqNum) fires
+    //      NetworkNode::OnDuplicateDropped.
+    //    - Clean Stop() does NOT emit a spurious ERR_TRANSPORT_RECEIVE.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+        DataBus::EnableContinuousErrors(true);
+
+        NetworkNode<NetworkNodeTestTransport> node;
+        DMQ_ASSERT_TRUE(node.Start("Node_Err", 15335));
+
+        // Invalid IP address -> AddPeer returns false
+        DMQ_ASSERT_TRUE(!node.AddPeer("BadPeer", "not-an-ip-address", 15336));
+        DMQ_ASSERT_TRUE(node.AddPeer("GoodPeer", "127.0.0.1", 15336));
+
+        node.Receive<int>("nn/dup", 5001, serializer);
+
+        std::atomic<int> noDispatcherCount{0};
+        std::atomic<int> transportRecvErrCount{0};
+        auto errConn = DataBus::SubscribeError([&](const dmq::xstring&, dmq::DelegateError err) {
+            if (err == dmq::DelegateError::ERR_NO_DISPATCHER)
+                noDispatcherCount++;
+            else if (err == dmq::DelegateError::ERR_TRANSPORT_RECEIVE)
+                transportRecvErrCount++;
+        });
+
+        std::atomic<int> dupCount{0};
+        std::atomic<dmq::DelegateRemoteId> dupId{0};
+        auto dupConn = node.OnDuplicateDropped.Connect(dmq::MakeDelegate(
+            [&](dmq::DelegateRemoteId id, uint16_t, uint8_t) {
+                dupId = id;
+                dupCount++;
+            }));
+
+        std::atomic<int> deliveredCount{0};
+        auto subConn = DataBus::Subscribe<int>("nn/dup", [&](int) { deliveredCount++; });
+
+        NetworkNodeTestTransport rawPub;
+        DMQ_ASSERT_TRUE(rawPub.Create(NetworkNodeTestTransport::Type::PUB, "127.0.0.1", 15335) == 0);
+
+        // Send frame with unregistered remoteId (5999) -> ERR_NO_DISPATCHER
+        dmq::ByteWriter payload;
+        serializer.Write(payload, 99);
+        DMQ_ASSERT_TRUE(rawPub.Send(payload, transport::DmqHeader(5999, 1)) == 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return noDispatcherCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+
+        // Send same (remoteId=5001, seq=7) twice -> 1 delivery, 1 OnDuplicateDropped
+        DMQ_ASSERT_TRUE(rawPub.Send(payload, transport::DmqHeader(5001, 7)) == 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return deliveredCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(rawPub.Send(payload, transport::DmqHeader(5001, 7)) == 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return dupCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(dupId.load() == 5001);
+        DMQ_ASSERT_TRUE(deliveredCount.load() == 1);
+
+        rawPub.Close();
+
+        // Clean Stop() must not produce a spurious ERR_TRANSPORT_RECEIVE
+        node.Stop();
+        DMQ_ASSERT_TRUE(transportRecvErrCount.load() == 0);
+        DataBus::EnableContinuousErrors(false);
+    }
+
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif
     return 0;

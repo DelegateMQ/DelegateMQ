@@ -4,6 +4,7 @@
 #include "DelegateMQ.h"
 #include "pump/PumpController.h"
 #include "util/Constants.h"
+#include <atomic>
 #include <cstdio>
 
 namespace pumptron {
@@ -12,14 +13,18 @@ namespace pump {
 /// @brief Routes every DelegateMQ error/status channel on the controller to
 ///        PumpController.
 ///
-/// Used by both platform mains, so the simulator (NetworkNode<UDP>) and the F4
-/// (SerialLink<Stm32UartTransport>) report errors identically:
-/// - DataBus::SubscribeError        -> LINK_DEGRADED
+/// Used by every controller platform (simulator, STM32F4, ESP32-S3, H755 CM4),
+/// so UDP, serial, and shared-memory links report errors identically:
+/// - dmq::SetErrorHandler()         -> logs every non-ISR DelegateMQ error and
+///                                     escalates TRANSPORT/REMOTE/SERVICE/THREAD
+///                                     errors to LINK_DEGRADED
+/// - DataBus::SubscribeError        -> LINK_DEGRADED (covers inbound & outbound)
 /// - DataBus::SubscribeUnhandled    -> log only (a wiring bug, not a link fault)
 /// - link OnDeliveryFailed          -> LINK_DEGRADED, and a status/alarm resync
 ///                                     if the abandoned message was status or alarm
 /// - link OnPeerCapExceeded /
 ///   OnPeerPendingExceeded          -> LINK_DEGRADED
+/// - link OnDuplicateDropped        -> log warning (retry or restarted peer)
 /// - send-queue drops (SerialLink)  -> LINK_DEGRADED, via WatchSendDropped()
 ///
 /// Owns the connections: keep it alive as long as the link.
@@ -28,6 +33,9 @@ public:
     template <typename Link>
     LinkErrorReporter(Link& link, PumpController& pump) : m_pump(pump)
     {
+        Active().store(this, std::memory_order_release);
+        dmq::SetErrorHandler(&LinkErrorReporter::OnDmqError);
+
         m_busErrorConn = dmq::databus::DataBus::SubscribeError(
             dmq::MakeDelegate(this, &LinkErrorReporter::OnBusError));
         m_unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(
@@ -38,6 +46,16 @@ public:
             dmq::MakeDelegate(this, &LinkErrorReporter::OnCapExceeded));
         m_pendingConn = link.OnPeerPendingExceeded.Connect(
             dmq::MakeDelegate(this, &LinkErrorReporter::OnPendingExceeded));
+        m_dupConn = link.OnDuplicateDropped.Connect(
+            dmq::MakeDelegate(this, &LinkErrorReporter::OnDuplicateDropped));
+    }
+
+    ~LinkErrorReporter()
+    {
+        if (Active().load(std::memory_order_acquire) == this) {
+            dmq::SetErrorHandler(nullptr);
+            Active().store(nullptr, std::memory_order_release);
+        }
     }
 
     /// SerialLink only: frames dropped because its send queue was full.
@@ -51,6 +69,35 @@ public:
     LinkErrorReporter& operator=(const LinkErrorReporter&) = delete;
 
 private:
+    static std::atomic<LinkErrorReporter*>& Active()
+    {
+        static std::atomic<LinkErrorReporter*> s_active{ nullptr };
+        return s_active;
+    }
+
+    static void OnDmqError(const dmq::ErrorEvent& e)
+    {
+        if (e.source == dmq::ErrorSource::TIMER &&
+            e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+            e.aux != 1 && (e.aux % 100) != 0)
+            return;
+
+        DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",
+                    dmq::ErrorSourceName(e.source), e.code, e.aux,
+                    static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                    e.name ? e.name : "");
+
+        // Escalate transport/remote/service/thread failures not already covered
+        // by DataBus::SubscribeError or link reliability signals.
+        if (e.source == dmq::ErrorSource::TRANSPORT ||
+            e.source == dmq::ErrorSource::REMOTE ||
+            e.source == dmq::ErrorSource::SERVICE ||
+            e.source == dmq::ErrorSource::THREAD) {
+            if (auto* self = Active().load(std::memory_order_acquire))
+                self->m_pump.ReportLinkError(dmq::ErrorSourceName(e.source));
+        }
+    }
+
     void OnBusError(const dmq::xstring& topic, dmq::DelegateError error)
     {
         DMQ_LOG_ERR("Link", "DataBus error topic=%s error=%d", topic.c_str(), static_cast<int>(error));
@@ -70,6 +117,12 @@ private:
             m_pump.RequestResync();
     }
 
+    void OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId)
+    {
+        DMQ_LOG_WRN("Link", "duplicate dropped (id=%u seq=%u node=%u)",
+                    static_cast<unsigned>(id), static_cast<unsigned>(seq), static_cast<unsigned>(nodeId));
+    }
+
     void OnCapExceeded(const dmq::xstring&, size_t)       { m_pump.ReportLinkError("unacked-message cap exceeded"); }
     void OnPendingExceeded(const dmq::xstring&, size_t)   { m_pump.ReportLinkError("retry backlog not draining"); }
     void OnSendDropped(size_t)                             { m_pump.ReportLinkError("send queue full, frame dropped"); }
@@ -80,6 +133,7 @@ private:
     dmq::ScopedConnection m_deliveryConn;
     dmq::ScopedConnection m_capConn;
     dmq::ScopedConnection m_pendingConn;
+    dmq::ScopedConnection m_dupConn;
     dmq::ScopedConnection m_droppedConn;
 };
 

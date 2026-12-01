@@ -315,6 +315,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         {
             size_t depth = m_highQueue.size() + m_normalQueue.size();
             lk.unlock();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
             return false;  // silently discard — caller is not stalled, no allocation wasted
@@ -336,6 +337,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                 DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
                 size_t depth = m_highQueue.size() + m_normalQueue.size();
                 lk.unlock();
+                dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
                 if (m_droppedHandler)
                     m_droppedHandler(depth);
                 return false;

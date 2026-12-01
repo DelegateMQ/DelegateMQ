@@ -18,6 +18,7 @@ System::System()
 
 bool System::Initialize(const Options& options, std::string& error)
 {
+    dmq::SetErrorHandler(&System::OnDmqError);
     m_busErrorConn = DataBus::SubscribeError(MakeDelegate(this, &System::OnBusError));
     m_unhandledConn = DataBus::SubscribeUnhandled(MakeDelegate(this, &System::OnUnhandled));
     // Before the link starts: the controller clears its stored dump as soon as
@@ -62,7 +63,11 @@ bool System::Initialize(const Options& options, std::string& error)
         ConnectLinkSignals(*m_udp);
         // Add the peer before Start() so an immediate QUERY sent in response to
         // the first incoming heartbeat already has an outbound route.
-        m_udp->AddPeer("Controller", options.udpHost.c_str(), CONTROLLER_UDP_PORT);
+        if (!m_udp->AddPeer("Controller", options.udpHost.c_str(), CONTROLLER_UDP_PORT)) {
+            error = "invalid controller address " + options.udpHost;
+            m_udp.reset();
+            return false;
+        }
         if (!m_udp->Start("GUI", GUI_UDP_PORT)) {
             error = "could not open UDP port " + std::to_string(GUI_UDP_PORT);
             m_udp.reset();
@@ -110,6 +115,7 @@ void System::Shutdown()
     m_thread.ExitThread();
     m_timerRunning = false;
     m_timerThread.ExitThread();
+    dmq::SetErrorHandler(nullptr);
 }
 
 template <typename Link>
@@ -119,6 +125,43 @@ void System::ConnectLinkSignals(Link& link)
     m_deliveryFailedConn = link.OnDeliveryFailed.Connect(MakeDelegate(this, &System::OnDeliveryFailed));
     m_capExceededConn = link.OnPeerCapExceeded.Connect(MakeDelegate(this, &System::OnCapExceeded));
     m_pendingExceededConn = link.OnPeerPendingExceeded.Connect(MakeDelegate(this, &System::OnPendingExceeded));
+    m_dupDroppedConn = link.OnDuplicateDropped.Connect(MakeDelegate(this, &System::OnDuplicateDropped));
+}
+
+void System::OnDmqError(const dmq::ErrorEvent& e)
+{
+    // Rate-limit TIMER FELL_BEHIND (desktop OS timer granularity can trigger it often)
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+        e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
+
+    // Surface transport, remote, service, thread, and reporter errors in the
+    // Events pane (DATABUS and RELIABILITY already have dedicated handlers).
+    if (e.source == dmq::ErrorSource::TRANSPORT ||
+        e.source == dmq::ErrorSource::REMOTE ||
+        e.source == dmq::ErrorSource::SERVICE ||
+        e.source == dmq::ErrorSource::THREAD ||
+        e.source == dmq::ErrorSource::REPORTER) {
+        std::string msg = std::string("ERROR  ") + dmq::ErrorSourceName(e.source) +
+                          " code=" + std::to_string(e.code);
+        if (e.aux != 0)
+            msg += " aux=" + std::to_string(e.aux);
+        if (e.name && *e.name)
+            msg += std::string(" (") + e.name + ")";
+        GetInstance().Emit(msg);
+    }
+}
+
+void System::OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId)
+{
+    DMQ_LOG_WRN("GUI", "duplicate dropped (id=%u seq=%u node=%u)",
+                static_cast<unsigned>(id), static_cast<unsigned>(seq), static_cast<unsigned>(nodeId));
 }
 
 void System::Emit(const std::string& text)

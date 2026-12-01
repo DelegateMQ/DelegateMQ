@@ -113,8 +113,14 @@ static void MainTask(void*)
 
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
-    link.Start("Controller", CONTROLLER_UDP_PORT);
-    link.AddPeer("GUI", "127.0.0.1", GUI_UDP_PORT);
+    if (!link.Start("Controller", CONTROLLER_UDP_PORT)) {
+        DMQ_LOG_ERR("Controller", "could not open UDP port %u", CONTROLLER_UDP_PORT);
+        DMQ_ASSERT();
+    }
+    if (!link.AddPeer("GUI", "127.0.0.1", GUI_UDP_PORT)) {
+        DMQ_LOG_ERR("Controller", "could not add GUI peer on UDP %u", GUI_UDP_PORT);
+        DMQ_ASSERT();
+    }
 
     pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
     pumpController.Start(WATCHDOG_TIMEOUT);

@@ -76,6 +76,12 @@ template <uintptr_t (*GetKey)(), typename Lock, size_t Capacity = DMQ_MAX_CURREN
 class RegistryCurrentThread
 {
 public:
+    /// @return the calling thread's native key (nonzero), or 0 inside an ISR.
+    static uintptr_t CurrentKey() noexcept
+    {
+        return GetKey();
+    }
+
     /// @return the IThread whose worker is the calling thread, or nullptr.
     static dmq::IThread* GetCurrent() noexcept
     {

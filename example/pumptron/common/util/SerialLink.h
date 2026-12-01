@@ -59,6 +59,7 @@ public:
     dmq::Signal<void(const dmq::xstring&, size_t)> OnPeerPendingExceeded;
     dmq::Signal<void(const dmq::xstring&, dmq::DelegateRemoteId, uint16_t)> OnDeliveryFailed;
     dmq::Signal<void(const dmq::xstring&, dmq::DelegateRemoteId, uint16_t, TransportMonitor::Status)> OnPeerSendStatus;
+    dmq::Signal<void(dmq::DelegateRemoteId, uint16_t, uint8_t)> OnDuplicateDropped;
 
     /// Fired (on the publishing thread) when an outgoing frame is dropped
     /// because the send queue is full.
@@ -128,6 +129,10 @@ public:
         m_reliableParticipant   = dmq::xmake_shared<Participant>(m_reliable);
         m_unreliableParticipant = dmq::xmake_shared<Participant>(m_transport);
 
+        m_rxErrorConn = DataBus::ForwardParticipantErrors(*m_rxParticipant);
+        m_dupDroppedConn = m_rxParticipant->OnDuplicateDropped.Connect(
+            dmq::MakeDelegate(this, &SerialLink::HandleDuplicateDropped));
+
         for (size_t i = 0; i < m_inCount; ++i)
             m_inTopics[i].adder(m_inTopics[i].serializer, m_inTopics[i].topic,
                                 m_inTopics[i].remoteId, *m_rxParticipant,
@@ -183,6 +188,8 @@ public:
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (!m_running) return;
             m_running = false;
+            if (m_rxParticipant)
+                m_rxParticipant->SetStopping(true);
             m_recvTimer.Stop();
             m_monitorTimer.Stop();
         }
@@ -200,6 +207,8 @@ public:
         DataBus::RemoveParticipant(m_unreliableParticipant);
         m_reliableParticipant->SetSendThread(nullptr);
         m_unreliableParticipant->SetSendThread(nullptr);
+        m_rxErrorConn.Disconnect();
+        m_dupDroppedConn.Disconnect();
         m_capConn.Disconnect();
         m_pendingConn.Disconnect();
         m_sendStatusConn.Disconnect();
@@ -215,9 +224,21 @@ public:
     int Poll(int maxFrames = dmq::NETWORK_NODE_MAX_WORK)
     {
         if (!m_rxParticipant) return 0;
+        static constexpr int MAX_CONSECUTIVE_RECV_ERRORS = 4;
         int n = 0;
-        for (; n < maxFrames; ++n)
-            if (m_rxParticipant->ProcessIncoming() != 0) break;
+        int consecutiveErrors = 0;
+        for (int i = 0; i < maxFrames; ++i) {
+            const int res = m_rxParticipant->ProcessIncoming();
+            if (res == dmq::transport::ITransport::RECEIVE_NO_DATA)
+                break;
+            if (res < 0) {
+                if (++consecutiveErrors >= MAX_CONSECUTIVE_RECV_ERRORS)
+                    break;
+            } else {
+                consecutiveErrors = 0;
+                ++n;
+            }
+        }
         return n;
     }
 
@@ -293,6 +314,9 @@ private:
     void HandleDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq) {
         OnDeliveryFailed(m_peerName, id, seq);
     }
+    void HandleDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId) {
+        OnDuplicateDropped(id, seq, nodeId);
+    }
     void HandleSendDropped(size_t depth) { OnSendDropped(depth); }
 
     Transport                       m_transport;
@@ -316,6 +340,8 @@ private:
     dmq::util::Timer        m_monitorTimer;
     dmq::ScopedConnection   m_recvConn;
     dmq::ScopedConnection   m_monitorConn;
+    dmq::ScopedConnection   m_rxErrorConn;
+    dmq::ScopedConnection   m_dupDroppedConn;
     dmq::ScopedConnection   m_capConn;
     dmq::ScopedConnection   m_pendingConn;
     dmq::ScopedConnection   m_sendStatusConn;

@@ -239,15 +239,17 @@ void Timer::ProcessTimers()
         }
 
         if (fellBehind) {
-            // Rate-limited: the first time, then every 100th. A plain counter
+            // Rate-limited log: the first time, then every 100th. A plain counter
             // (one driver calls ProcessTimers(); a lost count is harmless).
             static uint32_t s_fellBehind = 0;
             if (++s_fellBehind == 1 || s_fellBehind % 100 == 0)
                 DMQ_LOG_WRN("Timer", "processing falling behind: periodic timers missed whole periods (%lu times)",
                             static_cast<unsigned long>(s_fellBehind));
+            dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(s_fellBehind));
         }
         if (remaining > 0) {
             DMQ_LOG_WRN("Timer", "batch cap reached, %lu timers remain: continuing", static_cast<unsigned long>(remaining));
+            dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::BATCH_CAP), static_cast<int>(remaining));
         }
 
     } while (count == dmq::MAX_TIMER_EXPIRED);

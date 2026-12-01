@@ -374,6 +374,17 @@ public:
         return GetInstance().m_errorSignal.Connect(std::move(ud));
     }
 
+    /// @brief Forward a receive-only Participant's errors into DataBus::SubscribeError
+    /// without adding it as an outbound publish target (no MAX_PARTICIPANTS slot used,
+    /// no overhead on Publish()). Follows DataBus::EnableContinuousErrors() dynamically.
+    /// @note Calls `participant.EnableContinuousErrors(true)` permanently so DataBus
+    /// owns the latching policy; the participant stays in continuous-error mode even
+    /// after the returned connection is disconnected.
+    /// @return A ScopedConnection that stops forwarding when disconnected or destroyed.
+    [[nodiscard]] static dmq::ScopedConnection ForwardParticipantErrors(Participant& participant) {
+        return GetInstance().InternalForwardParticipantErrors(participant);
+    }
+
     // Reset the DataBus (mostly for testing).
     static void ResetForTesting() {
         GetInstance().InternalReset();
@@ -420,6 +431,23 @@ private:
 
     void InternalReportError(const dmq::xstring& topic, dmq::DelegateError error) {
         m_errorSignal(topic, error);
+    }
+
+    // Report a DataBus-originated error unlatched to the global error hook, then
+    // through DataBus::SubscribeError (latched unless EnableContinuousErrors(true)).
+    // Called outside m_mutex.
+    void ReportBusError(const dmq::xstring& topic, dmq::DelegateError error) {
+        dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(error), 0, 0, 0, topic.c_str());
+        InternalReportLatchedError(topic, error);
+    }
+
+    dmq::ScopedConnection InternalForwardParticipantErrors(Participant& participant) {
+        // Let Participant emit every error to DataBus so DataBus::InternalReportLatchedError
+        // owns latching/continuous policy dynamically (including EnableContinuousErrors()
+        // called after this connection is made, and ResetForTesting()).
+        participant.EnableContinuousErrors(true);
+        return participant.SubscribeError(
+            dmq::MakeDelegate(this, &DataBus::InternalReportLatchedError));
     }
 
     void InternalLastValueCache(const dmq::xstring& topic, bool enabled) {
@@ -481,7 +509,7 @@ private:
         if (!signal) {
             // Type mismatch: report through the error signal for diagnosability,
             // then hard fault (wrong type is an invariant violation).
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
             return {};
         }
@@ -646,7 +674,7 @@ private:
         }
 
         if (typeMismatch) {
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
             return;
         }
@@ -675,8 +703,9 @@ private:
 
             if (anyInterested) {
                 if (!serializer) {
-                    // Topic has remote interest but no serializer — fire once per topic.
-                    InternalReportLatchedError(topic, dmq::DelegateError::ERR_NO_SERIALIZER);
+                    // Topic has remote interest but no serializer — fire once per topic
+                    // on SubscribeError (and unlatched to dmq::SetErrorHandler).
+                    ReportBusError(topic, dmq::DelegateError::ERR_NO_SERIALIZER);
                 }
                 handled = true;
             }
@@ -710,19 +739,24 @@ private:
         auto conn = participant->SubscribeError(
             dmq::MakeDelegate(this, &DataBus::InternalReportLatchedError));
 
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_participantCount >= dmq::MAX_PARTICIPANTS) {
-            // Report via the error signal for diagnosability, then hard fault —
-            // same "report, then fault" hybrid as the ERR_TYPE_MISMATCH sites
-            // above. Recursive mutex allows re-entry into InternalReportLatchedError
-            // while m_mutex is already held.
-            InternalReportLatchedError("<AddParticipant>", dmq::DelegateError::ERR_CAPACITY_EXCEEDED);
+        bool capacityExceeded = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_participantCount >= dmq::MAX_PARTICIPANTS) {
+                capacityExceeded = true;
+            } else {
+                m_participantErrorConnections[m_participantCount] = std::move(conn);
+                participant->EnableContinuousErrors(m_continuousErrors);
+                m_participants[m_participantCount++] = participant;
+            }
+        }
+        if (capacityExceeded) {
+            // Report outside m_mutex for diagnosability, then hard fault —
+            // same "report, then fault" hybrid as the ERR_TYPE_MISMATCH sites.
+            ReportBusError("<AddParticipant>", dmq::DelegateError::ERR_CAPACITY_EXCEEDED);
             DMQ_ASSERT();
             return;
         }
-        m_participantErrorConnections[m_participantCount] = std::move(conn);
-        participant->EnableContinuousErrors(m_continuousErrors);
-        m_participants[m_participantCount++] = participant;
     }
 
     template <typename T>
@@ -736,7 +770,7 @@ private:
             }
         }
         if (typeMismatch) {
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
         }
     }
@@ -759,7 +793,7 @@ private:
             }
         }
         if (typeMismatch) {
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
         }
     }

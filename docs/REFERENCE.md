@@ -50,9 +50,9 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | :--- | :--- | :--- | :--- |
 | `RemoteChannel<Sig>` | `dmq` | Aggregates `Dispatcher`, `ISerializer`, and `ByteWriter`/`ByteReader` for one remote call signature | Any `DMQ_TRANSPORT_*` |
 | `RemoteDispatcher` | `dmq::rpc` | Owns a receive thread/loop, routes incoming frames by `DelegateRemoteId`, integrates `RetryMonitor` | Thread ports |
-| `DataBus` + `QoS` | `dmq::databus` | Process-wide typed topic pub/sub (`Publish`/`Subscribe`/`SubscribeError`); QoS: Last Value Cache, Lifespan, Min Separation | `DMQ_DATABUS` (default ON on desktop, opt-in on RTOS/bare metal) |
-| `Participant` | `dmq::databus` | Bridges local `DataBus` topics over any `ITransport` with duplicate detection (`DMQ_SEQ_HISTORY_SIZE`) and `Delivery::LOCAL`/`RELAY` | `DMQ_DATABUS` |
-| `NetworkNode<Transport>` | `dmq::databus` | Complete UDP/network DataBus node with multi-peer management, reliability, health signals, and `Services()` | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/NetworkNode.h`) |
+| `DataBus` + `QoS` | `dmq::databus` | Process-wide typed topic pub/sub (`Publish`/`Subscribe`/`SubscribeError`/`ForwardParticipantErrors`); QoS: Last Value Cache, Lifespan, Min Separation | `DMQ_DATABUS` (default ON on desktop, opt-in on RTOS/bare metal) |
+| `Participant` | `dmq::databus` | Bridges local `DataBus` topics over any `ITransport` with duplicate detection (`DMQ_SEQ_HISTORY_SIZE`), `Delivery::LOCAL`/`RELAY`, and `SetStopping()` for clean shutdown | `DMQ_DATABUS` |
+| `NetworkNode<Transport>` | `dmq::databus` | Complete UDP/network DataBus node with multi-peer management (`bool AddPeer()`), reliability, health signals (`OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`, `OnDuplicateDropped`), and `Services()` | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/NetworkNode.h`) |
 | `ServiceLink` + `RequestResult<T>` | `dmq::databus` | Confirmed request/reply RPC sharing a `Participant` link (`Request` blocking, `RequestAsync` non-blocking, `Serve`, `RequestStatus`) | `DMQ_DATABUS` + thread ports |
 | `DeadlineSubscription<T>` | `dmq::databus` | Detects silent/stalled DataBus publishers via `Timer` | `DMQ_DATABUS` |
 | `ReliableTransport` + `RetryMonitor` + `TransportMonitor` | `dmq::util` | Adds sequence numbers, ACK tracking, timeouts, and bounded retries over unreliable transports (UDP, UART, SHM) | Thread ports |
@@ -80,6 +80,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 
 | Component | Header / Binary | What it does |
 | :--- | :--- | :--- |
+| `SetErrorHandler()` / `ReportError()` / `ErrorEvent` | `extras/util/Error.h` (via `DelegateOpt.h`) | Global recoverable error hook with no subsystem dependencies (`ErrorSource`, `ErrorSourceName()`, `GetErrorHandler()`, `GetErrorSkippedCount()`, `ReliabilityError`, `ThreadError`, `TimerError`, `ReporterError`); fires unlatched outside locks alongside local signals |
 | `DMQ_LOG_ERR/WRN/INF/DBG` + `SetLogHandler()` | `extras/util/Log.h` (via `DelegateOpt.h`) | Portable zero-iostream logging compiled out above `DMQ_LOG_LEVEL` |
 | `StdioSink`, `EspLogSink`, `ZephyrSink`, `NuttXSink` | **Explicit:** `extras/util/LogSinks.h` | Ready-made log sinks for stdio, ESP-IDF, Zephyr, and NuttX |
 | `SpyReporter` + `SpyLogSink` | **Explicit:** `extras/databus/SpyReporter.h`, `SpyLogSink.h` | Streams DataBus topics and `DMQ_LOG_*` lines to `dmq-spy` (works on MCUs too) |

@@ -100,21 +100,27 @@ extern "C" void vApplicationGetTimerTaskMemory(StaticTask_t** p, StackType_t** s
 // ---------------------------------------------------------------------------
 
 static void OnUnhandledTopic(const dmq::xstring& topic) {
-    printf("SAFETY WARNING: Unhandled topic: %s\n", topic.c_str());
+    DMQ_LOG_WRN("Safety", "unhandled topic: %s", topic.c_str());
 }
 
-static void OnTechnicalError(const dmq::xstring& topic, dmq::DelegateError error) {
-    printf("SAFETY ERROR: Technical failure on topic: %s, Error: %d\n", topic.c_str(), (int)error);
+static void OnDmqError(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+        e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    DMQ_LOG_ERR("DmqErr", "[Safety] %s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
 }
 
 static void vSafetyTask(void* /*pvParams*/) {
+    dmq::SetErrorHandler(&OnDmqError);
     cellutron::System::GetInstance().Initialize();
 
     // Catch unhandled topics (sent but no subscribers)
     static auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(dmq::MakeDelegate(&OnUnhandledTopic));
-
-    // Catch technical errors (e.g. serialization failures)
-    static auto errorConn = dmq::databus::DataBus::SubscribeError(dmq::MakeDelegate(&OnTechnicalError));
 
     for (;;) {
         cellutron::System::GetInstance().Tick(100);

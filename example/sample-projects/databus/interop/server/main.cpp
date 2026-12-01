@@ -150,6 +150,7 @@ int main(int argc, char* argv[])
 
     std::cout << "\nShutting down..." << std::endl;
     netRunning = false;
+    commandParticipant->SetStopping(true);
     netThread.join();
     transportData.Close();
     transportCmd.Close();

@@ -245,6 +245,10 @@ int DataBusSpyTestMain() {
     {
         DataBus::ResetForTesting();
         const dmq::LogHandler saved = dmq::GetLogHandler();
+        // Keep SpyLogSink::GetSkipped() counts hermetic if the caller installed
+        // a global error handler that logs via DMQ_LOG_*.
+        const dmq::ErrorHandler savedErr = dmq::GetErrorHandler();
+        dmq::SetErrorHandler(nullptr);
 
         static std::atomic<int> nextCalls{0};
         nextCalls = 0;
@@ -300,6 +304,7 @@ int DataBusSpyTestMain() {
         SpyLogSink::Detach();
         droppedConn.Disconnect();
 
+        dmq::SetErrorHandler(savedErr);
         dmq::SetLogHandler(saved);
     }
 

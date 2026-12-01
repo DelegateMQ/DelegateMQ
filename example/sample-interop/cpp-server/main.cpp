@@ -138,6 +138,8 @@ int main(int argc, char* argv[]) {
             g_running = false;
     }
 
+    csharpSubParticipant->SetStopping(true);
+    pythonSubParticipant->SetStopping(true);
     for (auto& t : recvThreads)
         t.join();
     pubTransport->Close();

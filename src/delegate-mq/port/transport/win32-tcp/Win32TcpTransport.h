@@ -39,7 +39,6 @@
 #include "port/transport/common/DmqHeader.h"
 #include <windows.h>
 #include <cstdio>
-#include <iostream>
 #include <vector>
 #include <algorithm>
 #include <mutex>
@@ -92,17 +91,17 @@ public:
 
             if (bind(m_listenSocket, reinterpret_cast<SOCKADDR*>(&service), sizeof(service)) == SOCKET_ERROR)
             {
-                std::cerr << "Win32TcpTransport: Bind failed: " << WSAGetLastError() << std::endl;
+                DMQ_LOG_ERR("Win32TcpTransport", "bind failed (%d)", WSAGetLastError());
                 Close();
                 return -1;
             }
 
             if (listen(m_listenSocket, SOMAXCONN) == SOCKET_ERROR) {
-                std::cerr << "Win32TcpTransport: Listen failed." << std::endl;
+                DMQ_LOG_ERR("Win32TcpTransport", "listen failed (%d)", WSAGetLastError());
                 Close();
                 return -1;
             }
-            std::cout << "Win32TcpTransport: Server listening on " << port << "..." << std::endl;
+            DMQ_LOG_INF("Win32TcpTransport", "server listening on %u", static_cast<unsigned>(port));
         }
         else if (type == Type::CLIENT)
         {
@@ -114,7 +113,7 @@ public:
                 m_clientSocket = INVALID_SOCKET;
                 return -1;
             }
-            std::cout << "Win32TcpTransport: Client connected to " << addr << ":" << port << std::endl;
+            DMQ_LOG_INF("Win32TcpTransport", "client connected to %s:%u", addr ? addr : "", static_cast<unsigned>(port));
 
             DWORD timeout = 2000;
             setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
@@ -228,7 +227,7 @@ private:
         // Get payload data without string copy if possible
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            std::cerr << "Error: Payload too large for static buffer." << std::endl;
+            DMQ_LOG_ERR("Win32TcpTransport", "payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
@@ -269,7 +268,7 @@ private:
         if (select(0, &fds, NULL, NULL, &tv) > 0) {
             SOCKET client = accept(m_listenSocket, NULL, NULL);
             if (client != INVALID_SOCKET) {
-                std::cout << "Win32TcpTransport: Accepted client connection." << std::endl;
+                DMQ_LOG_INF("Win32TcpTransport", "accepted client connection");
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
                 const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
                 m_serverClients.push_back(client);
@@ -294,7 +293,7 @@ private:
                 if (FD_ISSET(*it, &readfds)) {
                     int result = ReceiveSocket(*it, is, header);
                     if (result == -2) { // Disconnected, or lost framing (bad header)
-                        std::cout << "Win32TcpTransport: Client disconnected." << std::endl;
+                        DMQ_LOG_WRN("Win32TcpTransport", "client disconnected");
                         closesocket(*it);
                         it = m_serverClients.erase(it);
                         continue; 

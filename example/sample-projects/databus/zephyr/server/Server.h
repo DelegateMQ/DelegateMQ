@@ -113,6 +113,8 @@ public:
     void Stop()
     {
         m_running = false;
+        if (m_subParticipant)
+            m_subParticipant->SetStopping(true);
         m_pollThread.ExitThread();
         m_pubTransport.Close();
         m_subTransport.Close();

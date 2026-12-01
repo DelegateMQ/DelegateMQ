@@ -26,7 +26,6 @@
 /// 
 /// @note This class is specific to Linux and uses POSIX socket APIs.
 
-#include <iostream>
 #include <cstring>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -219,7 +218,7 @@ private:
         // Get payload data without string copy if possible
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            std::cerr << "Error: Payload too large for static buffer." << std::endl;
+            DMQ_LOG_ERR("LinuxTcpTransport", "payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());

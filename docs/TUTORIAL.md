@@ -248,6 +248,7 @@ auto errConn = dmq::databus::DataBus::SubscribeError(
 - **Keep the connection**: `SubscribeError` is `[[nodiscard]]`. If the `ScopedConnection` is discarded, the subscription ends at once and no errors are reported.
 - **Reported once**: each error is reported once per topic, so a fault inside a fast publish loop doesn't flood the handler. Call `DataBus::EnableContinuousErrors(true)` to report every occurrence.
 - **Per node**: `Participant::SubscribeError` catches errors for a single remote node only.
+- **Process-wide hook**: `dmq::SetErrorHandler(&fn)` (`extras/util/Error.h`) observes recoverable runtime errors across DelegateMQ subsystems (DataBus, RPC, framing/SHM transports, reliability, thread queue drops, timers, and reporters) through one POD `dmq::ErrorEvent`, firing alongside `SubscribeError`.
 - **Hard faults**: a programming error, such as `ERR_TYPE_MISMATCH` or `ERR_CAPACITY_EXCEEDED`, is reported to `SubscribeError` first and then faults (assert or exception), so the handler gets one last diagnostic.
 
 ---

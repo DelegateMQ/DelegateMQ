@@ -88,7 +88,7 @@ public:
 
         m_topic = topic;
         const std::string id = clientId ? std::string(clientId) : MakeClientId(type);
-        printf("MqttTransport: broker %s, topic %s, client %s\n", address, m_topic.c_str(), id.c_str());
+        DMQ_LOG_INF("MqttTransport", "broker %s, topic %s, client %s", address, m_topic.c_str(), id.c_str());
 
         {
             std::lock_guard<std::mutex> q_lock(m_queueMtx);
@@ -329,7 +329,8 @@ private:
 
     static void connlost(void* context, char* cause)
     {
-        // printf("\nConnection lost\n");
+        (void)context;
+        DMQ_LOG_ERR("MqttTransport", "connection lost: %s", cause ? cause : "unknown");
     }
 
     MQTTClient m_client = nullptr;

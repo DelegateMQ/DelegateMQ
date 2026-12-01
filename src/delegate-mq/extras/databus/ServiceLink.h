@@ -899,8 +899,10 @@ private:
         }
         if (completion)
             completion->Complete(env.status, env.status == RequestStatus::OK ? &is : nullptr, repSer);
-        else
+        else {
+            dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(RequestStatus::TIMEOUT), static_cast<int>(env.requestId), id);
             OnDropped(id, env.requestId, RequestStatus::TIMEOUT);
+        }
     }
 
     /// A message dropped on the receive side: counted and reported, never silently
@@ -912,6 +914,7 @@ private:
                 return;                 // after Shutdown(): the link's owner may be gone
             m_dropped++;
         }
+        dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(reason), static_cast<int>(requestId), id);
         OnDropped(id, requestId, reason);
     }
 

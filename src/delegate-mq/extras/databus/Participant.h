@@ -98,13 +98,20 @@ public:
         return m_errorSignal.Connect(dmq::MakeDelegate(std::move(func)));
     }
 
+    /// @brief Suppress spurious ERR_TRANSPORT_RECEIVE reports while shutting down
+    /// (e.g. when closing the underlying transport to unblock ProcessIncoming()).
+    void SetStopping(bool stopping) noexcept {
+        m_stopping.store(stopping, std::memory_order_release);
+    }
+
     // Process incoming data from the transport.
     // Must not be called concurrently — m_receiveMutex serializes the transport read.
     // Blocks for up to the transport's receive timeout when nothing arrives: for a
     // UDP SUB socket, DMQ_UDP_SUB_RECV_TIMEOUT_MS (2 s by default). A thread that
     // calls this between other work (from a timer, a polling loop) needs a short
     // timeout: call the transport's SetRecvTimeout() (e.g. 1-2 ms) after Create().
-    // @return The result code from ITransport::Receive.
+    // @return The result code from ITransport::Receive (0 on message,
+    //         ITransport::RECEIVE_NO_DATA when idle, < 0 on transport error).
     int ProcessIncoming() {
         dmq::transport::DmqHeader header;
         // Views the transport's receive buffer: valid until its next Receive(),
@@ -119,9 +126,21 @@ public:
             result = m_transport->Receive(inputStream, header);
         }
 
+        if (result < 0) {
+            // Genuine transport fault (bad frame, truncated datagram, socket error).
+            // ITransport::RECEIVE_NO_DATA (> 0) is an idle timeout, not an error.
+            // Suppress during orderly shutdown when closing the transport unblocks Receive().
+            if (!m_stopping.load(std::memory_order_acquire)) {
+                dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), result, dmq::INVALID_REMOTE_ID);
+                OnChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, result);
+            }
+            return result;
+        }
+
         if (result == 0) {
             // Validate header marker and protocol version
             if (!header.IsValid()) {
+                dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), 0, dmq::INVALID_REMOTE_ID);
                 OnChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, 0);
                 return -1; // Protocol error
             }
@@ -165,6 +184,7 @@ public:
             if (invoker) {
                 invoker->Invoke(inputStream);
             } else {
+                dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_NO_DISPATCHER), 0, id, seqNum);
                 OnChannelError(id, dmq::DelegateError::ERR_NO_DISPATCHER, 0);
             }
         }
@@ -195,6 +215,7 @@ public:
         }
 
         if (typeMismatch) {
+            dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TYPE_MISMATCH), 0, remoteId, 0, topic.c_str());
             OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
             return true;
@@ -254,6 +275,7 @@ public:
             }
         }
         if (typeMismatch) {
+            dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TYPE_MISMATCH), 0, remoteId);
             OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
         }
@@ -285,6 +307,7 @@ public:
             }
         }
         if (typeMismatch) {
+            dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TYPE_MISMATCH), 0, remoteId);
             OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
         }
@@ -429,6 +452,7 @@ private:
     dmq::IThread* m_sendThread = nullptr;
     dmq::Duration m_seqHistoryExpiry = dmq::SEQ_HISTORY_EXPIRY;
     bool m_continuousErrors = false;
+    std::atomic<bool> m_stopping{ false };
     dmq::RecursiveMutex m_mutex;
     dmq::Mutex m_receiveMutex;
     dmq::xmap<dmq::xstring, dmq::DelegateRemoteId> m_topicToRemoteId;

@@ -395,7 +395,11 @@ private:
     // --- Any thread ----------------------------------------------------------
 
     void OnQueueFull(size_t /*queueDepth*/) { Drop(); }
-    void Drop() { OnDropped(m_dropped.fetch_add(1) + 1); }
+    void Drop() {
+        const uint32_t total = m_dropped.fetch_add(1) + 1;
+        dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::DROPPED), static_cast<int>(total), 0, 0, "NodeReporter");
+        OnDropped(total);
+    }
 
     // What the health packet reports on (NodeHealthPacket::SRC_*)
     void AddSources(uint32_t bits, bool reset = false)

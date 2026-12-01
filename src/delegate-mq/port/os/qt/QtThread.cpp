@@ -501,6 +501,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             {
                 size_t depth = m_queueSize.load();
                 m_mutex.unlock();
+                dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, m_threadName.c_str());
                 if (m_droppedHandler)
                     m_droppedHandler(depth);
                 return false; // silently discard
@@ -527,6 +528,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                         size_t depth = m_queueSize.load();
                         m_mutex.unlock();
                         DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", m_threadName.c_str());
+                        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, m_threadName.c_str());
                         if (m_droppedHandler)
                             m_droppedHandler(depth);
                         return false;

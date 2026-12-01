@@ -433,11 +433,15 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         } else { // DROP
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         }
         // Failed to send (queue full or timed out)
         delete threadMsg;

@@ -221,6 +221,8 @@ private:
 
     void ReportError(StreamError error)
     {
+        // Global error hook runs outside m_handlerLock so it cannot invert locks
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(error));
         // Called under m_handlerLock, not a copy: copying a delegate may allocate
         const dmq::LockGuard<dmq::Mutex> lock(m_handlerLock);
         if (m_errorHandler)

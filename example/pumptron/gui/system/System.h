@@ -114,9 +114,11 @@ private:
     void OnSendDropped(size_t depth);
     void OnCapExceeded(const dmq::xstring& peer, size_t count);
     void OnPendingExceeded(const dmq::xstring& peer, size_t remaining);
+    void OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId);
     void OnBusError(const dmq::xstring& topic, dmq::DelegateError error);
     void OnUnhandled(const dmq::xstring& topic);
     void OnCoreDump(const CoreDumpMsg& msg);
+    static void OnDmqError(const dmq::ErrorEvent& e);
     void Emit(const std::string& text);
 
     dmq::os::Thread m_thread;       ///< Heartbeat publisher
@@ -140,6 +142,7 @@ private:
     dmq::ScopedConnection m_sendDroppedConn;
     dmq::ScopedConnection m_capExceededConn;
     dmq::ScopedConnection m_pendingExceededConn;
+    dmq::ScopedConnection m_dupDroppedConn;
     dmq::ScopedConnection m_busErrorConn;
     dmq::ScopedConnection m_unhandledConn;
     dmq::ScopedConnection m_coreDumpConn;

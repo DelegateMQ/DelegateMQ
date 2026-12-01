@@ -168,6 +168,8 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\nShutting down..." << std::endl;
     running = false;
+    s.dataParticipant->SetStopping(true);
+    s.commandParticipant->SetStopping(true);
     netThread.join();
     s.transportData.Close();
     s.transportCmd.Close();

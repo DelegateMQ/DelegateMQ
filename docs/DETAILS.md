@@ -640,7 +640,9 @@ delegateRemote.Invoke(received);
 
 The DelegateMQ library uses dynamic memory to send asynchronous delegate messages to the target thread. By default, out-of-memory failures throw a `std::bad_alloc` exception. Additionally, certain operations may throw `std::invalid_argument` (e.g., invalid thread initialization or zero timeouts) and `std::runtime_error` (e.g., missing error handlers on remote delegates or serialization faults). Optionally, if `DMQ_ASSERTS` is defined, exceptions are not thrown, and the library routes the failure through the `DMQ_ASSERT()` macro. All thread dispatch loops explicitly catch `std::bad_alloc`, `std::invalid_argument`, `std::runtime_error`, and generic exceptions (if enabled) and route them to `DMQ_ASSERT()`, ensuring robust error isolation. See `DelegateOpt.h` for more details.
 
-Remote delegate error handling is captured by registering a callback with  `SetErrorHandler()`. A transport monitor (`dmq::transport::ITransportMonitor`) is optional and provides message timeout callbacks using message sequence numbers and acknowledgments.
+For process-wide observation of recoverable runtime errors across DelegateMQ subsystems (DataBus, Participant, DelegateRemote, RemoteDispatcher, TransportMonitor, RetryMonitor, ServiceLink, OS thread queue drops, Timer overruns, framing/SHM transports, and reporters), register a single global callback with `dmq::SetErrorHandler()` (`extras/util/Error.h`, included via `DelegateOpt.h`). It receives a POD `dmq::ErrorEvent` outside internal locks with zero heap allocation and fires alongside subsystem-local handlers.
+
+Per-delegate remote error handling is captured by registering a callback with `DelegateRemote::SetErrorHandler()`. A transport monitor (`dmq::transport::ITransportMonitor`) is optional and provides message timeout callbacks using message sequence numbers and acknowledgments.
 
 ## Logging
 

@@ -400,6 +400,12 @@ namespace dmq
     inline constexpr size_t LOG_LINE_SIZE = DMQ_LOG_LINE_SIZE;
     static_assert(DMQ_LOG_LINE_SIZE >= 2, "DMQ_LOG_LINE_SIZE must be at least 2 (one character and the NUL)");
 
+    /// @brief RTOS per-task re-entrancy table capacity for dmq::ReportError()
+    /// (extras/util/Error.h). Override via DMQ_MAX_ACTIVE_ERROR_HANDLERS in
+    /// DelegateMQConfig.h.
+    inline constexpr size_t MAX_ACTIVE_ERROR_HANDLERS = DMQ_MAX_ACTIVE_ERROR_HANDLERS;
+    static_assert(DMQ_MAX_ACTIVE_ERROR_HANDLERS >= 1, "DMQ_MAX_ACTIVE_ERROR_HANDLERS must be at least 1");
+
     /// @brief Native priority of each dmq::os::ThreadPriority band on the RTOS
     /// ports, least urgent first (IDLE ... TIME_CRITICAL); PRIORITY_BAND_AUTO
     /// lets the port place that band itself. Desktop ports ignore these.
@@ -802,6 +808,10 @@ namespace dmq
 // every port (extras/util/Log.h). With DMQ_LOG (spdlog, desktop) the handler
 // starts as spdlog.
 #include "extras/util/Log.h"
+
+// Global recoverable error hook: dmq::SetErrorHandler() / dmq::ReportError(),
+// POD ErrorEvent on every port with no subsystem dependencies (extras/util/Error.h).
+#include "extras/util/Error.h"
 
 // @TODO: Select the desired template optimization level.
 // Enable DMQ_FORCE_OPTIMIZE_DEBUG in your build system (e.g. CMake) to force

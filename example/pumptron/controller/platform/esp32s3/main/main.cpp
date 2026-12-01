@@ -203,7 +203,10 @@ extern "C" void app_main()
         printf("Controller: ERROR - could not open UDP port %u\n", CONTROLLER_UDP_PORT);
         abort();
     }
-    link.AddPeer("GUI", CONFIG_APP_GUI_ADDRESS, GUI_UDP_PORT);
+    if (!link.AddPeer("GUI", CONFIG_APP_GUI_ADDRESS, GUI_UDP_PORT)) {
+        DMQ_LOG_ERR("Controller", "invalid GUI peer address %s:%u", CONFIG_APP_GUI_ADDRESS, GUI_UDP_PORT);
+        abort();
+    }
 
     pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
     pumpController.GetThread().SetCoreAffinity(PUMP_CORE_MASK);

@@ -53,7 +53,7 @@ public:
             return -1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        return 0; // no data this poll
+        return RECEIVE_NO_DATA; // no data this poll
     }
 
     // Queue one message for the RecvThread's next Receive() to pick up.
@@ -104,7 +104,7 @@ public:
     }
     int Receive(dmq::ByteReader&, DmqHeader&) override {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        return 0;
+        return RECEIVE_NO_DATA;
     }
 };
 
@@ -332,11 +332,66 @@ static void RemoteDispatcher_InvokeWaitFor_CallerLimit()
     std::cout << "RemoteDispatcher_InvokeWaitFor_CallerLimit() complete!" << std::endl;
 }
 
+// Unknown remote ID must surface ERR_NO_DISPATCHER through OnError instead of
+// being silently dropped in Incoming().
+static void RemoteDispatcher_UnknownId_FiresOnError()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    std::atomic<int> errorCount{ 0 };
+    dmq::DelegateRemoteId lastId{ 0 };
+    dmq::DelegateError lastError{};
+    auto conn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId id, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            lastId = id;
+            lastError = err;
+            errorCount++;
+        }));
+
+    dispatcher.Start();
+    transport.InjectMessage(999, "abc");
+
+    DMQ_ASSERT_TRUE(WaitFor([&] { return errorCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(lastId == 999);
+    DMQ_ASSERT_TRUE(lastError == dmq::DelegateError::ERR_NO_DISPATCHER);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_UnknownId_FiresOnError() complete!" << std::endl;
+}
+
+// 0-byte payload (void() remote call) must dispatch to its registered endpoint
+// rather than being dropped by a received.size() > 0 check.
+static void RemoteDispatcher_ZeroBytePayload_Dispatches()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId VOID_ID = 88;
+    Serializer<void()> serVoid;
+    std::atomic<int> called{ 0 };
+    RemoteChannel<void()> recvChannel(transport, serVoid);
+    recvChannel.Bind([&called]() { called++; }, VOID_ID);
+    dispatcher.RegisterEndpoint(VOID_ID, recvChannel);
+
+    dispatcher.Start();
+    transport.InjectMessage(VOID_ID, "");
+
+    DMQ_ASSERT_TRUE(WaitFor([&] { return called.load() >= 1; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_ZeroBytePayload_Dispatches() complete!" << std::endl;
+}
+
 void RemoteDispatcherTests()
 {
     RemoteDispatcher_AttachStartStop_Lifecycle();
     RemoteDispatcher_RegisterEndpoint_DispatchesIncoming();
     RemoteDispatcher_TransportError_FiresOnError();
+    RemoteDispatcher_UnknownId_FiresOnError();
+    RemoteDispatcher_ZeroBytePayload_Dispatches();
     RemoteDispatcher_AttachRetryMonitor_ForwardsDeliveryFailed();
     RemoteDispatcher_InvokeWait_AckedOnRetry_ReturnsTrue();
     RemoteDispatcher_InvokeWait_RetriesExhausted_ReturnsFalse();

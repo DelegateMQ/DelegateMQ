@@ -168,6 +168,8 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\nShutting down..." << std::endl;
     running = false;
+    s.commandParticipant->SetStopping(true);
+    s.dataParticipant->SetStopping(true);
     receiveThread.join();
     s.transportData.Close();
     s.transportCmd.Close();

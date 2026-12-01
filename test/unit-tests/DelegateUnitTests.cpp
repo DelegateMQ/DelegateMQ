@@ -1313,6 +1313,7 @@ extern void ShmRingTransportTests();
 extern void ShmOsTransportTests();
 extern void FramedStreamTransportTests();
 extern void LogTests();
+extern void ErrorTests();
 extern void OneShotTimerTests();
 extern void SpscRingTests();
 #ifdef DMQ_ALLOCATOR
@@ -1346,6 +1347,7 @@ void RunDelegateUnitTests()
 		ShmOsTransportTests();
 		FramedStreamTransportTests();
 		LogTests();
+		ErrorTests();
 		OneShotTimerTests();
 		SpscRingTests();
 #ifdef DMQ_ALLOCATOR

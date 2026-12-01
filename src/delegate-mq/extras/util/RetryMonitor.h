@@ -119,10 +119,11 @@ public:
         }
         if (collision) {
             // Reported only through the -1 return (the sender's delegate raises
-            // ERR_DISPATCH). Not through OnDeliveryFailed: that is keyed by
-            // (remoteId, seqNum), which here names the earlier message, still in
-            // flight. Firing it would report that message as failed.
+            // ERR_DISPATCH) and dmq::ReportError(). Not through OnDeliveryFailed:
+            // that is keyed by (remoteId, seqNum), which here names the earlier
+            // message, still in flight. Firing it would report that message as failed.
             DMQ_LOG_ERR("RetryMonitor", "seq number wraparound collision for seq %u", static_cast<unsigned>(header.GetSeqNum()));
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::SEQ_COLLISION), 0, header.GetId(), header.GetSeqNum());
             return -1;
         }
 
@@ -139,7 +140,7 @@ public:
                 m_retryStore.erase(key);
             }
             DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed for seq %u", static_cast<unsigned>(header.GetSeqNum()));
-            OnDeliveryFailed(header.GetId(), header.GetSeqNum());
+            ReportDeliveryFailed(header.GetId(), header.GetSeqNum());
             return -1;
         }
 
@@ -163,7 +164,7 @@ public:
             // reported it (failed re-register while this Send() was running).
             if (erased > 0) {
                 DMQ_LOG_ERR("RetryMonitor", "Send() failed for seq %u", static_cast<unsigned>(header.GetSeqNum()));
-                OnDeliveryFailed(header.GetId(), header.GetSeqNum());
+                ReportDeliveryFailed(header.GetId(), header.GetSeqNum());
             }
         }
         else
@@ -259,7 +260,7 @@ private:
                         m_retryStore.erase(key);
                     }
                     DMQ_LOG_ERR("RetryMonitor", "Send() failed retrying seq %u", static_cast<unsigned>(seqNum));
-                    OnDeliveryFailed(id, seqNum);
+                    ReportDeliveryFailed(id, seqNum);
                 }
             } else {
                 {
@@ -267,7 +268,7 @@ private:
                     m_retryStore.erase(key);
                 }
                 DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed retrying seq %u", static_cast<unsigned>(seqNum));
-                OnDeliveryFailed(id, seqNum);
+                ReportDeliveryFailed(id, seqNum);
             }
         }
 
@@ -285,7 +286,7 @@ private:
                 }
                 if (erased > 0) {
                     DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed re-registering seq %u", static_cast<unsigned>(seqNum));
-                    OnDeliveryFailed(id, seqNum);
+                    ReportDeliveryFailed(id, seqNum);
                 }
             }
         }
@@ -293,8 +294,14 @@ private:
         if (shouldReportFailure)
         {
             DMQ_LOG_ERR("RetryMonitor", "max retries exceeded for seq %u", static_cast<unsigned>(seqNum));
-            OnDeliveryFailed(id, seqNum);
+            ReportDeliveryFailed(id, seqNum);
         }
+    }
+
+    void ReportDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seqNum)
+    {
+        dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED), 0, id, seqNum);
+        OnDeliveryFailed(id, seqNum);
     }
 
     dmq::transport::ITransport* m_transport = nullptr;

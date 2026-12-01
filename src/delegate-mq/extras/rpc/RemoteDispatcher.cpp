@@ -153,14 +153,29 @@ void RemoteDispatcher::RecvThread()
         // Block reading from the physical transport
         int error = m_rxTransport->Receive(received, header);
 
-        if (!error && received.size() > 0 && !m_recvThreadExit)
+        if (error == 0 && !m_recvThreadExit)
         {
-            // The bytes are in the transport's receive buffer, valid only until its
-            // next Receive(): copy them for the RemoteDispatcher thread, which
-            // gets them through a shared_ptr (no further copy)
-            auto arg_data = dmq::xmake_shared<dmq::ByteWriter>();
-            arg_data->write(received.data(), received.size());
-            dmq::MakeDelegate(this, &RemoteDispatcher::Incoming, m_thread, INVOKE_TIMEOUT).AsyncInvoke(header, arg_data);
+            // Filter out ACKs before marshaling so empty ACK frames don't consume
+            // queue slots on m_thread, while valid 0-byte payloads (e.g. void() RPCs)
+            // still dispatch to Incoming().
+            if (header.GetId() != dmq::ACK_REMOTE_ID)
+            {
+                // The bytes are in the transport's receive buffer, valid only until its
+                // next Receive(): copy them for the RemoteDispatcher thread, which
+                // gets them through a shared_ptr (no further copy)
+                auto arg_data = dmq::xmake_shared<dmq::ByteWriter>();
+                if (received.size() > 0)
+                    arg_data->write(received.data(), received.size());
+                const auto dispatched = dmq::MakeDelegate(this, &RemoteDispatcher::Incoming, m_thread, INVOKE_TIMEOUT)
+                    .AsyncInvoke(header, arg_data);
+                if (!dispatched.has_value() && !m_recvThreadExit)
+                {
+                    // The transport already ACKed this packet, so a full-queue drop
+                    // or invoke timeout is a real message loss.
+                    dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_DISPATCH), -1, header.GetId(), header.GetSeqNum());
+                    InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_DISPATCH, -1);
+                }
+            }
         }
         else if (error < 0 && !m_recvThreadExit)
         {
@@ -168,6 +183,7 @@ void RemoteDispatcher::RecvThread()
             // ITransport::RECEIVE_NO_DATA (a receive timeout) is not reported.
             // The m_recvThreadExit guard excludes the one expected non-fault
             // case: Stop() closing the socket to unblock this call.
+            dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), error, dmq::INVALID_REMOTE_ID);
             InternalErrorHandler(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, error);
         }
     }
@@ -188,6 +204,9 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
         if (it != m_receiveIdMap.end() && it->second) {
             dmq::ByteReader reader(*arg_data);
             it->second->Invoke(reader);
+        } else {
+            dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_NO_DISPATCHER), 0, header.GetId(), header.GetSeqNum());
+            InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_NO_DISPATCHER, 0);
         }
     }
 }

@@ -332,6 +332,7 @@ public:
 
         if (badSlot) {
             // Outside the lock: the handler may call back into the transport
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(SHM_ERR_BAD_SLOT));
             if (m_recvErrorHandler)
                 m_recvErrorHandler(SHM_ERR_BAD_SLOT);
             return SHM_ERR_BAD_SLOT;

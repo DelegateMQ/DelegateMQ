@@ -355,13 +355,20 @@ DelegateMQ separates **hard faults** (programming or capacity errors that must s
 | Default (desktop) | C++ exceptions: `std::bad_alloc`, `std::invalid_argument`, `std::runtime_error` |
 | `DMQ_ASSERTS` (embedded default; automatic when exceptions are disabled) | `dmq::util::FaultHandler()` is called; the default prints and halts. To capture the failure first (a log, a core dump), set `dmq::util::SetFaultHook()`; for a watchdog timeout, `dmq::os::SetWatchdogHook()` gets the hung thread. To replace the handlers, define `DMQ_CUSTOM_FAULT_HANDLER`. See [Capturing the Failure](docs/PORTING.md#capturing-the-failure-watchdog-and-fault-hooks). |
 
-**Recoverable errors** — serialization failures, dispatch failures and transport receive errors are reported as a `dmq::DelegateError` code through a handler or signal. On builds with exceptions enabled, a remote error with no handler registered throws `std::runtime_error` (or is stored in `GetError()` when `DMQ_ASSERTS` is defined or exceptions are disabled), so always register one:
+**Recoverable errors** — serialization, dispatch, transport, reliability, queue-drop, timer, and reporter errors. Observe library runtime errors in one place with `dmq::SetErrorHandler()`, or subscribe per subsystem (`DataBus::SubscribeError`, `NetworkNode::OnDeliveryFailed`, `DelegateRemote::SetErrorHandler`):
 
 ```cpp
+// Library-wide hook (zero heap, fires alongside subsystem signals)
+dmq::SetErrorHandler([](const dmq::ErrorEvent& e) {
+    DMQ_LOG_ERR("App", "%s code=%d aux=%d", dmq::ErrorSourceName(e.source), e.code, e.aux);
+});
+
 // DataBus-wide (type mismatches, serializer errors, capacity limits)
 auto busConn = dmq::databus::DataBus::SubscribeError(
     [](const dmq::xstring& topic, dmq::DelegateError err) { /* ... */ });
 ```
+
+On builds with exceptions enabled, a `DelegateRemote` / `RemoteChannel` error with no per-delegate `SetErrorHandler()` still throws `std::runtime_error` (or is stored in `GetError()` under `DMQ_ASSERTS` / no-exceptions) — `dmq::SetErrorHandler()` supplements it rather than replacing it. See [Failure Capture](docs/APP-GUIDE.md#failure-capture) and [Error & Status Reporting](docs/DATABUS.md#error--status-reporting) for details.
 
 # Supported Integrations
 

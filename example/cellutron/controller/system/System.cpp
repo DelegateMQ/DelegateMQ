@@ -140,6 +140,11 @@ void System::OnPeerSendStatus(const dmq::xstring& peerName, dmq::DelegateRemoteI
     }
 }
 
+void System::OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seqNum, uint8_t nodeId) {
+    DMQ_LOG_WRN("Controller", "duplicate dropped (id=%u seq=%u node=%u)",
+                static_cast<unsigned>(id), static_cast<unsigned>(seqNum), static_cast<unsigned>(nodeId));
+}
+
 void System::SetupNetwork() {
     SpyBridge::Start("127.0.0.1", 9999, "Controller");
     // DMQ_LOG_* lines (this app's and the library's) to the console, and to
@@ -151,12 +156,14 @@ void System::SetupNetwork() {
 
     m_dataBusErrorConn = dmq::databus::DataBus::SubscribeError(dmq::MakeDelegate(this, &System::OnDataBusError));
 
-    m_network.Start("Controller", /*listenPort=*/5011);
+    if (!m_network.Start("Controller", /*listenPort=*/5011))
+        DMQ_LOG_ERR("Controller", "failed to start network on UDP 5011");
 
     m_deliveryFailedConn = m_network.OnDeliveryFailed.Connect(dmq::MakeDelegate(this, &System::OnDeliveryFailed));
     m_capExceededConn = m_network.OnPeerCapExceeded.Connect(dmq::MakeDelegate(this, &System::OnPeerCapExceeded));
     m_pendingExceededConn = m_network.OnPeerPendingExceeded.Connect(dmq::MakeDelegate(this, &System::OnPeerPendingExceeded));
     m_sendStatusConn = m_network.OnPeerSendStatus.Connect(dmq::MakeDelegate(this, &System::OnPeerSendStatus));
+    m_dupDroppedConn = m_network.OnDuplicateDropped.Connect(dmq::MakeDelegate(this, &System::OnDuplicateDropped));
 
     // Incoming Topics
     m_network.Receive<StartProcessMsg>(topics::CMD_RUN,            RID_START_PROCESS,   serStart);
@@ -166,8 +173,10 @@ void System::SetupNetwork() {
     m_network.Receive<HeartbeatMsg>   (topics::GUI_HEARTBEAT,      RID_GUI_HB,          serHeartbeat);
 
     // Remote peers
-    m_network.AddPeer("GUI",    "127.0.0.1", /*udpPort=*/5010);
-    m_network.AddPeer("Safety", "127.0.0.1", /*udpPort=*/5013);
+    if (!m_network.AddPeer("GUI",    "127.0.0.1", /*udpPort=*/5010))
+        DMQ_LOG_ERR("Controller", "failed to add GUI peer");
+    if (!m_network.AddPeer("Safety", "127.0.0.1", /*udpPort=*/5013))
+        DMQ_LOG_ERR("Controller", "failed to add Safety peer");
 
     // Outgoing Topics — critical messages use RELIABLE (ACK + retry); telemetry uses UNRELIABLE
     using Rel = dmq::databus::Reliability;

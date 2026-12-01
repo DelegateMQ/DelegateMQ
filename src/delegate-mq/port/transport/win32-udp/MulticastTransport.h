@@ -14,7 +14,6 @@
 #include "port/transport/common/DmqHeader.h"
 #include <windows.h>
 #include <cstdio>
-#include <iostream>
 
 namespace dmq::transport {
 
@@ -53,7 +52,8 @@ public:
             inet_pton(AF_INET, localInterface, &localAddr);
             setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&localAddr), sizeof(localAddr));
             
-            std::cout << "[Multicast] Created PUB on " << localInterface << ", Group: " << groupAddr << ":" << port << std::endl;
+            DMQ_LOG_INF("Multicast", "created PUB on %s, group %s:%u",
+                        localInterface ? localInterface : "", groupAddr ? groupAddr : "", static_cast<unsigned>(port));
         }
         else {
             m_addr.sin_family = AF_INET;
@@ -66,13 +66,14 @@ public:
             inet_pton(AF_INET, groupAddr, &mreq.imr_multiaddr);
             inet_pton(AF_INET, localInterface, &mreq.imr_interface);
             if (setsockopt(m_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == SOCKET_ERROR) {
-                std::cerr << "[Multicast] Join Failed: " << WSAGetLastError() << std::endl;
+                DMQ_LOG_ERR("Multicast", "join failed (%d)", WSAGetLastError());
                 Close(); return -1;
             }
             
             DWORD timeout = 1000;
             setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-            std::cout << "[Multicast] Created SUB on " << localInterface << ", Group: " << groupAddr << ":" << port << std::endl;
+            DMQ_LOG_INF("Multicast", "created SUB on %s, group %s:%u",
+                        localInterface ? localInterface : "", groupAddr ? groupAddr : "", static_cast<unsigned>(port));
         }
         return 0;
     }

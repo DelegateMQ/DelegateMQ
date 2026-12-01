@@ -45,7 +45,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <iostream>
 
 namespace dmq::transport {
 
@@ -84,12 +83,12 @@ public:
         {
             rc = nng_pair0_open(&m_nngSocket);
             if (rc != 0) {
-                std::cerr << "Failed to open NNG pair client socket: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to open pair client socket: %s", nng_strerror(rc));
                 return rc;
             }
             rc = nng_dial(m_nngSocket, addr, nullptr, 0);
             if (rc != 0) {
-                std::cerr << "Failed to dial address: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to dial address: %s", nng_strerror(rc));
                 nng_close(m_nngSocket);
                 return rc;
             }
@@ -101,12 +100,12 @@ public:
         {
             rc = nng_pair0_open(&m_nngSocket);
             if (rc != 0) {
-                std::cerr << "Failed to open NNG pair server socket: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to open pair server socket: %s", nng_strerror(rc));
                 return rc;
             }
             rc = nng_listen(m_nngSocket, addr, nullptr, 0);
             if (rc != 0) {
-                std::cerr << "Failed to listen on address: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to listen on address: %s", nng_strerror(rc));
                 return rc;
             }
             // Set recv timeout
@@ -117,12 +116,12 @@ public:
         {
             rc = nng_pub0_open(&m_nngSocket);
             if (rc != 0) {
-                std::cerr << "Failed to open NNG PUB socket: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to open PUB socket: %s", nng_strerror(rc));
                 return rc;
             }
             rc = nng_listen(m_nngSocket, addr, nullptr, 0);
             if (rc != 0) {
-                std::cerr << "Failed to listen on address: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to listen on address: %s", nng_strerror(rc));
                 return rc;
             }
         }
@@ -130,12 +129,12 @@ public:
         {
             rc = nng_sub0_open(&m_nngSocket);
             if (rc != 0) {
-                std::cerr << "Failed to open NNG SUB socket: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to open SUB socket: %s", nng_strerror(rc));
                 return rc;
             }
             rc = nng_dial(m_nngSocket, addr, nullptr, 0);
             if (rc != 0) {
-                std::cerr << "Failed to dial address: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to dial address: %s", nng_strerror(rc));
                 nng_close(m_nngSocket);
                 return rc;
             }
@@ -143,7 +142,7 @@ public:
             // Subscribe to all messages
             rc = nng_socket_set(m_nngSocket, NNG_OPT_SUB_SUBSCRIBE, "", 0);
             if (rc != 0) {
-                std::cerr << "Failed to set subscription filter: " << nng_strerror(rc) << std::endl;
+                DMQ_LOG_ERR("NngTransport", "failed to set subscription filter: %s", nng_strerror(rc));
                 return rc;
             }
             
@@ -153,7 +152,7 @@ public:
         }
         else
         {
-            std::cerr << "Invalid socket type" << std::endl;
+            DMQ_LOG_ERR("NngTransport", "invalid socket type");
             return 1;
         }
 

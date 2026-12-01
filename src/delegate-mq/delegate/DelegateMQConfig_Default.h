@@ -73,6 +73,14 @@
     #define DMQ_LOG_LINE_SIZE               128
 #endif
 
+// dmq::ReportError() (extras/util/Error.h) RTOS per-task re-entrancy table:
+// max concurrent tasks inside the global error handler at once (plus one
+// separate slot for ISR / pre-scheduler callers with key == 0). Excess
+// concurrent calls are skipped and counted (dmq::GetErrorSkippedCount()).
+#ifndef DMQ_MAX_ACTIVE_ERROR_HANDLERS
+    #define DMQ_MAX_ACTIVE_ERROR_HANDLERS   8
+#endif
+
 // Native priority of each dmq::os::ThreadPriority band on the RTOS ports
 // (Thread::SetPriority()). DMQ_PRIORITY_BAND_AUTO: the port spreads the bands
 // across its own range (see port/os/common/ThreadPriority.h). The desktop ports

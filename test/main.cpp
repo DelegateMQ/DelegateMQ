@@ -81,6 +81,27 @@ using namespace Main;
 
 std::atomic<bool> processTimerExit = false;
 std::atomic<bool> watchdogExit = false;
+static std::atomic<uint32_t> g_dmqErrorCount{ 0 };
+
+// Global recoverable error hook (extras/util/Error.h). Unit tests intentionally
+// inject faults to exercise error paths, so events are counted and logged at
+// warning level; TimerError::FELL_BEHIND is rate-limited for desktop OS ticks.
+static void OnDmqError(const dmq::ErrorEvent& e)
+{
+    g_dmqErrorCount.fetch_add(1, std::memory_order_relaxed);
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND))
+    {
+        static std::atomic<uint32_t> s_timerBehind{ 0 };
+        const uint32_t n = s_timerBehind.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n > 1 && (n % 100u) != 0u)
+            return;
+    }
+    DMQ_LOG_WRN("App", "DmqErr: %s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
+}
 
 void ProcessTimers()
 {
@@ -159,6 +180,7 @@ int main(void)
 #endif
 
         StartLogger();
+        dmq::SetErrorHandler(&OnDmqError);
 
         // Watchdog disabled in debug — slow builds cause false trips
 #ifdef NDEBUG
@@ -216,6 +238,9 @@ int main(void)
 
         workerThread1.ExitThread();
 
+        dmq::SetErrorHandler(nullptr);
+        cout << "Global error handler observed " << g_dmqErrorCount.load()
+             << " recoverable error events (skipped: " << dmq::GetErrorSkippedCount() << ")." << endl;
         cout << "Success!" << endl;
         return 0;
     }

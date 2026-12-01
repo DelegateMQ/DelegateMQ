@@ -93,10 +93,12 @@ public:
 
         if (collision) {
             DMQ_LOG_ERR("TransportMonitor", "seq number wraparound collision for seq %u", static_cast<unsigned>(seqNum));
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::SEQ_COLLISION), 0, remoteId, seqNum);
             return false;
         }
         if (capSize > 0) {
             DMQ_LOG_ERR("TransportMonitor", "pending map full (%lu entries): check ACK logic or the link", static_cast<unsigned long>(capSize));
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::CAP_EXCEEDED), static_cast<int>(capSize), remoteId, seqNum);
             OnCapExceeded(capSize);
             return false;
         }
@@ -224,6 +226,7 @@ public:
             // Notify app if a full pass still left entries; loop to drain them
             if (remaining > 0) {
                 DMQ_LOG_WRN("TransportMonitor", "cleanup cap reached, %lu entries remain: continuing", static_cast<unsigned long>(remaining));
+                dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::PENDING_EXCEEDED), static_cast<int>(remaining));
                 OnPendingExceeded(remaining);
             }
 

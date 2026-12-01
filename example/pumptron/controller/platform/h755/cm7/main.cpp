@@ -272,7 +272,8 @@ void StartupTask(void*)
         dmq::MakeDelegate(&ForwardGetStatus), &serviceThread);
     if (!guiLink.Start("Gateway", CONTROLLER_UDP_PORT))
         BoardHalt("can't open the GUI link's UDP port", nullptr, 0);
-    guiLink.AddPeer("GUI", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT);
+    if (!guiLink.AddPeer("GUI", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT))
+        BoardHalt("invalid GUI peer address", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT);
 
     StartMonitor(guiLink, shmLink, serviceThread, spyThread);
 
@@ -324,6 +325,19 @@ static void SharedPrepare()
     __DSB();    // the clears reach SRAM4 before the HSEM release wakes the M4
 }
 
+static void OnGatewayDmqError(const dmq::ErrorEvent& e)
+{
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+        e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
+}
+
 int main()
 {
     SystemSetup();
@@ -331,6 +345,7 @@ int main()
     SystemReleaseCm4();
     Logger_Init();
     dmq::SetLogHandler(&dmq::log::StdioSink);
+    dmq::SetErrorHandler(&OnGatewayDmqError);
     printf("\nPumptron (NUCLEO-H755ZI-Q): gateway on the Cortex-M7, controller on the Cortex-M4\n");
 
     TimerHandle_t sysTimer = xTimerCreate("SysTimer",

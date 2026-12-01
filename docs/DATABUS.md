@@ -165,7 +165,7 @@ The hard constraints are compile-time capacities, not grown as peers join: each 
 
 ## Error & Status Reporting
 
-DataBus reports two structurally different things: **errors** (`dmq::DelegateError` — something is wrong with a topic/type/serializer/transport) and **status** (delivery/backpressure health for RELIABLE messages — nothing is wrong yet, but worth watching).
+DataBus reports two structurally different things: **errors** (`dmq::DelegateError` — something is wrong with a topic/type/serializer/transport) and **status** (delivery/backpressure health for RELIABLE messages — nothing is wrong yet, but worth watching). For a single process-wide hook that observes DataBus errors together with transport, reliability, service, thread, timer, and reporter errors, register `dmq::SetErrorHandler()` (`extras/util/Error.h`); it fires unlatched alongside the DataBus and `NetworkNode` signals below.
 
 ### Errors — `DataBus::SubscribeError`
 
@@ -182,10 +182,10 @@ Fires for (non-exhaustive):
 - `ERR_BUFFER` — the message's `ByteWriter` or `ByteReader` was left failed (bad or truncated data).
 - `ERR_MESSAGE_TOO_LARGE` — the serialized message is larger than `dmq::MAX_MESSAGE_SIZE` (`DMQ_MAX_MESSAGE_SIZE`). Nothing is sent.
 - `ERR_NO_DISPATCHER` — a message arrived with a remote ID that has no incoming topic registered on that participant.
-- `ERR_TRANSPORT_RECEIVE` — a `Participant` received bytes but the `DmqHeader` framing was corrupt (bad marker or version). Distinct from a plain non-zero `Receive()` result during normal polling, which is *not* reported here — see the note under NetworkNode below.
+- `ERR_TRANSPORT_RECEIVE` — a `Participant` encountered a transport receive error (`ITransport::Receive()` returned `< 0`, e.g. corrupt framing, truncated packet, or closed/broken socket). Routine empty polls (`ITransport::RECEIVE_NO_DATA`) are *not* reported. Call `participant.SetStopping(true)` before closing a transport when driving `Participant::ProcessIncoming()` directly so shutdown does not report a spurious `ERR_TRANSPORT_RECEIVE`.
 - `ERR_CAPACITY_EXCEEDED` — a fixed-size capacity limit was reached (e.g. `dmq::MAX_PARTICIPANTS`).
 
-Several of these (`ERR_TYPE_MISMATCH`, `ERR_CAPACITY_EXCEEDED`) are followed by a hard fault (`DMQ_ASSERT()`) immediately after the report — the report is a last diagnostic before `FaultHandler` runs, not a chance to recover. Errors are latched per (topic, error code) — reported once unless `DataBus::EnableContinuousErrors(true)` is set. Per-participant errors reach the global handler too: `Participant::SubscribeError` catches a single node's errors; `DataBus::SubscribeError` aggregates across every participant.
+Several of these (`ERR_TYPE_MISMATCH`, `ERR_CAPACITY_EXCEEDED`) are followed by a hard fault (`DMQ_ASSERT()`) immediately after the report — the report is a last diagnostic before `FaultHandler` runs, not a chance to recover. Errors are latched per (topic, error code) — reported once unless `DataBus::EnableContinuousErrors(true)` is set. Per-participant errors reach `DataBus::SubscribeError` for every participant added via `DataBus::AddParticipant()`; for receive-only participants that are not outbound publish targets, use `DataBus::ForwardParticipantErrors(participant)` (note: this enables continuous-error mode on the participant so `DataBus` owns latching dynamically, without consuming a `MAX_PARTICIPANTS` slot).
 
 For non-error diagnosis of silent drops, `DataBus::SubscribeUnhandled` fires whenever a `Publish()` has no local subscribers and no interested remote participants (useful for catching misspelled topic strings; note it also fires when seeding an LVC topic before any subscriber connects):
 
@@ -198,7 +198,7 @@ auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(
 
 ### Status — `NetworkNode` signals
 
-If you use `NetworkNode` (see [Multi-Process Quickstart](../src/delegate-mq/extras/databus/README.md#multi-process-quickstart--networknode) in the module README), it exposes four additional signals with no `DataBus::SubscribeError` equivalent:
+If you use `NetworkNode` (see [Multi-Process Quickstart](../src/delegate-mq/extras/databus/README.md#multi-process-quickstart--networknode) in the module README), it automatically forwards receive-participant errors into `DataBus::SubscribeError` and exposes five additional signals with no `DataBus::SubscribeError` equivalent:
 
 ```cpp
 auto failConn = g_net.OnDeliveryFailed.Connect(
@@ -219,8 +219,9 @@ auto capConn = g_net.OnPeerCapExceeded.Connect(
 - `OnDeliveryFailed(peerName, remoteId, seqNum)` — a `Reliability::RELIABLE` message exhausted its retry budget without being ACKed. Fires **once**, only after retries are exhausted — distinct from the repeated `TIMEOUT` status an individual retry attempt produces along the way. If you never see this for a topic, either it's delivering fine or it's `UNRELIABLE` (no retry/ack tracking at all).
 - `OnPeerSendStatus(peerName, remoteId, seqNum, status)` — fires on every per-attempt outcome for a `RELIABLE` message: `SUCCESS` when an ACK arrives, or `TIMEOUT` on each retry attempt before the budget is exhausted. A message can report `TIMEOUT` several times while still being retried before either succeeding or finally firing `OnDeliveryFailed` once. `SUCCESS` fires on every acked message, so most apps only care about the `TIMEOUT` case.
 - `OnPeerCapExceeded(peerName, count)` / `OnPeerPendingExceeded(peerName, remaining)` — backpressure health: too many unacked messages queued for a peer, or the retry monitor falling behind draining expired entries. Not errors by themselves — a widening trend across repeated calls is the signal to watch for, not a single occurrence.
+- `OnDuplicateDropped(remoteId, seqNum, nodeId)` — a frame whose sequence number was already seen from the same sender (node ID) for that remote ID was filtered on receive (normal during retries; a steady stream can indicate a misconfigured duplicate `DMQ_NODE_ID`).
 
-A plain non-zero `Receive()`/`ProcessIncoming()` result during `NetworkNode`'s normal short-timeout polling is **not** reported anywhere — it's the routine "nothing to read this tick" outcome, not a fault. Don't wire error handling to that return code.
+Routine `ITransport::RECEIVE_NO_DATA` returns during `NetworkNode`'s short-timeout polling are **not** reported as errors — only genuine receive failures (`result < 0`) report `ERR_TRANSPORT_RECEIVE`.
 
 ## Design Philosophy
 
