@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include "delegate/AtomicTraits.h"
 #include "port/transport/common/DmqHeader.h"
 
 namespace dmq::transport {
@@ -39,8 +40,8 @@ namespace dmq::transport {
 /// Cortex-M7's lines are 32. A layout detail, not a tuning knob.
 inline constexpr size_t SHM_CACHE_LINE = 64;
 
-static_assert(std::atomic<uint32_t>::is_always_lock_free,
-    "ShmRing needs lock-free 32-bit atomics: a lock-based atomic doesn't work across cores or processes");
+static_assert(dmq::detail::ATOMIC_32_LOAD_STORE_LOCK_FREE,
+    "ShmRing needs lock-free 32-bit atomic loads and stores: a lock-based atomic doesn't work across cores or processes");
 
 /// @brief One message: the 10-byte wire header, then up to MaxPayload bytes.
 /// Fixed size, so a message is always contiguous (no wrap-around split).

@@ -7,6 +7,20 @@ Versions correspond to git tags. Changes are from the perspective of library use
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Standalone NUCLEO-H755ZI-Q comms stress test (`test/stress-tests/h755/`).** Full-speed `Windows/Linux <-> Cortex-M7 <-> Cortex-M4` round-trip stress harness over Ethernet UDP and SRAM4 `ShmRingTransport` + HSEM doorbells, with AIMD sliding-window flow control, transport/queue backpressure, periodic progress telemetry, and strict stall/integrity/loss verification.
+- **Standalone ESP32-S3 comms, dual-core SMP, and hardware ISR stress test (`test/stress-tests/esp32s3/`).** Full-speed `Windows/Linux <-> ESP32-S3 Core 0 (Wi-Fi UDP) <-> Core 1 (2x pinned workers)` DataBus stress test with `DMQ_ALLOCATOR`, AIMD/queue/UDP backpressure, a concurrent 1 kHz `ESP_TIMER_ISR` posting through `IsrDelegate` and `SpscRing`, and live heap/pool/stack/panic verification.
+
+### Fixed
+- **Unified 32-bit lock-free load/store trait (`dmq::detail::ATOMIC_32_LOAD_STORE_LOCK_FREE` in `delegate/AtomicTraits.h`) and removed atomic RMW in `IsrByteStream`.** Extracted the lock-free 32-bit load/store check (covering targets where hardware RMW is absent or disabled, including Armv6-M, RISC-V without A, and Xtensa such as ESP32-S3 PSRAM builds passing `-mdisable-hardware-atomics`) into one shared constant used by `SpscRing`, `ShmRing`, and `IsrByteStream`. Replaced `m_overflows.fetch_add(1)` in `IsrByteStream::Push()` with single-writer `load()`/`store()` so it needs no libatomic RMW on Cortex-M0 or ESP32-S3 PSRAM builds.
+- **Non-atomic `std::shared_ptr` reference counting on `gthr-single` ARM toolchains (`arm-none-eabi-g++`, `arm-zephyr-eabi-g++`) under an RTOS.** Toolchains whose `libstdc++` is built with `--enable-threads=single` (`bits/gthr-single.h`) default `std::shared_ptr` / `std::weak_ptr` to non-atomic `_S_single` reference counts, which corrupt under RTOS task preemption (found by the new H755 dual-core stress test). Added:
+  - `src/delegate-mq/port/os/common/libstdcxx/sys/single_threaded.h` (`__libc_single_threaded = 0`, `DMQ_LIBSTDCXX_ATOMIC_SHIM = 1`, C++-guarded) so GCC >= 11 on Armv7-M/v8-M (Cortex-M3/M4/M7/M33) switches to hardware atomic `_S_atomic` refcounts across the whole image when built with `-D__GTHREADS=1`.
+  - Compile-time `#error` guard in `DelegateOpt.h` whenever `DMQ_HAS_THREADING` and `gthr-single` are active without GCC >= 11, lock-free 32-bit atomics (Armv6-M / Cortex-M0+ + RTOS is rejected with a clear diagnostic), `-D__GTHREADS=1`, and `DMQ_LIBSTDCXX_ATOMIC_SHIM`.
+  - Self-detecting `dmq_enable_libstdcxx_atomics()` and `POST_BUILD` whole-image `dmq_check_atomic_shared_ptr(<target>)` (`nm -C` check for zero `_Lock_policy)0` symbols) in `Macros.cmake`, plus an automatic PlatformIO `extraScript` (`pio_atomic_shared_ptr.py`) in `library.json`.
+  - Applied across the STM32, Zephyr, CMSIS-RTOS2, and Pumptron samples and board `run.py` scripts; added negative guard checks to CI and documented the requirements and caveats in `docs/PORTING.md`, `docs/APP-GUIDE.md`, and `llms.txt`.
+
 ## [3.1.0] - 2026-11-29
 
 ### Added

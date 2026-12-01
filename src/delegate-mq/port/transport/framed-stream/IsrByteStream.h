@@ -22,6 +22,7 @@
 ///
 /// Needs lock-free 32-bit atomics (any 32-bit MCU).
 
+#include "delegate/AtomicTraits.h"
 #include "delegate/DelegateOpt.h"
 #if defined(DMQ_HAS_SEMAPHORE)
 #include "delegate/Semaphore.h"
@@ -38,7 +39,8 @@ template <uint32_t RingSize = static_cast<uint32_t>(dmq::UART_RX_RING_SIZE)>
 class IsrByteStream
 {
     static_assert(RingSize >= 2 && (RingSize & (RingSize - 1)) == 0, "RingSize must be a power of 2");
-    static_assert(std::atomic<uint32_t>::is_always_lock_free, "IsrByteStream needs lock-free 32-bit atomics");
+    static_assert(dmq::detail::ATOMIC_32_LOAD_STORE_LOCK_FREE,
+        "IsrByteStream needs lock-free 32-bit atomic loads and stores");
 
 public:
     /// Add one received byte. Interrupt-safe; one producer only.
@@ -111,7 +113,9 @@ private:
         const uint32_t head = m_head.load(std::memory_order_relaxed);
         const uint32_t tail = m_tail.load(std::memory_order_acquire);
         if (head - tail >= RingSize) {
-            m_overflows.fetch_add(1, std::memory_order_relaxed);
+            // Single producer only: plain load+store avoids atomic RMW (fetch_add)
+            // so Armv6-M (Cortex-M0) and ESP32-S3 PSRAM builds emit no libatomic calls.
+            m_overflows.store(m_overflows.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             return;
         }
         m_ring[head & (RingSize - 1)] = b;

@@ -1,0 +1,17 @@
+menu "ESP32-S3 Stress Test"
+
+    config APP_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+        help
+            2.4 GHz Wi-Fi network SSID. Stored in gitignored sdkconfig.esp32s3;
+            never put credentials in sdkconfig.defaults.
+
+    config APP_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Wi-Fi passphrase (empty for open network). Stored in gitignored
+            sdkconfig.esp32s3.
+
+endmenu
