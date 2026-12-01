@@ -384,6 +384,11 @@ public:
         GetInstance().InternalEnableContinuousErrors(enable);
     }
 
+    /// Eagerly construct the DataBus singleton (called by dmq::Init()).
+    static void Init() {
+        (void)GetInstance();
+    }
+
 private:
     void InternalEnableContinuousErrors(bool enable) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);

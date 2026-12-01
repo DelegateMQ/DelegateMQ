@@ -51,6 +51,9 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
      - **Arduino IDE:** does not expose global C++ include/define overrides for `arm-none-eabi-g++` RTOS builds; use PlatformIO or CMake for STM32 + FreeRTOS.
      - **`std::atomic_load(&sp)` / `std::atomic<std::shared_ptr<T>>`:** with `-D__GTHREADS=1`, these call `_Sp_locker` symbols absent from single-threaded `libstdc++.a` and fail to link. DelegateMQ uses neither.
      - **ESP-IDF / desktop toolchains:** already build `libstdc++` with gthreads enabled and need no shim.
+7. **Deterministic startup (`dmq::Init()`) and function-local statics on `gthr-single` toolchains.** `arm-none-eabi-g++` and `arm-zephyr-eabi-g++` ship `libsupc++` with single-threaded `__cxa_guard_acquire`/`__cxa_guard_release` (no mutex). DelegateMQ's own singletons and internal locks (`DataBus`, `ThreadMonitor`, `xallocator`, `Timer`, `IsrDelegates`, `DelegateAsyncWait`, OS `Thread` registries) avoid `__cxa_guard_*` via `dmq::detail::Immortal<T>`, so concurrent first use across RTOS tasks is safe out of the box.
+   - **Optional `dmq::Init()`:** calling `dmq::Init()` once at startup eagerly constructs all enabled library singletons and locks so worker tasks incur zero lazy OS-mutex creation or first-touch jitter. It is idempotent and must run after the RTOS kernel is initialized: on FreeRTOS alongside task creation before `vTaskStartScheduler()` (after peripheral/HAL init) or at the top of the startup task; on ThreadX in `tx_application_define()`; on CMSIS-RTOS2 after `osKernelInitialize()`; on Zephyr/ESP-IDF at the start of `main()`/`app_main()`.
+   - **Application code:** non-trivial function-local `static` objects in your own C++ code still use `libsupc++`'s single-threaded `__cxa_guard_*` on `gthr-single` toolchains. Either initialize them before starting worker tasks, or provide thread-safe `__cxa_guard_acquire`/`__cxa_guard_release` overrides in your BSP.
 
 ---
 

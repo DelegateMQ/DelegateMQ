@@ -845,6 +845,8 @@ void RunTestsTask(void* pvParameters) {
 // --------------------------------------------------------------------------
 extern "C" void main_delegate(void)
 {
+    dmq::Init();
+
     xSystemTimer = xTimerCreate("SysTimer", mainTIMER_FREQUENCY_MS, pdTRUE, NULL, TimerCallback);
     xTimerStart(xSystemTimer, 0);
 

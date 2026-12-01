@@ -227,6 +227,7 @@ static void RunTests()
 
 static void MainTask(void*)
 {
+    dmq::Init();
     RunTests();
     BspExit(0);
 }

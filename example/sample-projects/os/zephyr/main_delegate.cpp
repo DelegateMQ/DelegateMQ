@@ -213,6 +213,8 @@ extern "C" DMQ_NORETURN void QemuExit(int status);   // ../cmsis-rtos2/cortex_m_
 #endif
 
 int main() {
+    dmq::Init();
+
     // Periodic software timer wakes g_timerThread, which runs DelegateMQ's
     // Timer::ProcessTimers().
     k_timer_start(&g_systemTimer, K_MSEC(10), K_MSEC(10));

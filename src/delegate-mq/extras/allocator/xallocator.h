@@ -180,6 +180,12 @@ void xalloc_print_pool_config();
 
 #ifdef __cplusplus 
 }
+
+namespace dmq::detail {
+/// Initialize xallocator pools (if static) and its internal mutex.
+/// Called by dmq::Init(); must run after RTOS kernel init.
+void InitXallocator();
+} // namespace dmq::detail
 #endif
 
 #endif 

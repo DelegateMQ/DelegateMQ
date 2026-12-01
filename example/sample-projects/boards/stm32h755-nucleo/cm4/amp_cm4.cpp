@@ -123,6 +123,7 @@ namespace dmq::util {
 extern "C" void AmpM4Main(void)
 {
     InitLed();
+    dmq::Init();
     xTaskCreate(LinkTask, "AmpLink", 1024, nullptr, 3, nullptr);
     xTaskCreate(BlinkTask, "Blink", 256, nullptr, 1, nullptr);
     vTaskStartScheduler();

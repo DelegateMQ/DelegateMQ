@@ -253,6 +253,14 @@ public:
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
 
+    /// Eagerly construct internal thread locks and instance registry (called by dmq::Init()).
+    static void Init()
+    {
+        (void)GetWatchdogLock();
+        (void)GetInstanceRegistryLock();
+        (void)GetInstanceRegistry();
+    }
+
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Capture and reset windowed statistics.
     ThreadStats SnapshotStats();

@@ -213,12 +213,15 @@ Stop the sources first and the sinks last:
 
 ```cpp
 // in main(), before returning
+dmq::util::ThreadMonitor::Disable();   // if ThreadMonitor::Enable() was called
 app.Stop();                 // per component: stop timers, Disconnect(), ExitThread()
 network.Stop();             // network receive thread: no more inbound publishes
 timerLoopRunning = false;   // ProcessTimers() loop
 timerThread.join();         // or ExitThread()
 // return: static and stack objects are now destroyed with nothing emitting to them
 ```
+
+`DataBus` and `ThreadMonitor` are immortal singletons (never destroyed at process exit), so static `ScopedConnection` destructors cannot race against a destroyed `DataBus`; however, `~ThreadMonitor()` does not run at exit, so always call `ThreadMonitor::Disable()` before `main()` returns if you enabled it.
 
 The samples follow this order. Pumptron's `System::Shutdown()` and the sender/receiver samples' `Stop()` plus `main` are good references.
 

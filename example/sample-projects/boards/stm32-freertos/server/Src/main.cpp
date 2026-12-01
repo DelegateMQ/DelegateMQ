@@ -90,6 +90,7 @@ static void WatchdogTask(void* pvParameters)
 // MAIN TASK
 // ============================================================================
 void MainTask(void* pvParameters) {
+    dmq::Init();
     BSP_LED_On(LED4);
     printf("--- MainTask Started ---\n");
 

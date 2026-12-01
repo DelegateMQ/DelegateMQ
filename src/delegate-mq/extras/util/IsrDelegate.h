@@ -104,6 +104,9 @@ public:
     /// nullptr (the default) for none.
     static void SetPostHandler(void (*handler)()) { GetPostHandler() = handler; }
 
+    /// Eagerly construct IsrDelegates' internal list lock (called by dmq::Init()).
+    static void Init() { (void)GetListLock(); }
+
     /// One IsrDelegate in the list (base of IsrDelegate<>)
     class Node
     {

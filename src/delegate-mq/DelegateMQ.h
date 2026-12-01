@@ -312,5 +312,46 @@
     #endif
 #endif
 
+namespace dmq {
+
+/// @brief Optional, idempotent eager initialization of DelegateMQ's internal
+/// locks and singletons.
+///
+/// Every library singleton and lock is already thread-safe on first use via
+/// `dmq::detail::Immortal<T>` (even on `gthr-single` toolchains), so calling
+/// `dmq::Init()` is optional. On embedded RTOS targets, calling it once at
+/// startup eliminates lazy OS mutex creation and first-touch jitter on worker
+/// tasks.
+///
+/// Must be called after the RTOS kernel is initialized (so OS mutexes can be
+/// created):
+/// - FreeRTOS: alongside task creation before `vTaskStartScheduler()` (after
+///   peripheral/HAL init) or at the top of the startup task.
+/// - ThreadX: inside `tx_application_define()`.
+/// - CMSIS-RTOS2: after `osKernelInitialize()`.
+/// - Zephyr / ESP-IDF / desktop / bare metal: at the start of `main()` /
+///   `app_main()`.
+inline void Init()
+{
+#if defined(DMQ_ALLOCATOR)
+    dmq::detail::InitXallocator();
+#endif
+#if defined(DMQ_HAS_SEMAPHORE)
+    (void)dmq::detail::AsyncWaitResultLock();
+#endif
+    dmq::util::Timer::Init();
+    dmq::util::IsrDelegates::Init();
+#if !defined(DMQ_THREAD_NONE)
+    dmq::os::Thread::Init();
+#endif
+#if defined(DMQ_DATABUS)
+    dmq::databus::DataBus::Init();
+#endif
+#if defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS) && !defined(DMQ_THREAD_NONE)
+    dmq::util::ThreadMonitor::Init();
+#endif
+}
+
+} // namespace dmq
 
 #endif

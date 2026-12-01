@@ -270,6 +270,8 @@ static void MainThreadEntry(ULONG)
 // --------------------------------------------------------------------------
 extern "C" void main_delegate(void* /*first_unused_memory*/)
 {
+    dmq::Init();
+
     // Periodic software timer wakes TimerThreadEntry(), which runs DelegateMQ's
     // Timer::ProcessTimers(). Priority 1: above every other application thread
     // (0 is left to ThreadX's own timer thread).

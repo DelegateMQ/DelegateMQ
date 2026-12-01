@@ -275,6 +275,7 @@ void PrintBoard()
 
 extern "C" void app_main(void)
 {
+    dmq::Init();
     PrintBoard();
 
     TimerHandle_t timer = xTimerCreate("DmqTimers", pdMS_TO_TICKS(10), pdTRUE, nullptr,

@@ -49,6 +49,11 @@ public:
     /// Disable the monitor.
     static void Disable();
 
+    /// Eagerly construct the ThreadMonitor singleton (called by dmq::Init()).
+    static void Init() {
+        (void)GetInstance();
+    }
+
 private:
     friend class dmq::detail::Immortal<ThreadMonitor>;
 

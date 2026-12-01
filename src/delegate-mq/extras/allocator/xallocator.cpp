@@ -280,6 +280,14 @@ extern "C" void xalloc_init()
 #endif
 }
 
+namespace dmq::detail {
+void InitXallocator()
+{
+	::xalloc_init();
+	(void)dmq::get_mutex();
+}
+} // namespace dmq::detail
+
 /// Called one time when the application exits to cleanup any allocated memory.
 /// ~XallocInitDestroy destructor calls this function automatically. 
 extern "C" void xalloc_destroy()

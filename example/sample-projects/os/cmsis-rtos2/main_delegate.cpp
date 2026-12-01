@@ -466,6 +466,7 @@ int main() {
     // compat layer initializes at SYS_INIT time, before app main() is
     // called), unlike a bare CMSIS-RTOS2 RTX5 target where main() itself
     // must call osKernelInitialize()/osKernelStart() to boot the RTOS.
+    dmq::Init();
 
     // Periodic software timer wakes TimerThreadEntry(), which runs DelegateMQ's
     // Timer::ProcessTimers(). The timer uses the genuine CMSIS-RTOS2 osTimer API

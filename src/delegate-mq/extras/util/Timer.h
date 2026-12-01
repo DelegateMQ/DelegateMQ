@@ -131,6 +131,13 @@ public:
     /// the class notes ("Bare Metal: ProcessTimers() in an ISR").
     static void ProcessTimers();
 
+    /// Eagerly construct Timer's internal locks (called by dmq::Init()).
+    static void Init()
+    {
+        (void)GetLock();
+        (void)GetProcessLock();
+    }
+
     /// Time until the earliest running timer expires, for a driver that sleeps until
     /// then instead of calling ProcessTimers() on a fixed period (see the class notes).
     /// Takes only GetLock() (a dmq::CriticalSection), so an idle hook or ISR can call it.

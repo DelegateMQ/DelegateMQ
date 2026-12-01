@@ -295,6 +295,9 @@ public:
     /// @details Call this from the highest-priority task in the system.
     static void WatchdogCheckAll();
 
+    /// Eagerly construct internal thread locks (called by dmq::Init()).
+    static void Init() { (void)GetWatchdogLock(); }
+
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Capture and reset windowed statistics.
     ThreadStats SnapshotStats();
