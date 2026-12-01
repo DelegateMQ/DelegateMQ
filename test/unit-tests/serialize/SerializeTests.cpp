@@ -1476,6 +1476,122 @@ static void EmptyStringBugFixTest()
     }
 }
 
+/// Verify that truncated packets claiming many elements/characters fail BEFORE
+/// container.reserve() / string.resize() allocates memory.
+static void TruncatedAllocationBoundTests()
+{
+    serialize ser;
+
+    // 1. Truncated std::vector<SimpleMsg> claiming 64 elements with only 2 trailing bytes
+    {
+        dmq::ByteWriter oss;
+        uint8_t type = static_cast<uint8_t>(serialize::Type::VECTOR);
+        uint16_t claimed = 64;
+        oss.write(reinterpret_cast<const char*>(&type), sizeof(type));
+        ser.write(oss, claimed, false);
+        uint16_t junk = 0;
+        oss.write(reinterpret_cast<const char*>(&junk), sizeof(junk));
+
+        dmq::ByteReader iss(oss);
+        std::vector<SimpleMsg> dst;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(dst.capacity() == 0);   // failed before reserve(64)
+    }
+
+    // 2. Truncated std::vector<bool> claiming 64 elements with 0 remaining bytes
+    {
+        dmq::ByteWriter oss;
+        uint8_t type = static_cast<uint8_t>(serialize::Type::VECTOR);
+        uint16_t claimed = 64;
+        oss.write(reinterpret_cast<const char*>(&type), sizeof(type));
+        ser.write(oss, claimed, false);
+
+        dmq::ByteReader iss(oss);
+        std::vector<bool> dst;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(dst.capacity() == 0);
+    }
+
+    // 3. Truncated std::vector<SimpleMsg*> claiming 64 pointers with 4 remaining bytes
+    {
+        dmq::ByteWriter oss;
+        uint8_t type = static_cast<uint8_t>(serialize::Type::VECTOR);
+        uint16_t claimed = 64;
+        oss.write(reinterpret_cast<const char*>(&type), sizeof(type));
+        ser.write(oss, claimed, false);
+        uint32_t junk = 0;
+        oss.write(reinterpret_cast<const char*>(&junk), sizeof(junk));
+
+        dmq::ByteReader iss(oss);
+        std::vector<SimpleMsg*> dst;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(dst.capacity() == 0);
+    }
+
+    // 4. Truncated std::string claiming 500 bytes with only 4 remaining bytes
+    {
+        dmq::ByteWriter oss;
+        uint8_t type = static_cast<uint8_t>(serialize::Type::STRING);
+        uint16_t claimed = 500;
+        oss.write(reinterpret_cast<const char*>(&type), sizeof(type));
+        ser.write(oss, claimed, false);
+        oss.write("abcd", 4);
+
+        dmq::ByteReader iss(oss);
+        std::string dst;
+        const size_t initialCap = dst.capacity();
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(dst.capacity() == initialCap);  // failed before resize(500)
+    }
+
+    // 5. Truncated std::wstring claiming 10 wide chars (needs 20 bytes) with only 10 bytes
+    {
+        dmq::ByteWriter oss;
+        uint8_t type = static_cast<uint8_t>(serialize::Type::WSTRING);
+        uint16_t claimed = 10;
+        oss.write(reinterpret_cast<const char*>(&type), sizeof(type));
+        ser.write(oss, claimed, false);
+        const char tenBytes[10] = {};
+        oss.write(tenBytes, sizeof(tenBytes));
+
+        dmq::ByteReader iss(oss);
+        std::wstring dst;
+        const size_t initialCap = dst.capacity();
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(dst.capacity() == initialCap);
+    }
+
+    // 6. Valid 64-element vector & string still parse cleanly
+    {
+        std::vector<int32_t> src(64);
+        for (int i = 0; i < 64; ++i)
+            src[i] = i * 3;
+        std::vector<int32_t> dst;
+        DMQ_ASSERT_TRUE(RoundTrip(src, dst));
+        DMQ_ASSERT_TRUE(dst == src);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1497,4 +1613,5 @@ void SerializeTests()
     ErrorTests();
     MultiObjectStreamTests();
     EmptyStringBugFixTest();
+    TruncatedAllocationBoundTests();
 }
