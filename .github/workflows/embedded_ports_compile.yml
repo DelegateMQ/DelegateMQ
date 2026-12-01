@@ -69,6 +69,10 @@ jobs:
           echo "::error::freertos_thread.o contains non-atomic std::shared_ptr (_Lock_policy)0)"
           exit 1
         fi
+        if arm-none-eabi-nm -u /tmp/freertos_thread.o | grep __cxa_guard_; then
+          echo "::error::freertos_thread.o calls single-threaded __cxa_guard_* (use dmq::detail::Immortal<T>)"
+          exit 1
+        fi
 
     # Negative tests: DelegateOpt.h must #error when gthr-single libstdc++ is
     # built under an RTOS without both -D__GTHREADS=1 and the shim header, or
@@ -164,6 +168,10 @@ jobs:
           echo "::error::threadx_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
           exit 1
         fi
+        if arm-none-eabi-nm -u /tmp/threadx_thread.o | grep __cxa_guard_; then
+          echo "::error::threadx_thread.o calls single-threaded __cxa_guard_* (use dmq::detail::Immortal<T>)"
+          exit 1
+        fi
 
   cmsis-rtos2:
     name: CMSIS-RTOS2 (Cortex-M4)
@@ -227,5 +235,87 @@ jobs:
       run: |
         if arm-none-eabi-nm -u /tmp/cmsis_thread.o | grep __atomic_; then
           echo "::error::cmsis_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
+          exit 1
+        fi
+        if arm-none-eabi-nm -u /tmp/cmsis_thread.o | grep __cxa_guard_; then
+          echo "::error::cmsis_thread.o calls single-threaded __cxa_guard_* (use dmq::detail::Immortal<T>)"
+          exit 1
+        fi
+
+  bare-metal-m0:
+    name: Bare Metal (Cortex-M0, no atomic RMW)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Install ARM GCC toolchain
+      uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '14.2.Rel1'
+
+    # Armv6-M (Cortex-M0/M0+) has no LDREX/STREX instructions; any atomic RMW
+    # (fetch_add, exchange, CAS) emits undefined __atomic_* calls that cannot
+    # link on arm-none-eabi toolchains. Exercise every bare-metal-reachable
+    # transport, dispatcher, DataBus, allocator, and timer path here.
+    - name: Compile bare-metal Cortex-M0 components and check for libatomic/__cxa_guard calls
+      run: |
+        cat << 'EOF' > /tmp/m0_check.cpp
+        #include "DelegateMQ.h"
+        #include "port/transport/framed-stream/FramedStreamTransport.h"
+        #include "port/transport/shm-ring/ShmRingTransport.h"
+
+        struct DummyStream : public dmq::transport::IByteStream {
+            bool Write(const uint8_t*, size_t) override { return true; }
+            int Read(uint8_t*, size_t, dmq::Duration) override { return 0; }
+        };
+
+        static DummyStream s_stream;
+        static dmq::transport::FramedStreamTransport s_framed(&s_stream);
+        static dmq::transport::ShmRingTransport<> s_shm;
+        static dmq::Dispatcher s_disp;
+        static dmq::databus::Participant s_part(s_framed);
+        static dmq::util::SpscRing<uint32_t, 16> s_ring;
+
+        void exercise_m0() {
+            dmq::Init();
+            dmq::ByteWriter os;
+            dmq::ByteReader is;
+            dmq::transport::DmqHeader hdr(1, 0);
+            s_disp.SetTransport(&s_framed);
+            s_disp.Dispatch(os, 1);
+            s_framed.Send(os, hdr);
+            s_framed.Receive(is, hdr);
+            s_shm.Send(os, hdr);
+            s_shm.Receive(is, hdr);
+            s_part.ProcessIncoming();
+            uint32_t v = 42;
+            s_ring.Push(v);
+            s_ring.Pop(v);
+            dmq::databus::DataBus::Publish<int>("t", 1);
+            dmq::util::Timer::ProcessTimers();
+            dmq::util::IsrDelegates::ProcessAll();
+        }
+        EOF
+
+        M0_FLAGS=(
+          -mcpu=cortex-m0 -mthumb -mfloat-abi=soft
+          -std=gnu++17 -DDMQ_THREAD_NONE -DDMQ_DATABUS
+          -DDMQ_TRANSPORT_NONE -DDMQ_SERIALIZE_SERIALIZE -DDMQ_ALLOCATOR
+          -c -Os --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall
+          -I src/delegate-mq
+        )
+        arm-none-eabi-g++ /tmp/m0_check.cpp "${M0_FLAGS[@]}" -o /tmp/m0_check.o
+        arm-none-eabi-g++ src/delegate-mq/extras/allocator/xallocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_xalloc.o
+        arm-none-eabi-g++ src/delegate-mq/extras/util/Timer.cpp "${M0_FLAGS[@]}" -o /tmp/m0_timer.o
+
+        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __atomic_; then
+          echo "::error::Cortex-M0 bare-metal object calls libatomic (__atomic_*): remove atomic RMWs"
+          exit 1
+        fi
+        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __cxa_guard_; then
+          echo "::error::Cortex-M0 bare-metal object calls __cxa_guard_* (use dmq::detail::Immortal<T>)"
           exit 1
         fi

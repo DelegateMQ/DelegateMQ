@@ -9,6 +9,7 @@
 // David Lafreniere
 
 #ifdef __cplusplus
+#include "delegate/DelegateSelect.h"
 // Define AUTOMATIC_XALLOCATOR_INIT_DESTROY to automatically call xalloc_init() and
 // xalloc_destroy() when using xallocator in C++ projects. On embedded systems that
 // never exit, you can save 1-byte of RAM storage per translation unit by undefining
@@ -30,7 +31,12 @@ public:
 	XallocInitDestroy();
 	~XallocInitDestroy();
 private:
+#if defined(DMQ_THREAD_NONE)
+	// Bare-metal single-threaded static init: plain int32_t avoids libatomic RMW on Cortex-M0
+	static int32_t refCount;
+#else
 	static std::atomic<int32_t> refCount;
+#endif
 };
 } // namespace dmq
 static dmq::XallocInitDestroy xallocInitDestroy;

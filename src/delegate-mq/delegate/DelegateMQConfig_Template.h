@@ -143,6 +143,8 @@
 /// How long (ms) a received sequence number counts toward duplicate detection.
 /// Should cover the sender's whole retry window: (retries + 1) x ACK timeout.
 /// Older entries are ignored so a restarted peer's reused numbers aren't dropped.
+/// Keep expiry < 65536 / (per-sender msg/s) so 16-bit sequence numbers do not wrap
+/// within the window.
 #define DMQ_SEQ_HISTORY_EXPIRY_MS       ((DMQ_RETRY_MONITOR_MAX_RETRIES + 1) * DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC * 1000)
 
 /// This node's ID, sent in every message header (1-255). Give every node on a

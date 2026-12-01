@@ -253,7 +253,7 @@ public:
 
             const size_t len = os.size();
             if (len > MaxPayload) {
-                m_sendTooLarge.fetch_add(1, std::memory_order_relaxed);
+                m_sendTooLarge.store(m_sendTooLarge.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 return SHM_ERR_TOO_LARGE;
             }
 
@@ -262,7 +262,7 @@ public:
             const uint32_t head = m_tx->head.load(std::memory_order_relaxed);
             const uint32_t tail = m_tx->tail.load(std::memory_order_acquire);
             if (static_cast<uint32_t>(head - tail) >= static_cast<uint32_t>(SlotCount)) {
-                m_sendFull.fetch_add(1, std::memory_order_relaxed);
+                m_sendFull.store(m_sendFull.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 return SHM_ERR_RING_FULL;
             }
 
@@ -322,7 +322,7 @@ public:
             m_rx->tail.store(tail + 1, std::memory_order_release);
 
             if (!valid)
-                m_recvErrors.fetch_add(1, std::memory_order_relaxed);
+                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             else {
                 monitor = m_transportMonitor;
                 ackTransport = m_sendTransport;

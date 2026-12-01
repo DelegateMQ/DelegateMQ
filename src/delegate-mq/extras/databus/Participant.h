@@ -51,6 +51,10 @@ public:
     /// are dropped (reported through OnDuplicateDropped). Messages that must get
     /// through a restart carry their own session or sequence field (see
     /// example/sensor-node's MessageBase).
+    /// @note Keep `expiry < 65536 / (per-sender msg/s)` so 16-bit sequence
+    /// numbers from a high-rate sender do not wrap around while still in the
+    /// expiry window (which would cause legitimate messages to be dropped as
+    /// duplicates).
     void SetSeqHistoryExpiry(dmq::Duration expiry) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_seqHistoryExpiry = expiry;
@@ -141,6 +145,8 @@ public:
                     // Filter out duplicate messages (retries)
                     if (m_history[HistoryKey(header.GetNodeId(), id)].is_duplicate(seqNum, dmq::Clock::now(), m_seqHistoryExpiry)) {
                         duplicate = true;
+                        // Serialized under m_mutex: plain load+store avoids libatomic RMW on Cortex-M0
+                        m_duplicatesDropped.store(m_duplicatesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                     } else {
                         channelLifetime = it->second.channel;
                         invoker = it->second.invoker;
@@ -148,10 +154,9 @@ public:
                 }
             }
 
-            // Dropped, not delivered: counted and reported (outside the lock),
+            // Dropped, not delivered: counted above and reported outside the lock,
             // never silently
             if (duplicate) {
-                m_duplicatesDropped.fetch_add(1, std::memory_order_relaxed);
                 OnDuplicateDropped(id, seqNum, header.GetNodeId());
                 return 0;
             }

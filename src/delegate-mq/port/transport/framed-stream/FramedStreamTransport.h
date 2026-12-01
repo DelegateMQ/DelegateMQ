@@ -96,7 +96,8 @@ public:
         if (os.fail())
             return -1;
         if (os.size() > MaxPayload) {
-            m_sendErrors.fetch_add(1);
+            const dmq::LockGuard<dmq::Mutex> lock(m_sendLock);
+            m_sendErrors.store(m_sendErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             return -1;
         }
         const uint16_t size = static_cast<uint16_t>(os.size());
@@ -111,9 +112,10 @@ public:
             ok = m_stream->Write(envelope.header, sizeof(envelope.header)) &&
                  (size == 0 || m_stream->Write(reinterpret_cast<const uint8_t*>(os.data()), size)) &&
                  m_stream->Write(envelope.crc, sizeof(envelope.crc));
+            if (!ok)
+                m_sendErrors.store(m_sendErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
         if (!ok) {
-            m_sendErrors.fetch_add(1);
             ReportError(StreamError::WRITE_FAILED);
             return -1;
         }
@@ -135,6 +137,8 @@ public:
             if (m_stream == nullptr || m_recvTransport != this)
                 return -1;
             result = ReceiveFrame(is, header, error);
+            if (result == -1)
+                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             monitor = m_transportMonitor;
             ackTransport = m_sendTransport;
         }
@@ -144,7 +148,6 @@ public:
         // Send() (which may report an error) can all call back into this
         // transport. `is` views the decoder's buffer, kept until the next Receive().
         if (result == -1) {
-            m_recvErrors.fetch_add(1);
             ReportError(error);
             return -1;
         }

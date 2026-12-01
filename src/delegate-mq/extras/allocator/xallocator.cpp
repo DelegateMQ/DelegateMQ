@@ -128,7 +128,11 @@ struct BlockHeader {
 // and xalloc_destroy() before main exits. In all other situations
 // XallocInitDestroy must be used to call xalloc_init() and xalloc_destroy().
 #ifdef AUTOMATIC_XALLOCATOR_INIT_DESTROY
+#if defined(DMQ_THREAD_NONE)
+int32_t XallocInitDestroy::refCount = 0;
+#else
 std::atomic<int32_t> XallocInitDestroy::refCount(0);
+#endif
 XallocInitDestroy::XallocInitDestroy() 
 { 
 	// Track how many static instances of XallocInitDestroy are created
