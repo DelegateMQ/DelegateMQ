@@ -10,6 +10,7 @@ While the core library (`namespace dmq`) provides the fundamental mechanism for 
 
 ### 1. Asynchronous & Interrupt Helpers
 * **`AsyncInvoke.h`** (`dmq::util`): One-line fire-and-forget or blocking cross-thread invocation without storing a delegate (`dmq::util::AsyncInvoke(myFunc, workerThread, 1s, arg1)`).
+* **`ReplyToCaller.h`** (`dmq::util`): Non-blocking C++17 cross-thread request/response with no C++20 coroutines or coroutine heap frames (`ReplyToCaller<void(Args...)>`, `MakeReplyToCaller(...)`, RAII `ReplyScope` cancellation guard, and one-line `AsyncRequest(...)`).
 * **`LatestDelegate.h`** (`dmq::util`): Latest-value-only (`KEEP_LAST(1)`) coalescing async delegate (`LatestDelegate<void(T)>`, `MakeLatestDelegate(...)`). Caps queue depth to at most 1 wake-up in flight, overwrites undelivered values (counted via `GetOverwrittenCount()`), and rejects pointer/mutable-ref arguments at compile time.
 * **`IsrDelegate.h`** (`dmq::util`): ISR-safe interrupt-to-thread (or bare-metal main loop) post queue with fixed storage and drop counting (`IsrDelegate<Sig>`, `IsrDelegates::ProcessAll()`).
 * **`SpscRing.h`** (`dmq::util`): Lock-free single-producer/single-consumer ring buffer (`Push`/`PushN`/`Pop`/`PopN`, zero-copy `TryAcquirePush`/`CommitPush`, `TryPeekPop`/`CommitPop`) using plain 32-bit atomics (Cortex-M0 and RV32 safe).

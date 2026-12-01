@@ -406,6 +406,12 @@ namespace dmq
     inline constexpr size_t MAX_ACTIVE_ERROR_HANDLERS = DMQ_MAX_ACTIVE_ERROR_HANDLERS;
     static_assert(DMQ_MAX_ACTIVE_ERROR_HANDLERS >= 1, "DMQ_MAX_ACTIVE_ERROR_HANDLERS must be at least 1");
 
+    /// @brief Per-thread in-flight table capacity for dmq::util::ReplyScope
+    /// (extras/util/ReplyToCaller.h). Override via DMQ_REPLY_SCOPE_MAX_THREADS in
+    /// delegatemqconfig.h.
+    inline constexpr size_t REPLY_SCOPE_MAX_THREADS = DMQ_REPLY_SCOPE_MAX_THREADS;
+    static_assert(DMQ_REPLY_SCOPE_MAX_THREADS >= 1, "DMQ_REPLY_SCOPE_MAX_THREADS must be at least 1");
+
     /// @brief Native priority of each dmq::os::ThreadPriority band on the RTOS
     /// ports, least urgent first (IDLE ... TIME_CRITICAL); PRIORITY_BAND_AUTO
     /// lets the port place that band itself. Desktop ports ignore these.

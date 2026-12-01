@@ -30,6 +30,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | :--- | :--- | :--- | :--- |
 | `Thread` / `IThread` | `dmq::os` / `dmq` | Active-object worker thread with priority queues (`Priority::NORMAL`/`URGENT`), optional watchdog, stack high-water mark, idle handler, and custom `IThread` hook | Thread ports (`DMQ_THREAD_*`) |
 | `AsyncInvoke(...)` | `dmq::util` | One-line fire-and-forget or blocking cross-thread invocation without storing a delegate | Thread ports |
+| `ReplyToCaller<void(Args...)>` + `ReplyScope` + `AsyncRequest(...)` | `dmq::util` | Non-blocking C++17 cross-thread request/response with no C++20 coroutines: captures caller `IThread` via `ThisThread::GetCurrent()`, bounces replies back automatically, and cancels pending replies safely via RAII `ReplyScope` | Thread ports (`DelegateMQ.h`) |
 | `ThisThread::GetCurrent()` | `dmq` | Returns the running thread's `IThread*` (for reply-to-caller and `co_await` resume) | Thread ports |
 | `FullPolicy` (`FAULT`, `DROP`, `TIMEOUT`) | `dmq::os` | Queue-full backpressure policy per thread, with `SetDroppedHandler()` | Thread ports |
 | `ExitPolicy` (`DRAIN`, `DISCARD`) | `dmq::os` | Shutdown queue policy passed to `Thread::ExitThread()` | Thread ports |

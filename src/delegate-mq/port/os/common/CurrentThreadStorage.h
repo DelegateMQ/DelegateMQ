@@ -35,6 +35,13 @@ namespace dmq::os {
 /// are native OS threads (stdlib, Win32, Qt, POSIX).
 struct ThreadLocalCurrentThread
 {
+    /// @return a nonzero key uniquely identifying the calling OS thread
+    ///         (including non-IThread threads such as main() or std::thread).
+    static uintptr_t CurrentKey() noexcept
+    {
+        return reinterpret_cast<uintptr_t>(&Slot());
+    }
+
     /// @return the IThread whose worker is the calling thread, or nullptr.
     static dmq::IThread* GetCurrent() noexcept { return Slot(); }
 
@@ -164,6 +171,9 @@ private:
 /// @brief For ports without threads (bare metal): GetCurrent() always returns nullptr.
 struct NoCurrentThread
 {
+    /// @return always 0 (bare metal: single thread of control).
+    static uintptr_t CurrentKey() noexcept { return 0; }
+
     /// @return always nullptr.
     static dmq::IThread* GetCurrent() noexcept { return nullptr; }
 

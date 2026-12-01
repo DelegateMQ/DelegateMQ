@@ -1,22 +1,23 @@
 /// @file
 /// @brief Reply-to-caller: an async service delivers each completion on the
-/// thread that made the request, found with dmq::ThisThread::GetCurrent().
+/// thread that made the request, using dmq::util::ReplyToCaller and ReplyScope.
 ///
-/// @details Callers pass only a callback, never a thread. The service captures
-/// the calling IThread when a request is made and later dispatches the callback
-/// back onto it, so a UI thread's callbacks run on the UI thread, a network
-/// thread's on the network thread, and so on, with no locking in the callbacks.
-/// This is the pattern behind .NET's SynchronizationContext.
+/// @details Callers pass only a ReplyToCaller callback, never a thread.
+/// ReplyToCaller captures dmq::ThisThread::GetCurrent() at the call site and
+/// later dispatches the callback back onto it, so a UI thread's callbacks run
+/// on the UI thread, a network thread's on the network thread, and so on, with
+/// no locking in the callbacks and no C++20 coroutine frames. ReplyScope guards
+/// lifetime and cancels pending replies on destruction.
 
 #include "DelegateMQ.h"
 #include <atomic>
 #include <chrono>
-#include <functional>
 #include <iostream>
 #include <string>
 
 using namespace dmq;
 using namespace dmq::os;
+using namespace dmq::util;
 using namespace std;
 
 namespace Example
@@ -27,33 +28,26 @@ namespace Example
     class PrimeService
     {
     public:
-        using Callback = std::function<void(int n, bool isPrime)>;
-
         PrimeService() : m_thread("PrimeService") { m_thread.CreateThread(); }
         ~PrimeService() { m_thread.ExitThread(); }
 
         /// Test `n` for primality on the service thread. Callable from any thread.
-        /// `done` runs on the calling thread if it is an IThread worker; otherwise
+        /// `reply` runs on the calling thread if it is an IThread worker; otherwise
         /// (e.g. called from main) it runs on the service thread.
-        /// @pre An IThread caller must outlive the reply (a production service
-        /// would guard this, e.g. with a weak_ptr or by cancelling on shutdown).
-        void IsPrimeAsync(int n, Callback done)
+        void IsPrimeAsync(int n, ReplyToCaller<void(int, bool)> reply)
         {
-            // Captured now, on the caller's thread; used later, on the service thread.
-            IThread* caller = ThisThread::GetCurrent();
-
-            MakeDelegate([n, done, caller]() {
-                const bool result = IsPrime(n);
-                if (caller)
-                    MakeDelegate(done, *caller)(n, result);  // Back to the caller's thread
-                else
-                    done(n, result);                         // No caller thread: run here
-            }, m_thread)();
+            MakeDelegate(this, &PrimeService::ComputePrime, m_thread)
+                .AsyncInvoke(n, std::move(reply));
         }
 
         IThread& GetThread() { return m_thread; }
 
     private:
+        void ComputePrime(int n, ReplyToCaller<void(int, bool)> reply)
+        {
+            (void)reply(n, IsPrime(n));
+        }
+
         static bool IsPrime(int n)
         {
             if (n < 2)
@@ -78,6 +72,7 @@ namespace Example
         netThread.CreateThread();
 
         PrimeService service;
+        ReplyScope scope;
         std::atomic<int> pending{ 0 };
         std::atomic<int> wrongThread{ 0 };
 
@@ -93,7 +88,7 @@ namespace Example
         auto request = [&](int n) {
             IThread* requester = ThisThread::GetCurrent();
             pending++;
-            service.IsPrimeAsync(n, [&, requester](int value, bool isPrime) {
+            service.IsPrimeAsync(n, scope.MakeReply([&, requester](int value, bool isPrime) {
                 IThread* here = ThisThread::GetCurrent();
 
                 // Built first, then written once, so lines from different threads don't interleave
@@ -108,7 +103,7 @@ namespace Example
                 if (here != expected)
                     wrongThread++;
                 pending--;
-            });
+            }));
         };
 
         MakeDelegate([&]() { request(97); request(100); }, uiThread)();
@@ -125,6 +120,7 @@ namespace Example
         else
             cout << "[ReplyToCaller] ERROR: " << pending << " missing, " << wrongThread << " on the wrong thread" << endl;
 
+        scope.CancelAll();
         uiThread.ExitThread();
         netThread.ExitThread();
     }

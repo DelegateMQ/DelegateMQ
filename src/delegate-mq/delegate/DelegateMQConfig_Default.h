@@ -81,6 +81,13 @@
     #define DMQ_MAX_ACTIVE_ERROR_HANDLERS   8
 #endif
 
+// dmq::util::ReplyScope (extras/util/ReplyToCaller.h) per-thread in-flight
+// tracking table: max distinct threads simultaneously executing callbacks or
+// cross-thread dispatches on a single ReplyScope.
+#ifndef DMQ_REPLY_SCOPE_MAX_THREADS
+    #define DMQ_REPLY_SCOPE_MAX_THREADS     8
+#endif
+
 // Native priority of each dmq::os::ThreadPriority band on the RTOS ports
 // (Thread::SetPriority()). DMQ_PRIORITY_BAND_AUTO: the port spreads the bands
 // across its own range (see port/os/common/ThreadPriority.h). The desktop ports

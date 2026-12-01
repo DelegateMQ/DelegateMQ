@@ -295,6 +295,7 @@
 #if !defined(DMQ_THREAD_NONE)
     #include "extras/util/TimerDelegate.h"
     #include "extras/util/LatestDelegate.h"
+    #include "extras/util/ReplyToCaller.h"
     #include "extras/util/OneShotTimer.h"
     #include "extras/util/AsyncInvoke.h"
     #include "extras/util/TransportMonitor.h"

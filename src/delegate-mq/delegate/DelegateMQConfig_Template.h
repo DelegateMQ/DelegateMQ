@@ -95,6 +95,11 @@
 /// Additional concurrent calls are skipped and counted (GetErrorSkippedCount()).
 #define DMQ_MAX_ACTIVE_ERROR_HANDLERS   8
 
+/// Per-thread in-flight tracking table size for dmq::util::ReplyScope
+/// (extras/util/ReplyToCaller.h): max distinct threads simultaneously executing
+/// callbacks or cross-thread dispatches on one ReplyScope.
+#define DMQ_REPLY_SCOPE_MAX_THREADS     8
+
 /// Native priority of each dmq::os::ThreadPriority band (Thread::SetPriority()) on
 /// the RTOS ports. Left undefined, the port spreads the seven bands across its
 /// own range (FreeRTOS: 0 to configMAX_PRIORITIES-1; ThreadX: TX_MAX_PRIORITIES-1
