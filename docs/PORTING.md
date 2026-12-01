@@ -48,6 +48,7 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
    - **Unsupported / caveats:**
      - **GCC 9 / 10 (`arm-none-eabi-g++`):** `ext/atomicity.h` ignores `<sys/single_threaded.h>` and hardcodes `__gthread_active_p() == 0`; upgrade to GCC >= 11.
      - **Armv6-M (Cortex-M0/M0+, RP2040) + RTOS:** lacks `LDREX`/`STREX` (`__GCC_ATOMIC_INT_LOCK_FREE < 2`), so `_S_atomic` is unavailable; bare-metal (`DMQ_THREAD_NONE`) works normally.
+     - **Single-threaded LLVM `libc++` (e.g. Arm Toolchain for Embedded / ATfE) + RTOS:** ATfE ships `libc++` built with `_LIBCPP_HAS_THREADS == 0`, which compiles `std::shared_ptr` refcounts as plain non-atomic `+= 1` / `-= 1`. `DelegateOpt.h` rejects single-threaded `libc++` under `DMQ_HAS_THREADING` with `#error`; bare-metal (`DMQ_THREAD_NONE`) works normally.
      - **Arduino IDE:** does not expose global C++ include/define overrides for `arm-none-eabi-g++` RTOS builds; use PlatformIO or CMake for STM32 + FreeRTOS.
      - **`std::atomic_load(&sp)` / `std::atomic<std::shared_ptr<T>>`:** with `-D__GTHREADS=1`, these call `_Sp_locker` symbols absent from single-threaded `libstdc++.a` and fail to link. DelegateMQ uses neither.
      - **ESP-IDF / desktop toolchains:** already build `libstdc++` with gthreads enabled and need no shim.

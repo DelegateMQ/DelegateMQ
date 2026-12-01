@@ -91,6 +91,13 @@
                    "-I<dmq>/port/os/common/libstdcxx to EVERY C++ file in the image. Under PlatformIO, " \
                    "set DMQ_THREAD_* in build_flags so the library script can detect it (see docs/PORTING.md)."
         #endif
+    #elif defined(_LIBCPP_VERSION) && (defined(_LIBCPP_HAS_NO_THREADS) || (defined(_LIBCPP_HAS_THREADS) && !_LIBCPP_HAS_THREADS))
+        // Arm Toolchain for Embedded (ATfE) and other single-threaded libc++
+        // runtimes compile __shared_count::__add_shared() / __release_shared()
+        // as plain non-atomic ++/-- when _LIBCPP_HAS_THREADS == 0 (or
+        // _LIBCPP_HAS_NO_THREADS on older libc++). Reject RTOS builds up front.
+        #error "DelegateMQ: libc++ is built without thread support (non-atomic std::shared_ptr refcounts) " \
+               "under an RTOS. Use a thread-enabled C++ runtime or bare-metal DMQ_THREAD_NONE (see docs/PORTING.md)."
     #endif
 #endif
 
