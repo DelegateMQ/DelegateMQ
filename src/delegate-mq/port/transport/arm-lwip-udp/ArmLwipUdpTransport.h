@@ -104,7 +104,7 @@ public:
         {
             m_addr.sin_addr.s_addr = INADDR_ANY;
 
-            if (lwip_bind(m_socket, (struct sockaddr*)&m_addr, sizeof(m_addr)) < 0)
+            if (lwip_bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
             {
                 Close();
                 return -1;
@@ -185,9 +185,9 @@ public:
         size_t totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
         ssize_t sent = lwip_sendto(m_socket, m_sendBuffer, totalSize, 0,
-            (struct sockaddr*)&m_addr, sizeof(m_addr));
+            reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
         
-        if (sent != (ssize_t)totalSize) return -1;
+        if (sent != static_cast<ssize_t>(totalSize)) return -1;
 
         return 0;
     }
@@ -207,7 +207,7 @@ public:
         
         // lwip_recvfrom
         ssize_t size = lwip_recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
         {

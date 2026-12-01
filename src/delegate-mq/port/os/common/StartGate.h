@@ -1,5 +1,5 @@
-#ifndef _DMQ_START_GATE_H
-#define _DMQ_START_GATE_H
+#ifndef DMQ_START_GATE_H
+#define DMQ_START_GATE_H
 
 /// @file
 /// @brief Optional start gate: hold any number of threads until one "go".
@@ -308,4 +308,4 @@ private:
 
 #endif // DMQ_HAS_START_GATE && DMQ_HAS_SEMAPHORE
 
-#endif // _DMQ_START_GATE_H
+#endif // DMQ_START_GATE_H

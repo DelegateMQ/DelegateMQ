@@ -123,7 +123,7 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // We use k_aligned_alloc instead of new char[].
         // K_THREAD_STACK_LEN calculates the correct size including guard pages/metadata.
         size_t stackBytes = K_THREAD_STACK_LEN(STACK_SIZE);
-        char* stackBuf = (char*)k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes);
+        char* stackBuf = static_cast<char*>(k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes));
         if (!stackBuf)
             BAD_ALLOC();
 
@@ -144,9 +144,9 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 #endif
 
         k_tid_t tid = k_thread_create(&m_thread,
-                                      (k_thread_stack_t*)m_stackMemory.get(),
+                                      reinterpret_cast<k_thread_stack_t*>(m_stackMemory.get()),
                                       STACK_SIZE,
-                                      (k_thread_entry_t)ZephyrThread::Process,
+                                      &ZephyrThread::Process,
                                       this, NULL, NULL,
                                       m_priority,
                                       0,
@@ -741,22 +741,22 @@ ZephyrThread::ThreadStats ZephyrThread::SnapshotStats()
     stats.queue_size_limit = m_queueSize;
     
     if (m_latencyCountWindow > 0) {
-        stats.latency_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count() / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
+        stats.latency_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count()) / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
     } else {
         stats.latency_avg_ms = 0.0f;
     }
 
-    stats.latency_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count() / 1000.0f;
-    stats.latency_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count() / 1000.0f;
+    stats.latency_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count()) / 1000.0f;
+    stats.latency_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count()) / 1000.0f;
 
     if (m_invokeCountWindow > 0) {
-        stats.invoke_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count() / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
+        stats.invoke_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count()) / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
     } else {
         stats.invoke_avg_ms = 0.0f;
     }
 
-    stats.invoke_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count() / 1000.0f;
-    stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
+    stats.invoke_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count()) / 1000.0f;
+    stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
     stats.stack_size = GetStackSize();

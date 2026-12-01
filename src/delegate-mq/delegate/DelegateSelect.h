@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_SELECT_H
-#define _DELEGATE_SELECT_H
+#ifndef DMQ_DELEGATE_SELECT_H
+#define DMQ_DELEGATE_SELECT_H
 
 /// @file
 /// @brief Option selection: user config, port auto-detection and derived
@@ -188,4 +188,4 @@
     #endif
 #endif
 
-#endif // _DELEGATE_SELECT_H
+#endif // DMQ_DELEGATE_SELECT_H

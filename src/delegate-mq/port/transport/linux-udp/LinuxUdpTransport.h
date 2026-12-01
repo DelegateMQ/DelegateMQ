@@ -121,7 +121,7 @@ public:
                 m_addr.sin_addr.s_addr = INADDR_ANY;
             }
 
-            if (bind(m_socket, (struct sockaddr*)&m_addr, sizeof(m_addr)) < 0)
+            if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
             {
                 std::cerr << "Bind failed: " << strerror(errno) << std::endl;
                 Close();
@@ -203,9 +203,9 @@ public:
         size_t totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
         ssize_t sent = sendto(m_socket, m_sendBuffer, totalSize, 0,
-            (struct sockaddr*)&m_addr, sizeof(m_addr));
+            reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
             
-        if (sent != (ssize_t)totalSize) return -1;
+        if (sent != static_cast<ssize_t>(totalSize)) return -1;
 
         return 0;
     }
@@ -228,7 +228,7 @@ public:
         // MSG_TRUNC: return the datagram's real length, so one larger than the
         // buffer is detected and dropped rather than delivered cut short.
         ssize_t size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), MSG_TRUNC,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
         {
@@ -269,7 +269,7 @@ public:
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
             sendto(m_socket, ackBuf, DmqHeader::HEADER_SIZE, 0,
-                (struct sockaddr*)&fromAddr, sizeof(fromAddr));
+                reinterpret_cast<struct sockaddr*>(&fromAddr), sizeof(fromAddr));
         }
 
         return 0;

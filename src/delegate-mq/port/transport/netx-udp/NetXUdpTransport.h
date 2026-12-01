@@ -57,8 +57,8 @@ public:
         // Initialize mutexes for socket protection (No Inherit to detect deadlocks easier).
         // m_recvMutex is held by Receive(); m_mutex by Send() and socket setup.
         // Lock order: m_recvMutex, then m_mutex.
-        tx_mutex_create(&m_mutex, (CHAR*)"NetXTransportMutex", TX_NO_INHERIT);
-        tx_mutex_create(&m_recvMutex, (CHAR*)"NetXTransportRecvMutex", TX_NO_INHERIT);
+        tx_mutex_create(&m_mutex, const_cast<CHAR*>("NetXTransportMutex"), TX_NO_INHERIT);
+        tx_mutex_create(&m_recvMutex, const_cast<CHAR*>("NetXTransportRecvMutex"), TX_NO_INHERIT);
         memset(&m_socket, 0, sizeof(m_socket));
     }
 
@@ -96,7 +96,7 @@ public:
         }
 
         // Create the UDP Socket
-        UINT ret = nx_udp_socket_create(m_ip, &m_socket, (CHAR*)"DelegateMQ_Sock", 
+        UINT ret = nx_udp_socket_create(m_ip, &m_socket, const_cast<CHAR*>("DelegateMQ_Sock"), 
                                         NX_IP_NORMAL, NX_FRAGMENT_OKAY, 0x80, 5);
         if (ret != NX_SUCCESS) {
             tx_mutex_put(&m_mutex);
@@ -148,8 +148,9 @@ public:
     {
         tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
         // Convert ms to ThreadX ticks
-        m_recvTimeout = (ULONG)((timeout.count() * TX_TIMER_TICKS_PER_SECOND) / 1000);
-        if (m_recvTimeout == 0 && timeout.count() > 0) m_recvTimeout = 1;
+        const auto ms = timeout.count();
+        m_recvTimeout = (ms <= 0) ? 0 : static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
+        if (m_recvTimeout == 0 && ms > 0) m_recvTimeout = 1;
         tx_mutex_put(&m_mutex);
     }
 
@@ -203,7 +204,7 @@ public:
         // Only when there is a payload: an ACK has none, and NetX's checked API
         // rejects a zero-byte append (NX_SIZE_ERROR), which would drop every ACK.
         if (payload.size() > 0 &&
-            nx_packet_data_append(packet_ptr, (VOID*)payload.data(), payload.size(), m_pool, NX_NO_WAIT) != NX_SUCCESS)
+            nx_packet_data_append(packet_ptr, const_cast<VOID*>(static_cast<const VOID*>(payload.data())), static_cast<ULONG>(payload.size()), m_pool, NX_NO_WAIT) != NX_SUCCESS)
             goto cleanup_and_fail;
 
         // 4. Send
@@ -290,7 +291,7 @@ private:
 
         // One datagram is one message: the header length must match exactly.
         // Anything else is malformed and must not be delivered or ACKed.
-        if (bytesRead != (ULONG)(DmqHeader::HEADER_SIZE + header.GetLength())) {
+        if (bytesRead != static_cast<ULONG>(DmqHeader::HEADER_SIZE + header.GetLength())) {
             return -1;
         }
 
@@ -304,7 +305,7 @@ private:
         }
 
         // The payload, viewed in place in m_recvBuffer
-        is.assign((const char*)(m_recvBuffer + DmqHeader::HEADER_SIZE), header.GetLength());
+        is.assign(reinterpret_cast<const char*>(m_recvBuffer + DmqHeader::HEADER_SIZE), header.GetLength());
 
         // --- ACK Logic ---
         // ACK step (common/TransportAck.h): clear a received ACK in the monitor,

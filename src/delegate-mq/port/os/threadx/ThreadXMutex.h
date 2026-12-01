@@ -12,8 +12,8 @@ namespace dmq::os {
     class ThreadXMutex {
     public:
         ThreadXMutex() {
-            // Cast string literal to (CHAR*) for strict compliance
-            UINT status = tx_mutex_create(&m_mutex, (CHAR*)"DMQ_Mutex", TX_INHERIT);
+            // Cast string literal to CHAR* for strict compliance
+            UINT status = tx_mutex_create(&m_mutex, const_cast<CHAR*>("DMQ_Mutex"), TX_INHERIT);
             DMQ_ASSERT_TRUE(status == TX_SUCCESS);
         }
 

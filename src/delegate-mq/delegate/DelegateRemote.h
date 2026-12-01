@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_REMOTE_H
-#define _DELEGATE_REMOTE_H
+#ifndef DMQ_DELEGATE_REMOTE_H
+#define DMQ_DELEGATE_REMOTE_H
 
 // DelegateRemote.h
 // @see https://github.com/DelegateMQ/DelegateMQ

@@ -13,7 +13,7 @@ namespace dmq::os {
     public:
         CmsisRtos2Mutex() {
             // Explicitly define attributes as 0 (Non-Recursive)
-            osMutexAttr_t attr = {0};
+            osMutexAttr_t attr = {};
             attr.attr_bits = 0; 
             m_id = osMutexNew(&attr);
             assert(m_id != NULL);
@@ -52,7 +52,7 @@ namespace dmq::os {
     class CmsisRtos2RecursiveMutex {
     public:
         CmsisRtos2RecursiveMutex() {
-            osMutexAttr_t attr = {0};
+            osMutexAttr_t attr = {};
             attr.attr_bits = osMutexRecursive; 
             m_id = osMutexNew(&attr);
             assert(m_id != NULL);

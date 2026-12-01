@@ -65,13 +65,13 @@ public:
 
         size_t bufBytes = MSG_SIZE * capacity;
 
-        char* highBuf = (char*)k_aligned_alloc(sizeof(void*), bufBytes);
+        char* highBuf = static_cast<char*>(k_aligned_alloc(sizeof(void*), bufBytes));
         if (!highBuf)
             return false;
         m_highBuffer.reset(highBuf);
         k_msgq_init(&m_highMsgq, m_highBuffer.get(), MSG_SIZE, capacity);
 
-        char* normalBuf = (char*)k_aligned_alloc(sizeof(void*), bufBytes);
+        char* normalBuf = static_cast<char*>(k_aligned_alloc(sizeof(void*), bufBytes));
         if (!normalBuf) {
             m_highBuffer.reset();
             return false;

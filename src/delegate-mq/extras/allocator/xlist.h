@@ -1,5 +1,5 @@
-#ifndef _XLIST_H
-#define _XLIST_H
+#ifndef DMQ_XLIST_H
+#define DMQ_XLIST_H
 
 #include "stl_allocator.h"
 #include <list>

@@ -176,7 +176,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
 
         // 3. Create Thread
-        osThreadAttr_t attr = {0};
+        osThreadAttr_t attr = {};
         attr.name = THREAD_NAME.c_str();
         attr.stack_size = STACK_SIZE;
         attr.priority = m_priority;

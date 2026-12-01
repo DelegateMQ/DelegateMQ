@@ -35,10 +35,10 @@ public:
         if (m_socket == INVALID_SOCKET) return -1;
 
         int reuse = 1;
-        setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+        setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
         int loop = 1;
-        setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop));
+        setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
 
         if (type == Type::PUB) {
             m_addr.sin_family = AF_INET;
@@ -47,11 +47,11 @@ public:
 
             // Disable loopback so we don't receive our own packets
             loop = 0;
-            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop));
+            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
 
             in_addr localAddr;
             inet_pton(AF_INET, localInterface, &localAddr);
-            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&localAddr, sizeof(localAddr));
+            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&localAddr), sizeof(localAddr));
             
             std::cout << "[Multicast] Created PUB on " << localInterface << ", Group: " << groupAddr << ":" << port << std::endl;
         }
@@ -60,18 +60,18 @@ public:
             m_addr.sin_port = htons(port);
             m_addr.sin_addr.s_addr = INADDR_ANY;
 
-            if (::bind(m_socket, (sockaddr*)&m_addr, sizeof(m_addr)) == SOCKET_ERROR) { Close(); return -1; }
+            if (::bind(m_socket, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr)) == SOCKET_ERROR) { Close(); return -1; }
 
             ip_mreq mreq;
             inet_pton(AF_INET, groupAddr, &mreq.imr_multiaddr);
             inet_pton(AF_INET, localInterface, &mreq.imr_interface);
-            if (setsockopt(m_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq)) == SOCKET_ERROR) {
+            if (setsockopt(m_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == SOCKET_ERROR) {
                 std::cerr << "[Multicast] Join Failed: " << WSAGetLastError() << std::endl;
                 Close(); return -1;
             }
             
             DWORD timeout = 1000;
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
             std::cout << "[Multicast] Created SUB on " << localInterface << ", Group: " << groupAddr << ":" << port << std::endl;
         }
         return 0;
@@ -99,7 +99,7 @@ public:
         ss.write(headerBuf, DmqHeader::HEADER_SIZE);
         ss.write(payload.data(), payload.size());
 
-        int err = sendto(m_socket, ss.data(), (int)ss.size(), 0, (sockaddr*)&m_addr, sizeof(m_addr));
+        int err = sendto(m_socket, ss.data(), static_cast<int>(ss.size()), 0, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr));
         
         if (err != SOCKET_ERROR) {
             // std::cout << "[Multicast] Sent " << ss.size() << " bytes" << std::endl;
@@ -113,14 +113,14 @@ public:
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_type != Type::SUB) return -1;
         int addrLen = sizeof(m_addr);
-        int size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0, (sockaddr*)&m_addr, &addrLen);
+        int size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0, reinterpret_cast<sockaddr*>(&m_addr), &addrLen);
         
         if (size == SOCKET_ERROR) {
             const int err = WSAGetLastError();
             // WSAEMSGSIZE (datagram larger than the buffer) stays an error
             return (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) ? RECEIVE_NO_DATA : -1;
         }
-        if (size < (int)DmqHeader::HEADER_SIZE) return -1;
+        if (size < static_cast<int>(DmqHeader::HEADER_SIZE)) return -1;
 
         header.Decode(m_buffer);
 

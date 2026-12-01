@@ -1,5 +1,5 @@
-#ifndef _STL_ALLOCATOR_H
-#define _STL_ALLOCATOR_H
+#ifndef DMQ_STL_ALLOCATOR_H
+#define DMQ_STL_ALLOCATOR_H
 
 // @see https://github.com/endurodave/stl_allocator
 // David Lafreniere

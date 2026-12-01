@@ -1,5 +1,5 @@
-#ifndef _TIMER_H
-#define _TIMER_H
+#ifndef DMQ_TIMER_H
+#define DMQ_TIMER_H
 
 #include "../../delegate/DelegateOpt.h"
 #include "../../delegate/Signal.h"

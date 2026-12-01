@@ -1,5 +1,5 @@
-#ifndef _CURRENT_THREAD_STORAGE_H
-#define _CURRENT_THREAD_STORAGE_H
+#ifndef DMQ_CURRENT_THREAD_STORAGE_H
+#define DMQ_CURRENT_THREAD_STORAGE_H
 
 /// @file CurrentThreadStorage.h
 /// @see https://github.com/DelegateMQ/DelegateMQ

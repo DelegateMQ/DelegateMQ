@@ -201,8 +201,8 @@ public:
         MQTTClient_message pubmsg = MQTTClient_message_initializer;
         MQTTClient_deliveryToken token;
         
-        pubmsg.payload = (void*)m_sendBuffer;
-        pubmsg.payloadlen = (int)totalSize;
+        pubmsg.payload = static_cast<void*>(m_sendBuffer);
+        pubmsg.payloadlen = static_cast<int>(totalSize);
         pubmsg.qos = QOS;
         pubmsg.retained = 0;
 

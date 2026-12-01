@@ -1,5 +1,5 @@
-#ifndef _XALLOCATOR_H
-#define _XALLOCATOR_H
+#ifndef DMQ_XALLOCATOR_H
+#define DMQ_XALLOCATOR_H
 
 #include <cstdint>
 #include <stddef.h>

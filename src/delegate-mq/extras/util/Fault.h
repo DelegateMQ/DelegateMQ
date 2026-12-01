@@ -1,5 +1,5 @@
-#ifndef _FAULT_H
-#define _FAULT_H
+#ifndef DMQ_FAULT_H
+#define DMQ_FAULT_H
 
 #ifdef __cplusplus
     #define DMQ_NORETURN [[noreturn]]

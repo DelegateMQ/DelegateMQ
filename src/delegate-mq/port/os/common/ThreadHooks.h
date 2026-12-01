@@ -1,5 +1,5 @@
-#ifndef _THREAD_HOOKS_H
-#define _THREAD_HOOKS_H
+#ifndef DMQ_THREAD_HOOKS_H
+#define DMQ_THREAD_HOOKS_H
 
 /// @file ThreadHooks.h
 /// @see https://github.com/DelegateMQ/DelegateMQ

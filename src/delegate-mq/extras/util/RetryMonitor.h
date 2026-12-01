@@ -1,5 +1,5 @@
-#ifndef _RETRY_MONITOR_H
-#define _RETRY_MONITOR_H
+#ifndef DMQ_RETRY_MONITOR_H
+#define DMQ_RETRY_MONITOR_H
 
 #include "delegate/DelegateOpt.h"
 #include "delegate/DelegateRemote.h"
@@ -45,7 +45,7 @@ public:
     struct RetryEntry {
         dmq::xstring packetData;    ///< The raw serialized arguments
         dmq::transport::DmqHeader header;           ///< Original metadata (ID, SeqNum, etc.)
-        int attemptsRemaining;      ///< Counter for retry budget
+        int attemptsRemaining = 0;  ///< Counter for retry budget
         bool isSent = false;        ///< Flag to prevent TOCTOU races
     };
 
@@ -308,4 +308,4 @@ private:
 } // namespace dmq::util
 
 
-#endif // _RETRY_MONITOR_H
+#endif // DMQ_RETRY_MONITOR_H

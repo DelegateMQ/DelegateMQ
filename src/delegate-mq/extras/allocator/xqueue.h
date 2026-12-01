@@ -1,5 +1,5 @@
-#ifndef _XQUEUE_H
-#define _XQUEUE_H
+#ifndef DMQ_XQUEUE_H
+#define DMQ_XQUEUE_H
 
 #include "stl_allocator.h"
 #include <queue>

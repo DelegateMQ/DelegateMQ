@@ -55,7 +55,7 @@ public:
         }
         else {
             m_addr.sin_addr.s_addr = INADDR_ANY;
-            if (bind(m_socket, (struct sockaddr*)&m_addr, sizeof(m_addr)) < 0) { Close(); return -1; }
+            if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0) { Close(); return -1; }
 
             struct ip_mreq mreq;
             mreq.imr_multiaddr.s_addr = inet_addr(groupAddr);
@@ -94,7 +94,7 @@ public:
         ss.write(headerBuf, DmqHeader::HEADER_SIZE);
         ss.write(payload.data(), payload.size());
 
-        sendto(m_socket, ss.data(), ss.size(), 0, (struct sockaddr*)&m_addr, sizeof(m_addr));
+        sendto(m_socket, ss.data(), ss.size(), 0, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
         return 0;
     }
 
@@ -108,8 +108,8 @@ public:
         if (size < 0)
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? RECEIVE_NO_DATA : -1;
 
-        if (size < (ssize_t)DmqHeader::HEADER_SIZE) return -1;
-        if (size > (ssize_t)sizeof(m_buffer)) return -1;   // truncated
+        if (size < static_cast<ssize_t>(DmqHeader::HEADER_SIZE)) return -1;
+        if (size > static_cast<ssize_t>(sizeof(m_buffer))) return -1;   // truncated
 
         header.Decode(m_buffer);
 

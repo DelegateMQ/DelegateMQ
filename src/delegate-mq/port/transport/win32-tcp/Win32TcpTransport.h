@@ -88,9 +88,9 @@ public:
 
             // Allow address reuse to facilitate quick restarts during development
             int opt = 1;
-            setsockopt(m_listenSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+            setsockopt(m_listenSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
 
-            if (bind(m_listenSocket, (SOCKADDR*)&service, sizeof(service)) == SOCKET_ERROR)
+            if (bind(m_listenSocket, reinterpret_cast<SOCKADDR*>(&service), sizeof(service)) == SOCKET_ERROR)
             {
                 std::cerr << "Win32TcpTransport: Bind failed: " << WSAGetLastError() << std::endl;
                 Close();
@@ -107,7 +107,7 @@ public:
         else if (type == Type::CLIENT)
         {
             m_clientSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (connect(m_clientSocket, (SOCKADDR*)&service, sizeof(service)) == SOCKET_ERROR)
+            if (connect(m_clientSocket, reinterpret_cast<SOCKADDR*>(&service), sizeof(service)) == SOCKET_ERROR)
             {
                 // Silent fail for clients to support polling/retries in application layer
                 closesocket(m_clientSocket);
@@ -117,7 +117,7 @@ public:
             std::cout << "Win32TcpTransport: Client connected to " << addr << ":" << port << std::endl;
 
             DWORD timeout = 2000;
-            setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+            setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         }
 
         return 0;
@@ -158,12 +158,12 @@ public:
         m_recvTimeoutMs = static_cast<DWORD>(timeout.count());
         if (m_clientSocket != INVALID_SOCKET)
         {
-            setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&m_recvTimeoutMs, sizeof(m_recvTimeoutMs));
+            setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
         }
         
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         for (auto s : m_serverClients) {
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&m_recvTimeoutMs, sizeof(m_recvTimeoutMs));
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
         }
     }
 
@@ -270,7 +270,7 @@ private:
             SOCKET client = accept(m_listenSocket, NULL, NULL);
             if (client != INVALID_SOCKET) {
                 std::cout << "Win32TcpTransport: Accepted client connection." << std::endl;
-                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&m_recvTimeoutMs, sizeof(m_recvTimeoutMs));
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
                 const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
                 m_serverClients.push_back(client);
             }

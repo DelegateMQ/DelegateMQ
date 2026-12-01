@@ -18,7 +18,7 @@
 namespace dmq::serialization::serializer {
 
 template <class R>
-struct Serializer; // Not defined
+class Serializer; // Not defined
 
 // Serialize all target function argument data using serialize class
 template<class RetType, class... Args>

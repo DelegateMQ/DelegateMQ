@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_CAST_H
-#define _DELEGATE_CAST_H
+#ifndef DMQ_DELEGATE_CAST_H
+#define DMQ_DELEGATE_CAST_H
 
 /// @file DelegateCast.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -109,4 +109,4 @@ std::shared_ptr<T> MsgCast(const std::shared_ptr<Msg>& msg) noexcept
     #define DMQ_MSG_TYPE(ThisType)
 #endif
 
-#endif // _DELEGATE_CAST_H
+#endif // DMQ_DELEGATE_CAST_H

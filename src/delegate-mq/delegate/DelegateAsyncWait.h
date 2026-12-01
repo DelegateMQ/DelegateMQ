@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_ASYNC_WAIT_H
-#define _DELEGATE_ASYNC_WAIT_H
+#ifndef DMQ_DELEGATE_ASYNC_WAIT_H
+#define DMQ_DELEGATE_ASYNC_WAIT_H
 
 #include "DelegateOpt.h"
 #ifdef DMQ_HAS_SEMAPHORE

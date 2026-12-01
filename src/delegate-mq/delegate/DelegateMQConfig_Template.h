@@ -1,5 +1,5 @@
-#ifndef _DELEGATEMQ_CONFIG_H
-#define _DELEGATEMQ_CONFIG_H
+#ifndef DMQ_DELEGATEMQ_CONFIG_H
+#define DMQ_DELEGATEMQ_CONFIG_H
 
 /// @file
 /// @brief User configuration for the DelegateMQ library.
@@ -249,4 +249,4 @@
 /// serialize: max depth of serialize::I objects nested inside each other.
 #define DMQ_SERIALIZE_MAX_NESTING       5
 
-#endif // _DELEGATEMQ_CONFIG_H
+#endif // DMQ_DELEGATEMQ_CONFIG_H

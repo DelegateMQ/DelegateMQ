@@ -665,12 +665,9 @@ public:
         // Check if T is a user-defined class
         if constexpr (std::is_class<T>::value)
         {
-            // C-style cast required: T may be const-qualified (e.g. const AlarmMsg)
-            // when called from a const context, and neither static_cast nor
-            // reinterpret_cast can strip const. A C-style cast combines const_cast
-            // with the pointer conversion in one step. The static_assert above
-            // guarantees T derives from I whenever this branch is executed.
-            read(is, (serialize::I*)(&t_));
+            // T may be const-qualified when called from a const context; the
+            // static_assert above guarantees T derives from serialize::I.
+            read(is, static_cast<serialize::I*>(const_cast<std::remove_const_t<T>*>(&t_)));
             return is;
         }
         else
@@ -772,12 +769,9 @@ public:
         // Check if T is a user-defined class
         if constexpr (std::is_class<T>::value)
         {
-            // C-style cast required: T may be const-qualified (e.g. const AlarmMsg)
-            // when called from a const context, and neither static_cast nor
-            // reinterpret_cast can strip const. A C-style cast combines const_cast
-            // with the pointer conversion in one step. The static_assert above
-            // guarantees T derives from I whenever this branch is executed.
-            return write(os, (serialize::I*)(&t_));
+            // T may be const-qualified when called from a const context; the
+            // static_assert above guarantees T derives from serialize::I.
+            return write(os, static_cast<serialize::I*>(const_cast<std::remove_const_t<T>*>(&t_)));
         }
         else
         {
@@ -1716,7 +1710,7 @@ private:
 
     // LIFO stack used to track stop-parse positions for versioned object reads.
     static constexpr size_t MAX_PARSE_STACK_DEPTH = dmq::SERIALIZE_MAX_NESTING;
-    std::array<size_t, MAX_PARSE_STACK_DEPTH> stopParsePosStack;
+    std::array<size_t, MAX_PARSE_STACK_DEPTH> stopParsePosStack{};
     size_t stopParsePosIdx = 0;
 
     ErrorHandler error_handler = nullptr;

@@ -40,8 +40,8 @@ namespace dmq::os {
         ///        more is a counting one (dmq::CountingSemaphore)
         explicit ThreadXSemaphore(uint32_t initial = 0, uint32_t max = 1) : m_max(max) {
             DMQ_ASSERT_TRUE(max >= 1 && initial <= max);
-            // (CHAR*): the C API takes a non-const name
-            const UINT status = tx_semaphore_create(&m_sem, (CHAR*)"DMQ_Semaphore", initial);
+            // const_cast<CHAR*>: the C API takes a non-const name
+            const UINT status = tx_semaphore_create(&m_sem, const_cast<CHAR*>("DMQ_Semaphore"), initial);
             DMQ_ASSERT_TRUE(status == TX_SUCCESS);
         }
 

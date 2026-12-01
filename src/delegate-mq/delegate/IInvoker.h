@@ -1,5 +1,5 @@
-#ifndef _IINVOKER_H
-#define _IINVOKER_H
+#ifndef DMQ_IINVOKER_H
+#define DMQ_IINVOKER_H
 
 /// @file
 /// @brief Delegate inter-thread invoker base class. 

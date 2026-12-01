@@ -1,5 +1,5 @@
-#ifndef _XSTRING_H
-#define _XSTRING_H
+#ifndef DMQ_XSTRING_H
+#define DMQ_XSTRING_H
 
 #include "stl_allocator.h"
 #include <string>

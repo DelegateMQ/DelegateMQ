@@ -37,11 +37,15 @@ namespace dmq::os {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            auto count = ms.count();
+            const auto count = ms.count();
+            if (count <= 0) {
+                tx_thread_sleep(0);
+                return;
+            }
             // Round up so a sub-tick sleep still yields the CPU for at least
             // one tick rather than returning immediately.
-            ULONG ticks = static_cast<ULONG>((count * TX_TIMER_TICKS_PER_SECOND) / 1000);
-            if (ticks == 0 && count > 0) ticks = 1;
+            ULONG ticks = static_cast<ULONG>((static_cast<uint64_t>(count) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
+            if (ticks == 0) ticks = 1;
             tx_thread_sleep(ticks);
         }
 

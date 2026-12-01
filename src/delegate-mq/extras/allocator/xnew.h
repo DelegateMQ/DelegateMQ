@@ -1,5 +1,5 @@
-#ifndef _XNEW_H
-#define _XNEW_H
+#ifndef DMQ_XNEW_H
+#define DMQ_XNEW_H
 
 // @see https://github.com/DelegateMQ/DelegateMQ
 // David Lafreniere, 2026.
@@ -55,4 +55,4 @@ namespace dmq {
     }
 }
 
-#endif // _XNEW_H
+#endif // DMQ_XNEW_H

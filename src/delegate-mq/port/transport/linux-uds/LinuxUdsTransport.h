@@ -128,7 +128,7 @@ public:
             m_socket = -1;
             return -1;
         }
-        if (bind(m_socket, (struct sockaddr*)&m_localAddr, sizeof(m_localAddr)) < 0)
+        if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_localAddr), sizeof(m_localAddr)) < 0)
         {
             std::cerr << "Bind failed (" << m_localAddr.sun_path << "): " << strerror(errno) << std::endl;
             close(m_socket);
@@ -198,9 +198,9 @@ public:
         // this send rather than stall the caller. A peer that isn't bound yet
         // fails with ENOENT/ECONNREFUSED.
         ssize_t sent = sendto(m_socket, m_sendBuffer, totalSize, MSG_DONTWAIT,
-            (struct sockaddr*)&m_peerAddr, sizeof(m_peerAddr));
+            reinterpret_cast<struct sockaddr*>(&m_peerAddr), sizeof(m_peerAddr));
 
-        if (sent != (ssize_t)totalSize)
+        if (sent != static_cast<ssize_t>(totalSize))
             return -1;
 
         return 0;
@@ -239,7 +239,7 @@ public:
         // MSG_TRUNC: return the datagram's real length, so an oversized one is
         // detected and dropped instead of being silently cut off.
         ssize_t size = recvfrom(sock, m_buffer, sizeof(m_buffer), MSG_DONTWAIT | MSG_TRUNC,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? RECEIVE_NO_DATA : -1;
@@ -257,7 +257,7 @@ public:
         // 2. Write payload to provided stream. One Send() is one datagram, so
         // the header length must match exactly; anything else is malformed.
         uint16_t payloadSize = header.GetLength();
-        if (payloadSize != (size - DmqHeader::HEADER_SIZE))
+        if (payloadSize != (static_cast<size_t>(size) - DmqHeader::HEADER_SIZE))
             return -1;
 
         if (payloadSize > 0) {
@@ -300,7 +300,7 @@ private:
             std::cerr << "Socket creation failed: " << strerror(errno) << std::endl;
             return false;
         }
-        int rc = connect(probe, (const struct sockaddr*)&addr, sizeof(addr));
+        int rc = connect(probe, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr));
         int err = errno;
         close(probe);
 

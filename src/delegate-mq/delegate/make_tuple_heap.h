@@ -1,5 +1,5 @@
-#ifndef _MAKE_TUPLE_HEAP_H
-#define _MAKE_TUPLE_HEAP_H
+#ifndef DMQ_MAKE_TUPLE_HEAP_H
+#define DMQ_MAKE_TUPLE_HEAP_H
 
 // @see https://github.com/DelegateMQ/DelegateMQ
 // David Lafreniere, Aug 2020.

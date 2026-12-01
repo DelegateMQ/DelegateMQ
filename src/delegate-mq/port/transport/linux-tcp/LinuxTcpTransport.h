@@ -73,7 +73,7 @@ public:
 
         // Set TCP_NODELAY to disable Nagle's algorithm for low-latency RPC
         int flag = 1;
-        setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(int));
+        setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(int));
 
         sockaddr_in srv_addr{};
         srv_addr.sin_family = AF_INET;
@@ -83,16 +83,16 @@ public:
         if (type == Type::SERVER) {
             int opt = 1;
             setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            if (bind(m_socket, (struct sockaddr*)&srv_addr, sizeof(srv_addr)) < 0) { Close(); return -1; }
+            if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&srv_addr), sizeof(srv_addr)) < 0) { Close(); return -1; }
             if (listen(m_socket, 5) < 0) { Close(); return -1; }
         }
         else {
-            if (connect(m_socket, (struct sockaddr*)&srv_addr, sizeof(srv_addr)) < 0) { Close(); return -1; }
+            if (connect(m_socket, reinterpret_cast<struct sockaddr*>(&srv_addr), sizeof(srv_addr)) < 0) { Close(); return -1; }
             m_connFd = m_socket;
 
             struct timeval tv;
             tv.tv_sec = 2; tv.tv_usec = 0;
-            setsockopt(m_connFd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+            setsockopt(m_connFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
 
         return 0;
@@ -357,7 +357,7 @@ private:
         while (total < len) {
             ssize_t r = read(fd, buf + total, len - total);
             if (r <= 0) return false;
-            total += r;
+            total += static_cast<size_t>(r);
         }
         return true;
     }

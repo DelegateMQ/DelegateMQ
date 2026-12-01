@@ -58,7 +58,7 @@ ThreadXThread::ThreadXThread(const char* threadName, size_t maxQueueSize, FullPo
     memset(&m_startSem, 0, sizeof(m_startSem));
 
 #if defined(DMQ_DATABUS_TOOLS)
-    tx_mutex_create(&m_statMutex, (CHAR*)"StatMutex", TX_NO_INHERIT);
+    tx_mutex_create(&m_statMutex, const_cast<CHAR*>("StatMutex"), TX_NO_INHERIT);
 #endif
 
     // Default Priority
@@ -129,10 +129,10 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // 0. Create Synchronization Semaphore (Critical for cleanup)
         if (m_exitSem.tx_semaphore_id == 0) {
-            tx_semaphore_create(&m_exitSem, (CHAR*)"ExitSem", 0);
+            tx_semaphore_create(&m_exitSem, const_cast<CHAR*>("ExitSem"), 0);
         }
         if (m_startSem.tx_semaphore_id == 0) {
-            tx_semaphore_create(&m_startSem, (CHAR*)"StartSem", 0);
+            tx_semaphore_create(&m_startSem, const_cast<CHAR*>("StartSem"), 0);
         }
 
         // Called from a thread, CreateThread() waits for the start handler. From
@@ -161,7 +161,7 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             BAD_ALLOC();
 
         UINT ret = tx_thread_create(&m_thread,
-                               (CHAR*)THREAD_NAME.c_str(),
+                               const_cast<CHAR*>(THREAD_NAME.c_str()),
                                &ThreadXThread::Process,
                                0, // Unused: see GetInstanceRegistry()
                                m_stackMemory.get(),
@@ -463,9 +463,10 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
     // Compute wait option based on policy.
     ULONG wait_option;
-    if (FULL_POLICY == FullPolicy::TIMEOUT)
-        wait_option = (static_cast<ULONG>(std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count()) * TX_TIMER_TICKS_PER_SECOND) / 1000;
-    else
+    if (FULL_POLICY == FullPolicy::TIMEOUT) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count();
+        wait_option = (ms <= 0) ? TX_NO_WAIT : static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
+    } else
         wait_option = TX_NO_WAIT;  // DROP and FAULT: non-blocking
 
     // URGENT routes to its own lane (drained before NORMAL), preserving
@@ -673,14 +674,19 @@ void ThreadXThread::Run()
         ULONG waitOption = TX_WAIT_FOREVER;
         if (timeout.count() > 0)
         {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-            waitOption = (static_cast<ULONG>(ms / dmq::WATCHDOG_HEARTBEAT_DIVISOR) * TX_TIMER_TICKS_PER_SECOND) / 1000;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
+            const auto hbMs = ms / dmq::WATCHDOG_HEARTBEAT_DIVISOR;
+            waitOption = (hbMs > 0)
+                ? static_cast<ULONG>((static_cast<uint64_t>(hbMs) * TX_TIMER_TICKS_PER_SECOND) / 1000u)
+                : 0;
             if (waitOption == 0) waitOption = 1;
         }
         if (idle.Enabled())
         {
-            auto ms = std::chrono::ceil<std::chrono::milliseconds>(idle.WaitTime(dmq::Duration(-1))).count();
-            ULONG idleTicks = (static_cast<ULONG>(ms) * TX_TIMER_TICKS_PER_SECOND + 999) / 1000;
+            const auto ms = std::chrono::ceil<std::chrono::milliseconds>(idle.WaitTime(dmq::Duration(-1))).count();
+            ULONG idleTicks = (ms > 0)
+                ? static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND + 999u) / 1000u)
+                : 0;
             if (idleTicks < waitOption) waitOption = idleTicks;
         }
 
@@ -817,22 +823,22 @@ ThreadXThread::ThreadStats ThreadXThread::SnapshotStats()
     stats.queue_size_limit = m_queueSize;
     
     if (m_latencyCountWindow > 0) {
-        stats.latency_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count() / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
+        stats.latency_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count()) / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
     } else {
         stats.latency_avg_ms = 0.0f;
     }
 
-    stats.latency_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count() / 1000.0f;
-    stats.latency_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count() / 1000.0f;
+    stats.latency_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count()) / 1000.0f;
+    stats.latency_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count()) / 1000.0f;
 
     if (m_invokeCountWindow > 0) {
-        stats.invoke_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count() / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
+        stats.invoke_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count()) / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
     } else {
         stats.invoke_avg_ms = 0.0f;
     }
 
-    stats.invoke_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count() / 1000.0f;
-    stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
+    stats.invoke_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count()) / 1000.0f;
+    stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
 

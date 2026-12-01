@@ -1,5 +1,5 @@
-#ifndef _DELEGATEMQ_CONFIG_DEFAULT_H
-#define _DELEGATEMQ_CONFIG_DEFAULT_H
+#ifndef DMQ_DELEGATEMQ_CONFIG_DEFAULT_H
+#define DMQ_DELEGATEMQ_CONFIG_DEFAULT_H
 
 /// @file
 /// @brief Default DelegateMQ library configuration.
@@ -347,4 +347,4 @@
     #define DMQ_SERIALIZE_MAX_NESTING       5
 #endif
 
-#endif // _DELEGATEMQ_CONFIG_DEFAULT_H
+#endif // DMQ_DELEGATEMQ_CONFIG_DEFAULT_H

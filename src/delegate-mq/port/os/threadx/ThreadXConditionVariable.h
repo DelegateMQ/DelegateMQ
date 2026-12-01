@@ -19,8 +19,8 @@ namespace dmq::os {
         ThreadXConditionVariable()
         {
             // Create a semaphore with initial count 0.
-            // Cast string literal to (CHAR*) to satisfy strict C++ compilers interfacing with C API.
-            UINT status = tx_semaphore_create(&m_sem, (CHAR*)"DMQ_CondVar", 0);
+            // Cast string literal to CHAR* to satisfy strict C++ compilers interfacing with C API.
+            UINT status = tx_semaphore_create(&m_sem, const_cast<CHAR*>("DMQ_CondVar"), 0);
             DMQ_ASSERT_TRUE(status == TX_SUCCESS);
         }
 
@@ -66,7 +66,7 @@ namespace dmq::os {
             if (totalTicks == 0 && timeout.count() > 0) totalTicks = 1;
 
             // Cap at ThreadX max wait if necessary, though unlikely for ms ranges
-            const ULONG timeoutTicks = (totalTicks > 0xFFFFFFFF) ? 0xFFFFFFFF : (ULONG)totalTicks;
+            const ULONG timeoutTicks = (totalTicks > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : static_cast<ULONG>(totalTicks);
 
             const ULONG startTick = tx_time_get();
 

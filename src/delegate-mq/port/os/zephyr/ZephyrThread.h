@@ -1,5 +1,5 @@
-#ifndef _THREAD_ZEPHYR_H
-#define _THREAD_ZEPHYR_H
+#ifndef DMQ_THREAD_ZEPHYR_H
+#define DMQ_THREAD_ZEPHYR_H
 
 /// @file ZephyrThread.h
 /// @brief Zephyr RTOS implementation of the DelegateMQ IThread interface.
@@ -58,19 +58,19 @@ public:
     struct ThreadStats {
         dmq::xstring cpu_name;
         dmq::xstring thread_name;
-        size_t queue_depth;           // Current depth
-        size_t queue_depth_max_window;// Max depth since last snapshot
-        size_t queue_depth_max_all;   // All-time max depth
-        size_t queue_size_limit;      // Max allowed
-        float latency_avg_ms;        // Avg wait in window
-        float latency_max_window_ms; // Max wait since last snapshot
-        float latency_max_all_ms;    // All-time max wait
-        float invoke_avg_ms;         // Avg execution in window
-        float invoke_max_window_ms;  // Max execution since last snapshot
-        float invoke_max_all_ms;     // All-time max execution
-        uint64_t dispatch_count;      // Total dispatches (all-time)
-        uint32_t stack_size;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
-        uint32_t stack_free_min;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
+        size_t queue_depth = 0;           // Current depth
+        size_t queue_depth_max_window = 0;// Max depth since last snapshot
+        size_t queue_depth_max_all = 0;   // All-time max depth
+        size_t queue_size_limit = 0;      // Max allowed
+        float latency_avg_ms = 0.0f;        // Avg wait in window
+        float latency_max_window_ms = 0.0f; // Max wait since last snapshot
+        float latency_max_all_ms = 0.0f;    // All-time max wait
+        float invoke_avg_ms = 0.0f;         // Avg execution in window
+        float invoke_max_window_ms = 0.0f;  // Max execution since last snapshot
+        float invoke_max_all_ms = 0.0f;     // All-time max execution
+        uint64_t dispatch_count = 0;      // Total dispatches (all-time)
+        uint32_t stack_size = 0;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
+        uint32_t stack_free_min = 0;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
     };
 #endif
 
@@ -341,4 +341,4 @@ using Thread = ZephyrThread;
 
 } // namespace dmq::os
 
-#endif // _THREAD_ZEPHYR_H
+#endif // DMQ_THREAD_ZEPHYR_H

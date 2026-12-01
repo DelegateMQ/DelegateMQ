@@ -1,5 +1,5 @@
-#ifndef __ALLOCATOR_H
-#define __ALLOCATOR_H
+#ifndef DMQ_ALLOCATOR_H
+#define DMQ_ALLOCATOR_H
 
 #include "../../delegate/DelegateOpt.h"
 #include <cstdint>

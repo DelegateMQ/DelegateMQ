@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_H
-#define _DELEGATE_H
+#ifndef DMQ_DELEGATE_H
+#define DMQ_DELEGATE_H
 
 // Delegate.h
 // @see https://github.com/DelegateMQ/DelegateMQ

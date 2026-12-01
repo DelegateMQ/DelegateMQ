@@ -1,5 +1,5 @@
-#ifndef _XMAKE_SHARED_H
-#define _XMAKE_SHARED_H
+#ifndef DMQ_XMAKE_SHARED_H
+#define DMQ_XMAKE_SHARED_H
 
 #include "stl_allocator.h"
 #include <memory>
@@ -15,4 +15,4 @@ namespace dmq {
     }
 }
 
-#endif // _XMAKE_SHARED_H
+#endif // DMQ_XMAKE_SHARED_H

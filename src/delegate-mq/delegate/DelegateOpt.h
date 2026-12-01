@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_OPT_H
-#define _DELEGATE_OPT_H
+#ifndef DMQ_DELEGATE_OPT_H
+#define DMQ_DELEGATE_OPT_H
 
 /// @file
 /// @brief Delegate library options header file.
@@ -836,4 +836,4 @@ namespace dmq
 #include "ByteWriter.h"
 #include "ByteReader.h"
 
-#endif // _DELEGATE_OPT_H
+#endif // DMQ_DELEGATE_OPT_H

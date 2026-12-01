@@ -1,5 +1,5 @@
-#ifndef _DMQ_WATCHDOG_HOOK_H
-#define _DMQ_WATCHDOG_HOOK_H
+#ifndef DMQ_WATCHDOG_HOOK_H
+#define DMQ_WATCHDOG_HOOK_H
 
 /// @file WatchdogHook.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -97,4 +97,4 @@ private:
 } // namespace detail
 } // namespace dmq::os
 
-#endif // _DMQ_WATCHDOG_HOOK_H
+#endif // DMQ_WATCHDOG_HOOK_H

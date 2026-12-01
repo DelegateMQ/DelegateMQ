@@ -49,11 +49,12 @@ jobs:
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_MAX_TIMER_EXPIRED=8 \
           -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
-          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
           -I src/delegate-mq \
-          -I example/sample-projects/boards/stm32-freertos/server/Inc \
-          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include \
-          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable \
+          -isystem example/sample-projects/boards/stm32-freertos/server/Inc \
+          -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include \
+          -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable \
           -o /tmp/freertos_thread.o
 
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
@@ -153,10 +154,11 @@ jobs:
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_THREADX -DDMQ_MAX_TIMER_EXPIRED=8 \
           -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
-          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
           -I src/delegate-mq \
-          -I /tmp/threadx/common/inc \
-          -I /tmp/threadx/ports/cortex_m4/gnu/inc \
+          -isystem /tmp/threadx/common/inc \
+          -isystem /tmp/threadx/ports/cortex_m4/gnu/inc \
           -o /tmp/threadx_thread.o
 
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
@@ -222,10 +224,11 @@ jobs:
           -std=gnu++17 -DDMQ_THREAD_CMSIS_RTOS2 -DDMQ_MAX_TIMER_EXPIRED=8 \
           -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -D__PROGRAM_START=1 \
-          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
           -I src/delegate-mq \
-          -I /tmp/cmsis/RTOS2/Include \
-          -I /tmp/cmsis/Core/Include \
+          -isystem /tmp/cmsis/RTOS2/Include \
+          -isystem /tmp/cmsis/Core/Include \
           -o /tmp/cmsis_thread.o
 
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
@@ -304,18 +307,20 @@ jobs:
           -mcpu=cortex-m0 -mthumb -mfloat-abi=soft
           -std=gnu++17 -DDMQ_THREAD_NONE -DDMQ_DATABUS
           -DDMQ_TRANSPORT_NONE -DDMQ_SERIALIZE_SERIALIZE -DDMQ_ALLOCATOR
-          -c -Os --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall
+          -c -Os --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi
           -I src/delegate-mq
         )
         arm-none-eabi-g++ /tmp/m0_check.cpp "${M0_FLAGS[@]}" -o /tmp/m0_check.o
+        arm-none-eabi-g++ src/delegate-mq/extras/allocator/Allocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_alloc.o
         arm-none-eabi-g++ src/delegate-mq/extras/allocator/xallocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_xalloc.o
         arm-none-eabi-g++ src/delegate-mq/extras/util/Timer.cpp "${M0_FLAGS[@]}" -o /tmp/m0_timer.o
 
-        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __atomic_; then
+        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_alloc.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __atomic_; then
           echo "::error::Cortex-M0 bare-metal object calls libatomic (__atomic_*): remove atomic RMWs"
           exit 1
         fi
-        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __cxa_guard_; then
+        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_alloc.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __cxa_guard_; then
           echo "::error::Cortex-M0 bare-metal object calls __cxa_guard_* (use dmq::detail::Immortal<T>)"
           exit 1
         fi

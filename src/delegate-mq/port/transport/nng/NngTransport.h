@@ -223,7 +223,7 @@ public:
 
         // Send data using NNG
         // Use NNG_FLAG_NONBLOCK to prevent deadlocks if peer is gone
-        int err = nng_send(m_nngSocket, (void*)m_sendBuffer, totalSize, NNG_FLAG_NONBLOCK);
+        int err = nng_send(m_nngSocket, static_cast<void*>(m_sendBuffer), totalSize, NNG_FLAG_NONBLOCK);
         if (err != 0)
         {
             // NNG_EAGAIN means queue full (congestion), treat as error to trigger retry logic

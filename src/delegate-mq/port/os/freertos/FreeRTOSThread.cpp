@@ -9,6 +9,7 @@
 #include "port/os/common/ThreadHooks.h"
 #include "extras/util/Fault.h"
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 
 #ifndef DMQ_ASSERT_TRUE
@@ -273,25 +274,38 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // One core: only a mask that includes it
     DMQ_ASSERT_TRUE(m_coreMask == 0 || (m_coreMask & 1u) != 0);
 #endif
+    DMQ_ASSERT_TRUE(m_priority >= 0 && m_priority < configMAX_PRIORITIES);
+    const UBaseType_t priority = static_cast<UBaseType_t>(m_priority);
+
+    // FreeRTOS 10+ defines configSTACK_DEPTH_TYPE (uint16_t by default; also
+    // used by xTaskCreateStatic() in FreeRTOS 11+). FreeRTOS 8/9 used uint16_t.
+#if defined(configSTACK_DEPTH_TYPE)
+    using StackDepthType = configSTACK_DEPTH_TYPE;
+#else
+    using StackDepthType = uint16_t;
+#endif
+    DMQ_ASSERT_TRUE(m_stackSize <= std::numeric_limits<StackDepthType>::max());
+    const StackDepthType stackDepth = static_cast<StackDepthType>(m_stackSize);
+
 #if (configSUPPORT_STATIC_ALLOCATION == 1)
     if (m_stackBuffer != nullptr)
     {
         // --- STATIC ALLOCATION ---
 #if defined(ESP_PLATFORM)
         m_thread = xTaskCreateStaticPinnedToCore(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, m_stackBuffer, &m_tcb, coreId);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, m_stackBuffer, &m_tcb, coreId);
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
         m_thread = xTaskCreateStaticAffinitySet(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, m_stackBuffer, &m_tcb, affinity);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, m_stackBuffer, &m_tcb, affinity);
 #else
         m_thread = xTaskCreateStatic(
-            (TaskFunction_t)&FreeRTOSThread::Process,
+            &FreeRTOSThread::Process,
             THREAD_NAME.c_str(),
-            m_stackSize,
+            stackDepth,
             this,
-            m_priority,
+            priority,
             m_stackBuffer,
             &m_tcb
         );
@@ -309,19 +323,19 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // changes it only together with a static buffer (the branch above).
 #if defined(ESP_PLATFORM)
         BaseType_t xReturn = xTaskCreatePinnedToCore(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, &created, coreId);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, &created, coreId);
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
         BaseType_t xReturn = xTaskCreateAffinitySet(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, affinity, &created);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, affinity, &created);
 #else
         BaseType_t xReturn = xTaskCreate(
-            (TaskFunction_t)&FreeRTOSThread::Process,
+            &FreeRTOSThread::Process,
             THREAD_NAME.c_str(),
-            m_stackSize,
+            stackDepth,
             this,
-            m_priority,
+            priority,
             &created);
 #endif
 
@@ -839,14 +853,14 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
         m_latencyTotalWindow = 0;
 
         if (count > 0) {
-            stats.latency_avg_ms = (float)total / (static_cast<float>(count) * 1000000.0f);
+            stats.latency_avg_ms = static_cast<float>(total) / (static_cast<float>(count) * 1000000.0f);
         } else {
             stats.latency_avg_ms = 0.0f;
         }
 
-        stats.latency_max_window_ms = (float)m_latencyMaxWindow / 1000000.0f;
+        stats.latency_max_window_ms = static_cast<float>(m_latencyMaxWindow) / 1000000.0f;
         m_latencyMaxWindow = 0;
-        stats.latency_max_all_ms = (float)m_latencyMaxAll / 1000000.0f;
+        stats.latency_max_all_ms = static_cast<float>(m_latencyMaxAll) / 1000000.0f;
 
         uint32_t iCount = m_invokeCountWindow;
         m_invokeCountWindow = 0;
@@ -854,14 +868,14 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
         m_invokeTotalWindow = 0;
 
         if (iCount > 0) {
-            stats.invoke_avg_ms = (float)iTotal / (static_cast<float>(iCount) * 1000000.0f);
+            stats.invoke_avg_ms = static_cast<float>(iTotal) / (static_cast<float>(iCount) * 1000000.0f);
         } else {
             stats.invoke_avg_ms = 0.0f;
         }
 
-        stats.invoke_max_window_ms = (float)m_invokeMaxWindow / 1000000.0f;
+        stats.invoke_max_window_ms = static_cast<float>(m_invokeMaxWindow) / 1000000.0f;
         m_invokeMaxWindow = 0;
-        stats.invoke_max_all_ms = (float)m_invokeMaxAll / 1000000.0f;
+        stats.invoke_max_all_ms = static_cast<float>(m_invokeMaxAll) / 1000000.0f;
 
         stats.dispatch_count = m_dispatchCountAll;
     }

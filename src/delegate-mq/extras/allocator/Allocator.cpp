@@ -35,7 +35,7 @@ Allocator::Allocator(size_t size, uint32_t objects, char* memory, const char* na
 		}
 		else 
 		{
-			m_pPool = (char*)new char[m_blockSize * m_maxObjects];
+			m_pPool = new char[m_blockSize * m_maxObjects];
 			m_allocatorMode = HEAP_POOL;
 		}
 	}
@@ -58,7 +58,7 @@ Allocator::~Allocator()
 	else if (m_allocatorMode == HEAP_BLOCKS)
 	{
 		while(m_pHead)
-			delete [] (char*)Pop();
+			delete [] static_cast<char*>(Pop());
 	}
 }
 
@@ -80,7 +80,7 @@ void* Allocator::Allocate([[maybe_unused]] size_t size)
             // If we have not exceeded the pool maximum
             if(m_poolIndex < m_maxObjects)
             {
-                pBlock = (void*)(m_pPool + (m_poolIndex++ * m_blockSize));
+                pBlock = static_cast<void*>(m_pPool + (m_poolIndex++ * m_blockSize));
                 m_blockCnt++;
             }
             else
@@ -106,7 +106,7 @@ void* Allocator::Allocate([[maybe_unused]] size_t size)
         else
         {
         	m_blockCnt++;
-            pBlock = (void*)new char[m_blockSize];
+            pBlock = static_cast<void*>(new char[m_blockSize]);
         }
     }
 
@@ -132,11 +132,11 @@ void Allocator::Deallocate(void* pBlock)
 	if (m_allocatorMode == STATIC_POOL || m_allocatorMode == HEAP_POOL)
 	{
 		// Check that pBlock is within the pool range
-		char* pCharBlock = (char*)pBlock;
+		char* pCharBlock = static_cast<char*>(pBlock);
 		DMQ_ASSERT_TRUE(pCharBlock >= m_pPool && pCharBlock < (m_pPool + (m_blockSize * m_maxObjects)));
 
 		// Check that pBlock is aligned on a block boundary
-		DMQ_ASSERT_TRUE(((size_t)(pCharBlock - m_pPool) % m_blockSize) == 0);
+		DMQ_ASSERT_TRUE((static_cast<size_t>(pCharBlock - m_pPool) % m_blockSize) == 0);
 	}
 #endif
 
@@ -153,7 +153,7 @@ void* Allocator::TryAllocate()
     void* pBlock = Pop();
     if (!pBlock && m_maxObjects && m_poolIndex < m_maxObjects)
     {
-        pBlock = (void*)(m_pPool + (m_poolIndex++ * m_blockSize));
+        pBlock = static_cast<void*>(m_pPool + (m_poolIndex++ * m_blockSize));
         m_blockCnt++;
     }
     if (pBlock)
@@ -179,7 +179,7 @@ void Allocator::AccountAlloc(bool newBlock)
 //------------------------------------------------------------------------------
 void Allocator::Push(void* pMemory)
 {
-    Block* pBlock = (Block*)pMemory;
+    Block* pBlock = static_cast<Block*>(pMemory);
     pBlock->pNext = m_pHead;
     m_pHead = pBlock;
 }
@@ -197,7 +197,7 @@ void* Allocator::Pop()
         m_pHead = m_pHead->pNext;
     }
 
-    return (void*)pBlock;
+    return static_cast<void*>(pBlock);
 }
 
 } // namespace dmq

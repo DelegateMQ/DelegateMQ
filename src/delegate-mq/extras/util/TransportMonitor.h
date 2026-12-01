@@ -1,5 +1,5 @@
-#ifndef _TRANSPORT_MONITOR_HH
-#define _TRANSPORT_MONITOR_HH
+#ifndef DMQ_TRANSPORT_MONITOR_H
+#define DMQ_TRANSPORT_MONITOR_H
 
 #include "delegate/DelegateOpt.h"
 #include "delegate/Signal.h"

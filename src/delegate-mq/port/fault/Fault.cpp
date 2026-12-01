@@ -39,7 +39,7 @@ static void LinuxSignalHandler(int sig) {
         case SIGBUS:  name = "SIGBUS (Bus Error)"; break;
         case SIGTERM: name = "SIGTERM (Termination Request)"; break;
     }
-    FaultHandler(name, (unsigned short)sig);
+    FaultHandler(name, static_cast<unsigned short>(sig));
 }
 
 void InstallCrashHandlers() {

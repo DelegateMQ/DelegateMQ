@@ -56,7 +56,7 @@ inline constexpr unsigned short crcccitt_table[] = {
 inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsigned short crc = 0xFFFF)
 {
     while (len--)
-        crc = (crc << 8) ^ crcccitt_table[(crc >> 8) ^ *crc_msg++];
+        crc = static_cast<unsigned short>((static_cast<unsigned int>(crc) << 8) ^ crcccitt_table[(crc >> 8) ^ *crc_msg++]);
     return crc;
 }
 

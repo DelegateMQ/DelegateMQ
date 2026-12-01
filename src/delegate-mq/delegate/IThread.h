@@ -1,5 +1,5 @@
-#ifndef _ITHREAD_H
-#define _ITHREAD_H
+#ifndef DMQ_ITHREAD_H
+#define DMQ_ITHREAD_H
 
 /// @file IThread.h
 /// @brief Interface for cross-thread delegate dispatching.

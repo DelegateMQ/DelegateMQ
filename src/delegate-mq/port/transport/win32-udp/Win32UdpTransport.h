@@ -100,7 +100,7 @@ public:
             // A short timeout (DMQ_UDP_PUB_RECV_TIMEOUT_MS) so polling for ACKs
             // doesn't hold up the sender
             DWORD timeout = static_cast<DWORD>(dmq::UDP_PUB_RECV_TIMEOUT.count());
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         }
         else if (type == Type::SUB)
         {
@@ -110,7 +110,7 @@ public:
             m_addr.sin_addr.s_addr = INADDR_ANY;  // Bind to all available interfaces
 
             // Bind the socket to the address and port
-            int err = ::bind(m_socket, (sockaddr*)&m_addr, sizeof(m_addr));
+            int err = ::bind(m_socket, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr));
             if (err == SOCKET_ERROR)
             {
                 int wsaErr = WSAGetLastError();
@@ -122,7 +122,7 @@ public:
             // DMQ_UDP_SUB_RECV_TIMEOUT_MS: Receive() returns RECEIVE_NO_DATA after
             // it, so the receiving thread can check for exit
             DWORD timeout = static_cast<DWORD>(dmq::UDP_SUB_RECV_TIMEOUT.count());
-            err = setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+            err = setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
             if (err == SOCKET_ERROR)
             {
                 std::cerr << "setsockopt(SO_RCVTIMEO) failed: " << WSAGetLastError() << std::endl;
@@ -154,7 +154,7 @@ public:
         if (m_socket != INVALID_SOCKET)
         {
             DWORD ms = static_cast<DWORD>(timeout.count());
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
         }
     }
 
@@ -196,7 +196,7 @@ public:
 
         int totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
-        int err = sendto(m_socket, m_sendBuffer, totalSize, 0, (sockaddr*)&m_addr, sizeof(m_addr));
+        int err = sendto(m_socket, m_sendBuffer, totalSize, 0, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr));
 
         if (err == SOCKET_ERROR) {
             std::cerr << "Win32UdpTransport: ERROR - sendto failed with " << WSAGetLastError() << std::endl;
@@ -220,7 +220,7 @@ public:
 
         sockaddr_in fromAddr{};
         int addrLen = sizeof(fromAddr);
-        int size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0, (sockaddr*)&fromAddr, &addrLen);
+        int size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0, reinterpret_cast<sockaddr*>(&fromAddr), &addrLen);
         if (size == SOCKET_ERROR)
         {
             const int err = WSAGetLastError();
@@ -266,7 +266,7 @@ public:
         {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
-            sendto(m_socket, ackBuf, static_cast<int>(DmqHeader::HEADER_SIZE), 0, (sockaddr*)&fromAddr, sizeof(fromAddr));
+            sendto(m_socket, ackBuf, static_cast<int>(DmqHeader::HEADER_SIZE), 0, reinterpret_cast<sockaddr*>(&fromAddr), sizeof(fromAddr));
         }
 
         return 0;

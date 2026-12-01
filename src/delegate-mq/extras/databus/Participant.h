@@ -451,12 +451,12 @@ private:
 
     struct SeqHistory {
         static constexpr size_t SIZE = DMQ_SEQ_HISTORY_SIZE;
-        std::array<uint16_t, SIZE> buffer;
-        std::array<dmq::TimePoint, SIZE> received;
-        std::array<bool, SIZE> valid;
+        std::array<uint16_t, SIZE> buffer{};
+        std::array<dmq::TimePoint, SIZE> received{};
+        std::array<bool, SIZE> valid{};
         size_t head = 0;
 
-        SeqHistory() { valid.fill(false); }
+        SeqHistory() = default;
 
         bool is_duplicate(uint16_t seq, dmq::TimePoint now, dmq::Duration expiry) {
             for (size_t i = 0; i < SIZE; ++i) {

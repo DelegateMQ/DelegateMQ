@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_ASYNC_H
-#define _DELEGATE_ASYNC_H
+#ifndef DMQ_DELEGATE_ASYNC_H
+#define DMQ_DELEGATE_ASYNC_H
 
 // DelegateAsync.h
 // @see https://github.com/DelegateMQ/DelegateMQ

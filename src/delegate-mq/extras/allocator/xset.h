@@ -1,5 +1,5 @@
-#ifndef _XSET_H
-#define _XSET_H
+#ifndef DMQ_XSET_H
+#define DMQ_XSET_H
 
 #include "stl_allocator.h"
 #include <set>

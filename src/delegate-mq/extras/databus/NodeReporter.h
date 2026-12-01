@@ -61,6 +61,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -465,11 +466,17 @@ private:
                      static_cast<unsigned>(remaining));
     }
 
-    template <typename... Args>
-    void SetLastEvent(const char* format, Args... args)
+#if defined(__GNUC__) || defined(__clang__)
+    void SetLastEvent(const char* format, ...) __attribute__((format(__printf__, 2, 3)))
+#else
+    void SetLastEvent(const char* format, ...)
+#endif
     {
         dmq::LockGuard<dmq::Mutex> lock(m_dataMutex);
-        snprintf(m_lastEvent, sizeof(m_lastEvent), format, args...);
+        va_list args;
+        va_start(args, format);
+        vsnprintf(m_lastEvent, sizeof(m_lastEvent), format, args);
+        va_end(args);
     }
 
     dmq::os::Thread m_thread;

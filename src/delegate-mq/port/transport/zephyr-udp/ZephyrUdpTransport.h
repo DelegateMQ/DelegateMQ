@@ -124,7 +124,7 @@ public:
         {
             m_addr.sin_addr.s_addr = INADDR_ANY;
 
-            if (zsock_bind(m_socket, (struct sockaddr*)&m_addr, sizeof(m_addr)) < 0)
+            if (zsock_bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
             {
                 // printk("Bind failed: %d\n", errno);
                 Close();
@@ -208,8 +208,8 @@ public:
         size_t totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
         ssize_t sent = zsock_sendto(m_socket, m_sendBuffer, totalSize, 0,
-            (struct sockaddr*)&m_addr, sizeof(m_addr));
-        if (sent != (ssize_t)totalSize) return -1;
+            reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
+        if (sent != static_cast<ssize_t>(totalSize)) return -1;
 
         return 0;
     }
@@ -228,7 +228,7 @@ public:
         socklen_t addrLen = sizeof(fromAddr);
         
         ssize_t size = zsock_recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
         {
