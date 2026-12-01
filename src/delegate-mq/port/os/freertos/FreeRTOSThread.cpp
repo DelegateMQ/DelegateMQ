@@ -874,4 +874,47 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
 
 } // namespace dmq::os
 
+// Newlib's malloc/free are not thread-safe by default on bare-metal toolchains
+// (arm-none-eabi-gcc): its built-in __malloc_lock/__malloc_unlock call empty
+// retarget stubs unless the BSP overrides them. Provide weak FreeRTOS-backed
+// defaults so multi-task C++ allocations (std::shared_ptr, STL containers,
+// printf) don't corrupt the newlib heap. A BSP or app that defines strong
+// __malloc_lock/__malloc_unlock overrides these automatically; define
+// DMQ_NO_NEWLIB_MALLOC_LOCK to omit them (e.g. when using newlib
+// __retarget_lock_* hooks or a custom SMP heap lock). Skipped on ESP-IDF,
+// which ships its own multi-heap lock.
+#if defined(_NEWLIB_VERSION) && !defined(ESP_PLATFORM) && !defined(DMQ_NO_NEWLIB_MALLOC_LOCK)
+#include <reent.h>
+
+extern "C" __attribute__((weak)) void __malloc_lock(struct _reent* r)
+{
+    (void)r;
+#if (defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+    (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1))
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+        vTaskSuspendAll();
+#elif defined(INCLUDE_xTaskGetCurrentTaskHandle) && (INCLUDE_xTaskGetCurrentTaskHandle == 1)
+    if (xTaskGetCurrentTaskHandle() != nullptr)
+        vTaskSuspendAll();
+#else
+    vTaskSuspendAll();
+#endif
+}
+
+extern "C" __attribute__((weak)) void __malloc_unlock(struct _reent* r)
+{
+    (void)r;
+#if (defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+    (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1))
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+        (void)xTaskResumeAll();
+#elif defined(INCLUDE_xTaskGetCurrentTaskHandle) && (INCLUDE_xTaskGetCurrentTaskHandle == 1)
+    if (xTaskGetCurrentTaskHandle() != nullptr)
+        (void)xTaskResumeAll();
+#else
+    (void)xTaskResumeAll();
+#endif
+}
+#endif
+
 #endif // DMQ_THREAD_FREERTOS
