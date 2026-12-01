@@ -561,6 +561,19 @@ namespace dmq
     inline constexpr size_t SHM_MAX_PAYLOAD = DMQ_SHM_MAX_PAYLOAD;
     inline constexpr std::chrono::milliseconds SHM_RECV_TIMEOUT{ DMQ_SHM_RECV_TIMEOUT_MS };
 
+    /// @brief OpenAMP / Linux RPMsg transport defaults: max payload per datagram
+    /// (512 - 16 RPMsg hdr - 10 DmqHeader = 486), MCU RX ring slots (power of 2),
+    /// and Receive() timeout.
+    /// Override via DMQ_RPMSG_MAX_PAYLOAD / DMQ_RPMSG_RX_SLOTS /
+    /// DMQ_RPMSG_RECV_TIMEOUT_MS in DelegateMQConfig.h.
+    inline constexpr size_t RPMSG_MAX_PAYLOAD = DMQ_RPMSG_MAX_PAYLOAD;
+    inline constexpr size_t RPMSG_RX_SLOTS = DMQ_RPMSG_RX_SLOTS;
+    inline constexpr std::chrono::milliseconds RPMSG_RECV_TIMEOUT{ DMQ_RPMSG_RECV_TIMEOUT_MS };
+    static_assert(DMQ_RPMSG_MAX_PAYLOAD > 0 && DMQ_RPMSG_MAX_PAYLOAD <= 65535,
+        "DMQ_RPMSG_MAX_PAYLOAD must be 1 to 65535");
+    static_assert(DMQ_RPMSG_RX_SLOTS >= 2 && (DMQ_RPMSG_RX_SLOTS & (DMQ_RPMSG_RX_SLOTS - 1)) == 0,
+        "DMQ_RPMSG_RX_SLOTS must be a power of 2, at least 2");
+
     // --- MUTEX / LOCK SELECTION ---
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     // Windows / Linux / macOS / Qt / POSIX

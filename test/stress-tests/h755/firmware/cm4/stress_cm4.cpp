@@ -14,7 +14,7 @@
 #include "StressProtocol.h"
 #include "Shared.h"
 #include "BackpressureShmTransport.h"
-#include "HsemSignal.h"
+#include "port/transport/shm-ring/Stm32HsemSignal.h"
 
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
@@ -46,7 +46,7 @@ constexpr uint32_t ATTACH_POLL_MS      = 10;
 constexpr int      PRIORITY_LINK       = 4;
 constexpr auto     WATCHDOG_TIMEOUT    = std::chrono::seconds(10);
 
-HsemSignal                     s_shmSignal(h755::HSEM_DOORBELL_M4, h755::HSEM_DOORBELL_M7);
+dmq::transport::Stm32HsemSignal s_shmSignal(h755::HSEM_DOORBELL_M4, h755::HSEM_DOORBELL_M7);
 h755::BackpressureShmTransport s_shmTransport;
 std::shared_ptr<Participant>   s_shmPart;
 
@@ -264,6 +264,10 @@ void InstallCrashHandlers() {}
 extern "C" DMQ_NORETURN void FaultHandler(const char* file, unsigned short line) { M4RecordFault(file, line); }
 extern "C" DMQ_NORETURN void WatchdogHandler(const char* threadName) { M4RecordFault(threadName, 0); }
 extern "C" void InstallCrashHandlers() {}
+
+// HSEM doorbell interrupt forwarding (CM4 uses HSEM2_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_shmSignal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM2_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
 
 extern "C" void StressCm4Main(void)
 {

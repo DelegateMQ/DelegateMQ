@@ -121,10 +121,51 @@ public:
         return n;
     }
 
+    /// @brief Reserve the next free slot for in-place writing (avoids a stack
+    /// copy for large `T`, e.g. packet buffers in an ISR). Producer only.
+    /// Follow every non-null return with `CommitPush()`.
+    /// @return pointer to the writable slot, or `nullptr` if full (counted).
+    T* TryAcquirePush()
+    {
+        const uint32_t head = m_head.load(std::memory_order_relaxed);
+        const uint32_t tail = m_tail.load(std::memory_order_acquire);
+        if (head - tail == N) {
+            CountDropped(1);
+            return nullptr;
+        }
+        return &m_buf[head & MASK];
+    }
+
+    /// @brief Publish the slot returned by `TryAcquirePush()`. Producer only.
+    void CommitPush()
+    {
+        const uint32_t head = m_head.load(std::memory_order_relaxed);
+        m_head.store(head + 1, std::memory_order_release);
+    }
+
     /// @brief Values dropped because the ring was full. Read from either side.
     uint32_t GetDroppedCount() const { return m_dropped.load(std::memory_order_relaxed); }
 
     // --- Consumer side -------------------------------------------------------
+
+    /// @brief Peek the oldest value in place without copying. Consumer only.
+    /// Follow a non-null return with `CommitPop()` once done reading.
+    /// @return pointer to the oldest slot, or `nullptr` if empty.
+    const T* TryPeekPop() const
+    {
+        const uint32_t tail = m_tail.load(std::memory_order_relaxed);
+        const uint32_t head = m_head.load(std::memory_order_acquire);
+        if (head == tail)
+            return nullptr;
+        return &m_buf[tail & MASK];
+    }
+
+    /// @brief Release the slot returned by `TryPeekPop()`. Consumer only.
+    void CommitPop()
+    {
+        const uint32_t tail = m_tail.load(std::memory_order_relaxed);
+        m_tail.store(tail + 1, std::memory_order_release);
+    }
 
     /// @brief Take the oldest value. Consumer only.
     /// @return false if the ring was empty (value unchanged).

@@ -18,7 +18,7 @@
 #include "StressProtocol.h"
 #include "Shared.h"
 #include "BackpressureShmTransport.h"
-#include "HsemSignal.h"
+#include "port/transport/shm-ring/Stm32HsemSignal.h"
 #include "system.h"
 #include "board.h"
 #include "net.h"
@@ -132,7 +132,7 @@ private:
 };
 
 // Static globals (live for lifetime of firmware)
-HsemSignal                     s_shmSignal(h755::HSEM_DOORBELL_M7, h755::HSEM_DOORBELL_M4);
+dmq::transport::Stm32HsemSignal s_shmSignal(h755::HSEM_DOORBELL_M7, h755::HSEM_DOORBELL_M4);
 h755::BackpressureShmTransport s_shmTransport;
 UdpTransport                   s_udpSub;
 BackpressureUdpTransport       s_udpPub;
@@ -452,6 +452,10 @@ static void SharedPrepare()
     shared.m4Fault.magic = 0u;
     __DSB();
 }
+
+// HSEM doorbell interrupt forwarding (CM7 uses HSEM1_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_shmSignal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM1_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
 
 int main()
 {

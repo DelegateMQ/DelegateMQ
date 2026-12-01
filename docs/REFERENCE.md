@@ -56,7 +56,8 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | `ServiceLink` + `RequestResult<T>` | `dmq::databus` | Confirmed request/reply RPC sharing a `Participant` link (`Request` blocking, `RequestAsync` non-blocking, `Serve`, `RequestStatus`) | `DMQ_DATABUS` + thread ports |
 | `DeadlineSubscription<T>` | `dmq::databus` | Detects silent/stalled DataBus publishers via `Timer` | `DMQ_DATABUS` |
 | `ReliableTransport` + `RetryMonitor` + `TransportMonitor` | `dmq::util` | Adds sequence numbers, ACK tracking, timeouts, and bounded retries over unreliable transports (UDP, UART, SHM) | Thread ports |
-| `ShmRingTransport<Slots, MaxPayload>` | `dmq::transport` | Header-only lock-free dual-ring shared-memory `ITransport` for dual-core AMP MCUs (`IShmSignal` doorbell) or IPC (`Win32ShmTransport` / `LinuxShmTransport`) | **Explicit include:** `port/transport/shm-ring/ShmRingTransport.h` |
+| `ShmRingTransport<Slots, MaxPayload>` + `Stm32HsemSignal` | `dmq::transport` | Header-only lock-free dual-ring shared-memory `ITransport` for dual-core AMP MCUs (`IShmSignal` doorbell, incl. hardware-verified `Stm32HsemSignal` for STM32H7) or IPC (`Win32ShmTransport` / `LinuxShmTransport`) | **Explicit include:** `port/transport/shm-ring/ShmRingTransport.h`, `Stm32HsemSignal.h` |
+| `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` | `dmq::transport` | Header-only RPMsg `ITransport` pair for Linux (Cortex-A `/dev/rpmsgX`) <-> MCU (Cortex-M OpenAMP `rpmsg_endpoint`) AMP SoCs *(unit-tested; not yet hardware-validated)* | **Explicit include:** `port/transport/openamp-rpmsg/OpenAmpRpmsgTransport.h`, `port/transport/linux-rpmsg/LinuxRpmsgTransport.h` |
 | `FramedStreamTransport` | `dmq::transport` | Length + CRC-16 framing over any byte stream (base for `SerialTransport` and `Stm32UartTransport`) | **Explicit include:** `port/transport/framed-stream/FramedStreamTransport.h` |
 | `raw::Serializer<Sig>` | `dmq::serialization::raw` | Zero-dependency raw byte copy serializer for trivially copyable types when both peers share an ABI | Always (`DelegateMQ.h`) |
 
@@ -96,7 +97,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 Full selection matrices live in [CHOOSING.md](CHOOSING.md) and implementation details in [PORTING.md](PORTING.md).
 
 - **OS / Threading (`DMQ_THREAD_*`):** `STDLIB`, `WIN32`, `POSIX`, `QT`, `FREERTOS`, `THREADX`, `ZEPHYR`, `CMSIS_RTOS2`, `NUTTX`, `NONE` (bare metal)
-- **Transports (`DMQ_TRANSPORT_*`):** `WIN32_UDP`, `WIN32_TCP`, `WIN32_PIPE`, `LINUX_UDP`, `LINUX_TCP`, `LINUX_UDS`, `ZEROMQ`, `NNG`, `MQTT`, `SERIAL_PORT`, `ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`, `THREADX_UDP`, `ZEPHYR_UDP`, `STM32_UART`, `NONE` — plus header-only `ShmRingTransport`, `Win32ShmTransport`, `LinuxShmTransport`
+- **Transports (`DMQ_TRANSPORT_*`):** `WIN32_UDP`, `WIN32_TCP`, `WIN32_PIPE`, `LINUX_UDP`, `LINUX_TCP`, `LINUX_UDS`, `ZEROMQ`, `NNG`, `MQTT`, `SERIAL_PORT`, `ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`, `THREADX_UDP`, `ZEPHYR_UDP`, `STM32_UART`, `NONE` — plus header-only `ShmRingTransport` (`Stm32HsemSignal`), `Win32ShmTransport`, `LinuxShmTransport`, `OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`
 - **Serializers (`DMQ_SERIALIZE_*`):** `SERIALIZE` (built-in), `MSGPACK`, `RAPIDJSON`, `CEREAL`, `BITSERY`, `NONE` — plus always-available `raw::Serializer`
 
 ---
@@ -116,6 +117,7 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_NETWORK_NODE_MAX_PEERS` / `_TOPICS` | `4` / `16` | Fixed per-`NetworkNode` peer and topic capacities |
 | `DMQ_SERVICE_MAX_PENDING` / `_SERVICES` / `_ROUTES` | `8` / `8` / `4` | Fixed `ServiceLink` table capacities |
 | `DMQ_SHM_SLOT_COUNT` / `_MAX_PAYLOAD` | `16` / `256` | `ShmRingTransport` ring depth and slot payload bytes |
+| `DMQ_RPMSG_MAX_PAYLOAD` / `_RX_SLOTS` | `486` / `16` | `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` max payload (512 - 16 - 10) and MCU RX ring depth |
 | `DMQ_UART_RX_RING_SIZE` / `_MAX_PAYLOAD` | `1024` / `512` | Framed UART/serial RX ring and max frame payload |
 | `DMQ_RETRY_MONITOR_MAX_RETRIES` / `DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC` | `3` / `2` | Default reliable-delivery retry count and ACK timeout (s) |
 | `DMQ_LOG_LEVEL` / `DMQ_LOG_LINE_SIZE` | `3` (INF) / `128` | Compiled-in log verbosity (0–4) and stack line buffer |

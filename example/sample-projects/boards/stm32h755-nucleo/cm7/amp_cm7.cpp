@@ -8,7 +8,7 @@
 /// then a burst of as many calls as the M4's ring holds, sent back to back.
 
 #include "amp.h"
-#include "HsemSignal.h"
+#include "port/transport/shm-ring/Stm32HsemSignal.h"
 #include "bsp.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
@@ -29,7 +29,7 @@ constexpr uint32_t CPU_MHZ = 400;
 raw::Serializer<void(amp::Command)> s_commandSer;
 raw::Serializer<void(amp::Telemetry)> s_telemetrySer;
 
-HsemSignal s_signal(amp::HSEM_DOORBELL_M7, amp::HSEM_DOORBELL_M4);
+dmq::transport::Stm32HsemSignal s_signal(amp::HSEM_DOORBELL_M7, amp::HSEM_DOORBELL_M4);
 amp::Transport s_transport;
 
 // Written by the receive task, read by the test task: after the reply
@@ -236,3 +236,7 @@ static int RunLinkTest()
     printf(status == 0 ? "  -> AMP LINK PASSED\n" : "  -> AMP LINK FAILED\n");
     return status;
 }
+
+// HSEM doorbell interrupt forwarding (CM7 uses HSEM1_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_signal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM1_IRQHandler(void) { HAL_HSEM_IRQHandler(); }

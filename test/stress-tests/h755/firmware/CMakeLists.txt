@@ -127,7 +127,6 @@ list(FILTER DMQ_COMPILED_SOURCES INCLUDE REGEX ".*\\.(c|cpp)$")
 
 set(STRESS_SHARED_SOURCES
     common/Shared.cpp
-    common/HsemSignal.cpp
     ${DMQ_COMPILED_SOURCES}
     ${FREERTOS_COMPILED_SOURCES}
 )

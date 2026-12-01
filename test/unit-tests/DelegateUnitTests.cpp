@@ -1311,6 +1311,7 @@ extern void TimerDelegateTests();
 extern void IsrDelegateTests();
 extern void ShmRingTransportTests();
 extern void ShmOsTransportTests();
+extern void RpmsgTransportTests();
 extern void FramedStreamTransportTests();
 extern void LogTests();
 extern void ErrorTests();
@@ -1345,6 +1346,7 @@ void RunDelegateUnitTests()
 		IsrDelegateTests();
 		ShmRingTransportTests();
 		ShmOsTransportTests();
+		RpmsgTransportTests();
 		FramedStreamTransportTests();
 		LogTests();
 		ErrorTests();

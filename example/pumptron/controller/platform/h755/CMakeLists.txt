@@ -145,7 +145,6 @@ set(PUMPTRON_SHARED_SOURCES
     ${PUMPTRON_COMMON_SOURCES}
     "${PUMPTRON_CONTROLLER_DIR}/util/Logger.cpp"
     common/Shared.cpp
-    common/HsemSignal.cpp
     ${DMQ_COMPILED_SOURCES}
     ${FREERTOS_COMPILED_SOURCES}
 )

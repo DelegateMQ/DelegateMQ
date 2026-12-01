@@ -15,7 +15,7 @@ Write a function call once, then choose where it runs: on the calling thread, on
 - **Location is configuration.** Moving a handler to another thread or another CPU changes where the delegate is created, not the calling code. Multi-hop systems (PC ⇄ Ethernet ⇄ MCU ⇄ shared memory ⇄ second core) use the same API, with nodes relaying topics between links.
 - **Embedded code on the PC.** The same application code runs on Windows or Linux and on the target, so most of a design is built and tested without hardware.
 - **Portable.** Bare metal, FreeRTOS, ThreadX, Zephyr and more, Windows and Linux; any transport (UDP, TCP, serial, shared memory, MQTT, ...) and any serializer.
-- **Built for MCUs.** No external dependencies, works with `-fno-exceptions` and `-fno-rtti`, heap-free with static fixed-block pools and static thread stacks and queues.
+- **Built for MCUs.** No external dependencies, works with `-fno-exceptions` and `-fno-rtti`, heap-free with static fixed-block pools and static thread stacks and queues. Bare-metal Cortex-M0 builds fit under 20 KB flash and 1 KB static RAM (`-Os`, including `Signal`, `Timer`, `IsrDelegate` and `SpscRing`).
 
 A C++17 library with a header-only core plus optional components: **delegates and signals** (sync, async, blocking or fire-and-forget), **remote calls (RPC)** between processes and processors, and **DataBus**, DDS-style publish/subscribe with quality-of-service options. Unit-tested, full source, MIT license.
 

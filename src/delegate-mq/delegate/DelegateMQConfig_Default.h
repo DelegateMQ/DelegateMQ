@@ -230,6 +230,19 @@
     #define DMQ_SHM_RECV_TIMEOUT_MS         100
 #endif
 
+// OpenAMP / Linux RPMsg transports (OpenAmpRpmsgTransport, LinuxRpmsgTransport):
+// max payload per datagram (default 486 = 512 - 16 RPMsg hdr - 10 DmqHeader),
+// MCU RX ring slot count (power of 2, >= 2), and default Receive() timeout.
+#ifndef DMQ_RPMSG_MAX_PAYLOAD
+    #define DMQ_RPMSG_MAX_PAYLOAD           486
+#endif
+#ifndef DMQ_RPMSG_RX_SLOTS
+    #define DMQ_RPMSG_RX_SLOTS              16
+#endif
+#ifndef DMQ_RPMSG_RECV_TIMEOUT_MS
+    #define DMQ_RPMSG_RECV_TIMEOUT_MS       100
+#endif
+
 // Maximum number of distinct fixed-block allocator buckets (heap-blocks mode only).
 // Each unique power-of-two allocation size gets one bucket. Most applications use
 // 8-12 distinct sizes; raise this only if xallocator's ASSERT fires at runtime.

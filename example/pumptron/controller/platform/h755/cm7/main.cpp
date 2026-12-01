@@ -40,7 +40,7 @@
 #include "board.h"
 #include "net.h"
 #include "Shared.h"
-#include "HsemSignal.h"
+#include "port/transport/shm-ring/Stm32HsemSignal.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
@@ -68,7 +68,7 @@ constexpr int PRIORITY_DIAGNOSTICS = 2;                 // below the links and t
 constexpr uint32_t CONSOLE_STACK_WORDS = 768;
 constexpr uint32_t CONSOLE_POLL_MS = 20;
 
-HsemSignal s_signal(h755::HSEM_DOORBELL_M7, h755::HSEM_DOORBELL_M4);
+dmq::transport::Stm32HsemSignal s_signal(h755::HSEM_DOORBELL_M7, h755::HSEM_DOORBELL_M4);
 ShmLink* s_shmLink = nullptr;
 
 void ShmRxTask(void*)
@@ -294,6 +294,10 @@ void StartupTask(void*)
 }
 
 } // namespace
+
+// HSEM doorbell interrupt forwarding (CM7 uses HSEM1_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_signal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM1_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
 
 // DelegateMQ's fault entry points (DMQ_CUSTOM_FAULT_HANDLER)
 namespace dmq::util {

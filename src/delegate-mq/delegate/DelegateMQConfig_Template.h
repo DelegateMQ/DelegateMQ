@@ -245,6 +245,16 @@
 #define DMQ_SHM_MAX_PAYLOAD             256
 #define DMQ_SHM_RECV_TIMEOUT_MS         100
 
+/// OpenAMP / Linux RPMsg transports (OpenAmpRpmsgTransport, LinuxRpmsgTransport):
+/// max payload per datagram (default 486 = 512-byte RPMsg buffer - 16-byte RPMsg
+/// header - 10-byte DmqHeader), MCU RX SpscRing slot count (power of 2, >= 2),
+/// and the default Receive() wait timeout.
+/// Footprint per MCU instance: about RX_SLOTS x (MAX_PAYLOAD + 12) + 2 x MAX_PAYLOAD
+/// bytes (~9 KB at defaults); reduce RX_SLOTS or MAX_PAYLOAD on tight MCUs.
+#define DMQ_RPMSG_MAX_PAYLOAD           486
+#define DMQ_RPMSG_RX_SLOTS              16
+#define DMQ_RPMSG_RECV_TIMEOUT_MS       100
+
 /// serialize (msg_serialize.h, DMQ_SERIALIZE_SERIALIZE): max string length and max
 /// container element count, on write and on read. Both must be <= 65535 (16-bit
 /// length field on the wire). Raising them also raises how much a received message

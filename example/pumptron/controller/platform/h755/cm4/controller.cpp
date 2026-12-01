@@ -27,7 +27,7 @@
 #include "util/Topology.h"
 #include "H755Board.h"
 #include "Shared.h"
-#include "HsemSignal.h"
+#include "port/transport/shm-ring/Stm32HsemSignal.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -45,7 +45,7 @@ constexpr uint32_t STARTUP_STACK_WORDS = 1024;
 constexpr uint32_t LINK_RX_STACK_WORDS = 1536;
 constexpr uint32_t ATTACH_POLL_MS = 10;
 
-HsemSignal s_signal(h755::HSEM_DOORBELL_M4, h755::HSEM_DOORBELL_M7);
+dmq::transport::Stm32HsemSignal s_signal(h755::HSEM_DOORBELL_M4, h755::HSEM_DOORBELL_M7);
 ControllerLink* s_link = nullptr;
 
 void LinkRxTask(void*)
@@ -178,6 +178,10 @@ extern "C" [[noreturn]] void M4RecordFault(const char* file, unsigned line)
     __DSB();
     BlinkFault();
 }
+
+// HSEM doorbell interrupt forwarding (CM4 uses HSEM2_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_signal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM2_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
 
 // DelegateMQ's fault entry points (DMQ_CUSTOM_FAULT_HANDLER)
 namespace dmq::util {
