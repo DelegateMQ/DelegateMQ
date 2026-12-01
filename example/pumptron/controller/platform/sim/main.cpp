@@ -6,7 +6,7 @@
  * Win32/POSIX simulator port, with two substitutions made here and nowhere
  * else:
  *   - SimBoard instead of F4Board (no real sensors/LEDs)
- *   - NetworkNode<UDP> instead of SerialLink<Stm32UartTransport>
+ *   - NetworkNode<UDP> instead of LinkNode<Stm32UartTransport>
  *
  * Start the GUI with `--udp` to talk to this process.
  */

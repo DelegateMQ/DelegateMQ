@@ -6,7 +6,7 @@
  * The pump controller runs on the Cortex-M4 (cm4/controller.cpp), the same
  * code as on the other targets. This core is the network side:
  *   - Ethernet and lwIP, its address from DHCP (net.c, ethernetif.c)
- *   - the link to the M4: Pumptron's SerialLink over ShmRingTransport in
+ *   - the link to the M4: LinkNode over ShmRingTransport in
  *     SRAM4, a hardware semaphore interrupt as each core's doorbell. Wired
  *     the way the GUI wires its link (ConfigureGuiLink()).
  *   - the link to the GUI: a UDP NetworkNode, wired the way the controller
@@ -26,6 +26,7 @@
  */
 
 #include "DelegateMQ.h"
+#include "extras/databus/LinkNode.h"
 #include "extras/databus/NetworkNode.h"
 #include "extras/databus/SpyReporter.h"
 #include "extras/databus/SpyLogSink.h"
@@ -33,7 +34,6 @@
 #include "extras/util/LogSinks.h"
 #include "extras/util/ThreadMonitor.h"
 #include "extras/util/ThreadMonitorSer.h"
-#include "util/SerialLink.h"
 #include "util/Topology.h"
 #include "util/Stringifiers.h"
 #include "system.h"
@@ -52,7 +52,7 @@
 #endif
 
 using namespace pumptron;
-using ShmLink = SerialLink<h755::ShmTransport>;
+using ShmLink = dmq::databus::LinkNode<h755::ShmTransport>;
 using GuiLink = dmq::databus::NetworkNode<dmq::transport::UdpTransport>;
 
 namespace {
@@ -75,8 +75,10 @@ void ShmRxTask(void*)
 {
     // Each Poll() sleeps on the doorbell until the M4 sends (up to the
     // transport's receive timeout)
-    for (;;)
-        s_shmLink->Poll(1);
+    for (;;) {
+        if (s_shmLink->Poll(1) < 0)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 /// The GUI's GetStatus, answered by the controller on the M4. On the

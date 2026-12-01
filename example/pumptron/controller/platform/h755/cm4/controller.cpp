@@ -6,7 +6,7 @@
  * targets, with two substitutions made here and nowhere else:
  *   - H755Board (die temperature, user button, LEDs) instead of
  *     SimBoard/F4Board/Esp32Board
- *   - SerialLink over shared memory (ShmRingTransport in SRAM4, a hardware
+ *   - LinkNode over shared memory (ShmRingTransport in SRAM4, a hardware
  *     semaphore interrupt as the doorbell) to the Cortex-M7, instead of RS-232
  *     or UDP. The M7 is the gateway: it relays this link to the GUI over
  *     Ethernet (cm7/main.cpp), so to the GUI it is the controller.
@@ -18,12 +18,12 @@
  */
 
 #include "DelegateMQ.h"
+#include "extras/databus/LinkNode.h"
 #include "extras/util/LogSinks.h"
 #include "extras/util/ThreadMonitor.h"
 #include "extras/util/ThreadMonitorSer.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
-#include "util/SerialLink.h"
 #include "util/Topology.h"
 #include "H755Board.h"
 #include "Shared.h"
@@ -37,7 +37,7 @@
 #include <cstring>
 
 using namespace pumptron;
-using ControllerLink = SerialLink<h755::ShmTransport>;
+using ControllerLink = dmq::databus::LinkNode<h755::ShmTransport>;
 
 namespace {
 
@@ -52,8 +52,10 @@ void LinkRxTask(void*)
 {
     // Each Poll() sleeps on the doorbell until the M7 sends (up to the
     // transport's receive timeout)
-    for (;;)
-        s_link->Poll(1);
+    for (;;) {
+        if (s_link->Poll(1) < 0)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 void StartupTask(void*)

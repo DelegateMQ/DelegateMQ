@@ -1,0 +1,594 @@
+#ifndef DMQ_LINK_NODE_H
+#define DMQ_LINK_NODE_H
+
+/// @file LinkNode.h
+/// @brief Point-to-point DataBus link over a single full-duplex transport.
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @details
+/// `dmq::databus::NetworkNode` is built around address/port transports (UDP):
+/// one listen socket plus one socket per peer. Point-to-point full-duplex
+/// transports — UART (`SerialTransport`, `Stm32UartTransport`), shared-memory
+/// rings (`ShmRingTransport`, `Win32ShmTransport`, `LinuxShmTransport`), or
+/// RPMsg (`OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`) — carry both
+/// directions to exactly one peer over a single transport object.
+///
+/// `LinkNode` provides the same `Send<T>()`, `Receive<T>()`, `Services()`,
+/// `Reliability`, `Delivery`, and status-signal API as `NetworkNode`, so
+/// topology and error-reporting code can be written once as a template and
+/// applied to either link type.
+///
+/// @code
+/// // Example (UART or shared-memory peer):
+/// dmq::databus::LinkNode<dmq::transport::SerialTransport> link;
+/// link.GetTransport().Create("COM3", 115200);
+/// link.Send<CommandMsg>("pump/cmd", RID_CMD, serCmd, dmq::databus::Reliability::RELIABLE);
+/// link.Receive<TelemetryMsg>("pump/tlm", RID_TLM, serTlm);
+/// link.Start("Controller", decltype(link)::RecvMode::INTERNAL_THREAD);
+/// @endcode
+///
+/// Reliability tiers (same as `NetworkNode`):
+/// - `Reliability::UNRELIABLE` — fire-and-forget (default).
+/// - `Reliability::RELIABLE`   — ACK + automatic retry via `RetryMonitor` /
+///                               `ReliableTransport`.
+///
+/// Delivery modes (same as `NetworkNode`):
+/// - `Delivery::LOCAL` — this node's subscribers only (default; cannot loop).
+/// - `Delivery::RELAY` — also forwarded out every other link that `Send()`s
+///                       the topic (for gateway/bridge nodes).
+///
+/// Threads:
+/// - Send thread (`GetSendThread()`): serializes and writes outgoing frames and
+///   runs `TransportMonitor::Process()` + `ServiceLink::ProcessTimeouts()` for
+///   retry and request deadlines. Configured with `FullPolicy::DROP` — a
+///   stalled link drops outgoing frames rather than faulting the node (reported
+///   via `OnSendDropped`); `RELIABLE` frames already handed to `RetryMonitor`
+///   continue retrying.
+/// - Receive path:
+///   - `RecvMode::INTERNAL_THREAD` — an internal timer-driven receive thread
+///     (`GetRecvThread()`) calls `Poll()` periodically; suited to transports
+///     whose `Receive()` returns on a short timeout (e.g. `SerialTransport`).
+///   - `RecvMode::EXTERNAL_POLL` — the caller drives `Poll()` from its own
+///     task; suited to transports whose `Receive()` blocks until an interrupt
+///     or doorbell wakes it (e.g. `Stm32UartTransport`, `ShmRingTransport`).
+///     `Poll()` returns `-1` when the link is not running (before `Start()` or
+///     after `Stop()`), so the polling task can exit or sleep instead of
+///     spinning; `>= 0` is the number of frames processed (`0` = idle).
+///
+/// Participant budget: each `LinkNode` registers two outbound participants
+/// (reliable and unreliable) with `DataBus` out of `dmq::MAX_PARTICIPANTS`.
+///
+/// Topic ordering: `Receive()` and `Send()` may be called before or after
+/// `Start()` in any order; registrations are stored and applied retroactively.
+///
+/// @tparam Transport  `ITransport`-derived full-duplex transport with
+///                    `SetTransportMonitor(dmq::transport::ITransportMonitor*)`
+///                    and `Close()`. The owner calls its platform-specific
+///                    `Create()` via `GetTransport()` before `Start()`.
+///                    For transports whose auto-ACK send path is opt-in (such
+///                    as `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport`),
+///                    call `GetTransport().SetSendTransport(&GetTransport())`
+///                    before `Start()` when using `Reliability::RELIABLE`.
+/// @tparam MaxTopics  Maximum in- or out-topics each (fixed allocation).
+///                    Defaults to `dmq::NETWORK_NODE_MAX_TOPICS`.
+
+#include "NetworkNode.h"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <type_traits>
+#include <utility>
+
+#if !defined(DMQ_HAS_THREADING)
+    #error "LinkNode sends on its own thread: it needs a thread port (DMQ_THREAD_*)"
+#endif
+
+namespace dmq::databus {
+
+namespace detail {
+template <typename T, typename = void>
+struct HasLinkNodeTransportApi : std::false_type {};
+
+template <typename T>
+struct HasLinkNodeTransportApi<T, std::void_t<
+    decltype(std::declval<T&>().SetTransportMonitor(
+        static_cast<dmq::transport::ITransportMonitor*>(nullptr))),
+    decltype(std::declval<T&>().Close())>> : std::true_type {};
+} // namespace detail
+
+/// @brief Single-peer DataBus link node for any full-duplex ITransport.
+template <typename Transport, size_t MaxTopics = dmq::NETWORK_NODE_MAX_TOPICS>
+class LinkNode {
+    static_assert(std::is_base_of<dmq::transport::ITransport, Transport>::value,
+                  "LinkNode: Transport must derive from dmq::transport::ITransport");
+    static_assert(detail::HasLinkNodeTransportApi<Transport>::value,
+                  "LinkNode: Transport must provide SetTransportMonitor(dmq::transport::ITransportMonitor*) and Close()");
+
+    using TransportMonitor  = dmq::util::TransportMonitor;
+    using RetryMonitor      = dmq::util::RetryMonitor;
+    using ReliableTransport = dmq::util::ReliableTransport;
+
+public:
+    /// Default interval for TransportMonitor::Process() and ServiceLink timeout sweeps.
+    /// Override globally via DMQ_LINK_NODE_MONITOR_PERIOD_MS or per Start() call.
+    static constexpr dmq::Duration DEFAULT_MONITOR_PERIOD =
+        std::chrono::milliseconds(dmq::LINK_NODE_MONITOR_PERIOD_MS);
+    /// Default receive poll interval when started in RecvMode::INTERNAL_THREAD.
+    /// Override globally via DMQ_LINK_NODE_RECV_POLL_PERIOD_MS or per Start() call.
+    static constexpr dmq::Duration DEFAULT_RECV_POLL_PERIOD =
+        std::chrono::milliseconds(dmq::LINK_NODE_RECV_POLL_PERIOD_MS);
+
+    /// Fired when the unacked-message cap is exceeded (TransportMonitor::OnCapExceeded).
+    /// Same signature as NetworkNode: (peerName, count).
+    dmq::Signal<void(const dmq::xstring&, size_t)> OnPeerCapExceeded;
+
+    /// Fired when TransportMonitor::Process() cannot drain expired entries in one pass.
+    /// Same signature as NetworkNode: (peerName, remaining).
+    dmq::Signal<void(const dmq::xstring&, size_t)> OnPeerPendingExceeded;
+
+    /// Fired when a RELIABLE message exhausts its retry budget without being ACKed.
+    /// Same signature as NetworkNode: (peerName, remoteId, seqNum).
+    dmq::Signal<void(const dmq::xstring&, dmq::DelegateRemoteId, uint16_t)> OnDeliveryFailed;
+
+    /// Fired on every per-attempt send status for a RELIABLE message (SUCCESS or TIMEOUT).
+    /// Same signature as NetworkNode: (peerName, remoteId, seqNum, status).
+    dmq::Signal<void(const dmq::xstring&, dmq::DelegateRemoteId, uint16_t, TransportMonitor::Status)> OnPeerSendStatus;
+
+    /// Fired when a received frame is dropped as a duplicate (Participant::OnDuplicateDropped).
+    /// Called outside LinkNode's lock. Same signature as NetworkNode: (remoteId, seqNum, senderNodeId).
+    dmq::Signal<void(dmq::DelegateRemoteId, uint16_t, uint8_t)> OnDuplicateDropped;
+
+    /// Fired (on the publishing thread) when an outgoing frame is dropped
+    /// because the send thread queue is full (FullPolicy::DROP).
+    dmq::Signal<void(size_t)> OnSendDropped;
+
+    /// Who drives the receive path.
+    enum class RecvMode {
+        INTERNAL_THREAD, ///< LinkNode starts its own timer-driven receive thread.
+        EXTERNAL_POLL    ///< Caller drives Poll() from its own task/thread.
+    };
+
+    /// @brief Construct a LinkNode.
+    /// @param name Optional thread-name prefix (default `"Link"` -> `"LinkTx"` / `"LinkRx"`).
+    ///             Pass distinct names when a process owns multiple LinkNodes so
+    ///             ThreadMonitor, dmq-thread, and watchdog reports distinguish them.
+    explicit LinkNode(const char* name = "Link")
+        : m_txName(MakeThreadName(name, "Tx"))
+        , m_rxName(MakeThreadName(name, "Rx"))
+        , m_sendThread(m_txName.data(), dmq::DEFAULT_QUEUE_SIZE, dmq::os::FullPolicy::DROP)
+        , m_recvThread(m_rxName.data(), dmq::DEFAULT_QUEUE_SIZE, dmq::os::FullPolicy::DROP)
+    {
+    }
+
+    ~LinkNode() { Stop(); }
+
+    LinkNode(const LinkNode&)            = delete;
+    LinkNode& operator=(const LinkNode&) = delete;
+
+    /// @brief Underlying transport; call its platform-specific Create() before Start().
+    Transport& GetTransport() { return m_transport; }
+    const Transport& GetTransport() const { return m_transport; }
+
+    /// @brief Send thread, exposed so RTOS targets can set priority, stack, or
+    ///        core affinity before Start() or register with ThreadMonitor.
+    dmq::os::Thread& GetSendThread() { return m_sendThread; }
+
+    /// @brief Receive thread (used only in RecvMode::INTERNAL_THREAD), exposed
+    ///        for RTOS priority/stack/affinity setup and ThreadMonitor registration.
+    dmq::os::Thread& GetRecvThread() { return m_recvThread; }
+
+    /// @brief True while the link is running (between successful Start() and Stop()).
+    bool IsRunning() const
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        return m_running;
+    }
+
+    /// @brief Request/reply on this link (see ServiceLink.h), as NetworkNode::Services():
+    ///        set up before or after Start(); requests and replies go out RELIABLE.
+    ServiceLink& Services() { return m_services; }
+
+    /// @brief Wire the reliability stack, register with DataBus, and start link threads.
+    /// @param peerName        Name of the remote peer, passed to status signals and logs.
+    /// @param mode            Receive mode (INTERNAL_THREAD or EXTERNAL_POLL).
+    /// @param watchdog        Optional watchdog timeout for the link threads.
+    /// @param recvPollPeriod  Poll interval for INTERNAL_THREAD mode (ignored in EXTERNAL_POLL).
+    /// @param monitorPeriod   Interval for TransportMonitor::Process() and ServiceLink timeout sweeps.
+    /// @return true if the link is running.
+    /// @note One-shot: a LinkNode starts at most once. Calling Start() again while
+    ///       running returns true; calling it after a failed Start() or during/after
+    ///       Stop() returns false. If Start() fails, partial registrations are unwound
+    ///       and the underlying transport is closed; create a new LinkNode to retry.
+    bool Start(const char* peerName,
+               RecvMode mode,
+               std::optional<dmq::Duration> watchdog = std::nullopt,
+               dmq::Duration recvPollPeriod = DEFAULT_RECV_POLL_PERIOD,
+               dmq::Duration monitorPeriod  = DEFAULT_MONITOR_PERIOD)
+    {
+        bool startFailed = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_started) return m_running;
+            m_started = true;
+
+            m_peerName = peerName ? peerName : "";
+            m_stopping.store(false, std::memory_order_release);
+
+            // Reliability stack: raw transport <- TransportMonitor <- RetryMonitor <- ReliableTransport.
+            // The raw transport's Receive() removes ACKed sequence numbers from the
+            // monitor and auto-ACKs incoming data frames.
+            m_transport.SetTransportMonitor(&m_monitor);
+            m_retry.Init(m_transport, m_monitor);
+            m_reliable.Init(m_transport, m_retry);
+
+            m_capConn = m_monitor.OnCapExceeded.Connect(
+                dmq::MakeDelegate(this, &LinkNode::HandleCapExceeded));
+            m_pendingConn = m_monitor.OnPendingExceeded.Connect(
+                dmq::MakeDelegate(this, &LinkNode::HandlePendingExceeded));
+            m_sendStatusConn = m_monitor.OnSendStatus.Connect(
+                dmq::MakeDelegate(this, &LinkNode::HandleSendStatus));
+            m_deliveryFailedConn = m_retry.OnDeliveryFailed.Connect(
+                dmq::MakeDelegate(this, &LinkNode::HandleDeliveryFailed));
+
+            // One inbound participant (all incoming topics) and one outbound
+            // participant per reliability tier -- all sharing the one transport.
+            m_rxParticipant         = dmq::xmake_shared<Participant>(m_transport);
+            m_reliableParticipant   = dmq::xmake_shared<Participant>(m_reliable);
+            m_unreliableParticipant = dmq::xmake_shared<Participant>(m_transport);
+
+            m_rxErrorConn = DataBus::ForwardParticipantErrors(*m_rxParticipant);
+            m_dupDroppedConn = m_rxParticipant->OnDuplicateDropped.Connect(
+                dmq::MakeDelegate(this, &LinkNode::HandleDuplicateDropped));
+
+            for (size_t i = 0; i < m_inCount; ++i) {
+                m_inTopics[i].adder(m_inTopics[i].serializer, m_inTopics[i].topic,
+                                    m_inTopics[i].remoteId, *m_rxParticipant,
+                                    m_inTopics[i].delivery);
+            }
+
+            // Request/reply: in on the receive participant, out (to the one peer) reliable.
+            m_services.Attach(*m_rxParticipant);
+            m_services.AddRoute(0, m_reliable);
+            if (mode == RecvMode::INTERNAL_THREAD)
+                m_services.SetReceiveThread(&m_recvThread);
+
+            for (size_t i = 0; i < m_outCount; ++i)
+                ApplyOutgoing(m_outTopics[i]);
+
+            m_sendThread.SetDroppedHandler(dmq::MakeDelegate(this, &LinkNode::HandleSendDropped));
+            if (!m_sendThread.CreateThread(watchdog)) {
+                CleanupStartFailure(false);
+                startFailed = true;
+            } else if (mode == RecvMode::INTERNAL_THREAD) {
+                if (!m_recvThread.CreateThread(watchdog)) {
+                    CleanupStartFailure(true);
+                    startFailed = true;
+                } else {
+                    m_ownRecvThread = true;
+                }
+            }
+
+            if (!startFailed) {
+                m_reliableParticipant->SetSendThread(&m_sendThread);
+                m_unreliableParticipant->SetSendThread(&m_sendThread);
+                DataBus::AddParticipant(m_reliableParticipant);
+                DataBus::AddParticipant(m_unreliableParticipant);
+
+                // Publish running state before timers start so immediate ticks see m_running == true.
+                m_running = true;
+
+                // Retry/timeout bookkeeping runs on the send thread.
+                m_monitorConn = m_monitorTimer.OnExpired.Connect(
+                    dmq::util::MakeTimerDelegate(this, &LinkNode::ProcessMonitor, m_sendThread));
+                m_monitorTimer.Start(monitorPeriod);
+
+                if (m_ownRecvThread) {
+                    m_recvConn = m_recvTimer.OnExpired.Connect(
+                        dmq::util::MakeTimerDelegate(this, &LinkNode::PollTick, m_recvThread));
+                    m_recvTimer.Start(recvPollPeriod);
+                }
+            }
+        }
+
+        if (startFailed) {
+            m_transport.Close();
+            return false;
+        }
+        return true;
+    }
+
+    /// @brief Stop threads, unregister from DataBus, and close the transport.
+    void Stop()
+    {
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (!m_running) return;
+        }
+
+        // Detach services first with no lock held (waits for an active handler
+        // and completes in-flight requests with CANCELLED).
+        m_services.Detach();
+        m_services.ClearRoutes();
+
+        std::shared_ptr<Participant> reliablePart;
+        std::shared_ptr<Participant> unreliablePart;
+        bool ownRecv = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (!m_running) return;
+            m_running = false;
+            m_stopping.store(true, std::memory_order_release);
+            if (m_rxParticipant)
+                m_rxParticipant->SetStopping(true);
+            m_recvTimer.Stop();
+            m_monitorTimer.Stop();
+            reliablePart   = m_reliableParticipant;
+            unreliablePart = m_unreliableParticipant;
+            ownRecv        = m_ownRecvThread;
+        }
+
+        // Remove outbound participants from DataBus before exiting m_sendThread
+        // so new Publish() calls stop queueing work while the send thread drains.
+        DataBus::RemoveParticipant(reliablePart);
+        DataBus::RemoveParticipant(unreliablePart);
+
+        // Exit threads with no lock held: an already-queued PollTick/ProcessMonitor
+        // may still run to completion inside ExitThread() (see NetworkNode::Stop()).
+        if (ownRecv)
+            m_recvThread.ExitThread();
+        m_sendThread.ExitThread();
+
+        // Disconnect timer signals after the threads have drained their queues.
+        m_recvConn.Disconnect();
+        m_monitorConn.Disconnect();
+
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_reliableParticipant)
+                m_reliableParticipant->SetSendThread(nullptr);
+            if (m_unreliableParticipant)
+                m_unreliableParticipant->SetSendThread(nullptr);
+            m_rxErrorConn.Disconnect();
+            m_dupDroppedConn.Disconnect();
+            m_capConn.Disconnect();
+            m_pendingConn.Disconnect();
+            m_sendStatusConn.Disconnect();
+            m_deliveryFailedConn.Disconnect();
+            m_rxParticipant.reset();
+            m_reliableParticipant.reset();
+            m_unreliableParticipant.reset();
+        }
+
+        // Close outside m_mutex: Close() may wake or synchronize with an in-flight
+        // Receive() on an EXTERNAL_POLL caller without risking lock inversion.
+        m_transport.Close();
+    }
+
+    /// @brief Process up to `maxFrames` incoming frames.
+    /// @details Call repeatedly from a dedicated task when started with
+    ///          `RecvMode::EXTERNAL_POLL`. Blocks inside the transport's `Receive()`
+    ///          for as long as that transport blocks.
+    /// @return Number of frames successfully processed (`>= 0`; `0` means idle /
+    ///         no data), or `-1` if the link is not running (before `Start()` or
+    ///         after `Stop()`). An `EXTERNAL_POLL` loop should check for `< 0`
+    ///         (or `IsRunning()`) to exit or sleep instead of busy-spinning.
+    int Poll(int maxFrames = dmq::NETWORK_NODE_MAX_WORK)
+    {
+        std::shared_ptr<Participant> rxParticipant;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (!m_running) return -1;
+            rxParticipant = m_rxParticipant;
+        }
+        if (!rxParticipant) return -1;
+
+        static constexpr int MAX_CONSECUTIVE_RECV_ERRORS = 4;
+        int n = 0;
+        int consecutiveErrors = 0;
+        for (int i = 0; i < maxFrames; ++i) {
+            if (m_stopping.load(std::memory_order_acquire))
+                break;
+            const int res = rxParticipant->ProcessIncoming();
+            if (res == dmq::transport::ITransport::RECEIVE_NO_DATA)
+                break;
+            if (res < 0) {
+                if (++consecutiveErrors >= MAX_CONSECUTIVE_RECV_ERRORS)
+                    break;
+            } else {
+                consecutiveErrors = 0;
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    /// @brief Register a topic this node publishes to the peer.
+    /// @details May be called before or after Start().
+    template <typename T>
+    void Send(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId,
+              dmq::ISerializer<void(T)>& serializer,
+              Reliability rel = Reliability::UNRELIABLE)
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        DMQ_ASSERT_TRUE(m_outCount < MaxTopics);
+        DataBus::RegisterSerializer<T>(topic, serializer);
+        m_outTopics[m_outCount] = { topic, remoteId, rel };
+        if (m_reliableParticipant && m_unreliableParticipant)
+            ApplyOutgoing(m_outTopics[m_outCount]);
+        m_outCount++;
+    }
+
+    /// @brief Register a topic this node receives from the peer.
+    /// @details May be called before or after Start().
+    /// @param delivery LOCAL (default) or RELAY, as for NetworkNode::Receive().
+    template <typename T>
+    void Receive(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId,
+                 dmq::ISerializer<void(T)>& serializer,
+                 Delivery delivery = Delivery::LOCAL)
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        DMQ_ASSERT_TRUE(m_inCount < MaxTopics);
+        m_inTopics[m_inCount++] = {
+            topic, remoteId, static_cast<void*>(&serializer),
+            &detail::AddReceivedTopic<T>, delivery
+        };
+        if (m_rxParticipant)
+            detail::AddReceivedTopic<T>(&serializer, topic, remoteId, *m_rxParticipant, delivery);
+    }
+
+private:
+    static constexpr size_t THREAD_NAME_LEN = 32;
+
+    static std::array<char, THREAD_NAME_LEN> MakeThreadName(const char* prefix, const char* suffix)
+    {
+        std::array<char, THREAD_NAME_LEN> buf{};
+        const char* base = (prefix && *prefix) ? prefix : "Link";
+        std::snprintf(buf.data(), buf.size(), "%s%s", base, suffix);
+        return buf;
+    }
+
+    struct OutgoingTopic {
+        dmq::xstring          topic;
+        dmq::DelegateRemoteId remoteId    = 0;
+        Reliability           reliability = Reliability::UNRELIABLE;
+    };
+
+    using TopicAdder = void(*)(void*, const dmq::xstring&, dmq::DelegateRemoteId, Participant&, Delivery);
+
+    struct IncomingTopic {
+        dmq::xstring          topic;
+        dmq::DelegateRemoteId remoteId   = 0;
+        void*                 serializer = nullptr;
+        TopicAdder            adder      = nullptr;
+        Delivery              delivery   = Delivery::LOCAL;
+    };
+
+    void ApplyOutgoing(const OutgoingTopic& out)
+    {
+        if (out.reliability == Reliability::RELIABLE)
+            m_reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+        else
+            m_unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+    }
+
+    void CleanupStartFailure(bool sendThreadCreated)
+    {
+        if (sendThreadCreated)
+            m_sendThread.ExitThread();
+        m_services.Detach();
+        m_services.ClearRoutes();
+        m_rxErrorConn.Disconnect();
+        m_dupDroppedConn.Disconnect();
+        m_capConn.Disconnect();
+        m_pendingConn.Disconnect();
+        m_sendStatusConn.Disconnect();
+        m_deliveryFailedConn.Disconnect();
+        m_rxParticipant.reset();
+        m_reliableParticipant.reset();
+        m_unreliableParticipant.reset();
+        m_ownRecvThread = false;
+    }
+
+    void PollTick()
+    {
+        if (m_stopping.load(std::memory_order_acquire))
+            return;
+        Poll();
+    }
+
+    void ProcessMonitor()
+    {
+        if (m_stopping.load(std::memory_order_acquire))
+            return;
+        m_monitor.Process();
+        m_services.ProcessTimeouts();
+    }
+
+    void HandleCapExceeded(size_t n)
+    {
+        DMQ_LOG_WRN("LinkNode", "[%s] cap exceeded (%lu unacked messages)",
+                    m_peerName.c_str(), static_cast<unsigned long>(n));
+        OnPeerCapExceeded(m_peerName, n);
+    }
+
+    void HandlePendingExceeded(size_t n)
+    {
+        DMQ_LOG_WRN("LinkNode", "[%s] pending exceeded (%lu entries remain)",
+                    m_peerName.c_str(), static_cast<unsigned long>(n));
+        OnPeerPendingExceeded(m_peerName, n);
+    }
+
+    void HandleSendStatus(dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status)
+    {
+        if (status == TransportMonitor::Status::TIMEOUT) {
+            DMQ_LOG_WRN("LinkNode", "[%s] send TIMEOUT id=%u seq=%u (retry pending)",
+                        m_peerName.c_str(), static_cast<unsigned>(id), static_cast<unsigned>(seq));
+        }
+        OnPeerSendStatus(m_peerName, id, seq, status);
+    }
+
+    void HandleDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq)
+    {
+        DMQ_LOG_ERR("LinkNode", "[%s] delivery failed id=%u seq=%u (retries exhausted)",
+                    m_peerName.c_str(), static_cast<unsigned>(id), static_cast<unsigned>(seq));
+        OnDeliveryFailed(m_peerName, id, seq);
+    }
+
+    void HandleDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId)
+    {
+        OnDuplicateDropped(id, seq, nodeId);
+    }
+
+    void HandleSendDropped(size_t depth)
+    {
+        OnSendDropped(depth);
+    }
+
+    Transport                       m_transport;
+    TransportMonitor                m_monitor;
+    RetryMonitor                    m_retry;       // Init(m_transport, m_monitor)
+    ReliableTransport               m_reliable;    // Init(m_transport, m_retry)
+
+    std::shared_ptr<Participant>    m_rxParticipant;
+    std::shared_ptr<Participant>    m_reliableParticipant;
+    std::shared_ptr<Participant>    m_unreliableParticipant;
+    std::atomic<bool>               m_stopping{ false };
+
+    std::array<IncomingTopic, MaxTopics> m_inTopics{};
+    size_t m_inCount = 0;
+    std::array<OutgoingTopic, MaxTopics> m_outTopics{};
+    size_t m_outCount = 0;
+
+    // Declared before m_sendThread/m_recvThread so their buffers outlive the threads.
+    std::array<char, THREAD_NAME_LEN> m_txName{};
+    std::array<char, THREAD_NAME_LEN> m_rxName{};
+    dmq::os::Thread         m_sendThread;
+    dmq::os::Thread         m_recvThread;
+    bool                    m_ownRecvThread = false;
+    dmq::util::Timer        m_recvTimer;
+    dmq::util::Timer        m_monitorTimer;
+    dmq::ScopedConnection   m_recvConn;
+    dmq::ScopedConnection   m_monitorConn;
+    dmq::ScopedConnection   m_rxErrorConn;
+    dmq::ScopedConnection   m_dupDroppedConn;
+    dmq::ScopedConnection   m_capConn;
+    dmq::ScopedConnection   m_pendingConn;
+    dmq::ScopedConnection   m_sendStatusConn;
+    dmq::ScopedConnection   m_deliveryFailedConn;
+
+    dmq::xstring            m_peerName;
+    bool                    m_started = false;  ///< Set once by Start(); never cleared
+    bool                    m_running = false;
+    mutable dmq::RecursiveMutex m_mutex;
+
+    // Last: destroyed first, while the participants and transports it uses exist.
+    ServiceLink             m_services;
+};
+
+} // namespace dmq::databus
+
+#endif // DMQ_LINK_NODE_H

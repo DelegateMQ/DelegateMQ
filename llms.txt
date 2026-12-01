@@ -91,7 +91,7 @@ auto conn = dmq::databus::DataBus::Subscribe<float>(
 dmq::databus::DataBus::Publish<float>("sensor/temp", 25.5f);
 ```
 
-On bare metal (`DMQ_THREAD_NONE`, `DMQ_DATABUS` `ON`) local topics work in a super loop: `Publish()` runs the subscribers before it returns (sample `bare-metal/databus-local`). `NetworkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
+On bare metal (`DMQ_THREAD_NONE`, `DMQ_DATABUS` `ON`) local topics work in a super loop: `Publish()` runs the subscribers before it returns (sample `bare-metal/databus-local`). `NetworkNode`, `LinkNode`, `SpyReporter`, `NodeReporter` and `ServiceLink` need a thread port.
 
 ### DataBus request/reply (a remote call that returns a value)
 
@@ -112,7 +112,7 @@ RequestId id = node.Services().RequestAsync<Req, Rep>(SVC_ID, req, 200ms, dmq::M
 
 ## Threading and Async Model
 
-- The core library creates no threads; every thread is explicitly constructed by the application. The exceptions are opt-in helpers that each own one receive thread: `dmq::databus::NetworkNode` and `dmq::rpc::RemoteDispatcher`.
+- The core library creates no threads; every thread is explicitly constructed by the application. The exceptions are opt-in helpers that own their link threads: `dmq::databus::NetworkNode`, `dmq::databus::LinkNode` (send thread, plus optional receive thread in `RecvMode::INTERNAL_THREAD`), and `dmq::rpc::RemoteDispatcher`.
 - Async delegates are queued to the target thread's priority queue; the thread's `Process()` loop dequeues and invokes.
 - Non-blocking async (`DelegateAsync`) copies all arguments so the caller can return immediately without stack lifetime risk: by-value arguments are stored in the message (one copy, as for a sync call), and the data behind reference and pointer arguments is copied to the heap.
 - Blocking async (`DelegateAsyncWait`) passes arguments on the stack; the caller blocks until the target thread completes.

@@ -469,10 +469,30 @@ namespace dmq
     /// via NetworkNode's MaxPeers template parameter.
     inline constexpr size_t NETWORK_NODE_MAX_PEERS = DMQ_NETWORK_NODE_MAX_PEERS;
 
-    /// @brief Default max in- or out-topics per NetworkNode instance (fixed allocation).
+    /// @brief Default max in- or out-topics per NetworkNode/LinkNode instance (fixed allocation).
     /// Override via DMQ_NETWORK_NODE_MAX_TOPICS in delegatemqconfig.h, or per-instantiation
-    /// via NetworkNode's MaxTopics template parameter.
+    /// via the MaxTopics template parameter.
     inline constexpr size_t NETWORK_NODE_MAX_TOPICS = DMQ_NETWORK_NODE_MAX_TOPICS;
+
+    /// @brief Interval (ms) between TransportMonitor::Process() sweeps in NetworkNode.
+    /// Override via DMQ_NETWORK_NODE_MONITOR_PERIOD_MS in delegatemqconfig.h.
+    inline constexpr uint32_t NETWORK_NODE_MONITOR_PERIOD_MS = DMQ_NETWORK_NODE_MONITOR_PERIOD_MS;
+    static_assert(DMQ_NETWORK_NODE_MONITOR_PERIOD_MS >= 1,
+                  "DMQ_NETWORK_NODE_MONITOR_PERIOD_MS must be at least 1");
+
+    /// @brief Default interval (ms) between TransportMonitor::Process() and ServiceLink
+    /// timeout sweeps in LinkNode. Override via DMQ_LINK_NODE_MONITOR_PERIOD_MS in
+    /// delegatemqconfig.h, or per Start() call.
+    inline constexpr uint32_t LINK_NODE_MONITOR_PERIOD_MS = DMQ_LINK_NODE_MONITOR_PERIOD_MS;
+    static_assert(DMQ_LINK_NODE_MONITOR_PERIOD_MS >= 1,
+                  "DMQ_LINK_NODE_MONITOR_PERIOD_MS must be at least 1");
+
+    /// @brief Default receive poll interval (ms) in LinkNode RecvMode::INTERNAL_THREAD.
+    /// Override via DMQ_LINK_NODE_RECV_POLL_PERIOD_MS in delegatemqconfig.h, or per
+    /// Start() call.
+    inline constexpr uint32_t LINK_NODE_RECV_POLL_PERIOD_MS = DMQ_LINK_NODE_RECV_POLL_PERIOD_MS;
+    static_assert(DMQ_LINK_NODE_RECV_POLL_PERIOD_MS >= 1,
+                  "DMQ_LINK_NODE_RECV_POLL_PERIOD_MS must be at least 1");
 
     /// @brief ServiceLink: requests in flight at once per link (fixed table).
     /// Override via DMQ_SERVICE_MAX_PENDING in delegatemqconfig.h.

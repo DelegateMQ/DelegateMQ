@@ -25,7 +25,7 @@ namespace pump {
 /// - link OnPeerCapExceeded /
 ///   OnPeerPendingExceeded          -> LINK_DEGRADED
 /// - link OnDuplicateDropped        -> log warning (retry or restarted peer)
-/// - send-queue drops (SerialLink)  -> LINK_DEGRADED, via WatchSendDropped()
+/// - send-queue drops (LinkNode)    -> LINK_DEGRADED, via WatchSendDropped()
 ///
 /// Owns the connections: keep it alive as long as the link.
 class LinkErrorReporter {
@@ -58,7 +58,7 @@ public:
         }
     }
 
-    /// SerialLink only: frames dropped because its send queue was full.
+    /// LinkNode only: frames dropped because its send queue was full.
     void WatchSendDropped(dmq::Signal<void(size_t)>& onSendDropped)
     {
         m_droppedConn = onSendDropped.Connect(

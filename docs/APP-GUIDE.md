@@ -300,7 +300,7 @@ m_network.AddPeer("GUI", "127.0.0.1", 5010);
 - **Subscribe to the status signals:** `DataBus::SubscribeError` for serialize and dispatch errors, and the `NetworkNode` signals `OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`. They fire on the network thread, so connect them with a thread or keep the handler short.
 - **Capacity:** each peer uses two of the process-wide `DMQ_MAX_PARTICIPANTS` (default 8). Raise it for nodes with more than a few peers or links.
 - **Relaying:** a node only delivers received topics locally. To forward one out another link (a gateway), receive it with `dmq::databus::Delivery::RELAY` and `Send` it on the other link. Never send it back out the link it came in on. See [Relay Nodes](DATABUS.md#relay-nodes).
-- **Serial links:** `NetworkNode` fits UDP-style transports. For a serial port, copy Pumptron's `SerialLink`, which has the same API.
+- **Point-to-point links (UART, shared memory, RPMsg):** `NetworkNode` fits multi-peer UDP-style transports. For any single-peer full-duplex transport with `SetTransportMonitor()` and `Close()` (`SerialTransport`, `Stm32UartTransport`, `ShmRingTransport`/`Win32ShmTransport`/`LinuxShmTransport`, `OpenAmpRpmsgTransport`/`LinuxRpmsgTransport`), use `dmq::databus::LinkNode<Transport>` (`extras/databus/LinkNode.h`), which has the same `Send()`/`Receive()`/`Services()` API and status signals plus `RecvMode::INTERNAL_THREAD` / `EXTERNAL_POLL` (`Poll()` returns `-1` when not running).
 - **Bare `Participant`:** `NetworkNode` wraps `Participant` plus a receive thread. Using `Participant` directly means calling `ProcessIncoming()` in a loop yourself; see [Remote Integration](DATABUS.md#remote-integration).
 
 ## Remote RPC

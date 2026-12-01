@@ -1,0 +1,546 @@
+#include "DelegateMQ.h"
+#include <iostream>
+#include <chrono>
+#include <thread>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+
+#if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
+
+#include "extras/databus/LinkNode.h"
+#include "port/transport/shm-ring/ShmRingTransport.h"
+
+using namespace dmq;
+using namespace dmq::databus;
+using namespace dmq::serialization::serializer;
+using namespace dmq::transport;
+
+namespace {
+
+using TestShm = ShmRingTransport<32, 128>;
+
+template <typename Pred>
+bool WaitFor(Pred pred, std::chrono::milliseconds timeout,
+             std::chrono::milliseconds pollInterval = std::chrono::milliseconds(5)) {
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(pollInterval);
+    }
+    return pred();
+}
+
+// Minimal blocking-send transport to deterministically fill LinkNode's send
+// queue (FullPolicy::DROP) and verify OnSendDropped fires without faulting.
+class GatedSendTransport : public ITransport {
+public:
+    void SetTransportMonitor(ITransportMonitor*) {}
+    void Close() { Unblock(); }
+
+    void Block() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_blocked = true;
+    }
+
+    void Unblock() {
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_blocked = false;
+        }
+        m_cv.notify_all();
+    }
+
+    int Send(const dmq::ByteWriter&, const DmqHeader&) override {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_inSend = true;
+        m_cv.notify_all();
+        m_cv.wait(lk, [&] { return !m_blocked; });
+        m_sentCount++;
+        return 0;
+    }
+
+    int Receive(dmq::ByteReader&, DmqHeader&) override {
+        return RECEIVE_NO_DATA;
+    }
+
+    bool WaitUntilInSend(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        return m_cv.wait_for(lk, timeout, [&] { return m_inSend; });
+    }
+
+    int GetSentCount() const { return m_sentCount.load(); }
+
+private:
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    bool m_blocked = false;
+    bool m_inSend = false;
+    std::atomic<int> m_sentCount{0};
+};
+
+// Dummy transport missing SetTransportMonitor() to verify compile-time trait guard.
+class NoMonitorTransport : public ITransport {
+public:
+    void Close() {}
+    int Send(const dmq::ByteWriter&, const DmqHeader&) override { return 0; }
+    int Receive(dmq::ByteReader&, DmqHeader&) override { return RECEIVE_NO_DATA; }
+};
+
+static_assert(dmq::databus::detail::HasLinkNodeTransportApi<TestShm>::value,
+              "ShmRingTransport must satisfy HasLinkNodeTransportApi");
+static_assert(!dmq::databus::detail::HasLinkNodeTransportApi<NoMonitorTransport>::value,
+              "Transport without SetTransportMonitor must fail HasLinkNodeTransportApi");
+
+} // namespace
+
+int LinkNodeTestMain() {
+    std::cout << "Starting LinkNodeTest..." << std::endl;
+
+    Serializer<void(int)> serializer;
+
+    // ------------------------------------------------------------------
+    // 1. Bidirectional full-duplex round trip (RecvMode::INTERNAL_THREAD),
+    //    UNRELIABLE, order-independent Send()/Receive(), custom thread
+    //    names, IsRunning(), and one-shot Start().
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+
+        TestShm::ControlBlock block;
+        LinkNode<TestShm> linkA;
+        LinkNode<TestShm> linkB("Mcu1");
+
+        // Default and custom per-instance thread naming.
+        DMQ_ASSERT_TRUE(linkA.GetSendThread().GetThreadName() == "LinkTx");
+        DMQ_ASSERT_TRUE(linkA.GetRecvThread().GetThreadName() == "LinkRx");
+        DMQ_ASSERT_TRUE(linkB.GetSendThread().GetThreadName() == "Mcu1Tx");
+        DMQ_ASSERT_TRUE(linkB.GetRecvThread().GetThreadName() == "Mcu1Rx");
+
+        // Before Start(): not running, Poll() returns -1 (distinct from 0 idle).
+        DMQ_ASSERT_TRUE(!linkA.IsRunning());
+        DMQ_ASSERT_TRUE(linkA.Poll() == -1);
+
+        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(block, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(linkB.GetTransport().Create(block, TestShm::Side::B) == 0);
+
+        // Send() before Start() on linkA; Receive() after Start() on linkB.
+        linkA.Send<int>("ln/a2b", 1001, serializer, Reliability::UNRELIABLE);
+        linkB.Send<int>("ln/b2a", 1002, serializer, Reliability::UNRELIABLE);
+
+        DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD,
+                                    std::nullopt, std::chrono::milliseconds(5),
+                                    std::chrono::milliseconds(50)));
+        DMQ_ASSERT_TRUE(linkB.Start("PeerA", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(linkA.IsRunning());
+        // Second Start() while already running returns true (one-shot idempotence).
+        DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+        linkB.Receive<int>("ln/a2b", 1001, serializer);
+        linkA.Receive<int>("ln/b2a", 1002, serializer);
+
+        std::atomic<int> a2bCount{0};
+        std::atomic<int> a2bLast{0};
+        std::atomic<int> b2aCount{0};
+        std::atomic<int> b2aLast{0};
+
+        auto c1 = DataBus::Subscribe<int>("ln/a2b", [&](int v) {
+            a2bCount++;
+            a2bLast = v;
+        });
+        auto c2 = DataBus::Subscribe<int>("ln/b2a", [&](int v) {
+            b2aCount++;
+            b2aLast = v;
+        });
+
+        DataBus::Publish<int>("ln/a2b", 111);
+        DataBus::Publish<int>("ln/b2a", 222);
+
+        // 1 local synchronous delivery + 1 remote delivery over the shared-memory link.
+        DMQ_ASSERT_TRUE(WaitFor([&] { return a2bCount.load() >= 2; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return b2aCount.load() >= 2; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(a2bLast.load() == 111);
+        DMQ_ASSERT_TRUE(b2aLast.load() == 222);
+
+        linkA.Stop();
+        linkB.Stop();
+
+        DMQ_ASSERT_TRUE(!linkA.IsRunning());
+        // One-shot contract: Start() after Stop() returns false.
+        DMQ_ASSERT_TRUE(!linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        // Poll() after Stop() returns -1 so EXTERNAL_POLL loops can stop/sleep.
+        DMQ_ASSERT_TRUE(linkA.Poll() == -1);
+    }
+
+    // ------------------------------------------------------------------
+    // 2. RecvMode::EXTERNAL_POLL: caller drives Poll() explicitly.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+
+        TestShm::ControlBlock block;
+        LinkNode<TestShm> linkA;
+        LinkNode<TestShm> linkB;
+
+        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(block, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(linkB.GetTransport().Create(block, TestShm::Side::B) == 0);
+
+        linkA.Send<int>("ln/poll", 1101, serializer, Reliability::UNRELIABLE);
+        linkB.Receive<int>("ln/poll/rx", 1101, serializer);
+
+        DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::EXTERNAL_POLL));
+        DMQ_ASSERT_TRUE(linkB.Start("PeerA", LinkNode<TestShm>::RecvMode::EXTERNAL_POLL));
+
+        // Running with no pending frames -> Poll() returns 0 (idle, distinct from -1).
+        DMQ_ASSERT_TRUE(linkB.Poll() == 0);
+
+        std::atomic<int> rxSum{0};
+        std::atomic<int> rxCount{0};
+        auto c = DataBus::Subscribe<int>("ln/poll/rx", [&](int v) {
+            rxSum += v;
+            rxCount++;
+        });
+
+        DataBus::Publish<int>("ln/poll", 10);
+        DataBus::Publish<int>("ln/poll", 20);
+        DataBus::Publish<int>("ln/poll", 30);
+
+        int polled = 0;
+        bool allArrived = WaitFor([&] {
+            const int n = linkB.Poll();
+            DMQ_ASSERT_TRUE(n >= 0);
+            polled += n;
+            return rxCount.load() >= 3;
+        }, std::chrono::milliseconds(2000));
+
+        DMQ_ASSERT_TRUE(allArrived);
+        DMQ_ASSERT_TRUE(polled == 3);
+        DMQ_ASSERT_TRUE(rxSum.load() == 60);
+
+        linkA.Stop();
+        linkB.Stop();
+        DMQ_ASSERT_TRUE(linkB.Poll() == -1);
+    }
+
+    // ------------------------------------------------------------------
+    // 3. RELIABLE happy path: ACK flows back over the full-duplex link,
+    //    OnPeerSendStatus reports SUCCESS, OnDeliveryFailed never fires.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+
+        TestShm::ControlBlock block;
+        LinkNode<TestShm> linkA;
+        LinkNode<TestShm> linkB;
+
+        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(block, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(linkB.GetTransport().Create(block, TestShm::Side::B) == 0);
+
+        linkA.Send<int>("ln/rel", 2001, serializer, Reliability::RELIABLE);
+        linkB.Receive<int>("ln/rel/rx", 2001, serializer);
+
+        std::atomic<int> successCount{0};
+        std::atomic<int> failedCount{0};
+        dmq::xstring statusPeer;
+        std::mutex peerMtx;
+
+        auto sConn = linkA.OnPeerSendStatus.Connect(dmq::MakeDelegate(
+            [&](const dmq::xstring& peer, dmq::DelegateRemoteId, uint16_t,
+                dmq::util::TransportMonitor::Status status) {
+                if (status == dmq::util::TransportMonitor::Status::SUCCESS) {
+                    std::lock_guard<std::mutex> lk(peerMtx);
+                    statusPeer = peer;
+                    successCount++;
+                }
+            }));
+        auto fConn = linkA.OnDeliveryFailed.Connect(dmq::MakeDelegate(
+            [&](const dmq::xstring&, dmq::DelegateRemoteId, uint16_t) { failedCount++; }));
+
+        std::atomic<int> rxVal{0};
+        auto subConn = DataBus::Subscribe<int>("ln/rel/rx", [&](int v) { rxVal = v; });
+
+        DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(linkB.Start("PeerA", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+        DataBus::Publish<int>("ln/rel", 42);
+
+        DMQ_ASSERT_TRUE(WaitFor([&] { return rxVal.load() == 42; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return successCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(failedCount.load() == 0);
+        {
+            std::lock_guard<std::mutex> lk(peerMtx);
+            DMQ_ASSERT_TRUE(statusPeer == "PeerB");
+        }
+
+        linkA.Stop();
+        linkB.Stop();
+    }
+
+    // ------------------------------------------------------------------
+    // 4. RELIABLE failure path + OnPeerCapExceeded: peer never reads/ACKs,
+    //    so retries exhaust and OnDeliveryFailed + OnPeerSendStatus(TIMEOUT)
+    //    + OnPeerCapExceeded all fire with peerName="Ghost".
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+
+        using CapShm = ShmRingTransport<256, 64>;
+        auto block = std::make_unique<CapShm::ControlBlock>();
+        LinkNode<CapShm> linkA;
+        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(*block, CapShm::Side::A) == 0);
+
+        linkA.Send<int>("ln/dead", 3001, serializer, Reliability::RELIABLE);
+
+        std::atomic<int> timeoutCount{0};
+        std::atomic<int> failedCount{0};
+        std::atomic<int> capCount{0};
+        std::atomic<dmq::DelegateRemoteId> failedId{0};
+        dmq::xstring failedPeer;
+        std::mutex peerMtx;
+
+        auto sConn = linkA.OnPeerSendStatus.Connect(dmq::MakeDelegate(
+            [&](const dmq::xstring&, dmq::DelegateRemoteId, uint16_t,
+                dmq::util::TransportMonitor::Status status) {
+                if (status == dmq::util::TransportMonitor::Status::TIMEOUT)
+                    timeoutCount++;
+            }));
+        auto fConn = linkA.OnDeliveryFailed.Connect(dmq::MakeDelegate(
+            [&](const dmq::xstring& peer, dmq::DelegateRemoteId id, uint16_t) {
+                std::lock_guard<std::mutex> lk(peerMtx);
+                failedPeer = peer;
+                failedId = id;
+                failedCount++;
+            }));
+        auto cConn = linkA.OnPeerCapExceeded.Connect(dmq::MakeDelegate(
+            [&](const dmq::xstring&, size_t) { capCount++; }));
+
+        DMQ_ASSERT_TRUE(linkA.Start("Ghost", LinkNode<CapShm>::RecvMode::INTERNAL_THREAD));
+
+        // First publish exercises full retry exhaustion -> OnDeliveryFailed.
+        DataBus::Publish<int>("ln/dead", 1);
+
+        DMQ_ASSERT_TRUE(WaitFor([&] { return failedCount.load() >= 1; },
+                                std::chrono::milliseconds(15000), std::chrono::milliseconds(50)));
+        DMQ_ASSERT_TRUE(timeoutCount.load() >= 1);
+        DMQ_ASSERT_TRUE(failedId.load() == 3001);
+        {
+            std::lock_guard<std::mutex> lk(peerMtx);
+            DMQ_ASSERT_TRUE(failedPeer == "Ghost");
+        }
+
+        // Flood past MAX_TRANSPORT_MONITOR_PENDING in paced batches (so the
+        // send thread drains without hitting FullPolicy::DROP) to trigger
+        // OnPeerCapExceeded.
+        const int target = static_cast<int>(dmq::MAX_TRANSPORT_MONITOR_PENDING) + 20;
+        for (int sent = 0; sent < target; sent += 10) {
+            for (int i = 0; i < 10; ++i)
+                DataBus::Publish<int>("ln/dead", sent + i);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+
+        DMQ_ASSERT_TRUE(WaitFor([&] { return capCount.load() >= 1; }, std::chrono::milliseconds(3000)));
+
+        linkA.Stop();
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Delivery::LOCAL vs Delivery::RELAY between two LinkNodes.
+    // ------------------------------------------------------------------
+    for (Delivery delivery : { Delivery::LOCAL, Delivery::RELAY }) {
+        DataBus::ResetForTesting();
+        const bool relay = (delivery == Delivery::RELAY);
+
+        TestShm::ControlBlock block1;
+        TestShm::ControlBlock block2;
+
+        TestShm srcTransport;
+        LinkNode<TestShm> gwIn;
+        LinkNode<TestShm> gwOut;
+        LinkNode<TestShm> sink;
+
+        DMQ_ASSERT_TRUE(srcTransport.Create(block1, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(gwIn.GetTransport().Create(block1, TestShm::Side::B) == 0);
+        DMQ_ASSERT_TRUE(gwOut.GetTransport().Create(block2, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(sink.GetTransport().Create(block2, TestShm::Side::B) == 0);
+
+        gwIn.Receive<int>("ln/relay", 4001, serializer, delivery);
+        gwOut.Send<int>("ln/relay", 4001, serializer);
+        sink.Receive<int>("ln/relay/sink", 4001, serializer);
+
+        DMQ_ASSERT_TRUE(gwIn.Start("Src", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(gwOut.Start("Sink", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(sink.Start("Gw", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+        std::atomic<int> gwCount{0};
+        std::atomic<int> sinkCount{0};
+        auto gwSub = DataBus::Subscribe<int>("ln/relay", [&](int v) { if (v == 55) gwCount++; });
+        auto sinkSub = DataBus::Subscribe<int>("ln/relay/sink", [&](int v) { if (v == 55) sinkCount++; });
+
+        Participant source(srcTransport);
+        source.AddRemoteTopic("ln/relay", 4001);
+        source.Send<int>("ln/relay", 55, serializer);
+
+        DMQ_ASSERT_TRUE(WaitFor([&] { return gwCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        if (relay) {
+            DMQ_ASSERT_TRUE(WaitFor([&] { return sinkCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            DMQ_ASSERT_TRUE(sinkCount.load() == 0);
+        }
+        DMQ_ASSERT_TRUE(gwCount.load() == 1);
+
+        gwIn.Stop();
+        gwOut.Stop();
+        sink.Stop();
+        srcTransport.Close();
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Request/reply via LinkNode::Services(): blocking Request,
+    //    RequestAsync, and Stop() cancelling an in-flight Request.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId DOUBLE_ID = 5100;
+
+        TestShm::ControlBlock block;
+        LinkNode<TestShm> client;
+        LinkNode<TestShm> server;
+
+        DMQ_ASSERT_TRUE(client.GetTransport().Create(block, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(server.GetTransport().Create(block, TestShm::Side::B) == 0);
+
+        client.Services().AddService<int, int>(DOUBLE_ID, serializer, serializer);
+        server.Services().AddService<int, int>(DOUBLE_ID, serializer, serializer);
+        server.Services().Serve<int, int>(DOUBLE_ID, MakeDelegate(+[](const int& v) {
+            return RequestResult<int>(v * 2);
+        }));
+
+        DMQ_ASSERT_TRUE(client.Start("Server", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(server.Start("Client", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+        auto r = client.Services().Request<int, int>(DOUBLE_ID, 21, std::chrono::seconds(2));
+        DMQ_ASSERT_TRUE(r && *r.value == 42);
+
+        std::atomic<int> asyncValue{0};
+        auto onResult = MakeDelegate(std::function<void(RequestResult<int>)>(
+            [&](RequestResult<int> res) { asyncValue = res ? *res.value : -1; }));
+        DMQ_ASSERT_TRUE((client.Services().RequestAsync<int, int>(DOUBLE_ID, 5, std::chrono::seconds(2), onResult) != 0));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return asyncValue.load() != 0; }, std::chrono::seconds(3)));
+        DMQ_ASSERT_TRUE(asyncValue.load() == 10);
+
+        // Stop() cancels an in-flight blocking request with CANCELLED.
+        server.Stop();
+        std::atomic<int> cancelStatus{-1};
+        std::thread caller([&] {
+            cancelStatus = static_cast<int>(
+                client.Services().Request<int, int>(DOUBLE_ID, 1, std::chrono::seconds(10)).status);
+        });
+        DMQ_ASSERT_TRUE(WaitFor([&] { return client.Services().GetPendingCount() > 0; }, std::chrono::seconds(2)));
+        client.Stop();
+        caller.join();
+        DMQ_ASSERT_TRUE(cancelStatus.load() == static_cast<int>(RequestStatus::CANCELLED));
+    }
+
+    // ------------------------------------------------------------------
+    // 7. Error reporting, OnDuplicateDropped, and clean Stop() silence.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+        DataBus::EnableContinuousErrors(true);
+
+        TestShm::ControlBlock block;
+        TestShm rawPeer;
+        LinkNode<TestShm> link;
+
+        DMQ_ASSERT_TRUE(rawPeer.Create(block, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(link.GetTransport().Create(block, TestShm::Side::B) == 0);
+
+        link.Receive<int>("ln/dup", 6001, serializer);
+
+        std::atomic<int> noDispatcherCount{0};
+        std::atomic<int> transportRecvErrCount{0};
+        auto errConn = DataBus::SubscribeError([&](const dmq::xstring&, dmq::DelegateError err) {
+            if (err == dmq::DelegateError::ERR_NO_DISPATCHER)
+                noDispatcherCount++;
+            else if (err == dmq::DelegateError::ERR_TRANSPORT_RECEIVE)
+                transportRecvErrCount++;
+        });
+
+        std::atomic<int> dupCount{0};
+        std::atomic<dmq::DelegateRemoteId> dupId{0};
+        auto dupConn = link.OnDuplicateDropped.Connect(dmq::MakeDelegate(
+            [&](dmq::DelegateRemoteId id, uint16_t, uint8_t) {
+                dupId = id;
+                dupCount++;
+            }));
+
+        std::atomic<int> deliveredCount{0};
+        auto subConn = DataBus::Subscribe<int>("ln/dup", [&](int) { deliveredCount++; });
+
+        DMQ_ASSERT_TRUE(link.Start("RawPeer", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+        dmq::ByteWriter payload;
+        serializer.Write(payload, 99);
+
+        // Unregistered remoteId -> ERR_NO_DISPATCHER forwarded to DataBus::SubscribeError.
+        DMQ_ASSERT_TRUE(rawPeer.Send(payload, DmqHeader(6999, 1)) == 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return noDispatcherCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+
+        // Duplicate (remoteId=6001, seq=7) -> 1 delivery, 1 OnDuplicateDropped.
+        DMQ_ASSERT_TRUE(rawPeer.Send(payload, DmqHeader(6001, 7)) == 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return deliveredCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(rawPeer.Send(payload, DmqHeader(6001, 7)) == 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return dupCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+        DMQ_ASSERT_TRUE(dupId.load() == 6001);
+        DMQ_ASSERT_TRUE(deliveredCount.load() == 1);
+
+        rawPeer.Close();
+        link.Stop();
+        DMQ_ASSERT_TRUE(transportRecvErrCount.load() == 0);
+        DataBus::EnableContinuousErrors(false);
+    }
+
+    // ------------------------------------------------------------------
+    // 8. OnSendDropped: full send queue drops outgoing frames under
+    //    FullPolicy::DROP and notifies subscribers without faulting.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+
+        LinkNode<GatedSendTransport> link;
+        link.GetTransport().Block();
+        link.Send<int>("ln/drop", 7001, serializer, Reliability::UNRELIABLE);
+
+        std::atomic<int> droppedCount{0};
+        auto dropConn = link.OnSendDropped.Connect(dmq::MakeDelegate(
+            [&](size_t) { droppedCount++; }));
+
+        DMQ_ASSERT_TRUE(link.Start("SlowPeer", LinkNode<GatedSendTransport>::RecvMode::EXTERNAL_POLL));
+
+        // First publish blocks inside GatedSendTransport::Send().
+        DataBus::Publish<int>("ln/drop", 0);
+        DMQ_ASSERT_TRUE(link.GetTransport().WaitUntilInSend(std::chrono::milliseconds(2000)));
+
+        // Overflow the send thread's queue (dmq::DEFAULT_QUEUE_SIZE).
+        const int overflowBurst = static_cast<int>(dmq::DEFAULT_QUEUE_SIZE) + 10;
+        for (int i = 1; i <= overflowBurst; ++i)
+            DataBus::Publish<int>("ln/drop", i);
+
+        DMQ_ASSERT_TRUE(droppedCount.load() >= 1);
+
+        link.GetTransport().Unblock();
+        link.Stop();
+    }
+
+    std::cout << "LinkNodeTest PASSED!" << std::endl;
+    return 0;
+}
+
+#else
+
+int LinkNodeTestMain() {
+    return 0;
+}
+
+#endif

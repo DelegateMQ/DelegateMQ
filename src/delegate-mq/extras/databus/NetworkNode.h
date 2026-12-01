@@ -584,9 +584,9 @@ private:
             }
         }
 
-        // Throttled: run TransportMonitor::Process() ~10 times per second.
+        // Throttled: run TransportMonitor::Process() at DMQ_NETWORK_NODE_MONITOR_PERIOD_MS.
         auto now = dmq::Clock::now();
-        if (now - m_lastMonitorCheck >= std::chrono::milliseconds(100)) {
+        if (now - m_lastMonitorCheck >= std::chrono::milliseconds(dmq::NETWORK_NODE_MONITOR_PERIOD_MS)) {
             for (size_t i = 0; i < m_peerCount; ++i) {
                 if (m_peers[i].active)
                     m_peers[i].transportMonitor.Process();

@@ -6,8 +6,9 @@
 ///        direction, and at which reliability tier.
 ///
 /// Both functions are templates over the link type so the exact same wiring
-/// applies to a `pumptron::SerialLink<...>` (real F4 board over RS-232) and a
-/// `dmq::databus::NetworkNode<...>` (FreeRTOS simulator over UDP). Application
+/// applies to a `dmq::databus::LinkNode<...>` (F4 over RS-232, H755 over
+/// shared memory) and a `dmq::databus::NetworkNode<...>` (FreeRTOS simulator
+/// or ESP32-S3 over UDP). Application
 /// code on either side only ever calls DataBus::Publish/Subscribe and never
 /// knows which link -- or whether any link -- is in use.
 

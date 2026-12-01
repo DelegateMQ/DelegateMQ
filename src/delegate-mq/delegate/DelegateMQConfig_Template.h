@@ -166,9 +166,20 @@
 /// Override per-instantiation via NetworkNode's MaxPeers template parameter.
 #define DMQ_NETWORK_NODE_MAX_PEERS      4
 
-/// Default max in- or out-topics per NetworkNode instance (fixed allocation).
-/// Override per-instantiation via NetworkNode's MaxTopics template parameter.
-#define DMQ_NETWORK_NODE_MAX_TOPICS     16
+/// Default max in- or out-topics per NetworkNode/LinkNode instance (fixed allocation).
+/// Override per-instantiation via the MaxTopics template parameter.
+#define DMQ_NETWORK_NODE_MAX_TOPICS         16
+
+/// Interval (ms) between TransportMonitor::Process() sweeps in NetworkNode.
+#define DMQ_NETWORK_NODE_MONITOR_PERIOD_MS  100
+
+/// Default interval (ms) between TransportMonitor::Process() and ServiceLink
+/// timeout sweeps in LinkNode (overridable per Start() call).
+#define DMQ_LINK_NODE_MONITOR_PERIOD_MS     100
+
+/// Default receive poll interval (ms) in LinkNode RecvMode::INTERNAL_THREAD
+/// (overridable per Start() call).
+#define DMQ_LINK_NODE_RECV_POLL_PERIOD_MS   5
 
 /// ServiceLink (request/reply, extras/databus/ServiceLink.h): requests in flight
 /// at once per link. A request past it fails with RequestStatus::TABLE_FULL.

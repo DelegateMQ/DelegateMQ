@@ -9,7 +9,7 @@
 #include <string>
 
 #if defined(PUMPTRON_HAVE_SERIAL)
-    #include "util/SerialLink.h"
+    #include "extras/databus/LinkNode.h"
     #include "port/transport/serial/SerialTransport.h"
 #endif
 
@@ -23,7 +23,7 @@ namespace pumptron {
 
 /// @brief Top-level coordinator for the GUI node.
 ///
-/// Owns whichever link was selected on the command line -- a SerialLink to the
+/// Owns whichever link was selected on the command line -- a LinkNode to the
 /// real STM32F4 board (when built with libserialport, PUMPTRON_HAVE_SERIAL),
 /// or a UDP NetworkNode to the FreeRTOS simulator -- plus
 /// the GUI heartbeat and the Timer::ProcessTimers() pump. Both links are wired
@@ -93,7 +93,7 @@ private:
     using UdpLink = dmq::databus::NetworkNode<dmq::transport::LinuxUdpTransport>;
 #endif
 #if defined(PUMPTRON_HAVE_SERIAL)
-    using SerialLinkT = SerialLink<dmq::transport::SerialTransport>;
+    using SerialLinkT = dmq::databus::LinkNode<dmq::transport::SerialTransport>;
 #endif
 
     System();

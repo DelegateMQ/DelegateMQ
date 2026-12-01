@@ -198,6 +198,28 @@ For the range of network topologies `NetworkNode` supports (star, mesh, broadcas
 
 ---
 
+## Point-to-Point Full-Duplex Links — `LinkNode`
+
+For single-peer full-duplex transports that implement `SetTransportMonitor()` and `Close()` — UART (`SerialTransport`, `Stm32UartTransport`), shared memory (`ShmRingTransport`, `Win32ShmTransport`, `LinuxShmTransport`), or RPMsg (`OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`) — include `extras/databus/LinkNode.h` and instantiate `dmq::databus::LinkNode<Transport>`:
+
+```cpp
+#include "extras/databus/LinkNode.h"
+#include "port/transport/serial/SerialTransport.h"
+
+dmq::databus::LinkNode<dmq::transport::SerialTransport> link("Mcu1"); // threads "Mcu1Tx" / "Mcu1Rx"
+link.GetTransport().Create("COM3", 115200);
+link.Send<AlarmMsg>(myapp::topics::ALARM, myapp::RID_ALARM, myapp::serAlarm,
+                    dmq::databus::Reliability::RELIABLE);
+link.Receive<TemperatureMsg>(myapp::topics::TEMPERATURE, myapp::RID_TEMPERATURE, myapp::serTemp);
+link.Start("SensorNode", decltype(link)::RecvMode::INTERNAL_THREAD);
+```
+
+- **API parity with `NetworkNode`**: identical `Send<T>()`, `Receive<T>()` (`Delivery::LOCAL` / `RELAY`), `Services()`, and status signals (`OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`, `OnDuplicateDropped`), plus `OnSendDropped` when the `FullPolicy::DROP` send queue overflows.
+- **Two receive modes**: `RecvMode::INTERNAL_THREAD` drives `Poll()` from an internal timer-triggered thread (`GetRecvThread()`); `RecvMode::EXTERNAL_POLL` lets an application task call `Poll()` directly (ideal for blocking interrupt/doorbell transports like `Stm32UartTransport` or `ShmRingTransport`). `Poll()` returns the number of frames processed (`>= 0`; `0` = idle), or `-1` when the link is not running (before `Start()` or after `Stop()`), so an `EXTERNAL_POLL` loop should check for `< 0` (or `IsRunning()`) to exit or sleep instead of spinning.
+- **RTOS thread tuning & naming**: pass an optional name prefix to the constructor (`LinkNode("Mcu1")`) so multiple links have distinct names in `ThreadMonitor` / `dmq-thread`, and configure `GetSendThread()` / `GetRecvThread()` (priority, static stack, core affinity) before `Start()`. Default monitor and poll intervals are configurable via `DMQ_LINK_NODE_MONITOR_PERIOD_MS` (100 ms) / `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms) or per `Start()` call.
+
+---
+
 ## Internal Mechanics
 
 The `dmq::databus::DataBus` utilizes DelegateMQ's `dmq::MulticastDelegate` system internally. When you `Publish`, the bus identifies all local and remote subscribers for that topic and invokes them. Remote subscribers are handled via `dmq::IDispatcher` and `dmq::transport::ITransport` layers, making the network boundary transparent to the application logic.

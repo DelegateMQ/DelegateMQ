@@ -53,6 +53,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | `DataBus` + `QoS` | `dmq::databus` | Process-wide typed topic pub/sub (`Publish`/`Subscribe`/`SubscribeError`/`ForwardParticipantErrors`); QoS: Last Value Cache, Lifespan, Min Separation | `DMQ_DATABUS` (default ON on desktop, opt-in on RTOS/bare metal) |
 | `Participant` | `dmq::databus` | Bridges local `DataBus` topics over any `ITransport` with duplicate detection (`DMQ_SEQ_HISTORY_SIZE`), `Delivery::LOCAL`/`RELAY`, and `SetStopping()` for clean shutdown | `DMQ_DATABUS` |
 | `NetworkNode<Transport>` | `dmq::databus` | Complete UDP/network DataBus node with multi-peer management (`bool AddPeer()`), reliability, health signals (`OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`, `OnDuplicateDropped`), and `Services()` | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/NetworkNode.h`) |
+| `LinkNode<Transport>` | `dmq::databus` | Single-peer full-duplex DataBus node for UART, shared-memory, or RPMsg transports implementing `SetTransportMonitor()` + `Close()` (`RecvMode::INTERNAL_THREAD` or `EXTERNAL_POLL` / `Poll()`, same `Send()`/`Receive()`/`Services()` and health signals as `NetworkNode`, plus `OnSendDropped`) | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/LinkNode.h`) |
 | `ServiceLink` + `RequestResult<T>` | `dmq::databus` | Confirmed request/reply RPC sharing a `Participant` link (`Request` blocking, `RequestAsync` non-blocking, `Serve`, `RequestStatus`) | `DMQ_DATABUS` + thread ports |
 | `DeadlineSubscription<T>` | `dmq::databus` | Detects silent/stalled DataBus publishers via `Timer` | `DMQ_DATABUS` |
 | `ReliableTransport` + `RetryMonitor` + `TransportMonitor` | `dmq::util` | Adds sequence numbers, ACK tracking, timeouts, and bounded retries over unreliable transports (UDP, UART, SHM) | Thread ports |
@@ -114,7 +115,9 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_SIGNAL_SBO_COUNT` | `8` | Max subscribers per `Signal` for allocation-free emit |
 | `DMQ_MAX_MESSAGE_SIZE` | `65535` (`4096` w/ allocator) | Max serialized payload size in `ByteWriter` |
 | `DMQ_MAX_PARTICIPANTS` | `8` | Fixed DataBus remote participant table capacity |
-| `DMQ_NETWORK_NODE_MAX_PEERS` / `_TOPICS` | `4` / `16` | Fixed per-`NetworkNode` peer and topic capacities |
+| `DMQ_NETWORK_NODE_MAX_PEERS` / `_TOPICS` | `4` / `16` | Fixed per-`NetworkNode` peer and per-node topic capacities |
+| `DMQ_NETWORK_NODE_MONITOR_PERIOD_MS` | `100` | `NetworkNode` retry-monitor sweep interval (ms) |
+| `DMQ_LINK_NODE_MONITOR_PERIOD_MS` / `_RECV_POLL_PERIOD_MS` | `100` / `5` | `LinkNode` default monitor sweep and `INTERNAL_THREAD` poll intervals (ms) |
 | `DMQ_SERVICE_MAX_PENDING` / `_SERVICES` / `_ROUTES` | `8` / `8` / `4` | Fixed `ServiceLink` table capacities |
 | `DMQ_SHM_SLOT_COUNT` / `_MAX_PAYLOAD` | `16` / `256` | `ShmRingTransport` ring depth and slot payload bytes |
 | `DMQ_RPMSG_MAX_PAYLOAD` / `_RX_SLOTS` | `486` / `16` | `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` max payload (512 - 16 - 10) and MCU RX ring depth |
