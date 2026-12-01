@@ -362,6 +362,7 @@ private:
 int main(int argc, char** argv)
 {
     std::signal(SIGINT, OnSignal);
+    dmq::Init();
 
     Config cfg;
     if (!ParseArgs(argc, argv, cfg)) {

@@ -317,6 +317,7 @@ void PrintTasks()
 extern "C" void app_main(void)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    dmq::Init();
 
     esp_chip_info_t chip = {};
     esp_chip_info(&chip);

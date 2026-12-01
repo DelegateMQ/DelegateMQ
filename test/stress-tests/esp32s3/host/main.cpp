@@ -346,6 +346,7 @@ int main(int argc, char* argv[])
         return 2;
 
     std::signal(SIGINT, OnSignal);
+    dmq::Init();
     NetworkContext netCtx;
 
     uint8_t localIpBytes[4] = {};

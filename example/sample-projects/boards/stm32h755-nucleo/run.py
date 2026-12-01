@@ -64,7 +64,7 @@ BOARD_NAME = "NUCLEO-H755ZI-Q"     # the ST-LINK V3's reported board name
 def list_probes(cli):
     """Connected ST-LINKs as (serial number, board name); the name is empty for
     a probe that doesn't report one (e.g. an external ST-LINK dongle)."""
-    out = subprocess.run([cli, "-l", "st-link"], capture_output=True, text=True).stdout
+    out = subprocess.run([cli, "-l", "st-link"], capture_output=True, text=True, errors="replace").stdout
     probes = []
     for block in re.split(r"ST-Link Probe \d+ :", out)[1:]:
         sn = re.search(r"ST-LINK SN\s*:\s*(\S+)", block)
@@ -103,12 +103,67 @@ PROBE_SN = None     # set in main(); every programmer() call targets this probe
 def programmer(cli, *args):
     cmd = [cli, "-c", "port=SWD", f"sn={PROBE_SN}", "mode=UR", *args]
     print("+", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
         print(result.stdout[-3000:])
         print(result.stderr[-3000:])
         sys.exit(f"STM32_Programmer_CLI failed ({result.returncode})")
     return result.stdout
+
+
+def find_openocd():
+    home = os.path.expanduser("~")
+    exe = "openocd.exe" if os.name == "nt" else "openocd"
+    base = os.path.join(home, ".platformio", "packages", "tool-openocd")
+    ocd = os.path.join(base, "bin", exe)
+    scripts = os.path.join(base, "openocd", "scripts")
+    if os.path.isfile(ocd) and os.path.isdir(scripts):
+        return ocd, scripts
+    for pattern in (
+        r"C:\ST\STM32CubeIDE*\STM32CubeIDE\plugins\*openocd*\tools\bin\openocd.exe",
+        "/opt/st/stm32cubeide*/plugins/*openocd*/tools/bin/openocd",
+    ):
+        for cand in sorted(glob.glob(pattern), reverse=True):
+            if os.path.isfile(cand):
+                scr = os.path.normpath(os.path.join(os.path.dirname(cand), "..", "share", "openocd", "scripts"))
+                return cand, scr if os.path.isdir(scr) else None
+    on_path = shutil.which(exe)
+    if on_path:
+        return on_path, None
+    return None, None
+
+
+def flash_images(cli, cm7, cm4):
+    cmd = [cli, "-c", "port=SWD", f"sn={PROBE_SN}", "mode=UR",
+           "-w", cm7, "-v", "-w", cm4, "-v", "-hardRst"]
+    print("+", " ".join(cmd))
+    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if res.returncode == 0:
+        return
+    print(res.stdout[-3000:])
+    print(res.stderr[-3000:])
+
+    # STM32_Programmer_CLI can fail sector erase on H755 Bank 1 when a prior
+    # session left dual-core debug active; OpenOCD recovers cleanly.
+    ocd, scripts = find_openocd()
+    if not ocd:
+        sys.exit(f"STM32_Programmer_CLI failed ({res.returncode}) and OpenOCD fallback not found")
+    print("STM32_Programmer_CLI failed; retrying with OpenOCD...")
+    cm7_posix = cm7.replace("\\", "/")
+    cm4_posix = cm4.replace("\\", "/")
+    ocd_cmd = [ocd]
+    if scripts:
+        ocd_cmd += ["-s", scripts]
+    ocd_cmd += [
+        "-c", f"adapter serial {PROBE_SN}",
+        "-f", "board/st_nucleo_h745zi.cfg",
+        "-c", f"program {cm7_posix} verify",
+        "-c", f"program {cm4_posix} verify reset exit",
+    ]
+    print("+", " ".join(ocd_cmd))
+    res2 = subprocess.run(ocd_cmd)
+    if res2.returncode != 0:
+        sys.exit(f"OpenOCD flash failed ({res2.returncode})")
 
 
 def check_boot_option_bytes(cli):
@@ -218,10 +273,8 @@ def main():
             if not os.path.isfile(image):
                 sys.exit(f"{image} not found: build first (cmake --build build)")
             check_atomic_shared_ptr(image)
-        # -v verifies the -w before it
-        writes = [arg for image in images for arg in ("-w", image, "-v")]
         console.reset_input_buffer()
-        programmer(cli, *writes, "-hardRst")
+        flash_images(cli, images[0], images[1])
 
     status = None
     started = False     # seen this run's banner (BspName())

@@ -147,6 +147,9 @@ void SysTimerCallback(TimerHandle_t)
 
 void StartupTask(void*)
 {
+    dmq::Init();
+    dmq::log::InitStdioSink();
+
     // Wait until M7 initializes SRAM4 control block (Side A)
     s_shmSignal.Start();
     while (s_shmTransport.Create(h755::GetShared().block, h755::ShmTransport::Side::B, &s_shmSignal) != 0)

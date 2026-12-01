@@ -330,6 +330,9 @@ void SysTimerCallback(TimerHandle_t)
 
 void StartupTask(void*)
 {
+    dmq::Init();
+    dmq::log::InitStdioSink();
+
     // Cycle counter for lwIP RNG seeding
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->LAR = 0xC5ACCE55;
