@@ -1308,6 +1308,7 @@ extern void ReliableTransportTests();
 extern void RemoteDispatcherTests();
 extern void MonotonicGuardTests();
 extern void TimerDelegateTests();
+extern void LatestDelegateTests();
 extern void IsrDelegateTests();
 extern void ShmRingTransportTests();
 extern void ShmOsTransportTests();
@@ -1343,6 +1344,7 @@ void RunDelegateUnitTests()
 		RemoteDispatcherTests();
 		MonotonicGuardTests();
 		TimerDelegateTests();
+		LatestDelegateTests();
 		IsrDelegateTests();
 		ShmRingTransportTests();
 		ShmOsTransportTests();

@@ -349,6 +349,15 @@ This prevents a slow handler from causing unbounded queue growth on the target t
 
 Disconnecting the connection (or destroying, clearing or reassigning the `TimerDelegate`) cancels a tick it queued that the worker hasn't started: the target is not called. Two cases still run: a tick the worker has already started, and one that `ProcessTimers()` queues while `Disconnect()` runs on another thread (`Signal` emits a snapshot of its connections). So disconnecting alone doesn't make it safe to free a raw-pointer target. Stop the timer, disconnect, and drain the worker (e.g. `ExitThread()`) first, as `NetworkNode::Stop()` does.
 
+## LatestDelegate & DataBus::SubscribeLatest
+
+`dmq::util::LatestDelegate<void(Arg)>` (`extras/util/LatestDelegate.h`, included via `DelegateMQ.h` on thread ports) is the typed `KEEP_LAST(1)` counterpart to `TimerDelegate`. It stores the latest value in a single inline `std::optional<ValueT>` slot guarded by `dmq::Mutex` and dispatches at most one wake-up message onto the target `dmq::IThread` at any time:
+- Newer values arriving while a wake-up is queued overwrite the slot and increment `GetOverwrittenCount()` (`ResetOverwrittenCount()` clears it) without allocating or adding messages to the thread queue.
+- Signature must be `void(T)` or `void(const T&)` with copy-constructible `T`; raw pointers (`T*`, `const T*`), mutable `T&`, and `T&&` are rejected by `static_assert`.
+- Safe for concurrent producer calls; destroying/disconnecting cancels queued wake-ups not yet started; `FullPolicy::DROP`/`TIMEOUT` drops clear `inFlight` automatically via the wake token destructor so subsequent calls recover (note: the dropped call's value remains parked in the slot until the next call triggers a fresh wake-up; the queue drop itself is reported by the thread's dropped handler and `dmq::SetErrorHandler()`).
+- Factory helpers: `MakeLatestDelegate(&fn, thr)`, `MakeLatestDelegate(obj, &C::fn, thr)`, `MakeLatestDelegate(sp, &C::fn, thr)`, `MakeLatestDelegate<T>(lambda, thr)`.
+- In DataBus, use `DataBus::SubscribeLatest<T>(topic, fn, thread, qos)` (separate from `Subscribe()` so non-coalescing callers pay zero template code size). Supports `lastValueCache`/`lifespan` (via `DeliverIfEmpty()` so stale LVC never overwrites a live publish); mutually exclusive with `minSeparation` (`DMQ_ASSERT_TRUE`). `SubscribeLatest` does not expose `GetOverwrittenCount()` — construct a `LatestDelegate<void(const T&)>` directly and connect it via `DataBus::Subscribe` (`thread = nullptr`) when overwrite counts are needed.
+
 ## Watchdog
 
 The watchdog is built into every `dmq::os::Thread`. It detects threads that deadlock, spin indefinitely, or become unresponsive. There is no separate Watchdog class — it is an optional feature of `Thread`.

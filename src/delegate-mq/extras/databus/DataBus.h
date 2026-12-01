@@ -34,6 +34,9 @@
 #include "SpyPacket.h"
 #include "extras/util/Fault.h"
 #include "extras/util/NetworkConnect.h"
+#if !defined(DMQ_THREAD_NONE)
+    #include "extras/util/LatestDelegate.h"
+#endif
 
 #include <string>
 #include <memory>
@@ -168,6 +171,42 @@ public:
             typedFunc = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));  // bridge callable → const T& signature
         return GetInstance().InternalSubscribe<T>(topic, std::move(typedFunc), thread, qos);
     }
+
+#if !defined(DMQ_THREAD_NONE)
+    /// @brief Subscribe to a topic with latest-value-only (KEEP_LAST(1))
+    ///        coalescing async delivery onto `thread`.
+    /// @details At most one wake-up message is queued on `thread` at any time;
+    ///          newer publishes overwrite any undelivered value so the subscriber
+    ///          always receives the freshest snapshot without queue buildup
+    ///          (including the final value after a burst stops, unlike
+    ///          `QoS::minSeparation`).
+    ///          Separate from `Subscribe()` so callers that do not use coalescing
+    ///          incur zero `LatestDelegate` template instantiation overhead.
+    /// @tparam T     Copy-constructible value message type (raw pointers are
+    ///               rejected at compile time by `LatestDelegate`).
+    /// @tparam F     Callable matching `void(const T&)`.
+    /// @param topic  Topic string to subscribe to.
+    /// @param func   Handler invoked on `thread` with the latest value.
+    /// @param thread Target thread on which `func` executes.
+    /// @param qos    Optional QoS (`lastValueCache` and `lifespan` supported;
+    ///               `minSeparation` is mutually exclusive with coalescing and
+    ///               triggers `DMQ_ASSERT_TRUE`).
+    /// @return A `ScopedConnection` owning the subscription. Destroying it
+    ///         unsubscribes and cancels any queued wake-up not yet started.
+    /// @note `SubscribeLatest()` does not expose the per-subscription overwrite
+    ///       count. To inspect `GetOverwrittenCount()`, construct a
+    ///       `dmq::util::LatestDelegate<void(const T&)>` directly and connect it
+    ///       to `DataBus::Subscribe<T>()` with `thread = nullptr`.
+    template <typename T, typename F>
+    [[nodiscard]] static dmq::ScopedConnection SubscribeLatest(const dmq::xstring& topic, F&& func, dmq::IThread& thread, QoS qos = {}) {
+        dmq::UnicastDelegate<void(const T&)> typedFunc;
+        if constexpr (std::is_base_of_v<dmq::Delegate<void(const T&)>, std::decay_t<F>>)
+            typedFunc = std::forward<F>(func);
+        else
+            typedFunc = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));
+        return GetInstance().InternalSubscribeLatest<T>(topic, std::move(typedFunc), thread, qos);
+    }
+#endif
 
     /// @brief Subscribe to a topic, but only receive deliveries for which
     /// `predicate` returns true — messages that fail the predicate are
@@ -569,6 +608,69 @@ private:
 
         return conn;
     }
+
+#if !defined(DMQ_THREAD_NONE)
+    template <typename T>
+    [[nodiscard]] dmq::ScopedConnection InternalSubscribeLatest(
+        const dmq::xstring& topic,
+        dmq::UnicastDelegate<void(const T&)> typedFunc,
+        dmq::IThread& thread,
+        QoS qos)
+    {
+        // minSeparation silently drops newer values inside its window, which
+        // directly contradicts SubscribeLatest's latest-value guarantee.
+        DMQ_ASSERT_TRUE(!qos.minSeparation.has_value());
+
+        SignalPtr<T> signal;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (qos.lastValueCache) {
+                m_topicQos[topic].lastValueCache = true;
+            }
+            signal = GetOrCreateSignal<T>(topic);
+        }
+
+        if (!signal) {
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            DMQ_ASSERT();
+            return {};
+        }
+
+        auto latestDel = dmq::xmake_shared<dmq::util::LatestDelegate<void(const T&)>>(
+            std::move(typedFunc), thread);
+        dmq::ScopedConnection conn = signal->Connect(
+            dmq::DelegateMember<dmq::util::LatestDelegate<void(const T&)>, void(const T&)>(
+                latestDel, &dmq::util::LatestDelegate<void(const T&)>::operator()));
+
+        T* cachedValPtr = nullptr;
+        std::optional<T> cachedVal;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (qos.lastValueCache) {
+                auto it = m_lastValues.find(topic);
+                if (it != m_lastValues.end()) {
+                    bool expired = false;
+                    if (qos.lifespan.has_value()) {
+                        auto age = dmq::Clock::now() - it->second.timestamp;
+                        expired = (age > qos.lifespan.value());
+                    }
+                    if (!expired) {
+                        cachedVal.emplace(*std::static_pointer_cast<T>(it->second.value));
+                        cachedValPtr = &cachedVal.value();
+                    }
+                }
+            }
+        }
+
+        // Deliver cached LVC only if no live publish has already reached latestDel,
+        // preventing a stale cached value from overwriting or rewinding a newer one.
+        if (cachedValPtr) {
+            latestDel->DeliverIfEmpty(*cachedValPtr);
+        }
+
+        return conn;
+    }
+#endif
 
     template <typename T>
     void InternalPublish(const dmq::xstring& topic, const T& data, bool localOnly) {

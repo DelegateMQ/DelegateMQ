@@ -4,6 +4,9 @@
 #include <thread>
 #include <chrono>
 #include <stdexcept>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 
 #if defined(DMQ_DATABUS)
 
@@ -283,6 +286,157 @@ int DataBusQosTestMain() {
             DMQ_ASSERT_TRUE(deliveryCount == 1);
         }
     }
+
+    // 5. Test DataBus::SubscribeLatest (KEEP_LAST(1) latest-value-only async delivery)
+#if !defined(DMQ_THREAD_NONE)
+    {
+        std::cout << "Testing SubscribeLatest..." << std::endl;
+
+        // 5a. Burst then go quiet: subscriber always receives the final value
+        //     (never left stuck on a stale value, unlike minSeparation).
+        {
+            DataBus::ResetForTesting();
+            dmq::os::Thread worker("CoalesceWorker");
+            DMQ_ASSERT_TRUE(worker.CreateThread());
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool blocked = false;
+            bool release = false;
+            MakeDelegate([&] {
+                std::unique_lock<std::mutex> lk(mtx);
+                blocked = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+            }, worker)();
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&] { return blocked; });
+            }
+
+            std::atomic<int> deliveries{0};
+            std::atomic<int> lastVal{0};
+            auto conn = DataBus::SubscribeLatest<int>("sensor/fast", [&](int v) {
+                lastVal.store(v);
+                deliveries.fetch_add(1);
+            }, worker);
+
+            for (int i = 1; i <= 50; ++i)
+                DataBus::Publish<int>("sensor/fast", i);
+
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                release = true;
+            }
+            cv.notify_all();
+
+            worker.ExitThread(); // drains queue
+            DMQ_ASSERT_TRUE(deliveries.load() == 1);
+            DMQ_ASSERT_TRUE(lastVal.load() == 50);
+        }
+
+        // 5b. SubscribeLatest + LVC: cached value is delivered asynchronously on worker thread.
+        {
+            DataBus::ResetForTesting();
+            DataBus::LastValueCache("sensor/lvc_coalesce", true);
+            DataBus::Publish<int>("sensor/lvc_coalesce", 77);
+
+            dmq::os::Thread worker("CoalesceLvc");
+            DMQ_ASSERT_TRUE(worker.CreateThread());
+
+            std::atomic<int> received{0};
+            QoS qos;
+            qos.lastValueCache = true;
+            auto conn = DataBus::SubscribeLatest<int>("sensor/lvc_coalesce", [&](int v) {
+                received.store(v);
+            }, worker, qos);
+
+            worker.ExitThread();
+            DMQ_ASSERT_TRUE(received.load() == 77);
+        }
+
+        // 5c. Direct LatestDelegate connected to DataBus::Subscribe exposes overwrite count.
+        {
+            DataBus::ResetForTesting();
+            dmq::os::Thread worker("CoalesceCount");
+            DMQ_ASSERT_TRUE(worker.CreateThread());
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool blocked = false;
+            bool release = false;
+            MakeDelegate([&] {
+                std::unique_lock<std::mutex> lk(mtx);
+                blocked = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+            }, worker)();
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&] { return blocked; });
+            }
+
+            std::atomic<int> lastVal{0};
+            auto latest = dmq::xmake_shared<dmq::util::LatestDelegate<void(const int&)>>(
+                [&](const int& v) { lastVal.store(v); }, worker);
+            auto conn = DataBus::Subscribe<int>(
+                "sensor/counted",
+                dmq::DelegateMember<dmq::util::LatestDelegate<void(const int&)>, void(const int&)>(
+                    latest, &dmq::util::LatestDelegate<void(const int&)>::operator()));
+
+            for (int i = 1; i <= 10; ++i)
+                DataBus::Publish<int>("sensor/counted", i);
+
+            DMQ_ASSERT_TRUE(latest->GetOverwrittenCount() == 9);
+
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                release = true;
+            }
+            cv.notify_all();
+            worker.ExitThread();
+            DMQ_ASSERT_TRUE(lastVal.load() == 10);
+        }
+
+        // 5d. Disconnect cancels queued coalesced delivery that has not started.
+        {
+            DataBus::ResetForTesting();
+            dmq::os::Thread worker("CoalesceCancel");
+            DMQ_ASSERT_TRUE(worker.CreateThread());
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool blocked = false;
+            bool release = false;
+            MakeDelegate([&] {
+                std::unique_lock<std::mutex> lk(mtx);
+                blocked = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+            }, worker)();
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&] { return blocked; });
+            }
+
+            std::atomic<int> called{0};
+            {
+                auto conn = DataBus::SubscribeLatest<int>("sensor/cancel", [&](int) {
+                    called.fetch_add(1);
+                }, worker);
+                DataBus::Publish<int>("sensor/cancel", 999);
+            } // unsubscribes before worker unblocks
+
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                release = true;
+            }
+            cv.notify_all();
+            worker.ExitThread();
+            DMQ_ASSERT_TRUE(called.load() == 0);
+        }
+    }
+#endif
 
     std::cout << "DataBusQosTest PASSED!" << std::endl;
     return 0;

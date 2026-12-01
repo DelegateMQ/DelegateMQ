@@ -298,7 +298,8 @@ Pumptron's GUI self-test asks the controller for its status this way (`GetStatus
 
 - **Last Value Cache (LVC)**: New subscribers receive the latest snapshot immediately.
 - **Lifespan**: Capped age for LVC values; skip delivery if stale.
-- **Min Separation**: Rate-limits delivery to specific subscribers (e.g., throttle 1kHz to 20Hz).
+- **Min Separation**: Rate-limits delivery to specific subscribers (e.g., throttle 1kHz to 20Hz). Note that publishes arriving inside the throttle window are silently dropped, so a burst that ends inside the window can leave the subscriber on an earlier value — use **`DataBus::SubscribeLatest()`** instead when the final value must always arrive.
+- **Latest-Value Coalescing (`DataBus::SubscribeLatest<T>(topic, fn, thread, qos)`)**: `KEEP_LAST(1)` async delivery backed by `dmq::util::LatestDelegate<void(const T&)>` (thread ports only; zero template cost for `Subscribe()` callers that don't use it). At most one wake-up message is queued on `thread` at any time; newer publishes overwrite any undelivered value so the subscriber always receives the freshest snapshot without queue buildup. Supports `lastValueCache`/`lifespan` (using `DeliverIfEmpty()` so a stale LVC snapshot never overwrites a newer live publish); mutually exclusive with `minSeparation` (`DMQ_ASSERT_TRUE`). To inspect per-subscription overwrite counts (`GetOverwrittenCount()`), construct a `LatestDelegate<void(const T&)>` directly and connect it via `DataBus::Subscribe()` (`thread = nullptr`).
 - **Deadline Monitoring**: Detects when a publisher goes silent via `dmq::databus::DeadlineSubscription<T>`.
   - **Note**: Requires calling `dmq::util::Timer::ProcessTimers()` periodically for the deadline to fire: from a main loop or a task, or from a SysTick handler on bare metal only. On an RTOS, call it from a task, not an ISR (see `Timer.h`).
 
