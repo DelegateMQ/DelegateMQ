@@ -600,6 +600,17 @@ namespace dmq
     static_assert(DMQ_RPMSG_RX_SLOTS >= 2 && (DMQ_RPMSG_RX_SLOTS & (DMQ_RPMSG_RX_SLOTS - 1)) == 0,
         "DMQ_RPMSG_RX_SLOTS must be a power of 2, at least 2");
 
+    /// @brief CAN / ISO-TP transport defaults (ISO 15765-2 over Classic CAN or CAN-FD).
+    /// Override via DMQ_CAN_* in DelegateMQConfig.h.
+    inline constexpr size_t CAN_MAX_PAYLOAD = DMQ_CAN_MAX_PAYLOAD;
+    inline constexpr std::chrono::milliseconds CAN_RECV_TIMEOUT{ DMQ_CAN_RECV_TIMEOUT_MS };
+    inline constexpr uint32_t CAN_FC_TIMEOUT_MS = DMQ_CAN_FC_TIMEOUT_MS;
+    inline constexpr uint32_t CAN_CF_TIMEOUT_MS = DMQ_CAN_CF_TIMEOUT_MS;
+    inline constexpr uint8_t CAN_BLOCK_SIZE = DMQ_CAN_BLOCK_SIZE;
+    inline constexpr uint8_t CAN_STMIN_MS = DMQ_CAN_STMIN_MS;
+    static_assert(DMQ_CAN_MAX_PAYLOAD > 0 && DMQ_CAN_MAX_PAYLOAD <= 4085,
+        "DMQ_CAN_MAX_PAYLOAD must be 1 to 4085 (4095 - 10-byte DmqHeader)");
+
     // --- MUTEX / LOCK SELECTION ---
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     // Windows / Linux / macOS / Qt / POSIX

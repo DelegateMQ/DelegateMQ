@@ -1,0 +1,290 @@
+#ifndef DMQ_SOCKETCAN_BUS_H
+#define DMQ_SOCKETCAN_BUS_H
+
+/// @file SocketCanBus.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Linux SocketCAN (`PF_CAN`, `CAN_RAW`) `ICanBus` adapter for
+/// `IsoTpTransport`, supporting both Classic CAN (8 B) and CAN-FD (64 B).
+///
+/// @details
+/// Works identically against virtual CAN interfaces (`vcan0`, zero hardware)
+/// and real USB-CAN / CAN-FD adapters (`can0`, e.g. gs_usb/CANable, PEAK PCAN):
+///
+/// @code
+/// // Virtual CAN-FD setup on Linux (zero hardware):
+/// //   sudo modprobe vcan
+/// //   sudo ip link add dev vcan0 type vcan
+/// //   sudo ip link set up vcan0 mtu 72
+///
+/// dmq::transport::SocketCanBus bus;
+/// bus.Open("vcan0", /*enableFd=*/true);
+/// bus.SetFilter(0x101, /*isExtended=*/false);  // optional kernel-level RX filter
+///
+/// dmq::transport::IsoTpTransport<> transport;
+/// dmq::transport::IsoTpConfig cfg{};
+/// cfg.txId = 0x100; cfg.rxId = 0x101; cfg.useFd = true;
+/// transport.Create(bus, cfg);
+/// @endcode
+
+#if !defined(__linux__)
+    #error "SocketCanBus.h requires Linux (SocketCAN)"
+#endif
+
+#include "CanFrame.h"
+#include "../common/ITransport.h"
+
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <poll.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <atomic>
+#include <mutex>
+
+namespace dmq::transport {
+
+class SocketCanBus : public ICanBus
+{
+public:
+    SocketCanBus() = default;
+    ~SocketCanBus() override { Close(); }
+
+    SocketCanBus(const SocketCanBus&) = delete;
+    SocketCanBus& operator=(const SocketCanBus&) = delete;
+
+    /// @brief Open and bind a SocketCAN interface (e.g. "vcan0", "can0").
+    /// @param ifName Linux network interface name.
+    /// @param enableFd Enable CAN-FD frames (requires interface MTU >= 72).
+    /// @param recvOwnMsgs Enable CAN_RAW_RECV_OWN_MSGS (useful for single-socket loopback tests).
+    /// @return 0 on success, -1 on failure.
+    int Open(const char* ifName, bool enableFd = false, bool recvOwnMsgs = false)
+    {
+        if (ifName == nullptr || ifName[0] == '\0') {
+            return -1;
+        }
+
+        Close();
+
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        m_closing.store(false, std::memory_order_release);
+
+        const int fd = ::socket(PF_CAN, SOCK_RAW, CAN_RAW);
+        if (fd < 0) {
+            return -1;
+        }
+
+        struct ifreq ifr{};
+        std::strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1u);
+        if (::ioctl(fd, SIOCGIFINDEX, &ifr) < 0) {
+            ::close(fd);
+            return -1;
+        }
+
+        bool fdEnabled = false;
+        if (enableFd) {
+            int enable = 1;
+            if (::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable, sizeof(enable)) == 0) {
+                fdEnabled = true;
+            }
+        }
+
+        if (recvOwnMsgs) {
+            int own = 1;
+            (void)::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &own, sizeof(own));
+        }
+
+        struct sockaddr_can addr{};
+        addr.can_family = AF_CAN;
+        addr.can_ifindex = ifr.ifr_ifindex;
+        if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+            ::close(fd);
+            return -1;
+        }
+
+        m_fd = fd;
+        m_isFd = fdEnabled;
+        return 0;
+    }
+
+    /// @brief Optional kernel-level acceptance filter for one CAN ID (reduces wakeups on busy buses).
+    int SetFilter(uint32_t rxId, bool isExtended = false)
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_fd < 0) {
+            return -1;
+        }
+        struct can_filter filter{};
+        if (isExtended) {
+            filter.can_id = (rxId & CAN_EFF_MASK) | CAN_EFF_FLAG;
+            filter.can_mask = CAN_EFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
+        } else {
+            filter.can_id = rxId & CAN_SFF_MASK;
+            filter.can_mask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
+        }
+        return (::setsockopt(m_fd, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter)) == 0) ? 0 : -1;
+    }
+
+    /// @brief Close the SocketCAN descriptor.
+    void Close()
+    {
+        m_closing.store(true, std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_fd >= 0) {
+            ::close(m_fd);
+            m_fd = -1;
+        }
+        m_isFd = false;
+    }
+
+    bool IsOpen() const
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return (m_fd >= 0) && !m_closing.load(std::memory_order_acquire);
+    }
+
+    uint8_t MaxFrameLen() const override
+    {
+        return m_isFd ? CanFrame::FD_MAX_LEN : CanFrame::CLASSIC_MAX_LEN;
+    }
+
+    int SendFrame(const CanFrame& frame) override
+    {
+        int fd = -1;
+        bool isFdBus = false;
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            fd = m_fd;
+            isFdBus = m_isFd;
+        }
+        if (fd < 0 || m_closing.load(std::memory_order_acquire)) {
+            return -1;
+        }
+
+        const canid_t canId = frame.isExtended
+            ? ((frame.id & CAN_EFF_MASK) | CAN_EFF_FLAG)
+            : (frame.id & CAN_SFF_MASK);
+
+        if (frame.isFd && isFdBus) {
+            if (frame.len > CANFD_MAX_DLEN) {
+                return -1;
+            }
+            struct canfd_frame raw{};
+            raw.can_id = canId;
+            raw.len = frame.len;
+            raw.flags = CANFD_BRS;
+            if (frame.len > 0u) {
+                std::memcpy(raw.data, frame.data, frame.len);
+            }
+            ssize_t w = -1;
+            do {
+                w = ::write(fd, &raw, sizeof(raw));
+            } while (w < 0 && errno == EINTR);
+            return (w == static_cast<ssize_t>(sizeof(raw))) ? 0 : -1;
+        } else {
+            if (frame.len > CAN_MAX_DLEN) {
+                return -1;
+            }
+            struct can_frame raw{};
+            raw.can_id = canId;
+            raw.can_dlc = frame.len;
+            if (frame.len > 0u) {
+                std::memcpy(raw.data, frame.data, frame.len);
+            }
+            ssize_t w = -1;
+            do {
+                w = ::write(fd, &raw, sizeof(raw));
+            } while (w < 0 && errno == EINTR);
+            return (w == static_cast<ssize_t>(sizeof(raw))) ? 0 : -1;
+        }
+    }
+
+    int RecvFrame(CanFrame& frame, uint32_t timeoutMs) override
+    {
+        int fd = -1;
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            fd = m_fd;
+        }
+        if (fd < 0 || m_closing.load(std::memory_order_acquire)) {
+            return -1;
+        }
+
+        for (;;) {
+            if (m_closing.load(std::memory_order_acquire)) {
+                return -1;
+            }
+
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int pollTimeout = (timeoutMs > 0x7FFFFFFFu) ? 0x7FFFFFFF : static_cast<int>(timeoutMs);
+            int prc = 0;
+            do {
+                prc = ::poll(&pfd, 1, pollTimeout);
+            } while (prc < 0 && errno == EINTR);
+
+            if (prc == 0) {
+                return ITransport::RECEIVE_NO_DATA;
+            }
+            if (prc < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                return -1;
+            }
+
+            struct canfd_frame raw{};
+            ssize_t n = -1;
+            do {
+                n = ::read(fd, &raw, sizeof(raw));
+            } while (n < 0 && errno == EINTR);
+
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return ITransport::RECEIVE_NO_DATA;
+                }
+                return -1;
+            }
+
+            // Ignore remote transmission requests and kernel error frames
+            if ((raw.can_id & (CAN_RTR_FLAG | CAN_ERR_FLAG)) != 0u) {
+                if (timeoutMs == 0u) {
+                    return ITransport::RECEIVE_NO_DATA;
+                }
+                continue;
+            }
+
+            frame = CanFrame{};
+            frame.isExtended = ((raw.can_id & CAN_EFF_FLAG) != 0u);
+            frame.id = frame.isExtended ? (raw.can_id & CAN_EFF_MASK) : (raw.can_id & CAN_SFF_MASK);
+
+            if (static_cast<size_t>(n) == sizeof(struct canfd_frame)) {
+                frame.isFd = true;
+                frame.len = (raw.len <= CanFrame::FD_MAX_LEN) ? raw.len : CanFrame::FD_MAX_LEN;
+            } else if (static_cast<size_t>(n) == sizeof(struct can_frame)) {
+                frame.isFd = false;
+                frame.len = (raw.len <= CanFrame::CLASSIC_MAX_LEN) ? raw.len : CanFrame::CLASSIC_MAX_LEN;
+            } else {
+                return -1;
+            }
+
+            if (frame.len > 0u) {
+                std::memcpy(frame.data, raw.data, frame.len);
+            }
+            return 0;
+        }
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    int m_fd = -1;
+    bool m_isFd = false;
+    std::atomic<bool> m_closing{ false };
+};
+
+} // namespace dmq::transport
+
+#endif // DMQ_SOCKETCAN_BUS_H

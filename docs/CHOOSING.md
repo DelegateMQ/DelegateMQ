@@ -37,6 +37,7 @@ How messages cross between processes and processors. Not needed between threads 
 | Ethernet or Wi-Fi, desktop | UDP (`WIN32_UDP`, `LINUX_UDP`), TCP (`WIN32_TCP`, `LINUX_TCP`) | TCP for reliable, ordered delivery with no retry layer. UDP for low latency or multicast, with `ReliableTransport` for ACK and retry where needed |
 | Ethernet or Wi-Fi, MCU | lwIP (`ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`), NetX Duo (`THREADX_UDP`), Zephyr sockets (`ZEPHYR_UDP`) | lwIP also covers ESP-IDF |
 | Serial port / UART | `SERIAL_PORT` (PC, libserialport), `STM32_UART` (STM32 HAL) | Framed and CRC-checked. Another MCU's UART, USB-CDC or RS-485: a small adapter on `FramedStreamTransport` (`port/transport/framed-stream`), same frames |
+| CAN / CAN-FD bus | `IsoTpTransport` + `SocketCanBus` (Linux) / `Stm32FdcanBus` / `Stm32BxcanBus` / `Esp32TwaiBus` | Header-only ISO 15765-2 (`SF`/`FF`/`FC`/`CF`) over Classic CAN (8 B) or CAN-FD (64 B); zero-heap, fits `LinkNode`. Sample: [transport/can-loopback](../example/sample-projects/transport/can-loopback/README.md) |
 | Through a broker, IoT | MQTT (`MQTT`) | For DataBus topics as JSON to MQTT tools (Node-RED, Grafana), see `MqttBridge` in [TOOLS.md](../tools/TOOLS.md#using-mqtt-tools) |
 | Messaging library already in use | ZeroMQ (`ZEROMQ`), NNG (`NNG`) | |
 | Anything else | your `ITransport` | `Send()` and `Receive()`; see [the transport README](../src/delegate-mq/port/transport/README.md) |

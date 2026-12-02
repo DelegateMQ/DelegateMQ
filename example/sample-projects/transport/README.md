@@ -11,5 +11,6 @@ Remote delegates: a delegate call is serialized, sent over a transport, and invo
 | [mqtt](./mqtt/README.md) | Publisher and subscriber apps through an MQTT broker, with RapidJSON. | Paho MQTT, RapidJSON |
 | [zephyr-udp](./zephyr-udp/README.md) | The serializer sample's UDP app on Zephyr `native_sim` (Linux only). | Zephyr |
 | [netx-udp](./netx-udp/README.md) | The serializer sample's app over NetX Duo UDP on ThreadX's Linux simulator (Linux only). | ThreadX, NetX Duo |
+| [can-loopback](./can-loopback/README.md) | One conditionally compiled CAN / CAN-FD ISO-TP loopback app (`IsoTpTransport` + `LinkNode` + `DataBus` + `ServiceLink`) for Host (Linux SocketCAN `vcan0`/`can0` or `--mock`), NUCLEO-H755ZI-Q (`FDCAN1`), STM32F4 Discovery (`bxCAN1`), and ESP32-S3 DevKitC (`TWAI`). | none (STM32Cube / ESP-IDF for MCU targets) |
 
 Publish/subscribe across nodes, built on these transports, is in [../databus](../databus/README.md). `build_all.py` builds and runs these samples; the test scripts name them `transport/<sample>`.

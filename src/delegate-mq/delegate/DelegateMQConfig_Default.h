@@ -250,6 +250,29 @@
     #define DMQ_RPMSG_RECV_TIMEOUT_MS       100
 #endif
 
+// CAN / ISO-TP transport (IsoTpTransport): max payload per message (up to
+// 4085 = 4095 - 10 DmqHeader for 12-bit ISO 15765-2 length), Receive() timeout,
+// Flow Control (N_Bs) & Consecutive Frame (N_Cr) timeouts, block size (BS), and
+// minimum separation time (STmin).
+#ifndef DMQ_CAN_MAX_PAYLOAD
+    #define DMQ_CAN_MAX_PAYLOAD             512
+#endif
+#ifndef DMQ_CAN_RECV_TIMEOUT_MS
+    #define DMQ_CAN_RECV_TIMEOUT_MS         100
+#endif
+#ifndef DMQ_CAN_FC_TIMEOUT_MS
+    #define DMQ_CAN_FC_TIMEOUT_MS           1000
+#endif
+#ifndef DMQ_CAN_CF_TIMEOUT_MS
+    #define DMQ_CAN_CF_TIMEOUT_MS           1000
+#endif
+#ifndef DMQ_CAN_BLOCK_SIZE
+    #define DMQ_CAN_BLOCK_SIZE              8
+#endif
+#ifndef DMQ_CAN_STMIN_MS
+    #define DMQ_CAN_STMIN_MS                0
+#endif
+
 // Maximum number of distinct fixed-block allocator buckets (heap-blocks mode only).
 // Each unique power-of-two allocation size gets one bucket. Most applications use
 // 8-12 distinct sizes; raise this only if xallocator's ASSERT fires at runtime.

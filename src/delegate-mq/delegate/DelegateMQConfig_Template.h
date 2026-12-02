@@ -271,6 +271,14 @@
 #define DMQ_RPMSG_RX_SLOTS              16
 #define DMQ_RPMSG_RECV_TIMEOUT_MS       100
 
+// CAN / ISO-TP transport (IsoTpTransport)
+#define DMQ_CAN_MAX_PAYLOAD             512
+#define DMQ_CAN_RECV_TIMEOUT_MS         100
+#define DMQ_CAN_FC_TIMEOUT_MS           1000
+#define DMQ_CAN_CF_TIMEOUT_MS           1000
+#define DMQ_CAN_BLOCK_SIZE              8
+#define DMQ_CAN_STMIN_MS                0
+
 /// serialize (msg_serialize.h, DMQ_SERIALIZE_SERIALIZE): max string length and max
 /// container element count, on write and on read. Both must be <= 65535 (16-bit
 /// length field on the wire). Raising them also raises how much a received message

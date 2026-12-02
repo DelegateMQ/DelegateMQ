@@ -1315,6 +1315,7 @@ extern void ShmRingTransportTests();
 extern void ShmOsTransportTests();
 extern void RpmsgTransportTests();
 extern void FramedStreamTransportTests();
+extern void CanTransportTests();
 extern void LogTests();
 extern void ErrorTests();
 extern void OneShotTimerTests();
@@ -1352,6 +1353,7 @@ void RunDelegateUnitTests()
 		ShmOsTransportTests();
 		RpmsgTransportTests();
 		FramedStreamTransportTests();
+		CanTransportTests();
 		LogTests();
 		ErrorTests();
 		OneShotTimerTests();
