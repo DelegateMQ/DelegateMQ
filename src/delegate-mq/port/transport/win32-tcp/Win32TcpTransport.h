@@ -66,19 +66,34 @@ public:
         Close();
     }
 
+    Win32TcpTransport(const Win32TcpTransport&) = delete;
+    Win32TcpTransport& operator=(const Win32TcpTransport&) = delete;
+
     /// @brief Create a TCP transport.
     /// @param type SERVER or CLIENT.
-    /// @param addr The IP address string.
+    /// @param addr The IP address string (nullptr allowed for SERVER -> INADDR_ANY).
     /// @param port The TCP port.
     /// @return 0 on success, -1 on failure.
     int Create(Type type, LPCSTR addr, USHORT port)
     {
         Close();    // a second Create() replaces the sockets instead of leaking them
+
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         m_type = type;
-        sockaddr_in service;
+
+        sockaddr_in service{};
         service.sin_family = AF_INET;
         service.sin_port = htons(port);
-        inet_pton(AF_INET, addr, &service.sin_addr);
+        if (addr == nullptr || addr[0] == '\0') {
+            if (type == Type::SERVER) {
+                service.sin_addr.s_addr = htonl(INADDR_ANY);
+            } else {
+                return -1;
+            }
+        } else if (inet_pton(AF_INET, addr, &service.sin_addr) != 1) {
+            DMQ_LOG_ERR("Win32TcpTransport", "invalid IP address: %s", addr);
+            return -1;
+        }
 
         if (type == Type::SERVER)
         {
@@ -106,6 +121,11 @@ public:
         else if (type == Type::CLIENT)
         {
             m_clientSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (m_clientSocket == INVALID_SOCKET) return -1;
+
+            int nodelay = 1;
+            setsockopt(m_clientSocket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
             if (connect(m_clientSocket, reinterpret_cast<SOCKADDR*>(&service), sizeof(service)) == SOCKET_ERROR)
             {
                 // Silent fail for clients to support polling/retries in application layer
@@ -115,8 +135,11 @@ public:
             }
             DMQ_LOG_INF("Win32TcpTransport", "client connected to %s:%u", addr ? addr : "", static_cast<unsigned>(port));
 
-            DWORD timeout = 2000;
-            setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
+        }
+        else
+        {
+            return -1;
         }
 
         return 0;
@@ -136,13 +159,11 @@ public:
         }
 
         // Close all server-accepted clients
-        {
-            for (auto s : m_serverClients) {
-                shutdown(s, SD_BOTH);
-                closesocket(s);
-            }
-            m_serverClients.clear();
+        for (auto s : m_serverClients) {
+            shutdown(s, SD_BOTH);
+            closesocket(s);
         }
+        m_serverClients.clear();
 
         // Close Listen Socket
         if (m_listenSocket != INVALID_SOCKET) {
@@ -154,13 +175,12 @@ public:
     /// @brief Set the receive timeout for all active sockets.
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        m_recvTimeoutMs = static_cast<DWORD>(timeout.count());
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        m_recvTimeoutMs = (timeout.count() < 0) ? 0 : static_cast<DWORD>(timeout.count());
         if (m_clientSocket != INVALID_SOCKET)
         {
             setsockopt(m_clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
         }
-        
-        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         for (auto s : m_serverClients) {
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
         }
@@ -188,24 +208,33 @@ public:
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
         is.assign(nullptr, 0);   // nothing until a message arrives
-        if (m_type == Type::SERVER) {
+        Type type;
+        SOCKET clientSock = INVALID_SOCKET;
+        DWORD timeoutMs = 2000;
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            type = m_type;
+            clientSock = m_clientSocket;
+            timeoutMs = m_recvTimeoutMs;
+        }
+
+        if (type == Type::SERVER) {
             return ReceiveServer(is, header);
         } else {
-            if (m_clientSocket == INVALID_SOCKET) {
+            if (clientSock == INVALID_SOCKET) {
                 // The connection was dropped (see below). Wait out one receive
                 // timeout before reporting it again, so a caller polling in a
                 // tight loop (RemoteDispatcher's receive thread) doesn't spin.
-                std::this_thread::sleep_for(std::chrono::milliseconds(m_recvTimeoutMs));
+                DWORD sleepMs = (timeoutMs > 0) ? timeoutMs : 10;
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
                 return -1;
             }
-            int result = ReceiveSocket(m_clientSocket, is, header);
+            int result = ReceiveSocket(clientSock, is, header, false);
             if (result == -2) {
                 // Disconnected, or the stream lost framing (bad header, partial
-                // frame). Either way nothing more on it can be trusted. Close it:
-                // a shut-down but still open socket stays readable at EOF, so the
-                // next select() would return at once and the caller would spin.
+                // frame). Either way nothing more on it can be trusted. Close it.
                 const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-                if (m_clientSocket != INVALID_SOCKET) {
+                if (m_clientSocket == clientSock && m_clientSocket != INVALID_SOCKET) {
                     shutdown(m_clientSocket, SD_BOTH);
                     closesocket(m_clientSocket);
                     m_clientSocket = INVALID_SOCKET;
@@ -222,7 +251,7 @@ public:
 private:
     /// @brief Internal helper to send to a specific socket.
     int SendToSocket(SOCKET s, const dmq::ByteWriter& os, const DmqHeader& header) {
-        if (s == INVALID_SOCKET) return -1;
+        if (s == INVALID_SOCKET || os.fail()) return -1;
 
         // Get payload data without string copy if possible
         const dmq::ByteWriter& payload = os;
@@ -242,14 +271,14 @@ private:
             memcpy(m_sendBuffer + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
         }
 
-        int totalSize = DmqHeader::HEADER_SIZE + payloadLen;
+        int totalSize = static_cast<int>(DmqHeader::HEADER_SIZE + payloadLen);
         const char* ptr = m_sendBuffer;
         int remaining = totalSize;
 
         while (remaining > 0)
         {
             int sent = send(s, ptr, remaining, 0);
-            if (sent == SOCKET_ERROR) return -1;
+            if (sent == SOCKET_ERROR || sent == 0) return -1;
             ptr += sent;
             remaining -= sent;
         }
@@ -259,69 +288,92 @@ private:
 
     /// @brief Internal helper to handle server-side multiplexing.
     int ReceiveServer(dmq::ByteReader& is, DmqHeader& header) {
-        // 1. Lazy Accept: Check for new client connections
-        TIMEVAL tv = { 0, 1000 }; // 1ms poll
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(m_listenSocket, &fds);
+        SOCKET listenSock = INVALID_SOCKET;
+        DWORD timeoutMs = 2000;
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            listenSock = m_listenSocket;
+            timeoutMs = m_recvTimeoutMs;
+        }
+        if (listenSock == INVALID_SOCKET) {
+            return -1;
+        }
 
-        if (select(0, &fds, NULL, NULL, &tv) > 0) {
-            SOCKET client = accept(m_listenSocket, NULL, NULL);
+        // 1. Lazy Accept: Check for new client connections
+        WSAPOLLFD listenPfd{};
+        listenPfd.fd = listenSock;
+        listenPfd.events = POLLRDNORM;
+        if (WSAPoll(&listenPfd, 1, 1) > 0 && (listenPfd.revents & POLLRDNORM)) {
+            SOCKET client = accept(listenSock, NULL, NULL);
             if (client != INVALID_SOCKET) {
                 DMQ_LOG_INF("Win32TcpTransport", "accepted client connection");
-                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
+                int nodelay = 1;
+                setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
                 const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-                m_serverClients.push_back(client);
+                if (m_listenSocket != INVALID_SOCKET) {
+                    m_serverClients.push_back(client);
+                } else {
+                    closesocket(client);
+                }
             }
         }
 
-        // 2. Poll all connected clients for data
-        fd_set readfds;
-        FD_ZERO(&readfds);
+        // 2. Snapshot connected clients and poll without holding m_mutex
+        std::vector<WSAPOLLFD> pfds;
         {
             const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
             if (m_serverClients.empty()) return RECEIVE_NO_DATA;
+            pfds.reserve(m_serverClients.size());
             for (auto s : m_serverClients) {
-                FD_SET(s, &readfds);
+                WSAPOLLFD pfd{};
+                pfd.fd = s;
+                pfd.events = POLLRDNORM;
+                pfds.push_back(pfd);
             }
         }
 
-        tv.tv_usec = 1000; // 1ms poll
-        if (select(0, &readfds, NULL, NULL, &tv) > 0) {
-            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-            for (auto it = m_serverClients.begin(); it != m_serverClients.end(); ) {
-                if (FD_ISSET(*it, &readfds)) {
-                    int result = ReceiveSocket(*it, is, header);
+        if (WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), 1) > 0) {
+            for (const auto& pfd : pfds) {
+                if (pfd.revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)) {
+                    int result = (pfd.revents & (POLLERR | POLLNVAL))
+                        ? -2
+                        : ReceiveSocket(pfd.fd, is, header, true);
                     if (result == -2) { // Disconnected, or lost framing (bad header)
                         DMQ_LOG_WRN("Win32TcpTransport", "client disconnected");
-                        closesocket(*it);
-                        it = m_serverClients.erase(it);
-                        continue; 
+                        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+                        auto it = std::find(m_serverClients.begin(), m_serverClients.end(), pfd.fd);
+                        if (it != m_serverClients.end()) {
+                            shutdown(*it, SD_BOTH);
+                            closesocket(*it);
+                            m_serverClients.erase(it);
+                        }
+                        continue;
                     }
                     return result;
                 }
-                ++it;
             }
         }
         return RECEIVE_NO_DATA;
     }
 
     /// @brief Internal helper to read from a specific socket and parse DMQ protocol.
-    int ReceiveSocket(SOCKET s, dmq::ByteReader& is, DmqHeader& header) {
+    int ReceiveSocket(SOCKET s, dmq::ByteReader& is, DmqHeader& header, bool alreadyPolled) {
         if (s == INVALID_SOCKET) return -1;
 
-        // Poll check to prevent blocking if no data is waiting
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(s, &readfds);
-        TIMEVAL tv = { 0, 1000 };
-        int ready = select(0, &readfds, NULL, NULL, &tv);
-        if (ready == 0) return RECEIVE_NO_DATA;
-        if (ready < 0) return -1;
+        if (!alreadyPolled) {
+            WSAPOLLFD pfd{};
+            pfd.fd = s;
+            pfd.events = POLLRDNORM;
+            int ready = WSAPoll(&pfd, 1, 1);
+            if (ready == 0) return RECEIVE_NO_DATA;
+            if (ready < 0) return -1;
+            if (pfd.revents & (POLLERR | POLLNVAL)) return -2;
+        }
 
         // 1. Read Header
         char headerBuf[DmqHeader::HEADER_SIZE];
-        if (!ReadExact(s, headerBuf, DmqHeader::HEADER_SIZE)) return -2; // Disconnected
+        if (!ReadExact(s, headerBuf, static_cast<int>(DmqHeader::HEADER_SIZE))) return -2; // Disconnected
 
         // Parse Header (Convert Network -> Host)
         header.Decode(headerBuf);
@@ -374,7 +426,7 @@ private:
     SOCKET m_listenSocket = INVALID_SOCKET;
     SOCKET m_clientSocket = INVALID_SOCKET;
     std::vector<SOCKET> m_serverClients;
-    static const int BUFFER_SIZE = 4096;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_recvBuffer[BUFFER_SIZE] = { 0 };
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     DWORD m_recvTimeoutMs = 2000;

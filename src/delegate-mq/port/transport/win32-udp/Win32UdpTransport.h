@@ -63,6 +63,9 @@ public:
         Close();
     }
 
+    Win32UdpTransport(const Win32UdpTransport&) = delete;
+    Win32UdpTransport& operator=(const Win32UdpTransport&) = delete;
+
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
     /// @note Receive() blocks up to the receive timeout when nothing arrives:
@@ -72,9 +75,11 @@ public:
     /// SetRecvTimeout() with a short timeout after Create().
     int Create(Type type, LPCSTR addr, USHORT port)
     {
+        Close();    // a second Create() replaces the socket instead of leaking it
+
         const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        Close();    // a second Create() replaces the socket instead of leaking it
+        m_closing.store(false, std::memory_order_release);
         m_type = type;
 
         // Create a UDP socket
@@ -95,11 +100,12 @@ public:
         if (type == Type::PUB)
         {
             // Set up the server address structure
+            m_addr = {};
             m_addr.sin_family = AF_INET;
             m_addr.sin_port = htons(port);  // Convert port to network byte order
 
             // Convert IP address string to binary form
-            if (inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
+            if (addr == nullptr || inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
             {
                 DMQ_LOG_ERR("Win32UdpTransport", "invalid IP address format: %s", addr ? addr : "");
                 Close();
@@ -120,6 +126,7 @@ public:
         else if (type == Type::SUB)
         {
             // Set up the server address structure
+            m_addr = {};
             m_addr.sin_family = AF_INET;
             m_addr.sin_port = htons(port);  // Convert port to network byte order
             m_addr.sin_addr.s_addr = INADDR_ANY;  // Bind to all available interfaces
@@ -152,11 +159,11 @@ public:
         return 0;
     }
 
-    /// @details Waits for a Receive() in progress on another thread to return
-    /// (at most its receive timeout) before closing, so the socket is never
-    /// closed under it.
+    /// @details Signals any blocked Receive() to wake up promptly and waits for
+    /// it to exit before closing the socket.
     void Close()
     {
+        m_closing.store(true, std::memory_order_release);
         const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socket != INVALID_SOCKET)
@@ -187,6 +194,9 @@ public:
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         if (os.fail()) {
             DMQ_LOG_ERR("Win32UdpTransport", "ByteWriter is in a failed state");
+            return -1;
+        }
+        if (m_socket == INVALID_SOCKET) {
             return -1;
         }
 
@@ -249,23 +259,43 @@ public:
         if (!m_bound.load(std::memory_order_acquire))
             return RECEIVE_NO_DATA;
 
-        // Wait for readability with WSAPoll() before calling recvfrom(): Windows
-        // afd.sys drops UDP datagrams that arrive concurrently with a short
-        // SO_RCVTIMEO IRP cancellation in recvfrom().
-        WSAPOLLFD pfd{};
-        pfd.fd = m_socket;
-        pfd.events = POLLRDNORM;
+        // Wait for readability with WSAPoll() in bounded slices so Close() never
+        // blocks for a long or infinite (0 ms) receive timeout. Using WSAPoll()
+        // before recvfrom() also avoids Windows afd.sys dropping UDP datagrams
+        // that race a short SO_RCVTIMEO IRP cancellation.
         const uint32_t ms = m_recvTimeoutMs.load(std::memory_order_relaxed);
-        const INT timeoutMs = (ms == 0u) ? -1 : static_cast<INT>(ms);
-        const int ready = WSAPoll(&pfd, 1, timeoutMs);
-        if (ready == 0)
-            return RECEIVE_NO_DATA;
-        if (ready == SOCKET_ERROR)
+        const auto deadline = (ms > 0u)
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(ms))
+            : std::chrono::steady_clock::time_point{};
+
+        for (;;)
         {
-            const int err = WSAGetLastError();
-            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINVAL)
-                return RECEIVE_NO_DATA;
-            return -1;
+            if (m_closing.load(std::memory_order_acquire))
+                return -1;
+
+            INT sliceMs = POLL_SLICE_MS;
+            if (ms > 0u) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    return RECEIVE_NO_DATA;
+                auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (remMs <= 0) remMs = 1;
+                sliceMs = (remMs < POLL_SLICE_MS) ? static_cast<INT>(remMs) : POLL_SLICE_MS;
+            }
+
+            WSAPOLLFD pfd{};
+            pfd.fd = m_socket;
+            pfd.events = POLLRDNORM;
+            const int ready = WSAPoll(&pfd, 1, sliceMs);
+            if (ready > 0)
+                break;
+            if (ready == SOCKET_ERROR)
+            {
+                const int err = WSAGetLastError();
+                if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINVAL)
+                    return RECEIVE_NO_DATA;
+                return -1;
+            }
         }
 
         sockaddr_in fromAddr{};
@@ -348,6 +378,7 @@ private:
     Type m_type = Type::PUB;
     std::atomic<uint32_t> m_recvTimeoutMs{ static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count()) };
     std::atomic<bool>     m_bound{ false };
+    std::atomic<bool>     m_closing{ false };
 
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;
@@ -357,7 +388,8 @@ private:
     /// fragmented by the IP layer. If any fragment is lost, the entire message is 
     /// discarded. For maximum reliability, keep serialized messages under 1400 bytes.
     /// Messages exceeding BUFFER_SIZE will be truncated and discarded by the OS.
-    static const int BUFFER_SIZE = 4096;
+    static constexpr INT POLL_SLICE_MS = 20;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_buffer[BUFFER_SIZE] = { 0 };
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;        ///< Socket open/close and Send() state (m_addr)

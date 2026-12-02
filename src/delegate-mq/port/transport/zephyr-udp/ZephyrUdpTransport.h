@@ -74,6 +74,9 @@ public:
         Close();
     }
 
+    ZephyrUdpTransport(const ZephyrUdpTransport&) = delete;
+    ZephyrUdpTransport& operator=(const ZephyrUdpTransport&) = delete;
+
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
     /// @note Receive() blocks up to the receive timeout when nothing arrives:
@@ -103,7 +106,7 @@ public:
 
         if (type == Type::PUB)
         {
-            if (zsock_inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
+            if (addr == nullptr || zsock_inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
             {
                 // printk("Invalid IP address format.\n");
                 Close();
@@ -166,9 +169,7 @@ public:
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socket >= 0)
         {
-            struct timeval tv;
-            tv.tv_sec = timeout.count() / 1000;
-            tv.tv_usec = (timeout.count() % 1000) * 1000;
+            struct timeval tv = ToTimeval(timeout);
             zsock_setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
     }
@@ -302,9 +303,11 @@ private:
 
     static struct timeval ToTimeval(std::chrono::milliseconds ms)
     {
-        struct timeval tv;
-        tv.tv_sec = static_cast<long>(ms.count() / 1000);
-        tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        struct timeval tv{};
+        if (ms.count() > 0) {
+            tv.tv_sec = static_cast<long>(ms.count() / 1000);
+            tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        }
         return tv;
     }
 

@@ -121,6 +121,11 @@ public:
 
         const dmq::LockGuard<dmq::Mutex> recvLock(m_recvMutex);
         const dmq::LockGuard<dmq::Mutex> sendLock(m_sendMutex);
+        // Drain any stale frames from a prior session before attaching the new endpoint
+        while (m_rxRing.TryPeekPop() != nullptr) {
+            m_rxRing.CommitPop();
+        }
+        m_lastReportedDropped = m_rxRing.GetDroppedCount();
 #if defined(DMQ_HAS_SEMAPHORE)
         if (!m_rxSem.has_value())
             m_rxSem.emplace();

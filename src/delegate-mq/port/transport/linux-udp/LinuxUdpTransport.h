@@ -30,11 +30,14 @@
 #include "port/transport/common/DmqHeader.h"
 #include "port/transport/common/ITransportMonitor.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <mutex>
@@ -61,6 +64,9 @@ public:
         Close();
     }
 
+    LinuxUdpTransport(const LinuxUdpTransport&) = delete;
+    LinuxUdpTransport& operator=(const LinuxUdpTransport&) = delete;
+
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
     /// @note Receive() blocks up to the receive timeout when nothing arrives:
@@ -70,9 +76,11 @@ public:
     /// SetRecvTimeout() with a short timeout after Create().
     int Create(Type type, const char* addr, uint16_t port)
     {
+        Close();    // a second Create() replaces the socket instead of leaking it
+
         const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        Close();    // a second Create() replaces the socket instead of leaking it
+        m_closing.store(false, std::memory_order_release);
         m_type = type;
 
         // Create UDP socket
@@ -95,7 +103,7 @@ public:
 
         if (type == Type::PUB)
         {
-            if (inet_aton(addr, &m_addr.sin_addr) == 0)
+            if (addr == nullptr || inet_aton(addr, &m_addr.sin_addr) == 0)
             {
                 DMQ_LOG_ERR("LinuxUdpTransport", "invalid IP address format: %s", addr ? addr : "");
                 Close();
@@ -104,6 +112,8 @@ public:
 
             // A short timeout (DMQ_UDP_PUB_RECV_TIMEOUT_MS) so polling for ACKs
             // doesn't hold up the sender
+            const uint32_t pubMs = static_cast<uint32_t>(dmq::UDP_PUB_RECV_TIMEOUT.count());
+            m_recvTimeoutMs.store(pubMs, std::memory_order_relaxed);
             struct timeval timeout = ToTimeval(dmq::UDP_PUB_RECV_TIMEOUT);
 
             if (setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
@@ -115,7 +125,7 @@ public:
         }
         else if (type == Type::SUB)
         {
-            if (inet_aton(addr, &m_addr.sin_addr) == 0)
+            if (addr == nullptr || addr[0] == '\0' || inet_aton(addr, &m_addr.sin_addr) == 0)
             {
                 m_addr.sin_addr.s_addr = INADDR_ANY;
             }
@@ -129,6 +139,8 @@ public:
 
             // DMQ_UDP_SUB_RECV_TIMEOUT_MS: Receive() returns RECEIVE_NO_DATA after
             // it, so the receiving thread can check for exit
+            const uint32_t subMs = static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count());
+            m_recvTimeoutMs.store(subMs, std::memory_order_relaxed);
             struct timeval timeout = ToTimeval(dmq::UDP_SUB_RECV_TIMEOUT);
 
             if (setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
@@ -142,11 +154,11 @@ public:
         return 0;
     }
 
-    /// @details Waits for a Receive() in progress on another thread to return
-    /// (at most its receive timeout) before closing, so the socket is never
-    /// closed under it.
+    /// @details Signals any blocked Receive() to wake up promptly and waits for
+    /// it to exit before closing the socket.
     void Close()
     {
+        m_closing.store(true, std::memory_order_release);
         const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socket != -1)
@@ -157,13 +169,17 @@ public:
         }
     }
 
+    /// @brief Change how long Receive() waits for a datagram.
+    /// @note 0 waits indefinitely (matching SO_RCVTIMEO and Win32UdpTransport).
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
+        const auto raw = timeout.count();
+        const uint32_t ms = raw <= 0 ? 0u : (raw > 0x7FFFFFFFLL ? 0x7FFFFFFFu : static_cast<uint32_t>(raw));
+        m_recvTimeoutMs.store(ms, std::memory_order_relaxed);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socket != -1)
         {
-            struct timeval tv;
-            tv = ToTimeval(timeout);
+            struct timeval tv = ToTimeval(std::chrono::milliseconds(ms));
             setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
     }
@@ -171,6 +187,13 @@ public:
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
     {
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        if (os.fail()) {
+            DMQ_LOG_ERR("LinuxUdpTransport", "ByteWriter is in a failed state");
+            return -1;
+        }
+        if (m_socket == -1) {
+            return -1;
+        }
         // Allow ACKs on SUB sockets. Block only regular data.
         if (m_type == Type::SUB && header.GetId() != dmq::ACK_REMOTE_ID) {
             DMQ_LOG_ERR("LinuxUdpTransport", "cannot send non-ACK on SUB socket");
@@ -219,10 +242,45 @@ public:
             DMQ_LOG_ERR("LinuxUdpTransport", "transport is send-only");
             return -1;
         }
-        if (m_socket == -1)
+        if (m_socket == -1 || m_closing.load(std::memory_order_acquire))
             return -1;
 
-        sockaddr_in fromAddr;
+        // Wait for readability in bounded poll() slices so Close() wakes
+        // Receive() promptly even when timeout is long or 0 (infinite).
+        const uint32_t ms = m_recvTimeoutMs.load(std::memory_order_relaxed);
+        const auto deadline = (ms > 0u)
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(ms))
+            : std::chrono::steady_clock::time_point{};
+
+        for (;;)
+        {
+            if (m_closing.load(std::memory_order_acquire))
+                return -1;
+
+            int sliceMs = POLL_SLICE_MS;
+            if (ms > 0u) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    return RECEIVE_NO_DATA;
+                auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (remMs <= 0) remMs = 1;
+                sliceMs = (remMs < POLL_SLICE_MS) ? static_cast<int>(remMs) : POLL_SLICE_MS;
+            }
+
+            struct pollfd pfd{};
+            pfd.fd = m_socket;
+            pfd.events = POLLIN;
+            const int ready = poll(&pfd, 1, sliceMs);
+            if (ready > 0)
+                break;
+            if (ready < 0) {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+        }
+
+        sockaddr_in fromAddr{};
         socklen_t addrLen = sizeof(fromAddr);
         // MSG_TRUNC: return the datagram's real length, so one larger than the
         // buffer is detected and dropped rather than delivered cut short.
@@ -231,8 +289,8 @@ public:
 
         if (size < 0)
         {
-            if (errno == EWOULDBLOCK || errno == EAGAIN)
-                return RECEIVE_NO_DATA; // Timeout
+            if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR)
+                return RECEIVE_NO_DATA; // Timeout / interrupted
             return -1;
         }
 
@@ -255,6 +313,13 @@ public:
         uint16_t payloadSize = header.GetLength();
         if (payloadSize != static_cast<size_t>(size) - DmqHeader::HEADER_SIZE)
             return -1;
+
+        // A SUB replies to whoever sent the last valid message.
+        if (m_type == Type::SUB)
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            m_addr = fromAddr;
+        }
 
         if (payloadSize > 0) {
             is.assign(m_buffer + DmqHeader::HEADER_SIZE, payloadSize);
@@ -292,14 +357,18 @@ public:
 private:
     static struct timeval ToTimeval(std::chrono::milliseconds ms)
     {
-        struct timeval tv;
-        tv.tv_sec = static_cast<time_t>(ms.count() / 1000);
-        tv.tv_usec = static_cast<suseconds_t>((ms.count() % 1000) * 1000);
+        struct timeval tv{};
+        if (ms.count() > 0) {
+            tv.tv_sec = static_cast<time_t>(ms.count() / 1000);
+            tv.tv_usec = static_cast<suseconds_t>((ms.count() % 1000) * 1000);
+        }
         return tv;
     }
     int m_socket = -1;
     sockaddr_in m_addr{};
     Type m_type = Type::PUB;
+    std::atomic<uint32_t> m_recvTimeoutMs{ static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count()) };
+    std::atomic<bool>     m_closing{ false };
 
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;
@@ -309,7 +378,8 @@ private:
     /// fragmented by the IP layer. If any fragment is lost, the entire message is 
     /// discarded. For maximum reliability, keep serialized messages under 1400 bytes.
     /// Messages exceeding BUFFER_SIZE will be truncated and discarded by the OS.
-    static const int BUFFER_SIZE = 4096;
+    static constexpr int POLL_SLICE_MS = 20;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_buffer[BUFFER_SIZE] = { 0 };
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;        ///< Socket open/close and Send() state

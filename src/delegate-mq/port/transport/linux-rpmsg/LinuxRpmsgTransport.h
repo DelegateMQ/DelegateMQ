@@ -301,7 +301,8 @@ public:
                 if (prc == 0)
                     return RECEIVE_NO_DATA;
 
-                if (prc < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                // Drain any readable data (POLLIN) before treating POLLHUP as EOF
+                if (prc < 0 || ((pfd.revents & POLLIN) == 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)) {
                     m_recvErrors.fetch_add(1u, std::memory_order_relaxed);
                     hasErr = true;
                     recvErr = RPMSG_ERR_READ_FAILED;

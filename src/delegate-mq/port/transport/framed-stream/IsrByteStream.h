@@ -127,7 +127,7 @@ private:
         const uint32_t tail = m_tail.load(std::memory_order_relaxed);
         const uint32_t head = m_head.load(std::memory_order_acquire);
         size_t n = 0;
-        while (n < len && tail + n != head) {
+        while (n < len && static_cast<uint32_t>(tail + n) != head) {
             buf[n] = m_ring[(tail + n) & (RingSize - 1)];
             ++n;
         }

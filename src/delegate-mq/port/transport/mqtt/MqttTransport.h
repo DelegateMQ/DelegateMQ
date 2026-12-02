@@ -70,6 +70,9 @@ public:
         Close();
     }
 
+    MqttTransport(const MqttTransport&) = delete;
+    MqttTransport& operator=(const MqttTransport&) = delete;
+
     /// Connect to the broker.
     /// @param[in] type PUB publishes to topic; SUB subscribes to it.
     /// @param[in] address Broker URI, e.g. "tcp://localhost:1883".
@@ -82,9 +85,14 @@ public:
                const char* topic = DEFAULT_TOPIC, const char* clientId = nullptr)
     {
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        int rc = EXIT_FAILURE;
+        int rc = MQTTCLIENT_FAILURE;
         if (address == nullptr || topic == nullptr || *topic == '\0')
             return MQTTCLIENT_NULL_PARAMETER;
+        if (type != Type::PUB && type != Type::SUB)
+            return MQTTCLIENT_BAD_STRUCTURE;
+
+        // Clean up any existing client before re-opening
+        Close();
 
         m_topic = topic;
         const std::string id = clientId ? std::string(clientId) : MakeClientId(type);
@@ -92,6 +100,9 @@ public:
 
         {
             std::lock_guard<std::mutex> q_lock(m_queueMtx);
+            while (!m_rxQueue.empty()) {
+                m_rxQueue.pop();
+            }
             m_stop = false;
         }
 
@@ -209,12 +220,9 @@ public:
         int rc;
         if ((rc = MQTTClient_publishMessage(m_client, m_topic.c_str(), &pubmsg, &token)) != MQTTCLIENT_SUCCESS)
         {
-            return EXIT_FAILURE;
+            return -1;
         }
-        else
-        {
-            return EXIT_SUCCESS;
-        }
+        return 0;
     }
 
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
@@ -284,6 +292,7 @@ public:
 
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
+        std::lock_guard<std::mutex> q_lock(m_queueMtx);
         m_recvTimeout = timeout;
     }
 
@@ -301,25 +310,32 @@ private:
 
     static void delivered(void* context, MQTTClient_deliveryToken dt)
     {
-        // printf("Message with token value %d delivery confirmed\n", dt);
+        (void)context;
+        (void)dt;
     }
 
     // Callback running on Paho Thread
     static int msgarrvd(void* context, char* topicName, int topicLen, MQTTClient_message* message)
     {
-        MqttTransport* instance = (MqttTransport*)context;
-        if (instance)
+        (void)topicLen;
+        MqttTransport* instance = static_cast<MqttTransport*>(context);
+        if (instance && message && message->payloadlen > 0 && message->payload != nullptr)
         {
-            // Copy data to vector and push to queue
-            std::vector<char> data;
-            data.resize(message->payloadlen);
-            std::memcpy(data.data(), message->payload, message->payloadlen);
-
+            const size_t len = static_cast<size_t>(message->payloadlen);
+            if (len <= BUFFER_SIZE)
             {
-                std::lock_guard<std::mutex> lock(instance->m_queueMtx);
-                instance->m_rxQueue.push(std::move(data));
+                std::vector<char> data(len);
+                std::memcpy(data.data(), message->payload, len);
+
+                {
+                    std::lock_guard<std::mutex> lock(instance->m_queueMtx);
+                    if (instance->m_rxQueue.size() >= MAX_RX_QUEUE) {
+                        instance->m_rxQueue.pop(); // drop oldest when receiver stalls
+                    }
+                    instance->m_rxQueue.push(std::move(data));
+                }
+                instance->m_queueCv.notify_one();
             }
-            instance->m_queueCv.notify_one();
         }
 
         MQTTClient_freeMessage(&message);
@@ -342,13 +358,14 @@ private:
     std::chrono::milliseconds m_recvTimeout = std::chrono::milliseconds(1000);
 
     // Thread-safe Queue for bridging Paho callback to ITransport::Receive
+    static constexpr size_t MAX_RX_QUEUE = 256;
     std::queue<std::vector<char>> m_rxQueue;
     std::vector<char> m_rxMsg;   ///< The message Receive() last returned (the reader views it)
     std::mutex m_queueMtx;
     std::condition_variable m_queueCv;
     bool m_stop = false;
 
-    static const int BUFFER_SIZE = 4096;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;
 };

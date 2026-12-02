@@ -227,11 +227,11 @@ public:
 
     /// @brief Called, on the receiving thread, when Receive() drops a malformed
     /// slot (SHM_ERR_BAD_SLOT): memory corruption, or a peer that isn't speaking
-    /// this protocol. Set it before receiving starts. Called outside the
-    /// transport's locks, so it may call the transport.
+    /// this protocol. Called outside m_recvMutex/m_sendMutex, so it may call back
+    /// into the transport (must not call SetRecvErrorHandler() from inside the callback).
     void SetRecvErrorHandler(dmq::UnicastDelegate<void(ShmRingError)> handler)
     {
-        const dmq::LockGuard<dmq::Mutex> lock(m_recvMutex);
+        const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
         m_recvErrorHandler = std::move(handler);
     }
 
@@ -331,8 +331,9 @@ public:
         }
 
         if (badSlot) {
-            // Outside the lock: the handler may call back into the transport
+            // Outside m_recvMutex/m_sendMutex: the handler may call back into the transport
             dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(SHM_ERR_BAD_SLOT));
+            const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
             if (m_recvErrorHandler)
                 m_recvErrorHandler(SHM_ERR_BAD_SLOT);
             return SHM_ERR_BAD_SLOT;
@@ -408,6 +409,7 @@ private:
     // Lock order: m_recvMutex, then m_sendMutex (Receive() sends ACKs)
     mutable dmq::Mutex m_sendMutex;     // Send() callers on this side, and the open state
     dmq::Mutex m_recvMutex;             // Receive(); Create()/Close() take both
+    dmq::Mutex m_handlerMutex;          // SetRecvErrorHandler() / Receive() error callback
 
     uint8_t m_rxBuf[MaxPayload]{};      // the last received payload
 };

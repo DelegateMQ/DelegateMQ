@@ -57,6 +57,9 @@ public:
         Close();
     }
 
+    UdpTransport(const UdpTransport&) = delete;
+    UdpTransport& operator=(const UdpTransport&) = delete;
+
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
     /// @note Receive() blocks up to the receive timeout when nothing arrives:
@@ -85,7 +88,7 @@ public:
         if (type == Type::PUB)
         {
             // Note: inet_aton in lwIP returns 1 on success
-            if (inet_aton(addr, &m_addr.sin_addr) == 0)
+            if (addr == nullptr || inet_aton(addr, &m_addr.sin_addr) == 0)
             {
                 Close(); 
                 return -1;
@@ -282,9 +285,11 @@ private:
 
     static struct timeval ToTimeval(std::chrono::milliseconds ms)
     {
-        struct timeval tv;
-        tv.tv_sec = static_cast<long>(ms.count() / 1000);
-        tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        struct timeval tv{};
+        if (ms.count() > 0) {
+            tv.tv_sec = static_cast<long>(ms.count() / 1000);
+            tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        }
         return tv;
     }
 

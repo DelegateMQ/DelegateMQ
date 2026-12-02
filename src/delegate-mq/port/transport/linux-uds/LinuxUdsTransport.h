@@ -28,8 +28,8 @@
 /// 2. **Message boundaries**: one Send() is exactly one Receive().
 ///    Linux Unix datagram sockets are reliable and ordered, so no ACK/retry
 ///    layer is used (same as `Win32PipeTransport`).
-/// 3. **Non-blocking by default**: Receive() returns -1 immediately when no
-///    datagram is waiting, matching `Win32PipeTransport`'s `PIPE_NOWAIT` mode.
+/// 3. **Non-blocking by default**: Receive() returns RECEIVE_NO_DATA immediately
+///    when no datagram is waiting, matching `Win32PipeTransport`'s `PIPE_NOWAIT` mode.
 ///    SetRecvTimeout() makes Receive() block up to the given time instead.
 ///    Receive() does not hold the send lock while waiting, so a concurrent
 ///    Send() on the same instance is never held up by an idle read.
@@ -85,6 +85,9 @@ public:
         Close();
     }
 
+    LinuxUdsTransport(const LinuxUdsTransport&) = delete;
+    LinuxUdsTransport& operator=(const LinuxUdsTransport&) = delete;
+
     /// Create the socket and bind it to localPath.
     /// @param[in] type PUB (client end) or SUB (server end). Both are duplex.
     /// @param[in] localPath This endpoint's socket path. Required.
@@ -93,7 +96,10 @@ public:
     /// @return 0 on success, -1 on failure.
     int Create(Type type, const char* localPath, const char* peerPath)
     {
+        // Lock order matches Close() and Receive(): m_recvMutex, then m_mutex.
+        const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        Close();    // a second Create() replaces the socket and unlinks the old path
         m_type = type;
 
         if (localPath == nullptr || (type == Type::PUB && peerPath == nullptr))
@@ -230,7 +236,7 @@ public:
             if (ready == 0)
                 return RECEIVE_NO_DATA;
             if (ready < 0)
-                return -1;
+                return (errno == EINTR) ? RECEIVE_NO_DATA : -1;
         }
 
         sockaddr_un fromAddr{};
@@ -241,7 +247,7 @@ public:
             reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
-            return (errno == EAGAIN || errno == EWOULDBLOCK) ? RECEIVE_NO_DATA : -1;
+            return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? RECEIVE_NO_DATA : -1;
         if (size < static_cast<ssize_t>(DmqHeader::HEADER_SIZE))
             return -1;  // runt datagram
         if (size > static_cast<ssize_t>(sizeof(m_buffer)))
@@ -337,7 +343,7 @@ private:
     /// Max datagram size. Linux Unix datagram sockets accept datagrams up to
     /// the socket send buffer size (net.core.wmem_default, typically ~200 KB),
     /// so this static buffer is the practical limit.
-    static const int BUFFER_SIZE = 65536;
+    static constexpr size_t BUFFER_SIZE = 65536;
     char m_buffer[BUFFER_SIZE] = { 0 };
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;      // socket state + send path
