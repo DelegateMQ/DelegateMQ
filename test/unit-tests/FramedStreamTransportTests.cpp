@@ -17,6 +17,13 @@
 #include "DelegateMQ.h"
 #include "port/transport/framed-stream/FramedStreamTransport.h"
 #include "port/transport/framed-stream/IsrByteStream.h"
+#include "port/transport/rs485/Rs485Transport.h"
+#include "port/transport/spi/SpiTransport.h"
+#include "port/transport/usb-cdc/Stm32UsbCdcTransport.h"
+#if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
+#include "extras/databus/DataBus.h"
+#include "extras/databus/LinkNode.h"
+#endif
 #include "UnitTestCommon.h"
 
 #include <atomic>
@@ -672,6 +679,394 @@ void TransportAck_Helpers()
     std::cout << "TransportAck_Helpers() complete!" << std::endl;
 }
 
+// ---------------------------------------------------------------------------
+// RS-485 half-duplex adapter: DE/!RE ordering, flush, turnaround, echo drain,
+// and fail-safe DE release on write failure.
+// ---------------------------------------------------------------------------
+void Rs485_DirectionFlushEchoAndFailSafe()
+{
+#if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
+    static_assert(dmq::databus::detail::HasLinkNodeTransportApi<Rs485Transport<>>::value,
+                  "Rs485Transport must satisfy HasLinkNodeTransportApi");
+#endif
+
+    Pipe aToB, bToA;
+
+    // Echoing PipeEnd: when echo == true, every written byte also lands in local RX
+    struct EchoPipeEnd : public IByteStream
+    {
+        Pipe& tx;
+        Pipe& rx;
+        bool  echo = false;
+        bool  failWrites = false;
+        std::vector<std::string>* log = nullptr;
+
+        EchoPipeEnd(Pipe& t, Pipe& r) : tx(t), rx(r) {}
+
+        bool Write(const uint8_t* data, size_t len) override
+        {
+            if (log) log->push_back("W");
+            if (failWrites) return false;
+            tx.Push(data, len);
+            if (echo) rx.Push(data, len);
+            return true;
+        }
+        int Read(uint8_t* buf, size_t len, dmq::Duration timeout) override
+        {
+            return rx.Pop(buf, len, timeout);
+        }
+    };
+
+    struct HookState
+    {
+        std::vector<std::string> events;
+        bool deAsserted = false;
+        bool flushOk = true;
+    } hookA;
+
+    EchoPipeEnd rawA(aToB, bToA);
+    rawA.echo = true;
+    rawA.log = &hookA.events;
+    PipeEnd rawB(bToA, aToB);
+
+    Rs485Config cfgA{};
+    cfgA.ctx = &hookA;
+    cfgA.setTxEnable = [](bool en, void* ctx) {
+        auto* s = static_cast<HookState*>(ctx);
+        s->deAsserted = en;
+        s->events.push_back(en ? "DE1" : "DE0");
+    };
+    cfgA.flushTx = [](void* ctx) -> bool {
+        auto* s = static_cast<HookState*>(ctx);
+        s->events.push_back("FLUSH");
+        return s->flushOk;
+    };
+    cfgA.delayUs = [](uint32_t us, void* ctx) {
+        auto* s = static_cast<HookState*>(ctx);
+        s->events.push_back(us == 15u ? "PRE" : "POST");
+    };
+    cfgA.preTxDelayUs = 15u;
+    cfgA.postTxDelayUs = 25u;
+    cfgA.discardLocalEcho = true;
+
+    Rs485Transport<MAX_PAYLOAD> txA, rxB;
+    DMQ_ASSERT_TRUE(txA.Create(rawA, cfgA) == 0);
+    DMQ_ASSERT_TRUE(rxB.Create(rawB, Rs485Config{}) == 0);
+    txA.SetSendTransport(nullptr);
+    rxB.SetSendTransport(nullptr);
+    txA.SetRecvTimeout(50ms);
+    rxB.SetRecvTimeout(50ms);
+
+    // Create() puts transceiver in RX mode (DE0)
+    DMQ_ASSERT_TRUE(!hookA.deAsserted);
+    hookA.events.clear();
+
+    // Send one framed message from A -> B
+    ByteWriter bw;
+    const char msg[] = "rs485-hello";
+    bw.write(msg, sizeof(msg) - 1);
+    DMQ_ASSERT_TRUE(txA.Send(bw, DmqHeader(101, 1)) == 0);
+
+    // Exact event sequence: DE1 -> PRE -> W(hdr) -> W(payload) -> W(crc) -> FLUSH -> POST -> DE0
+    const std::vector<std::string> expectedEvents = { "DE1", "PRE", "W", "W", "W", "FLUSH", "POST", "DE0" };
+    DMQ_ASSERT_TRUE(hookA.events == expectedEvents);
+    DMQ_ASSERT_TRUE(!hookA.deAsserted);
+
+    // Peer B receives the exact frame
+    ByteReader brB;
+    DmqHeader hB;
+    DMQ_ASSERT_TRUE(rxB.Receive(brB, hB) == 0);
+    DMQ_ASSERT_TRUE(hB.GetId() == 101 && hB.GetSeqNum() == 1);
+    DMQ_ASSERT_TRUE(brB.size() == sizeof(msg) - 1);
+    DMQ_ASSERT_TRUE(std::memcmp(brB.data(), msg, sizeof(msg) - 1) == 0);
+
+    // Because discardLocalEcho drained A's own echo bytes, B's reply arrives cleanly on A
+    ByteWriter replyW;
+    const char rep[] = "rs485-reply";
+    replyW.write(rep, sizeof(rep) - 1);
+    DMQ_ASSERT_TRUE(rxB.Send(replyW, DmqHeader(102, 2)) == 0);
+
+    ByteReader brA;
+    DmqHeader hA;
+    DMQ_ASSERT_TRUE(txA.Receive(brA, hA) == 0);
+    DMQ_ASSERT_TRUE(hA.GetId() == 102 && hA.GetSeqNum() == 2);
+    DMQ_ASSERT_TRUE(brA.size() == sizeof(rep) - 1);
+    DMQ_ASSERT_TRUE(std::memcmp(brA.data(), rep, sizeof(rep) - 1) == 0);
+    DMQ_ASSERT_TRUE(txA.GetRecvErrorCount() == 0);
+
+    // Fail-safe DE release: if inner Write() fails, DE MUST still be de-asserted!
+    hookA.events.clear();
+    rawA.failWrites = true;
+    DMQ_ASSERT_TRUE(txA.Send(bw, DmqHeader(103, 3)) == -1);
+    DMQ_ASSERT_TRUE(!hookA.deAsserted);
+    DMQ_ASSERT_TRUE(!hookA.events.empty() && hookA.events.back() == "DE0");
+
+    txA.Close();
+    rxB.Close();
+    std::cout << "Rs485_DirectionFlushEchoAndFailSafe() complete!" << std::endl;
+}
+
+// ---------------------------------------------------------------------------
+// STM32 USB-CDC adapter: single-packet coalescing, USBD_BUSY retries, USBD_FAIL
+// abort, and OnRxFromIsr round-trip.
+// ---------------------------------------------------------------------------
+void Stm32UsbCdc_BusyRetryAndRoundTrip()
+{
+#if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
+    static_assert(dmq::databus::detail::HasLinkNodeTransportApi<Stm32UsbCdcTransport<>>::value,
+                  "Stm32UsbCdcTransport must satisfy HasLinkNodeTransportApi");
+#endif
+
+    struct MockUsbHost
+    {
+        Stm32UsbCdcTransport<MAX_PAYLOAD>* peer = nullptr;
+        int busyRemaining = 0;
+        int txCalls = 0;
+        int okCalls = 0;
+        bool hardFail = false;
+
+        static uint8_t TxFn(uint8_t* buf, uint16_t len, void* ctx)
+        {
+            auto* h = static_cast<MockUsbHost*>(ctx);
+            ++h->txCalls;
+            if (h->hardFail) {
+                return 2u; // USBD_FAIL
+            }
+            if (h->busyRemaining > 0) {
+                --h->busyRemaining;
+                return Stm32UsbCdcTransport<MAX_PAYLOAD>::STATUS_BUSY;
+            }
+            ++h->okCalls;
+            if (h->peer) {
+                h->peer->OnRxFromIsr(buf, len);
+            }
+            return Stm32UsbCdcTransport<MAX_PAYLOAD>::STATUS_OK;
+        }
+    };
+
+    Stm32UsbCdcTransport<MAX_PAYLOAD> devA, devB;
+    MockUsbHost hostA{ &devB, 2, 0, 0, false }; // returns USBD_BUSY twice, then succeeds
+    MockUsbHost hostB{ &devA, 0, 0, 0, false };
+
+    DMQ_ASSERT_TRUE(devA.Create(&MockUsbHost::TxFn, &hostA, 200u) == 0);
+    DMQ_ASSERT_TRUE(devB.Create(&MockUsbHost::TxFn, &hostB, 200u) == 0);
+    devA.SetSendTransport(nullptr);
+    devB.SetSendTransport(nullptr);
+    devB.SetRecvTimeout(50ms);
+
+    ByteWriter bw;
+    const char payload[] = "usb-cdc-frame-payload";
+    bw.write(payload, sizeof(payload) - 1);
+    DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(201, 7)) == 0);
+    // Coalesced into ONE USB packet: 2 BUSY + 1 OK = 3 txFn calls, 1 OK transfer
+    DMQ_ASSERT_TRUE(hostA.okCalls == 1 && hostA.txCalls == 3);
+
+    ByteReader br;
+    DmqHeader hdr;
+    DMQ_ASSERT_TRUE(devB.Receive(br, hdr) == 0);
+    DMQ_ASSERT_TRUE(hdr.GetId() == 201 && hdr.GetSeqNum() == 7);
+    DMQ_ASSERT_TRUE(br.size() == sizeof(payload) - 1);
+    DMQ_ASSERT_TRUE(std::memcmp(br.data(), payload, sizeof(payload) - 1) == 0);
+
+    // USBD_FAIL aborts immediately without retrying until timeout
+    hostA.hardFail = true;
+    hostA.txCalls = 0;
+    DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(202, 8)) == -1);
+    DMQ_ASSERT_TRUE(hostA.txCalls == 1);
+
+    devA.Close();
+    devB.Close();
+    std::cout << "Stm32UsbCdc_BusyRetryAndRoundTrip() complete!" << std::endl;
+}
+
+// ---------------------------------------------------------------------------
+// SPI inter-MCU adapter: single-transfer frame coalescing, full-duplex
+// simultaneous exchange, IRQ-gated master RX poll, and literal 0xFF payload.
+// ---------------------------------------------------------------------------
+void Spi_FullDuplexMasterSlaveAndIdleSkipping()
+{
+#if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
+    static_assert(dmq::databus::detail::HasLinkNodeTransportApi<SpiTransport<>>::value,
+                  "SpiTransport must satisfy HasLinkNodeTransportApi");
+#endif
+
+    struct MockSpiBus
+    {
+        std::mutex mtx;
+        std::deque<uint8_t> slaveToMaster;
+        SpiTransport<MAX_PAYLOAD>* slave = nullptr;
+        int masterTransfers = 0;
+    } bus;
+
+    struct MasterLink : public ISpiLink
+    {
+        MockSpiBus& b;
+        explicit MasterLink(MockSpiBus& busRef) : b(busRef) {}
+
+        bool Transfer(const uint8_t* tx, uint8_t* rx, size_t len) override
+        {
+            std::vector<uint8_t> rxLocal(len, 0xFFu);
+            {
+                std::lock_guard<std::mutex> lock(b.mtx);
+                ++b.masterTransfers;
+                for (size_t i = 0u; i < len && !b.slaveToMaster.empty(); ++i) {
+                    rxLocal[i] = b.slaveToMaster.front();
+                    b.slaveToMaster.pop_front();
+                }
+            }
+            if (rx != nullptr) {
+                std::memcpy(rx, rxLocal.data(), len);
+            }
+            // Deliver master MOSI bytes to slave DMA ISR
+            if (b.slave != nullptr) {
+                b.slave->OnRxFromIsr(tx, len);
+            }
+            return true;
+        }
+
+        bool IsPeerReady() const override
+        {
+            std::lock_guard<std::mutex> lock(b.mtx);
+            return !b.slaveToMaster.empty();
+        }
+    };
+
+    struct SlaveLink : public ISpiLink
+    {
+        MockSpiBus& b;
+        explicit SlaveLink(MockSpiBus& busRef) : b(busRef) {}
+
+        bool Transfer(const uint8_t* tx, uint8_t*, size_t len) override
+        {
+            std::lock_guard<std::mutex> lock(b.mtx);
+            b.slaveToMaster.insert(b.slaveToMaster.end(), tx, tx + len);
+            return true;
+        }
+    };
+
+    MasterLink masterLink(bus);
+    SlaveLink  slaveLink(bus);
+
+    SpiTransport<MAX_PAYLOAD> master, slave;
+    bus.slave = &slave;
+
+    SpiTransportConfig mCfg{};
+    mCfg.idleByte = 0xFFu;
+    mCfg.pollPeerWhenReady = true;
+    mCfg.rxPollChunk = 32u;
+    mCfg.captureRxDuringTx = true;
+
+    SpiTransportConfig sCfg{};
+    sCfg.captureRxDuringTx = false; // Slave receives via OnRxFromIsr()
+
+    DMQ_ASSERT_TRUE(master.Create(masterLink, mCfg) == 0);
+    DMQ_ASSERT_TRUE(slave.Create(slaveLink, sCfg) == 0);
+    master.SetSendTransport(nullptr);
+    slave.SetSendTransport(nullptr);
+    master.SetRecvTimeout(100ms);
+    slave.SetRecvTimeout(100ms);
+
+    // 1. Master -> Slave: payload includes literal 0xFF bytes; must be 1 contiguous SPI Transfer
+    const uint8_t pat[] = { 0xFF, 0xFF, 0x00, 0xAA, 0x55, 0xFF, 0x42, 0xFF };
+    ByteWriter bwM;
+    bwM.write(reinterpret_cast<const char*>(pat), sizeof(pat));
+    DMQ_ASSERT_TRUE(master.Send(bwM, DmqHeader(301, 11)) == 0);
+    DMQ_ASSERT_TRUE(bus.masterTransfers == 1);
+
+    ByteReader brS;
+    DmqHeader hS;
+    DMQ_ASSERT_TRUE(slave.Receive(brS, hS) == 0);
+    DMQ_ASSERT_TRUE(hS.GetId() == 301 && hS.GetSeqNum() == 11);
+    DMQ_ASSERT_TRUE(brS.size() == sizeof(pat));
+    DMQ_ASSERT_TRUE(std::memcmp(brS.data(), pat, sizeof(pat)) == 0);
+
+    // 2. Slave queues reply (with literal 0xFF bytes) -> Master clocks it out via IsPeerReady() IRQ
+    ByteWriter bwS;
+    bwS.write(reinterpret_cast<const char*>(pat), sizeof(pat));
+    DMQ_ASSERT_TRUE(slave.Send(bwS, DmqHeader(302, 12)) == 0);
+
+    ByteReader brM;
+    DmqHeader hM;
+    DMQ_ASSERT_TRUE(master.Receive(brM, hM) == 0);
+    DMQ_ASSERT_TRUE(hM.GetId() == 302 && hM.GetSeqNum() == 12);
+    DMQ_ASSERT_TRUE(brM.size() == sizeof(pat));
+    DMQ_ASSERT_TRUE(std::memcmp(brM.data(), pat, sizeof(pat)) == 0);
+
+#if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
+    // 3. End-to-end LinkNode + DataBus + ServiceLink RPC over SpiTransport
+    {
+        using SpiLinkNode = dmq::databus::LinkNode<SpiTransport<128>>;
+        dmq::databus::DataBus::ResetForTesting();
+
+        struct Bus2 {
+            std::mutex mtx;
+            std::deque<uint8_t> s2m;
+            SpiTransport<128>* slavePtr = nullptr;
+        } b2;
+
+        struct MLink2 : public ISpiLink {
+            Bus2& b;
+            explicit MLink2(Bus2& r) : b(r) {}
+            bool Transfer(const uint8_t* tx, uint8_t* rx, size_t len) override {
+                std::vector<uint8_t> rxLocal(len, 0xFFu);
+                {
+                    std::lock_guard<std::mutex> lock(b.mtx);
+                    for (size_t i = 0u; i < len && !b.s2m.empty(); ++i) {
+                        rxLocal[i] = b.s2m.front();
+                        b.s2m.pop_front();
+                    }
+                }
+                if (rx) std::memcpy(rx, rxLocal.data(), len);
+                if (b.slavePtr) b.slavePtr->OnRxFromIsr(tx, len);
+                return true;
+            }
+            bool IsPeerReady() const override {
+                std::lock_guard<std::mutex> lock(b.mtx);
+                return !b.s2m.empty();
+            }
+        } ml2(b2);
+
+        struct SLink2 : public ISpiLink {
+            Bus2& b;
+            explicit SLink2(Bus2& r) : b(r) {}
+            bool Transfer(const uint8_t* tx, uint8_t*, size_t len) override {
+                std::lock_guard<std::mutex> lock(b.mtx);
+                b.s2m.insert(b.s2m.end(), tx, tx + len);
+                return true;
+            }
+        } sl2(b2);
+
+        SpiLinkNode nodeM("SpiMaster"), nodeS("SpiSlave");
+        b2.slavePtr = &nodeS.GetTransport();
+        DMQ_ASSERT_TRUE(nodeM.GetTransport().Create(ml2, mCfg) == 0);
+        DMQ_ASSERT_TRUE(nodeS.GetTransport().Create(sl2, sCfg) == 0);
+        nodeM.GetTransport().SetRecvTimeout(10ms);
+        nodeS.GetTransport().SetRecvTimeout(10ms);
+
+        dmq::serialization::Serializer<void(int)> serInt;
+        nodeM.Services().AddService<int, int>(401u, serInt, serInt);
+        nodeS.Services().AddService<int, int>(401u, serInt, serInt);
+        nodeS.Services().Serve<int, int>(401u, dmq::MakeDelegate(
+            +[](const int& x) -> dmq::databus::RequestResult<int> { return x * 3 + 1; }));
+
+        DMQ_ASSERT_TRUE(nodeM.Start("SpiSlave", SpiLinkNode::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(nodeS.Start("SpiMaster", SpiLinkNode::RecvMode::INTERNAL_THREAD));
+
+        auto rep = nodeM.Services().Request<int, int>(401u, 14, 1500ms);
+        DMQ_ASSERT_TRUE(static_cast<bool>(rep));
+        DMQ_ASSERT_TRUE(*rep.value == 43);
+
+        nodeM.Stop();
+        nodeS.Stop();
+        dmq::databus::DataBus::ResetForTesting();
+    }
+#endif
+
+    master.Close();
+    slave.Close();
+    std::cout << "Spi_FullDuplexMasterSlaveAndIdleSkipping() complete!" << std::endl;
+}
+
 } // namespace
 
 void FramedStreamTransportTests()
@@ -689,5 +1084,8 @@ void FramedStreamTransportTests()
     Transport_RemoteDelegate_EndToEnd();
     IsrStream_WakeTimeoutOverflow();
     IsrStream_UnderTransport();
+    Rs485_DirectionFlushEchoAndFailSafe();
+    Stm32UsbCdc_BusyRetryAndRoundTrip();
+    Spi_FullDuplexMasterSlaveAndIdleSkipping();
     std::cout << "FramedStreamTransportTests() complete!" << std::endl;
 }

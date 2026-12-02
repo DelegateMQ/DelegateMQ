@@ -55,9 +55,19 @@ class IByteStream
 public:
     virtual ~IByteStream() = default;
 
+    /// Optional hook called once before the header/payload/CRC writes of a
+    /// frame (e.g. RS-485 assert DE, SPI assert CS / start frame buffer).
+    virtual void BeginWrite() {}
+
     /// Write all len bytes.
     /// @return true if all were written
     virtual bool Write(const uint8_t* data, size_t len) = 0;
+
+    /// Optional hook called once after the writes of a frame, even if a Write()
+    /// failed (e.g. RS-485 flush TX + de-assert DE, USB-CDC flush, SPI transfer
+    /// + release CS).
+    /// @return true if completion/flush succeeded
+    virtual bool EndWrite() { return true; }
 
     /// Read the bytes that have arrived, up to len, waiting at most timeout
     /// for the first.
@@ -109,9 +119,13 @@ public:
             const dmq::LockGuard<dmq::Mutex> lock(m_sendLock);
             if (m_stream == nullptr)
                 return -1;
+            m_stream->BeginWrite();
             ok = m_stream->Write(envelope.header, sizeof(envelope.header)) &&
                  (size == 0 || m_stream->Write(reinterpret_cast<const uint8_t*>(os.data()), size)) &&
                  m_stream->Write(envelope.crc, sizeof(envelope.crc));
+            // Always run EndWrite() so half-duplex/framed streams (RS-485 DE, SPI CS) release cleanly.
+            const bool endOk = m_stream->EndWrite();
+            ok = ok && endOk;
             if (!ok)
                 m_sendErrors.store(m_sendErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
