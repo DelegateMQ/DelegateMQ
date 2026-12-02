@@ -26,6 +26,19 @@ The following subdirectories contain adapters for popular C++ serialization libr
 
 Alternatively, you can implement your own adapter by inheriting from the `dmq::ISerializer` interface and injecting it into your `dmq::DelegateRemote` instance.
 
+## Decision Matrix
+
+Use this side-by-side comparison when weighing serializer tradeoffs (for a quick scenario-first picker, see [CHOOSING.md](../../../../docs/CHOOSING.md#serializer)):
+
+| Serializer | Wire Format | External Deps | MCU & `-fno-exceptions` | Cross-Endian / Cross-ABI | Dynamic Containers (`string`, `vector`, `xlist`) | Struct Requirement | Cross-Language Interop |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`serialize`** *(default)* | Compact binary | None (built-in) | **Yes** (errors via stream state) | **Yes** (auto endianness) | Yes (STL + `x*` fixed-pool containers) | Inherit `serialize::I` (`read`/`write`) | C++ only |
+| **`raw::Serializer`** *(always available)* | Raw memory copy | None (built-in) | **Best** (zero encoding, lowest RAM/CPU) | **No** (same ABI & compiler layout required) | **No** (trivially copyable PODs / `std::array` only) | None (plain structs) | C++ same-build only |
+| **`bitsery`** | Tightest binary | Header-only (`bitsery`) | **Best** (real-time/embedded friendly) | Configurable adapter | Yes | Free `serialize(S&, T&)` function | C++ only |
+| **`msgpack`** | Compact binary | `msgpack-c` | Desktop recommended *(heap allocs)* | **Yes** (standard wire spec) | Yes | `MSGPACK_DEFINE(...)` macro | **Yes** (C#, Python, Rust, JS, etc. — DMQ interop) |
+| **`cereal`** | Binary / XML / JSON | Header-only (`cereal`) | Poor *(heavy templates, `<exception>`)* | Portable binary archive | Yes | `serialize(Archive&)` method/free fn | C++ only *(unless JSON/XML)* |
+| **`rapidjson`** | Human-readable JSON | Header-only (`rapidjson`) | Poor *(3–10× payload overhead)* | **Yes** (text) | Yes | Custom `read`/`write` JSON code | **Yes** (REST, browsers, tooling) |
+
 ## Embedded Tradeoffs
 
 Choosing a serializer for an embedded target involves constraints that do not apply on Linux or Windows: limited heap, no or restricted exception support, code-size budgets, and endianness differences between the MCU and any host it communicates with.

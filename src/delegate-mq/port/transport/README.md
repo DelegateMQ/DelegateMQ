@@ -9,12 +9,28 @@ This directory contains the transport part of the **DelegateMQ Abstraction Layer
 * **`dmq::transport::ITransportMonitor`**: Interface for reliability monitoring (ACKs, timeouts, and retries).
 * **`common/TransportAck.h`**: The ACK step a transport runs after receiving a message: a received ACK clears its entry in the `ITransportMonitor`, any other message is ACKed back whenever a send path exists. A new transport calls `AckReceived(header, monitor, sendTransport)`, or `HandleAck()` and `EncodeAck()` if it writes the ACK to the peer itself.
 
+## Decision Matrix
+
+Use this side-by-side comparison when weighing transport tradeoffs (for a quick scenario-first picker, see [CHOOSING.md](../../../../docs/CHOOSING.md#transport)):
+
+| Transport | Targets | Native Order / Reliable | Topology | Reconnect / Start Order | Default Max Payload | Fits DMQ Node | Deps & Hidden Threads |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **UDP** (`Win32`/`Linux`/`lwIP`/`NetX`/`Zephyr`) | Desktop + MCU | No / No *(opt-in `ReliableTransport`)* | 1:1, 1:N, N:N, Multicast | Stateless | ~4 KB *(configurable on MCU via `DMQ_UDP_BUFFER_SIZE`)* | `NetworkNode`, `Participant` | None / None |
+| **TCP** (`Win32`/`Linux`) | Desktop | Yes / Yes *(HOL blocking)* | 1:1 | Manual | ~4 KB | `LinkNode`, `Participant` | None / None |
+| **ZeroMQ** (`PAIR` / `PUB`-`SUB`) | Desktop | Yes / Yes *(HOL blocking)* | 1:1, 1:N *(opt-in `filterById`)* | Automatic | ~4 KB | `LinkNode` (`PAIR`), `Participant` | `libzmq` / ZMQ I/O thread |
+| **NNG** | Desktop | Yes / Yes *(HOL blocking)* | 1:1, 1:N | Automatic | ~4 KB | `LinkNode`, `Participant` | `nng` / NNG threads |
+| **MQTT** | Desktop *(MCU via broker)* | Yes / Broker QoS | N:N via broker | Broker-managed | ~4 KB | `Participant` | `paho-mqtt` / Client thread |
+| **Named Pipe / UDS** (`Win32Pipe` / `LinuxUds`) | Same host (IPC) | Yes / Yes *(pipe)* or Local dgram *(UDS)* | 1:1 | Pipe: manual; UDS: stateless | 64 KB | `Participant`, `RemoteDispatcher` | None / None |
+| **Shared Memory** (`ShmRing` / `Win32Shm` / `LinuxShm`) | Same host IPC / Dual-core MCU | Yes / No-drop unless full | 1:1 | Stateless | Configurable (`DMQ_SHM_MAX_PAYLOAD`) | `LinkNode`, `Participant` | None / None |
+| **RPMsg** (`OpenAmpRpmsg` / `LinuxRpmsg`) | Linux ⇄ MCU AMP | Yes / VirtIO vring | 1:1 | Endpoint lifecycle | 486 B (`DMQ_RPMSG_MAX_PAYLOAD`) | `LinkNode`, `Participant` | OpenAMP (MCU) / None (Linux) |
+| **Serial / UART** (`Serial` / `Stm32Uart` / `FramedStream`) | Desktop ⇄ MCU, MCU ⇄ MCU | Yes / CRC-16 *(can lose frames)* | 1:1 | Stateless | Configurable (`DMQ_UART_MAX_PAYLOAD`) | `LinkNode`, `Participant` | `libserialport` (PC) / None (MCU) |
+
 ## Implementations
 
 The subdirectories contain ready-to-use transport implementations for specific platforms and libraries:
 
 ### Network (IP-based)
-* **`zeromq`**: High-performance asynchronous messaging using **ZeroMQ**.
+* **`zeromq`**: High-performance asynchronous messaging using **ZeroMQ** (`PAIR` and `PUB`/`SUB` over `tcp://`, `ipc://`, or `inproc://`), with optional shared `zmq_ctx`, pre-bind/connect `Options` (HWM, TCP keepalive, `ZMQ_CONFLATE`, `onSocketCreated` hook for CURVE/custom options), opt-in sender-side `PUB`/`SUB` filtering by `DelegateRemoteId` (`filterById` + `SubscribeId()`/`UnsubscribeId()`), and sliced `zmq_poll()` receive waits so concurrent `PAIR` sends and `Close()` are not stalled.
 * **`nng`**: Scalability protocols using **NNG** (Nanomsg Next Gen).
 * **`mqtt`**: Publish/Subscribe messaging using **Paho MQTT**.
 * **`linux-tcp` / `linux-udp`**: Standard BSD socket implementations for Linux.

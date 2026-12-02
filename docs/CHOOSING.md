@@ -43,7 +43,7 @@ How messages cross between processes and processors. Not needed between threads 
 
 The shared-memory and RPMsg transports have no `DMQ_TRANSPORT_*` option: include their header directly, beside whichever transport is selected (`DMQ_TRANSPORT_NONE` if there is no other).
 
-Every transport: [port/transport/README.md](../src/delegate-mq/port/transport/README.md). Samples: [transport/](../example/sample-projects/transport/README.md).
+Every transport & side-by-side comparison: [Transport Decision Matrix](../src/delegate-mq/port/transport/README.md#decision-matrix) ([port/transport/README.md](../src/delegate-mq/port/transport/README.md)). Samples: [transport/](../example/sample-projects/transport/README.md).
 
 ## Serializer
 
@@ -58,7 +58,7 @@ How arguments become bytes for a transport. `DMQ_SERIALIZE_*` selects one; `raw:
 | Same build on both ends (cores of one chip, processes), lowest cost | `raw::Serializer` | Copies the bytes; trivially copyable types with fixed-width fields only |
 | No remote messages, only `raw::Serializer`, or your own `ISerializer` | `NONE` | Nothing selected; `raw::Serializer` is still available |
 
-Details: [port/serialize/README.md](../src/delegate-mq/port/serialize/README.md). Every serializer works with every transport: [transport/serializer](../example/sample-projects/transport/serializer/README.md) builds any pair.
+Side-by-side comparison & details: [Serializer Decision Matrix](../src/delegate-mq/port/serialize/README.md#decision-matrix) ([port/serialize/README.md](../src/delegate-mq/port/serialize/README.md)). Every serializer works with every transport: [transport/serializer](../example/sample-projects/transport/serializer/README.md) builds any pair.
 
 ## System Topology
 
