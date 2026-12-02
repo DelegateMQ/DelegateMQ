@@ -60,6 +60,13 @@ int main()
         [] { std::cout << "Timer expired" << std::endl; }, worker));
     timer.Start(std::chrono::milliseconds(100));
 
+    // A remote channel (RPC) sends a call to another process or processor over any
+    // transport (UDP, serial, shared memory, ...) using a shared message ID.
+    dmq::transport::UdpTransport transport;   // Create(PUB, host, port) omitted
+    dmq::serialization::serializer::Serializer<void(std::string)> serializer;
+    dmq::RemoteChannel<void(std::string)> remote(transport, serializer, /*id=*/1);
+    remote("Hello remote");   // serializes and sends; the receiver runs its bound handler
+
     // The DataBus distributes data by topic name. Publishers and subscribers
     // don't know about each other; each subscriber picks the thread it runs on.
     auto connTemp = dmq::databus::DataBus::Subscribe<float>("sensor/temp",
@@ -125,7 +132,7 @@ pio run -e esp32dev -t upload -t monitor
 
 - **CMake:** `FetchContent` or `add_subdirectory()`, then `target_link_libraries(app PRIVATE DelegateMQ::DelegateMQ)`. Options such as `DMQ_THREAD` are set in CMake. See [With CMake](docs/BUILD.md#with-cmake).
 - **Without CMake (Keil, IAR, STM32CubeIDE, Makefiles):** add `src/delegate-mq` to the include path, put your options in a `DelegateMQConfig.h`, and compile either `src/DelegateMQ.cpp` or every `.cpp` in `src/delegate-mq`. See [Without CMake](docs/BUILD.md#without-cmake).
-- **PlatformIO:** add `lib_deps = endurodave/DelegateMQ@^3.1.0`, enable C++17, and put `DelegateMQConfig.h` in `include/`. See [PlatformIO](example/platformio/PLATFORMIO.md).
+- **PlatformIO:** add `lib_deps = endurodave/DelegateMQ@^3.2.0`, enable C++17, and put `DelegateMQConfig.h` in `include/`. See [PlatformIO](example/platformio/PLATFORMIO.md).
 
 # Overview
 

@@ -512,7 +512,7 @@ void ReplyToCallerTests()
                 ReplyScope tempScope;
                 auto r = tempScope.MakeReply([](int) {}, tempCaller);
 
-                MakeDelegate([&]() {
+                MakeDelegate([r, &stopHammer, &hammerDone]() {
                     int n = 0;
                     while (!stopHammer.load()) {
                         if (!r(n++))
@@ -528,6 +528,9 @@ void ReplyToCallerTests()
             tempCaller.ExitThread();
             stopHammer.store(true);
             DMQ_ASSERT_TRUE(WaitFor([&] { return hammerDone.load(); }));
+            // Drain workerThread so the lambda's captured state is destroyed
+            // before stopHammer/hammerDone leave scope.
+            (void)MakeDelegate(+[] {}, workerThread, WAIT_INFINITE).AsyncInvoke();
         }
     }
 
@@ -569,8 +572,8 @@ void ReplyToCallerTests()
     // ------------------------------------------------------------------
     {
         PrimeWorker svc(workerThread);
-        ReplyScope sharedScope;
         std::atomic<int> received{ 0 };
+        ReplyScope sharedScope;
 
         MakeDelegate([&]() {
             svc.IsPrimeAsync(17, sharedScope.MakeReply([&](int, bool) { received.fetch_add(1); }));

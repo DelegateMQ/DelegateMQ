@@ -66,7 +66,7 @@ How the pieces combine. Every row uses the same `Publish`/`Subscribe` (or remote
 
 | Your system | Use | Sample |
 | :--- | :--- | :--- |
-| One processor, many threads | Async delegates, signals, DataBus; no transport | [databus/local](../example/sample-projects/databus/local/README.md) |
+| One processor, many threads | Async delegates, signals, DataBus (`SubscribeLatest` / `LatestDelegate` for `KEEP_LAST(1)` coalescing, `ReplyToCaller` / `AsyncRequest` for non-blocking request/response); no transport | [databus/local](../example/sample-projects/databus/local/README.md) |
 | Two nodes (PC ⇄ PC, PC ⇄ MCU) | DataBus with `NetworkNode` (UDP), `LinkNode<Transport>` (full-duplex UART, shared memory, or RPMsg), or a bare `Participant` on any transport; or remote delegates (`RemoteChannel`) for point-to-point calls | [databus/basic](../example/sample-projects/databus/basic/README.md), [Pumptron](../example/pumptron/PUMPTRON.md) |
 | One publisher, many subscribers | DataBus over UDP multicast | [databus/multicast](../example/sample-projects/databus/multicast/README.md) |
 | Several nodes on one network | `NetworkNode` with a peer per node | [Cellutron](../example/cellutron/CELLUTRON.md) (three nodes) |

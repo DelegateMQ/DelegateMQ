@@ -23,7 +23,7 @@
 ///   creates the node. The caller supplies the expected `/dev/rpmsgN` path
 ///   (discoverable via `/sys/class/rpmsg/rpmsg_ctrlX/rpmsgN/name`).
 /// - **Testing / custom fd:** call `AttachFd(fd)` with any message-oriented
-///   file descriptor (e.g. `socketpair(AF_UNIX, SOCK_DGRAM, 0, fds)`).
+///   file descriptor (e.g. `socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds)`).
 ///
 /// **Framing & payload limit.** One `Send()` is one RPMsg datagram (`DmqHeader`
 /// + payload). Default `MaxPayload` is `DMQ_RPMSG_MAX_PAYLOAD` (486 bytes =

@@ -36,6 +36,8 @@
 #include "port/transport/common/ITransportMonitor.h"
 #include "port/transport/common/DmqHeader.h"
 #include <windows.h>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 
@@ -105,9 +107,15 @@ public:
             }
 
             // A short timeout (DMQ_UDP_PUB_RECV_TIMEOUT_MS) so polling for ACKs
-            // doesn't hold up the sender
-            DWORD timeout = static_cast<DWORD>(dmq::UDP_PUB_RECV_TIMEOUT.count());
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            // doesn't hold up the sender. Receive() waits via WSAPoll() rather
+            // than short SO_RCVTIMEO (Windows afd.sys drops UDP datagrams that
+            // race an SO_RCVTIMEO IRP cancellation); keep a generous SO_RCVTIMEO
+            // floor only as a safety net against spurious wakeups.
+            const uint32_t pubMs = static_cast<uint32_t>(dmq::UDP_PUB_RECV_TIMEOUT.count());
+            m_recvTimeoutMs.store(pubMs, std::memory_order_relaxed);
+            m_bound.store(false, std::memory_order_release);
+            DWORD safetyTimeout = (pubMs < 1000u) ? 1000u : pubMs;
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout));
         }
         else if (type == Type::SUB)
         {
@@ -127,9 +135,12 @@ public:
             }
 
             // DMQ_UDP_SUB_RECV_TIMEOUT_MS: Receive() returns RECEIVE_NO_DATA after
-            // it, so the receiving thread can check for exit
-            DWORD timeout = static_cast<DWORD>(dmq::UDP_SUB_RECV_TIMEOUT.count());
-            err = setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            // it, so the receiving thread can check for exit.
+            const uint32_t subMs = static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count());
+            m_recvTimeoutMs.store(subMs, std::memory_order_relaxed);
+            m_bound.store(true, std::memory_order_release);
+            DWORD safetyTimeout = (subMs < 1000u) ? 1000u : subMs;
+            err = setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout));
             if (err == SOCKET_ERROR)
             {
                 DMQ_LOG_ERR("Win32UdpTransport", "setsockopt(SO_RCVTIMEO) failed (%d)", WSAGetLastError());
@@ -153,15 +164,21 @@ public:
             closesocket(m_socket);
             m_socket = INVALID_SOCKET;
         }
+        m_bound.store(false, std::memory_order_release);
     }
 
+    /// @brief Change how long Receive() waits for a datagram.
+    /// @note 0 waits indefinitely (matching SO_RCVTIMEO and LinuxUdpTransport).
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
+        const auto raw = timeout.count();
+        const uint32_t ms = raw <= 0 ? 0u : (raw > 0x7FFFFFFFLL ? 0x7FFFFFFFu : static_cast<uint32_t>(raw));
+        m_recvTimeoutMs.store(ms, std::memory_order_relaxed);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socket != INVALID_SOCKET)
         {
-            DWORD ms = static_cast<DWORD>(timeout.count());
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+            DWORD safetyTimeout = (ms < 1000u) ? 1000u : ms;
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout));
         }
     }
 
@@ -207,6 +224,9 @@ public:
 
         if (err == SOCKET_ERROR) {
             DMQ_LOG_ERR("Win32UdpTransport", "sendto failed (%d)", WSAGetLastError());
+        } else {
+            // A PUB socket is implicitly bound by Winsock on its first sendto().
+            m_bound.store(true, std::memory_order_release);
         }
 
         return (err == SOCKET_ERROR) ? -1 : 0;
@@ -224,6 +244,29 @@ public:
         }
         if (m_socket == INVALID_SOCKET)
             return -1;
+
+        // A PUB socket that has not sent yet is unbound; nothing can arrive on it.
+        if (!m_bound.load(std::memory_order_acquire))
+            return RECEIVE_NO_DATA;
+
+        // Wait for readability with WSAPoll() before calling recvfrom(): Windows
+        // afd.sys drops UDP datagrams that arrive concurrently with a short
+        // SO_RCVTIMEO IRP cancellation in recvfrom().
+        WSAPOLLFD pfd{};
+        pfd.fd = m_socket;
+        pfd.events = POLLRDNORM;
+        const uint32_t ms = m_recvTimeoutMs.load(std::memory_order_relaxed);
+        const INT timeoutMs = (ms == 0u) ? -1 : static_cast<INT>(ms);
+        const int ready = WSAPoll(&pfd, 1, timeoutMs);
+        if (ready == 0)
+            return RECEIVE_NO_DATA;
+        if (ready == SOCKET_ERROR)
+        {
+            const int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINVAL)
+                return RECEIVE_NO_DATA;
+            return -1;
+        }
 
         sockaddr_in fromAddr{};
         int addrLen = sizeof(fromAddr);
@@ -303,6 +346,8 @@ private:
     sockaddr_in m_addr{};
 
     Type m_type = Type::PUB;
+    std::atomic<uint32_t> m_recvTimeoutMs{ static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count()) };
+    std::atomic<bool>     m_bound{ false };
 
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;

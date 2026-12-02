@@ -34,10 +34,25 @@
 
 namespace dmq::detail {
 
+/// @brief True if T{} is a valid constant expression (can be constinit'd).
+/// MSVC's std::recursive_mutex is trivially destructible but NOT constexpr-
+/// constructible, so checking only is_trivially_destructible_v<Lock> fails
+/// under C++20 `constinit` on MSVC.
+template <class T, class = void>
+struct IsConstexprDefaultConstructible : std::false_type {};
+
+template <class T>
+struct IsConstexprDefaultConstructible<
+    T, std::void_t<std::integral_constant<bool, (static_cast<void>(T{}), true)>>>
+    : std::true_type {};
+
 /// @brief Immortal lock helper. Constant-initialized (no guard, ISR-safe) when
-/// Lock is trivially destructible (every embedded CriticalSection); placement-
-/// new on first use on desktop (std::recursive_mutex, real compiler guards).
-template <class Lock, class Tag = void, bool = std::is_trivially_destructible_v<Lock>>
+/// Lock is trivially destructible and constexpr-default-constructible (every
+/// embedded CriticalSection); placement-new on first use on desktop
+/// (std::recursive_mutex, real compiler guards).
+template <class Lock, class Tag = void,
+          bool = std::is_trivially_destructible_v<Lock> &&
+                 IsConstexprDefaultConstructible<Lock>::value>
 struct ImmortalLock
 {
     static Lock& Get()
@@ -61,6 +76,17 @@ struct ImmortalLock<Lock, Tag, true>
         return lock;
     }
 };
+
+// On every embedded/RTOS port, dmq::CriticalSection MUST take the constant-
+// initialized branch above (no __cxa_guard_* on ISR paths). Only desktop ports
+// (where CriticalSection is std::recursive_mutex) may fall back to placement-new.
+#if !defined(DMQ_THREAD_STDLIB) && !defined(DMQ_THREAD_WIN32) && \
+    !defined(DMQ_THREAD_QT) && !defined(DMQ_THREAD_POSIX)
+static_assert(std::is_trivially_destructible_v<dmq::CriticalSection> &&
+                  IsConstexprDefaultConstructible<dmq::CriticalSection>::value,
+              "ImmortalLock: dmq::CriticalSection on embedded/RTOS ports must be trivially "
+              "destructible and constexpr-default-constructible (no __cxa_guard_* on ISR paths)");
+#endif
 
 struct ImmortalInitLockTag {};
 

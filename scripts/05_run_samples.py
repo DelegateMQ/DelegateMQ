@@ -544,7 +544,8 @@ def run_sensor_node(repo_root, passed, failed, skipped):
 def run_sensor_node_pair(label, node, prefix, pc, project_dir, passed, failed):
     print(f"[RUNNING] {label}  (node/pc-client)", flush=True)
     did_fail, results = run_group([
-        ("node", [node] + prefix + [str(APP_DURATION)], project_dir),
+        # The node outlives the PC client's self-test (run_group starts pc 1 s after node)
+        ("node", [node] + prefix + [str(APP_DURATION + 4)], project_dir),
         ("pc", [pc, str(APP_DURATION)], project_dir),
     ])
     for role, text in {"node": "NODE CHECKS PASSED", "pc": "ALL TESTS PASSED"}.items():

@@ -296,7 +296,9 @@ void OpenAmpRpmsg_RemoteChannel_And_BlockingWake()
 void LinuxRpmsg_Socketpair_Tests()
 {
     int fds[2] = { -1, -1 };
-    DMQ_ASSERT_TRUE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
+    // SOCK_SEQPACKET preserves message boundaries (like RPMsg) AND signals
+    // peer hangup (POLLHUP/EOF) when the remote end closes.
+    DMQ_ASSERT_TRUE(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds) == 0);
 
     LinuxRpmsgTransport<32> a, b;
     DMQ_ASSERT_TRUE(a.AttachFd(fds[0], true) == 0);
