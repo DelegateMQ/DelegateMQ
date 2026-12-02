@@ -103,6 +103,8 @@ Helper templates that bundle transports, participants (one receive participant, 
 - **Publish**: Captures timestamp → Updates LVC → Notifies Monitor → Dispatches to local subscribers (Sync/Async) → Iterates Participants for remote Send → Fires "unhandled" if no interests.
 - **Receive**: Polling → Transport Read → Header Validation (marker, version) → ACKs consumed by the transport → Duplicate Filtering (per sender and remote ID) → Deserialization → Re-Publish (local only, or also forwarded to other links with `Delivery::RELAY` / `AddRelayTopic`).
 
+> **Local vs. Remote Paths:** Local pub/sub dispatches typed C++ values directly into `m_signals` with no `DmqHeader`, framing, or serializer — keeping inter-thread communication as fast as a regular delegate call. Serialization and `DmqHeader` framing happen only at a `Participant` boundary when data crosses a transport to another process or node.
+
 ## Remote Integration
 
 ### Setup Checklist
@@ -296,7 +298,7 @@ Pumptron's GUI self-test asks the controller for its status this way (`GetStatus
 
 ## Quality of Service (QoS)
 
-- **Last Value Cache (LVC)**: New subscribers receive the latest snapshot immediately.
+- **Last Value Cache (LVC)**: New subscribers receive the latest snapshot immediately. With an async `thread` on `Subscribe()`, a fresher live publish can arrive before the cached snapshot (LVC rewind — see [Ordering and Guarantees](#ordering-and-guarantees), or use `SubscribeLatest()`).
 - **Lifespan**: Capped age for LVC values; skip delivery if stale.
 - **Min Separation**: Rate-limits delivery to specific subscribers (e.g., throttle 1kHz to 20Hz). Note that publishes arriving inside the throttle window are silently dropped, so a burst that ends inside the window can leave the subscriber on an earlier value — use **`DataBus::SubscribeLatest()`** instead when the final value must always arrive.
 - **Latest-Value Coalescing (`DataBus::SubscribeLatest<T>(topic, fn, thread, qos)`)**: `KEEP_LAST(1)` async delivery backed by `dmq::util::LatestDelegate<void(const T&)>` (thread ports only; zero template cost for `Subscribe()` callers that don't use it). At most one wake-up message is queued on `thread` at any time; newer publishes overwrite any undelivered value so the subscriber always receives the freshest snapshot without queue buildup. Supports `lastValueCache`/`lifespan` (using `DeliverIfEmpty()` so a stale LVC snapshot never overwrites a newer live publish); mutually exclusive with `minSeparation` (`DMQ_ASSERT_TRUE`). To inspect per-subscription overwrite counts (`GetOverwrittenCount()`), construct a `LatestDelegate<void(const T&)>` directly and connect it via `DataBus::Subscribe()` (`thread = nullptr`).
@@ -305,11 +307,55 @@ Pumptron's GUI self-test asks the controller for its status this way (`GetStatus
 
 ## Ordering and Guarantees
 
-- **Single Node**: Strict ordering for single producer-consumer pairs.
-- **Multi-Publisher**: Minor reordering risk; use timestamps or sequence numbers if critical.
-- **Transport Impact**: UDP can drop and reorder messages; serial keeps order but can lose frames; TCP/ZeroMQ deliver reliably and in order. `Reliability::RELIABLE` retries lost messages, so a retried message can arrive after newer ones.
-- **Philosophy**: Middleware provides duplicate protection; application handles sequence/stale filtering to minimize RAM/CPU overhead.
-- **Unsubscribe is not a barrier**: Destroying a subscription's `dmq::ScopedConnection` stops future deliveries, but a delivery already in progress on a publisher's thread, or already queued on the subscriber's thread, can still run once. If the callback captures an object that is destroyed right after unsubscribing, guard its lifetime; see [SIGNALS.md](SIGNALS.md#disconnect-and-calls-already-in-progress).
+`DataBus` intentionally does **not** hold a per-topic reorder buffer on the receiver: keeping middleware RAM and latency minimal means the transport handles framing and duplicate suppression while the application handles stale/out-of-order filtering where order matters.
+
+### Local vs. Remote Ordering
+
+- **Single Node (single publisher):** Strict FIFO order for a single producer-consumer pair (sync or async on one subscriber thread).
+- **Multi-Publisher:** Concurrent publishers to the same topic can interleave arbitrarily; add a timestamp or sequence number if order across publishers matters.
+- **Async LVC Rewind:** When subscribing with `lastValueCache = true` and a target `thread`, a newer live publish can be queued and delivered *before* the cached LVC snapshot arrives on that thread. Guard state topics with `MonotonicGuard` below, or use `DataBus::SubscribeLatest()` (whose `DeliverIfEmpty()` never lets a cached snapshot overwrite a newer live value).
+- **Unsubscribe is not a barrier:** Destroying a subscription's `dmq::ScopedConnection` stops future deliveries, but a delivery already in progress on a publisher's thread, or already queued on the subscriber's thread, can still run once. If the callback captures an object that is destroyed right after unsubscribing, guard its lifetime; see [SIGNALS.md](SIGNALS.md#disconnect-and-calls-already-in-progress).
+
+### Transport Impact & Retries
+
+- **UDP:** Can drop, duplicate, and reorder datagrams.
+- **Serial / UART / Shared Memory / RPMsg:** Preserves FIFO order on the wire, though lossy serial links can drop frames.
+- **TCP / ZeroMQ:** Delivers reliably and in order on a single connection. For single-publisher topics without async LVC rewind or application-level resend after reconnect, an application sequence number is usually unnecessary. You still need one if you use async `Subscribe()` with LVC, have multiple publishers on one topic, or resend state/commands after a reconnect.
+- **`Reliability::RELIABLE` retries:** Lost frames are retransmitted by `ReliableTransport` without blocking subsequent publishes, so a retried message (`#2`) can arrive *after* a newer message (`#3`) even on an otherwise ordered link.
+
+### Transport vs. Application Sequence Numbers
+
+`DmqHeader::seqNum` is a **16-bit, per-hop transport counter** used internally for ACK matching (`ReliableTransport`) and duplicate suppression (`Participant`). It is not exposed to subscribers, does not reorder out-of-order arrivals, and is stamped fresh on each hop of a relay node.
+
+- **Duplicate suppression & sender restarts:** `Participant` tracks recently seen `(nodeId, remoteId, seqNum)` tuples for `dmq::SEQ_HISTORY_EXPIRY` (`DMQ_SEQ_HISTORY_EXPIRY_MS`) to drop transport retries. If a peer reboots and restarts `DmqHeader::seqNum` from 1, its new messages can be dropped as duplicates until that window expires.
+  - Tune `participant->SetSeqHistoryExpiry(expiry)` to match the sender's retry window (ACK timeout × retries) — long enough to catch retries, and short enough both to recover quickly after a restart and to stay below `65536 / (per-sender msg/s)` so high-rate 16-bit sequence numbers do not wrap inside the window.
+  - Watch `OnDuplicateDropped` (or `DuplicatesDropped()`) to spot unexpected drops after a peer restart or a duplicate `DMQ_NODE_ID`.
+  - For traffic that must survive a sender restart cleanly, include an application-level session/sequence field in the message payload (see `example/sensor-node`'s `MessageBase` and [APP-GUIDE.md](APP-GUIDE.md#pitfalls)).
+
+### Handling Out-of-Order Messages (`#3` arrives before `#2`)
+
+How you respond to out-of-order delivery depends on the topic's data model:
+
+- **Latest-state topics (telemetry, setpoints, status) — drop stale:** Embed a monotonic counter in the payload and discard anything older than the last accepted value using [`dmq::util::MonotonicGuard`](../src/delegate-mq/extras/util/MonotonicGuard.h) (handles unsigned wraparound for 32-bit and smaller types; not thread-safe, so keep it on the subscriber's thread):
+
+```cpp
+#include "extras/util/MonotonicGuard.h"
+
+dmq::util::MonotonicGuard<uint32_t> guard;
+
+auto conn = dmq::databus::DataBus::Subscribe<SetpointMsg>(
+    "pump/setpoint",
+    [&guard](const SetpointMsg& msg) {
+        if (!guard.IsNewer(msg.seq))
+            return; // Drop stale or out-of-order arrival (#2 after #3)
+        ApplySetpoint(msg.targetRpm);
+    },
+    &controlThread);
+```
+
+- **Ordered event/delta streams (where `#2` cannot be skipped):** Prefer an ordered transport (TCP, ZeroMQ, serial, shared memory) — or, over UDP, detect gaps (`msg.seq != expected`) and either buffer/reorder in the subscriber or request a full state resync via `ServiceLink`. Make state-changing commands idempotent (set a target state rather than toggling one).
+
+See [APP-GUIDE.md](APP-GUIDE.md#checklist) for the full production checklist covering sequence expiry, LVC rewind, and restart handling.
 
 ## Examples
 
