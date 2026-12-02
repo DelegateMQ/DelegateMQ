@@ -284,7 +284,7 @@ Details: [DATABUS](DATABUS.md), [TUTORIAL](TUTORIAL.md).
 The same `Publish`/`Subscribe` code reaches other processes and boards once a `NetworkNode` (UDP-style transports) is added. Local subscribers don't change.
 
 ```cpp
-dmq::serialization::serializer::Serializer<void(SensorMsg)> m_serSensor;   // outlives the node
+dmq::serialization::Serializer<void(SensorMsg)> m_serSensor;   // outlives the node
 dmq::databus::NetworkNode<dmq::transport::LinuxUdpTransport> m_network;
 
 m_network.Start("Controller", 5011);                           // listen port; starts its receive thread

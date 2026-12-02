@@ -13,10 +13,6 @@
 #include <string>
 #include <vector>
 
-/// The serializer class for a remote delegate signature
-template <class Sig>
-using SampleSerializer = dmq::serialization::msgpack::Serializer<Sig>;
-
 /// 1: the remote delegate takes two arguments, void(Data&, DataAux&)
 #define SAMPLE_AUX 1
 

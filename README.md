@@ -63,7 +63,7 @@ int main()
     // A remote channel (RPC) sends a call to another process or processor over any
     // transport (UDP, serial, shared memory, ...) using a shared message ID.
     dmq::transport::UdpTransport transport;   // Create(PUB, host, port) omitted
-    dmq::serialization::serializer::Serializer<void(std::string)> serializer;
+    dmq::serialization::Serializer<void(std::string)> serializer;
     dmq::RemoteChannel<void(std::string)> remote(transport, serializer, /*id=*/1);
     remote("Hello remote");   // serializes and sends; the receiver runs its bound handler
 

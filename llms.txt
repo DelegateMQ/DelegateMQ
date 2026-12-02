@@ -31,7 +31,7 @@ All four share the same `dmq::MakeDelegate()` factory and `operator()` invocatio
 The implementations of the interfaces below, in `src/delegate-mq/port` (OS, transport, serializer), form the DelegateMQ Abstraction Layer.
 
 - `dmq::IThread` — cross-platform thread dispatch interface; pre-built ports for stdlib, Win32, POSIX (raw pthreads), FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2, NuttX, Qt, and bare-metal (ARM/RISC-V)
-- `dmq::ISerializer<Sig>` — serialization interface; adapters for MessagePack, RapidJSON, Cereal, Bitsery
+- `dmq::ISerializer<Sig>` — serialization interface; `dmq::serialization::Serializer<Sig>` aliases the active `DMQ_SERIALIZE_*` backend (built-in `serializer`, MessagePack, RapidJSON, Cereal, Bitsery), alongside always-available `dmq::serialization::raw::Serializer<Sig>`
 - `dmq::transport::ITransport` — transport interface; adapters for ZeroMQ, NNG, MQTT, TCP/UDP, serial, pipes, shared memory (`ShmRingTransport` between cores or threads; `Win32ShmTransport` / `LinuxShmTransport` between processes)
 - `dmq::IDispatcher` — dispatches serialized data to remote endpoints
 

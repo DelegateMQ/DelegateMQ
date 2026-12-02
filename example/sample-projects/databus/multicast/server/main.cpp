@@ -27,7 +27,7 @@ static void SignalHandler(int) { g_running = false; }
 struct ServerState {
     dmq::transport::MulticastTransport transport;
     std::shared_ptr<dmq::databus::Participant> group;
-    dmq::serialization::serializer::Serializer<void(DataMsg)> serializer;
+    dmq::serialization::Serializer<void(DataMsg)> serializer;
 };
 
 // Create the multicast PUB transport.

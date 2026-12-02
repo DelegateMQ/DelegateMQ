@@ -142,7 +142,7 @@ private:
 
     dmq::ByteWriter m_argStream;
     Dispatcher m_dispatcher;
-    SampleSerializer<SampleSig> m_serializer;
+    dmq::serialization::Serializer<SampleSig> m_serializer;
 
     // Declaration order is construction order: the monitors take the transport
     SampleTransport m_transport;

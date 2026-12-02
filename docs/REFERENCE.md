@@ -62,6 +62,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | `ShmRingTransport<Slots, MaxPayload>` + `Stm32HsemSignal` | `dmq::transport` | Header-only lock-free dual-ring shared-memory `ITransport` for dual-core AMP MCUs (`IShmSignal` doorbell, incl. hardware-verified `Stm32HsemSignal` for STM32H7) or IPC (`Win32ShmTransport` / `LinuxShmTransport`) | **Explicit include:** `port/transport/shm-ring/ShmRingTransport.h`, `Stm32HsemSignal.h` |
 | `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` | `dmq::transport` | Header-only RPMsg `ITransport` pair for Linux (Cortex-A `/dev/rpmsgX`) <-> MCU (Cortex-M OpenAMP `rpmsg_endpoint`) AMP SoCs *(unit-tested; not yet hardware-validated)* | **Explicit include:** `port/transport/openamp-rpmsg/OpenAmpRpmsgTransport.h`, `port/transport/linux-rpmsg/LinuxRpmsgTransport.h` |
 | `FramedStreamTransport` | `dmq::transport` | Length + CRC-16 framing over any byte stream (base for `SerialTransport` and `Stm32UartTransport`) | **Explicit include:** `port/transport/framed-stream/FramedStreamTransport.h` |
+| `Serializer<Sig>` | `dmq::serialization` | Active serializer alias selected by `DMQ_SERIALIZE_*` (e.g. built-in `serializer::Serializer`, `msgpack::Serializer`, `cereal::Serializer`, `bitsery::Serializer`, `rapidjson::Serializer`) | Any `DMQ_SERIALIZE_*` (except `NONE`) |
 | `raw::Serializer<Sig>` | `dmq::serialization::raw` | Zero-dependency raw byte copy serializer for trivially copyable types when both peers share an ABI | Always (`DelegateMQ.h`) |
 
 ---

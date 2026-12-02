@@ -1598,6 +1598,11 @@ static void TruncatedAllocationBoundTests()
 
 void SerializeTests()
 {
+#if defined(DMQ_SERIALIZE_SERIALIZE)
+    static_assert(std::is_same_v<dmq::serialization::Serializer<void(int)>,
+                                 dmq::serialization::serializer::Serializer<void(int)>>,
+                  "dmq::serialization::Serializer must alias the active backend");
+#endif
     PrimitiveTests();
     StringTests();
     CharArrayTests();

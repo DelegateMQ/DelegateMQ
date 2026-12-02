@@ -122,10 +122,10 @@ private:
     dmq::rpc::RemoteDispatcher m_dispatcher;
 
     // Per-signature serializers (one per message type)
-    dmq::serialization::serializer::Serializer<void(AlarmMsg&, AlarmNote&)> m_alarmSer;
-    dmq::serialization::serializer::Serializer<void(CommandMsg&)>           m_commandSer;
-    dmq::serialization::serializer::Serializer<void(DataMsg&)>              m_dataSer;
-    dmq::serialization::serializer::Serializer<void(ActuatorMsg&)>          m_actuatorSer;
+    dmq::serialization::Serializer<void(AlarmMsg&, AlarmNote&)> m_alarmSer;
+    dmq::serialization::Serializer<void(CommandMsg&)>           m_commandSer;
+    dmq::serialization::Serializer<void(DataMsg&)>              m_dataSer;
+    dmq::serialization::Serializer<void(ActuatorMsg&)>          m_actuatorSer;
 
     // Channels aggregate the dispatcher, stream, serializer, and delegate binding
     std::optional<dmq::RemoteChannel<void(AlarmMsg&, AlarmNote&)>> m_alarmChannel;

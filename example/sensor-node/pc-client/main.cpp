@@ -227,13 +227,13 @@ int main(int argc, char* argv[])
     ScopedConnection deliveryConn = retry.OnDeliveryFailed.Connect(MakeDelegate(&errors, &ErrorReport::OnDeliveryFailed));
     ScopedConnection databusErrorConn = DataBus::SubscribeError(MakeDelegate(&errors, &ErrorReport::OnDataBusError));
 
-    serialization::serializer::Serializer<void(SignalStats)> statsSerializer;
-    serialization::serializer::Serializer<void(Temperature)> tempSerializer;
-    serialization::serializer::Serializer<void(Touch)> touchSerializer;
-    serialization::serializer::Serializer<void(NodeStatus)> statusSerializer;
-    serialization::serializer::Serializer<void(SetRate)> setRateSerializer;
-    serialization::serializer::Serializer<void(SetLed)> setLedSerializer;
-    serialization::serializer::Serializer<void(StartPublishing)> startSerializer;
+    serialization::Serializer<void(SignalStats)> statsSerializer;
+    serialization::Serializer<void(Temperature)> tempSerializer;
+    serialization::Serializer<void(Touch)> touchSerializer;
+    serialization::Serializer<void(NodeStatus)> statusSerializer;
+    serialization::Serializer<void(SetRate)> setRateSerializer;
+    serialization::Serializer<void(SetLed)> setLedSerializer;
+    serialization::Serializer<void(StartPublishing)> startSerializer;
 
     auto cmdParticipant = std::make_shared<Participant>(reliable);
     cmdParticipant->AddRemoteTopic(SensorTopic::SetRate, SensorTopic::SetRateId);
@@ -389,7 +389,7 @@ int main(int argc, char* argv[])
     constexpr const char* DEAD_TOPIC = "test/unacked";
     constexpr dmq::DelegateRemoteId DEAD_ID = 299;
     constexpr uint16_t DEAD_PORT = SensorNet::CMD_PORT + 50;    // nobody listens there
-    serialization::serializer::Serializer<void(SetLed)> deadSerializer;   // DataBus keeps a pointer to it
+    serialization::Serializer<void(SetLed)> deadSerializer;   // DataBus keeps a pointer to it
     DataBus::RegisterSerializer<SetLed>(DEAD_TOPIC, deadSerializer);
     {
         // Its own transport, monitor and participant, sending to a local port

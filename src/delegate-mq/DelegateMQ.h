@@ -169,14 +169,34 @@
 
 #if defined(DMQ_SERIALIZE_MSGPACK)
     #include "port/serialize/msgpack/MsgpackSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = msgpack::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_CEREAL)
     #include "port/serialize/cereal/CerealSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = cereal::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_BITSERY)
     #include "port/serialize/bitsery/BitserySerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = bitsery::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_RAPIDJSON)
     #include "port/serialize/rapidjson/RapidJsonSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = rapidjson::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_SERIALIZE)
     #include "port/serialize/serialize/DmqSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = serializer::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_NONE)
     // Create a custom application-specific serializer
 #else

@@ -15,7 +15,7 @@ using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 using namespace dmq::transport;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace std;
 
 /// @brief Sender is an active object with a thread. The thread sends data to the 

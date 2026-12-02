@@ -16,10 +16,6 @@
 #include <string>
 #include <vector>
 
-/// The serializer class for a remote delegate signature
-template <class Sig>
-using SampleSerializer = dmq::serialization::rapidjson::Serializer<Sig>;
-
 /// 0: the remote delegate takes one argument, void(Data&). The RapidJSON
 /// serializer writes each message as one JSON document, so a signature
 /// with several arguments would need them combined into one object.

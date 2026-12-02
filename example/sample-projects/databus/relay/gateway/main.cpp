@@ -65,8 +65,8 @@ struct GatewayState {
     dmq::transport::ITransport* ipc = &pipe;
     std::shared_ptr<Participant> pipeParticipant;
 
-    dmq::serialization::serializer::Serializer<void(TempMsg)> tempSerializer;
-    dmq::serialization::serializer::Serializer<void(SetpointMsg)> setpointSerializer;
+    dmq::serialization::Serializer<void(TempMsg)> tempSerializer;
+    dmq::serialization::Serializer<void(SetpointMsg)> setpointSerializer;
 
     dmq::ScopedConnection tempConn;
     dmq::ScopedConnection setpointConn;

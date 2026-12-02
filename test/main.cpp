@@ -62,7 +62,7 @@
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace dmq::transport;
 
 extern void RunDelegateUnitTests();
@@ -315,7 +315,7 @@ void RunSimpleExamples()
 
     // 5. Remote Invocation — RemoteChannel owns transport wiring (dispatcher, stream, serializer)
     MockTransport transport;
-    dmq::serialization::serializer::Serializer<void(std::string)> serializer;
+    dmq::serialization::Serializer<void(std::string)> serializer;
     dmq::RemoteChannel<void(std::string)> channel(transport, serializer);
     channel.Bind(std::function<void(std::string)>(&MsgOut), dmq::DelegateRemoteId(1));
     channel("Invoke MsgOut remote!");
@@ -385,7 +385,7 @@ private:
 
 void RunRemoteChannelExamples()
 {
-    dmq::serialization::serializer::Serializer<void(std::string)> serializer;
+    dmq::serialization::Serializer<void(std::string)> serializer;
     LoopbackTransport transport;
 
     MsgReceiver receiver(transport, serializer);

@@ -34,8 +34,8 @@ struct SensorState {
     UdpTransport transportIn;    // SUB <- gateway (cmd/setpoint)
     std::shared_ptr<Participant> outParticipant;
     std::shared_ptr<Participant> inParticipant;
-    dmq::serialization::serializer::Serializer<void(TempMsg)> tempSerializer;
-    dmq::serialization::serializer::Serializer<void(SetpointMsg)> setpointSerializer;
+    dmq::serialization::Serializer<void(TempMsg)> tempSerializer;
+    dmq::serialization::Serializer<void(SetpointMsg)> setpointSerializer;
     dmq::ScopedConnection setpointConn;
     dmq::ScopedConnection errorConn;
 };

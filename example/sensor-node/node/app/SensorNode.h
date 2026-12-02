@@ -194,13 +194,13 @@ private:
     std::unique_ptr<dmq::util::ReliableTransport> m_reliable;
     std::shared_ptr<dmq::databus::Participant> m_dataParticipant;
     std::shared_ptr<dmq::databus::Participant> m_cmdParticipant;
-    dmq::serialization::serializer::Serializer<void(SignalStats)> m_statsSerializer;
-    dmq::serialization::serializer::Serializer<void(Temperature)> m_tempSerializer;
-    dmq::serialization::serializer::Serializer<void(Touch)> m_touchSerializer;
-    dmq::serialization::serializer::Serializer<void(NodeStatus)> m_statusSerializer;
-    dmq::serialization::serializer::Serializer<void(SetRate)> m_setRateSerializer;
-    dmq::serialization::serializer::Serializer<void(SetLed)> m_setLedSerializer;
-    dmq::serialization::serializer::Serializer<void(StartPublishing)> m_startSerializer;
+    dmq::serialization::Serializer<void(SignalStats)> m_statsSerializer;
+    dmq::serialization::Serializer<void(Temperature)> m_tempSerializer;
+    dmq::serialization::Serializer<void(Touch)> m_touchSerializer;
+    dmq::serialization::Serializer<void(NodeStatus)> m_statusSerializer;
+    dmq::serialization::Serializer<void(SetRate)> m_setRateSerializer;
+    dmq::serialization::Serializer<void(SetLed)> m_setLedSerializer;
+    dmq::serialization::Serializer<void(StartPublishing)> m_startSerializer;
 
     // Any thread
     std::atomic<uint32_t> m_statsPublished{0};

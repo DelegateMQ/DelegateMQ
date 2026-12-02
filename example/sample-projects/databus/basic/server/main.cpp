@@ -40,8 +40,8 @@ struct ServerState {
     std::unique_ptr<dmq::util::ReliableTransport> reliableTransport;
     std::shared_ptr<dmq::databus::Participant> dataParticipant;
     std::shared_ptr<dmq::databus::Participant> commandParticipant;
-    dmq::serialization::serializer::Serializer<void(DataMsg)> dataSerializer;
-    dmq::serialization::serializer::Serializer<void(CommandMsg)> commandSerializer;
+    dmq::serialization::Serializer<void(DataMsg)> dataSerializer;
+    dmq::serialization::Serializer<void(CommandMsg)> commandSerializer;
     dmq::ScopedConnection commandConn;
     dmq::ScopedConnection statusConn;
 };

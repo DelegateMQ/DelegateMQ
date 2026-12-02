@@ -2,12 +2,12 @@
 
 namespace pumptron {
 
-dmq::serialization::serializer::Serializer<void(PumpCommandMsg)> serCommand;
-dmq::serialization::serializer::Serializer<void(PumpStatusMsg)>  serStatus;
-dmq::serialization::serializer::Serializer<void(TelemetryMsg)>   serTelemetry;
-dmq::serialization::serializer::Serializer<void(AlarmMsg)>       serAlarm;
-dmq::serialization::serializer::Serializer<void(HeartbeatMsg)>   serHeartbeat;
-dmq::serialization::serializer::Serializer<void(CoreDumpMsg)>    serCoreDump;
-dmq::serialization::serializer::Serializer<void(StatusRequestMsg)> serStatusRequest;
+dmq::serialization::Serializer<void(PumpCommandMsg)> serCommand;
+dmq::serialization::Serializer<void(PumpStatusMsg)>  serStatus;
+dmq::serialization::Serializer<void(TelemetryMsg)>   serTelemetry;
+dmq::serialization::Serializer<void(AlarmMsg)>       serAlarm;
+dmq::serialization::Serializer<void(HeartbeatMsg)>   serHeartbeat;
+dmq::serialization::Serializer<void(CoreDumpMsg)>    serCoreDump;
+dmq::serialization::Serializer<void(StatusRequestMsg)> serStatusRequest;
 
 } // namespace pumptron

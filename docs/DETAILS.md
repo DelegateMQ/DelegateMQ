@@ -601,7 +601,7 @@ The sender sends the remote delegate. All function argument data is serialized a
 // Dispatcher and serializer instances
 dmq::Dispatcher dispatcher;
 dispatcher.SetTransport(&transport);  // any dmq::transport::ITransport
-dmq::serialization::serializer::Serializer<void(int)> serializer;
+dmq::serialization::Serializer<void(int)> serializer;
 
 // The buffer each call is serialized into
 dmq::ByteWriter buffer;
@@ -623,7 +623,7 @@ The receiver receives the serialized function argument data bytes and invokes th
 void FreeFuncInt(int i) { std::cout << i; }
 
 // Serializer used to deserialize incoming data
-dmq::serialization::serializer::Serializer<void(int)> serializer;
+dmq::serialization::Serializer<void(int)> serializer;
 
 // Receiver delegate and registers serializer
 dmq::DelegateFreeRemote<void(int)> delegateRemote(FreeFuncInt, REMOTE_ID);

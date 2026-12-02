@@ -15,7 +15,7 @@ using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 using namespace dmq::transport;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace std;
 
 /// @brief Receiver receives data from the Sender.

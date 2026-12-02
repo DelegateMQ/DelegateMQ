@@ -122,7 +122,7 @@ private:
 
     dmq::ByteWriter m_argStream;
     SampleTransport m_transport;
-    SampleSerializer<SampleSig> m_serializer;
+    dmq::serialization::Serializer<SampleSig> m_serializer;
 #if SAMPLE_ACKS
     TransportMonitor m_transportMonitor;
 #endif

@@ -45,7 +45,7 @@ struct GlobalState {
 struct ClientState {
     dmq::transport::MulticastTransport transport;
     std::shared_ptr<dmq::databus::Participant> group;
-    dmq::serialization::serializer::Serializer<void(ShapeMsg)> serializer;
+    dmq::serialization::Serializer<void(ShapeMsg)> serializer;
 };
 
 // Create the multicast SUB transport.

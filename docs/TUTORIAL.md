@@ -173,7 +173,7 @@ constexpr dmq::DelegateRemoteId MOTOR_SPEED_ID = 100;
 // --- Controller Node (Sender) ---
 // 1. Create a channel using a transport and a serializer, passing the remote ID
 // (e.g., dmq::transport::UdpTransport transport;
-//        dmq::serialization::msgpack::Serializer<void(int)> serializer;)
+//        dmq::serialization::Serializer<void(int)> serializer;)
 dmq::RemoteChannel<void(int)> motorChannel(transport, serializer, MOTOR_SPEED_ID);
 
 // 2. Send the command across the wire
