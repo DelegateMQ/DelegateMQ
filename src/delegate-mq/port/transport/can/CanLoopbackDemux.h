@@ -31,8 +31,10 @@
 namespace dmq::transport {
 
 /// @brief Two-endpoint ID demux over one self-looping physical `ICanBus`.
-/// @tparam RingSlots Power-of-2 RX buffer depth per virtual endpoint.
-template <size_t RingSlots = 32u>
+/// @tparam RingSlots Power-of-2 RX buffer depth per virtual endpoint
+///         (DMQ_CAN_RX_SLOTS). A full ring drops the frame, counted
+///         (GetRxDroppedCount()) and logged.
+template <size_t RingSlots = dmq::CAN_RX_SLOTS>
 class CanLoopbackDemux
 {
     static_assert(RingSlots >= 2u && (RingSlots & (RingSlots - 1u)) == 0u,
@@ -54,6 +56,9 @@ public:
 
     ICanBus& EndpointA() { return m_epA; }
     ICanBus& EndpointB() { return m_epB; }
+
+    /// @brief Frames dropped because an endpoint's RX ring (RingSlots) was full.
+    uint32_t GetRxDroppedCount() const { return m_ringA.GetDroppedCount() + m_ringB.GetDroppedCount(); }
 
 private:
     class Endpoint : public ICanBus
@@ -122,15 +127,25 @@ private:
             return -1;
         }
         int dst = -1;
+        bool dropped = false;
         {
             const dmq::LockGuard<dmq::Mutex> lock(m_ringMutex);
             if (f.id == m_rxIdA) {
-                (void)m_ringA.Push(f);
+                dropped = !m_ringA.Push(f);
                 dst = 0;
             } else if (f.id == m_rxIdB) {
-                (void)m_ringB.Push(f);
+                dropped = !m_ringB.Push(f);
                 dst = 1;
             }
+        }
+        if (dropped) {
+            // The endpoint fell RingSlots frames behind (counted by the ring).
+            // Its ISO-TP layer then sees a sequence error or N_Cr timeout:
+            // say why, for the first drop and every 100th after.
+            const uint32_t n = GetRxDroppedCount();
+            if (n == 1u || n % 100u == 0u)
+                DMQ_LOG_WRN("CanLoopbackDemux", "endpoint %c RX ring full (%u slots), frame dropped (%u so far)",
+                            (dst == 0) ? 'A' : 'B', static_cast<unsigned>(RingSlots), static_cast<unsigned>(n));
         }
         if (dst >= 0) {
             SignalEndpoint(dst);

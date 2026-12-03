@@ -104,7 +104,7 @@ struct IsoTpConfig
     bool     padFrames     = true;                    ///< Pad Classic frames to 8 B and FD frames to valid DLC
     uint8_t  blockSize     = dmq::CAN_BLOCK_SIZE;     ///< Flow Control BS sent to peer (0 = unlimited)
     uint8_t  stMin         = dmq::CAN_STMIN_MS;       ///< Flow Control STmin sent to peer (0..127 ms, or 0xF1..0xF9 = 100..900 us)
-    uint8_t  maxWaitFrames = 10u;                     ///< N_WFTmax: max consecutive FC WAIT frames before timeout
+    uint8_t  maxWaitFrames = dmq::CAN_MAX_WAIT_FRAMES;  ///< N_WFTmax: max consecutive FC WAIT frames before timeout
     uint32_t fcTimeoutMs   = dmq::CAN_FC_TIMEOUT_MS;  ///< N_Bs: max wait for Flow Control from peer
     uint32_t cfTimeoutMs   = dmq::CAN_CF_TIMEOUT_MS;  ///< N_Cr: max gap between Consecutive Frames from peer
 };

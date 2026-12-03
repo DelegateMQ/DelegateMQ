@@ -56,7 +56,7 @@ namespace dmq::transport {
 
 /// @brief STM32 HAL bxCAN adapter implementing `ICanBus` (Classic CAN, 8 B max).
 /// @tparam RxSlots Power-of-2 software RX ring depth (default 32 frames).
-template <size_t RxSlots = 32u>
+template <size_t RxSlots = dmq::CAN_RX_SLOTS>
 class Stm32BxcanBus : public ICanBus
 {
     static_assert(RxSlots >= 2u && (RxSlots & (RxSlots - 1u)) == 0u,
@@ -78,7 +78,7 @@ public:
     int Attach(CAN_HandleTypeDef* hcan,
                uint32_t rxFifo = CAN_RX_FIFO0,
                bool isrDriven = true,
-               uint32_t txTimeoutMs = 20u)
+               uint32_t txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS)
     {
         if (hcan == nullptr) {
             return -1;
@@ -146,8 +146,6 @@ public:
         }
 
         if (pushedAny) {
-            m_rxWakeCount.store(m_rxWakeCount.load(std::memory_order_relaxed) + 1u,
-                                std::memory_order_release);
 #if defined(DMQ_HAS_SEMAPHORE)
             if (m_rxSem.has_value()) {
                 (void)m_rxSem->Signal();
@@ -298,11 +296,10 @@ private:
     CAN_HandleTypeDef* m_hcan = nullptr;
     uint32_t m_rxFifo = CAN_RX_FIFO0;
     bool     m_isrDriven = true;
-    uint32_t m_txTimeoutMs = 20u;
+    uint32_t m_txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS;
 
     dmq::Mutex m_txMutex;
     dmq::util::SpscRing<CanFrame, RxSlots> m_rxRing;
-    std::atomic<uint32_t> m_rxWakeCount{ 0u };
 #if defined(DMQ_HAS_SEMAPHORE)
     std::optional<dmq::Semaphore> m_rxSem;
 #endif

@@ -316,6 +316,21 @@
 #ifndef DMQ_CAN_RX_QUEUE_DEPTH
     #define DMQ_CAN_RX_QUEUE_DEPTH          2
 #endif
+// ISO-TP N_WFTmax: consecutive Flow Control WAIT frames a Send() accepts
+// before giving up (CAN_ERR_FC_TIMEOUT). 0..255.
+#ifndef DMQ_CAN_MAX_WAIT_FRAMES
+    #define DMQ_CAN_MAX_WAIT_FRAMES         10
+#endif
+// CAN bus adapters (Stm32FdcanBus, Stm32BxcanBus, Esp32TwaiBus): how long
+// SendFrame() waits for a free hardware TX mailbox / queue slot.
+#ifndef DMQ_CAN_TX_TIMEOUT_MS
+    #define DMQ_CAN_TX_TIMEOUT_MS           20
+#endif
+// RX frames buffered per STM32 CAN adapter (ISR to task) and per
+// CanLoopbackDemux endpoint. Power of 2; a full ring drops and counts.
+#ifndef DMQ_CAN_RX_SLOTS
+    #define DMQ_CAN_RX_SLOTS                32
+#endif
 
 // Maximum number of distinct fixed-block allocator buckets (heap-blocks mode only).
 // Each unique power-of-two allocation size gets one bucket. Most applications use

@@ -9,6 +9,7 @@
 /// - Coalesced multi-frame NX_PACKET (two frames packed in one packet)
 /// - Fragmented NX_PACKET stream (3-byte packets split across header & payload)
 /// - SERVER automatic relisten after client #1 disconnects so client #2 connects
+/// - A new peer replaces a stale connection (SERVER spare socket)
 /// - Zero NX_PACKET leaks across all paths (normal RX, disconnect, Close)
 
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
@@ -48,6 +49,16 @@ template <typename T>
 struct HasLinkNodeApi<T, std::void_t<
     decltype(std::declval<T&>().SetTransportMonitor(static_cast<ITransportMonitor*>(nullptr))),
     decltype(std::declval<T&>().Close())>> : std::true_type {};
+
+// The server's connected socket on a port (not ip.listeners[port]: while
+// connected, the transport's spare socket listens there). Caller holds ip.mtx.
+NX_TCP_SOCKET* ConnectedServerSocket(NX_IP& ip, UINT port)
+{
+    for (auto& kv : ip.rx) {
+        if (kv.first->port == port && kv.first->connected) return kv.first;
+    }
+    return nullptr;
+}
 
 static_assert(std::is_base_of<ITransport, NetXTcpTransport>::value,
               "NetXTcpTransport must derive from ITransport");
@@ -179,7 +190,7 @@ void TestNetXFragmentedAndCoalescedPackets()
         // Push coalesced packet directly onto the server's peer rx queue
         {
             std::lock_guard<std::mutex> lock(ip.mtx);
-            NX_TCP_SOCKET* srvSock = ip.listeners[7001];
+            NX_TCP_SOCKET* srvSock = ConnectedServerSocket(ip, 7001);
             DMQ_ASSERT_TRUE(srvSock != nullptr);
             ip.rx[srvSock].push_back(coalesced);
             ip.cv.notify_all();
@@ -293,7 +304,7 @@ void TestNetXMidFrameStallWithinFrameTimeout()
         DMQ_ASSERT_TRUE(nx_packet_allocate(&pool, &pkt, NX_TCP_PACKET, NX_NO_WAIT) == NX_SUCCESS);
         DMQ_ASSERT_TRUE(nx_packet_data_append(pkt, const_cast<char*>(data), len, &pool, NX_NO_WAIT) == NX_SUCCESS);
         std::lock_guard<std::mutex> lock(ip.mtx);
-        ip.rx[ip.listeners[7003]].push_back(pkt);
+        ip.rx[ConnectedServerSocket(ip, 7003)].push_back(pkt);
         ip.cv.notify_all();
     };
 
@@ -327,6 +338,69 @@ void TestNetXMidFrameStallWithinFrameTimeout()
     dmq_netx_mock::ActivePool() = nullptr;
 }
 
+// Review finding: the 1:1 SERVER kept a peer that vanished without FIN/RST
+// (power loss, dropped Wi-Fi) as its only connection, so the same device
+// reconnecting could never get in. A new peer now replaces the old connection.
+void TestNetXNewPeerReplacesStaleConnection()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    NetXTcpTransport server(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7010) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    // Client #1 connects, then goes silent (never closes: a stale peer)
+    NetXTcpTransport c1(&ip, &pool);
+    std::atomic<int> rc1{ -1 };
+    std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
+    (void)server.Receive(in, h);
+    t1.join();
+    DMQ_ASSERT_TRUE(rc1.load() == 0 && server.IsConnected());
+
+    // Client #2 connects while #1 still holds the connection
+    NetXTcpTransport c2(&ip, &pool);
+    std::atomic<int> rc2{ -1 };
+    std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
+    for (int i = 0; i < 100 && server.GetTakeoverCount() == 0; ++i) {
+        (void)server.Receive(in, h);
+    }
+    t2.join();
+    DMQ_ASSERT_TRUE(rc2.load() == 0);
+    DMQ_ASSERT_TRUE(server.GetTakeoverCount() == 1u);
+    DMQ_ASSERT_TRUE(server.IsConnected());
+
+    // Frames now come from #2; #1 sees its connection closed
+    ByteWriter out;
+    const char msg[] = "client-2";
+    out.write(msg, sizeof(msg));
+    DMQ_ASSERT_TRUE(c2.Send(out, DmqHeader(9, 1)) == 0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == 0);
+    DMQ_ASSERT_TRUE(h.GetId() == 9 && in.size() == sizeof(msg));
+    c1.SetRecvTimeout(20ms);
+    DMQ_ASSERT_TRUE(c1.Receive(in, h) == -2);
+
+    // The server goes on listening: #3 replaces #2 the same way
+    NetXTcpTransport c3(&ip, &pool);
+    std::atomic<int> rc3{ -1 };
+    std::thread t3([&]() { rc3.store(c3.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
+    for (int i = 0; i < 100 && server.GetTakeoverCount() == 1; ++i) {
+        (void)server.Receive(in, h);
+    }
+    t3.join();
+    DMQ_ASSERT_TRUE(rc3.load() == 0 && server.GetTakeoverCount() == 2u);
+
+    c1.Close();
+    c2.Close();
+    c3.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
 } // namespace
 
 void McuTcpNetXTests()
@@ -335,4 +409,5 @@ void McuTcpNetXTests()
     TestNetXFragmentedAndCoalescedPackets();
     TestNetXServerAutoRelisten();
     TestNetXMidFrameStallWithinFrameTimeout();
+    TestNetXNewPeerReplacesStaleConnection();
 }

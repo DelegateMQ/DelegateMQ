@@ -44,10 +44,22 @@
 #include <queue>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
 
 namespace dmq::transport {
 
+/// Received messages MqttTransport drops: `ErrorEvent::code` under
+/// `ErrorSource::TRANSPORT` (aux = total drops so far).
+enum MqttError : int
+{
+    MQTT_ERR_TOO_LARGE      = -3,    ///< A received message exceeds BUFFER_SIZE (4096 bytes); dropped
+    MQTT_ERR_RX_QUEUE_FULL  = -10    ///< 256 messages awaited Receive(); the oldest was dropped
+};
+
 /// @brief MQTT transport example.
+/// @note Received messages wait in a queue of 256 for Receive(). A receiver
+/// that falls further behind loses the oldest; each drop is counted
+/// (GetRxDroppedCount()) and reported (MqttError).
 class MqttTransport : public ITransport
 {
     XALLOCATOR
@@ -296,6 +308,9 @@ public:
         m_recvTimeout = timeout;
     }
 
+    /// @brief Received messages dropped: receive queue full, or too large.
+    uint32_t GetRxDroppedCount() const { return m_rxDropped.load(); }
+
 private:
     /// Random client ID, so two apps (or two runs) never share one by accident.
     static std::string MakeClientId(Type type)
@@ -327,20 +342,40 @@ private:
                 std::vector<char> data(len);
                 std::memcpy(data.data(), message->payload, len);
 
+                bool dropped = false;
                 {
                     std::lock_guard<std::mutex> lock(instance->m_queueMtx);
                     if (instance->m_rxQueue.size() >= MAX_RX_QUEUE) {
                         instance->m_rxQueue.pop(); // drop oldest when receiver stalls
+                        dropped = true;
                     }
                     instance->m_rxQueue.push(std::move(data));
                 }
                 instance->m_queueCv.notify_one();
+                if (dropped)
+                    instance->ReportRxDrop(MQTT_ERR_RX_QUEUE_FULL, "receive queue full, oldest message dropped");
+            }
+            else
+            {
+                instance->ReportRxDrop(MQTT_ERR_TOO_LARGE, "message larger than BUFFER_SIZE dropped");
             }
         }
 
         MQTTClient_freeMessage(&message);
         MQTTClient_free(topicName);
         return 1;
+    }
+
+    /// A received message dropped: counted (GetRxDroppedCount()), reported
+    /// through dmq::ReportError (ErrorSource::TRANSPORT, aux = total drops),
+    /// and logged for the first and every 100th. Outside m_queueMtx.
+    void ReportRxDrop(MqttError err, const char* what)
+    {
+        const uint32_t n = m_rxDropped.load() + 1;   // only the Paho thread writes it
+        m_rxDropped.store(n);
+        if (n == 1 || n % 100 == 0)
+            DMQ_LOG_WRN("MqttTransport", "%s (%u dropped so far)", what, static_cast<unsigned>(n));
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), static_cast<int>(n));
     }
 
     static void connlost(void* context, char* cause)
@@ -364,6 +399,7 @@ private:
     std::mutex m_queueMtx;
     std::condition_variable m_queueCv;
     bool m_stop = false;
+    std::atomic<uint32_t> m_rxDropped{ 0 };   ///< Received messages dropped (see ReportRxDrop())
 
     static constexpr size_t BUFFER_SIZE = 4096;
     char m_sendBuffer[BUFFER_SIZE] = { 0 };

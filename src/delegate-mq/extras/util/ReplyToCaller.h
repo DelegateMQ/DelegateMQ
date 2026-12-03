@@ -903,6 +903,42 @@ void RunAsyncRequestSpHelper(std::weak_ptr<TClass> weakObj,
     }
 }
 
+/// Compile-time checks shared by every AsyncRequest overload: the call passes
+/// one argument per work parameter, and reply accepts work's result.
+template <typename Ret, typename ReplySig, size_t WorkArgCount, size_t CallArgCount>
+constexpr void CheckAsyncRequest()
+{
+    static_assert(WorkArgCount == CallArgCount,
+                  "AsyncRequest: argument count mismatch with work");
+    if constexpr (std::is_void_v<Ret>) {
+        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>>,
+                      "AsyncRequest: void work requires ReplyToCaller<void()>");
+    } else {
+        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>, Ret>,
+                      "AsyncRequest: reply signature cannot accept work's return type");
+    }
+}
+
+template <typename... T> struct WorkArgList {};
+
+/// The shared_ptr member-function overloads (const and non-const): weak-tracked.
+template <typename Ret, typename TClass, typename MemberFn, typename ReplySig,
+          typename... WorkArgs, typename... CallArgs>
+void AsyncRequestSp(WorkArgList<WorkArgs...>, std::shared_ptr<TClass> obj, MemberFn func,
+                    dmq::IThread& targetThread, ReplyToCaller<ReplySig> reply, CallArgs&&... args)
+{
+    CheckAsyncRequest<Ret, ReplySig, sizeof...(WorkArgs), sizeof...(CallArgs)>();
+    if (ReplyAccess::TrySkipIfCancelled(reply))
+        return;
+    if (!obj || !func) {
+        ReplyAccess::MarkAbandoned(reply);
+        DMQ_LOG_WRN("ReplyToCaller", "AsyncRequest abandoned: null shared_ptr target or member pointer");
+        return;
+    }
+    dmq::MakeDelegate(&RunAsyncRequestSpHelper<TClass, MemberFn, Ret, ReplySig, WorkArgs...>, targetThread)
+        .AsyncInvoke(std::weak_ptr<TClass>(obj), func, std::move(reply), std::forward<CallArgs>(args)...);
+}
+
 } // namespace detail
 
 /// @brief Non-blocking cross-thread request/response using an existing delegate.
@@ -916,23 +952,8 @@ void AsyncRequest(const dmq::Delegate<Ret(WorkArgs...)>& work,
                   ReplyToCaller<ReplySig> reply,
                   CallArgs&&... args)
 {
-    static_assert(sizeof...(WorkArgs) == sizeof...(CallArgs),
-                  "AsyncRequest: argument count mismatch with work delegate");
-    if constexpr (std::is_void_v<Ret>) {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>>,
-                      "AsyncRequest: void work requires ReplyToCaller<void()>");
-    } else {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>, Ret>,
-                      "AsyncRequest: reply signature cannot accept work's return type");
-    }
-
-    if (detail::ReplyAccess::TrySkipIfCancelled(reply))
-        return;
-
-    dmq::MakeDelegate(&detail::RunAsyncRequestHelper<Ret, ReplySig, WorkArgs...>, targetThread)
-        .AsyncInvoke(dmq::UnicastDelegate<Ret(WorkArgs...)>(work),
-                     std::move(reply),
-                     std::forward<CallArgs>(args)...);
+    AsyncRequest(dmq::UnicastDelegate<Ret(WorkArgs...)>(work), targetThread,
+                 std::move(reply), std::forward<CallArgs>(args)...);
 }
 
 /// @brief Non-blocking cross-thread request/response using a UnicastDelegate.
@@ -942,16 +963,7 @@ void AsyncRequest(dmq::UnicastDelegate<Ret(WorkArgs...)> work,
                   ReplyToCaller<ReplySig> reply,
                   CallArgs&&... args)
 {
-    static_assert(sizeof...(WorkArgs) == sizeof...(CallArgs),
-                  "AsyncRequest: argument count mismatch with work delegate");
-    if constexpr (std::is_void_v<Ret>) {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>>,
-                      "AsyncRequest: void work requires ReplyToCaller<void()>");
-    } else {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>, Ret>,
-                      "AsyncRequest: reply signature cannot accept work's return type");
-    }
-
+    detail::CheckAsyncRequest<Ret, ReplySig, sizeof...(WorkArgs), sizeof...(CallArgs)>();
     if (detail::ReplyAccess::TrySkipIfCancelled(reply))
         return;
 
@@ -994,27 +1006,8 @@ void AsyncRequest(std::shared_ptr<TClass> obj,
                   ReplyToCaller<ReplySig> reply,
                   CallArgs&&... args)
 {
-    static_assert(sizeof...(WorkArgs) == sizeof...(CallArgs),
-                  "AsyncRequest: argument count mismatch with member function");
-    if constexpr (std::is_void_v<Ret>) {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>>,
-                      "AsyncRequest: void work requires ReplyToCaller<void()>");
-    } else {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>, Ret>,
-                      "AsyncRequest: reply signature cannot accept work's return type");
-    }
-
-    if (detail::ReplyAccess::TrySkipIfCancelled(reply))
-        return;
-    if (!obj || !func) {
-        detail::ReplyAccess::MarkAbandoned(reply);
-        DMQ_LOG_WRN("ReplyToCaller", "AsyncRequest abandoned: null shared_ptr target or member pointer");
-        return;
-    }
-
-    using MemberFn = Ret (TClass::*)(WorkArgs...);
-    dmq::MakeDelegate(&detail::RunAsyncRequestSpHelper<TClass, MemberFn, Ret, ReplySig, WorkArgs...>, targetThread)
-        .AsyncInvoke(std::weak_ptr<TClass>(obj), func, std::move(reply), std::forward<CallArgs>(args)...);
+    detail::AsyncRequestSp<Ret>(detail::WorkArgList<WorkArgs...>{}, std::move(obj), func,
+                                targetThread, std::move(reply), std::forward<CallArgs>(args)...);
 }
 
 template <typename TClass, typename Ret, typename... WorkArgs, typename ReplySig, typename... CallArgs>
@@ -1024,27 +1017,8 @@ void AsyncRequest(std::shared_ptr<TClass> obj,
                   ReplyToCaller<ReplySig> reply,
                   CallArgs&&... args)
 {
-    static_assert(sizeof...(WorkArgs) == sizeof...(CallArgs),
-                  "AsyncRequest: argument count mismatch with const member function");
-    if constexpr (std::is_void_v<Ret>) {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>>,
-                      "AsyncRequest: void work requires ReplyToCaller<void()>");
-    } else {
-        static_assert(std::is_invocable_v<ReplyToCaller<ReplySig>, Ret>,
-                      "AsyncRequest: reply signature cannot accept work's return type");
-    }
-
-    if (detail::ReplyAccess::TrySkipIfCancelled(reply))
-        return;
-    if (!obj || !func) {
-        detail::ReplyAccess::MarkAbandoned(reply);
-        DMQ_LOG_WRN("ReplyToCaller", "AsyncRequest abandoned: null shared_ptr target or const member pointer");
-        return;
-    }
-
-    using MemberFn = Ret (TClass::*)(WorkArgs...) const;
-    dmq::MakeDelegate(&detail::RunAsyncRequestSpHelper<TClass, MemberFn, Ret, ReplySig, WorkArgs...>, targetThread)
-        .AsyncInvoke(std::weak_ptr<TClass>(obj), func, std::move(reply), std::forward<CallArgs>(args)...);
+    detail::AsyncRequestSp<Ret>(detail::WorkArgList<WorkArgs...>{}, std::move(obj), func,
+                                targetThread, std::move(reply), std::forward<CallArgs>(args)...);
 }
 
 /// @brief Non-blocking cross-thread request/response on a free function pointer.

@@ -483,17 +483,8 @@ public:
             OnLinkStateChanged(peerName, false);
         }
 
-        if (droppedRetries > 0 || droppedPending > 0) {
-            const size_t dropped = (droppedRetries > droppedPending) ? droppedRetries : droppedPending;
-            DMQ_LOG_WRN("LinkNode", "[%s] discarded %lu pending retry / %lu unacked message(s) on stop",
-                        peerName.c_str(),
-                        static_cast<unsigned long>(droppedRetries),
-                        static_cast<unsigned long>(droppedPending));
-            dmq::ReportError(dmq::ErrorSource::RELIABILITY,
-                             static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED),
-                             static_cast<int>(dropped), 0, 0,
-                             peerName.empty() ? nullptr : peerName.c_str());
-        }
+        if (droppedRetries > 0 || droppedPending > 0)
+            detail::ReportDiscardedReliable("LinkNode", peerName.c_str(), droppedRetries, droppedPending, "stop");
     }
 
     /// @brief Process up to `maxFrames` incoming frames.

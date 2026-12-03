@@ -50,6 +50,30 @@ public:
         m_maxSendChunk = 0; // 0 = unlimited
         m_maxRecvChunk = 0; // 0 = unlimited
         m_sendCapacity = 0; // 0 = unlimited
+        m_acceptError = 0;
+        m_acceptCalls = 0;
+        m_rcvTimeoFails = false;
+    }
+
+    /// Nonzero: Accept() fails with this errno and leaves the connection
+    /// queued (e.g. ENFILE: the stack's descriptor table is full)
+    void SetAcceptError(int err) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_acceptError = err;
+    }
+    int GetAcceptCalls() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_acceptCalls;
+    }
+
+    /// true: setsockopt(SO_RCVTIMEO) fails (a stack built without it)
+    void SetRcvTimeoFails(bool fails) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_rcvTimeoFails = fails;
+    }
+    bool RcvTimeoFails() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_rcvTimeoFails;
     }
 
     /// Bytes a peer's receive buffer holds before a non-blocking send gets
@@ -117,9 +141,11 @@ public:
 
     int Accept(int listenFd) {
         std::unique_lock<std::mutex> lock(m_mtx);
+        ++m_acceptCalls;
         auto it = m_sockets.find(listenFd);
         if (it == m_sockets.end() || !it->second->listening) return -1;
-        if (it->second->acceptQueue.empty()) return -1;
+        if (it->second->acceptQueue.empty()) { errno = EAGAIN; return -1; }
+        if (m_acceptError != 0) { errno = m_acceptError; return -1; }
         int cfd = it->second->acceptQueue.front();
         it->second->acceptQueue.pop_front();
         return cfd;
@@ -332,6 +358,9 @@ private:
     size_t m_maxSendChunk = 0;
     size_t m_maxRecvChunk = 0;
     size_t m_sendCapacity = 0;
+    int m_acceptError = 0;
+    int m_acceptCalls = 0;
+    bool m_rcvTimeoFails = false;
 };
 
 } // namespace dmq_tcp_sim

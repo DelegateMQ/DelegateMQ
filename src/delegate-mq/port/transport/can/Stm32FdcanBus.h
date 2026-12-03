@@ -58,7 +58,7 @@ namespace dmq::transport {
 
 /// @brief STM32 HAL FDCAN adapter implementing `ICanBus`.
 /// @tparam RxSlots Power-of-2 software RX ring depth (default 32 frames).
-template <size_t RxSlots = 32u>
+template <size_t RxSlots = dmq::CAN_RX_SLOTS>
 class Stm32FdcanBus : public ICanBus
 {
     static_assert(RxSlots >= 2u && (RxSlots & (RxSlots - 1u)) == 0u,
@@ -84,7 +84,7 @@ public:
                bool enableFd = true,
                bool enableBrs = false,
                bool isrDriven = true,
-               uint32_t txTimeoutMs = 20u)
+               uint32_t txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS)
     {
         if (hfdcan == nullptr) {
             return -1;
@@ -153,8 +153,6 @@ public:
         }
 
         if (pushedAny) {
-            m_rxWakeCount.store(m_rxWakeCount.load(std::memory_order_relaxed) + 1u,
-                                std::memory_order_release);
 #if defined(DMQ_HAS_SEMAPHORE)
             if (m_rxSem.has_value()) {
                 (void)m_rxSem->Signal();
@@ -345,11 +343,10 @@ private:
     bool     m_enableFd = true;
     bool     m_enableBrs = false;
     bool     m_isrDriven = true;
-    uint32_t m_txTimeoutMs = 20u;
+    uint32_t m_txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS;
 
     dmq::Mutex m_txMutex;
     dmq::util::SpscRing<CanFrame, RxSlots> m_rxRing;
-    std::atomic<uint32_t> m_rxWakeCount{ 0u };
 #if defined(DMQ_HAS_SEMAPHORE)
     std::optional<dmq::Semaphore> m_rxSem;
 #endif

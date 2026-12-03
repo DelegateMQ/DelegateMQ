@@ -193,6 +193,13 @@ public:
                 {
                     if (!ConnectNamedPipe(m_hPipe, NULL)) {
                         const DWORD connErr = GetLastError();
+                        if (connErr == ERROR_NO_DATA) {
+                            // The previous client closed its end: reset this pipe
+                            // instance so the next ConnectNamedPipe() listens again.
+                            // (Treated as "still waiting", it never reset, and a
+                            // reconnecting client could never get in.)
+                            DisconnectNamedPipe(m_hPipe);
+                        }
                         if (connErr == ERROR_PIPE_LISTENING || connErr == ERROR_NO_DATA) {
                             if (timeout.count() == 0 || std::chrono::steady_clock::now() >= deadline)
                                 return RECEIVE_NO_DATA;

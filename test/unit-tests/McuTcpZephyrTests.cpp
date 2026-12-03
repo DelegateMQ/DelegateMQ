@@ -185,6 +185,37 @@ void TestZephyrMidFrameStallWithinFrameTimeout()
     server.Close();
 }
 
+// Review finding: with Zephyr's default CONFIG_ZVFS_OPEN_MAX (4) and
+// DMQ_TCP_MAX_CLIENTS (4), accept() fails with ENFILE and leaves the
+// connection queued. The server must back off, not spin at 100% CPU.
+void TestZephyrAcceptFailureBacksOff()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+
+    ZephyrTcpTransport server;
+    ZephyrTcpTransport client;
+    DMQ_ASSERT_TRUE(server.Create(ZephyrTcpTransport::Type::SERVER, "127.0.0.1", 6010) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ZephyrTcpTransport::Type::CLIENT, "127.0.0.1", 6010) == 0);
+
+    sim.SetAcceptError(ENFILE);
+    server.SetRecvTimeout(300ms);
+    const int calls0 = sim.GetAcceptCalls();
+    ByteReader in;
+    DmqHeader h;
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    const int calls = sim.GetAcceptCalls() - calls0;
+    DMQ_ASSERT_TRUE(calls >= 1 && calls <= 5);
+    DMQ_ASSERT_TRUE(server.GetAcceptFailureCount() >= 1u);
+
+    sim.SetAcceptError(0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    client.Close();
+    server.Close();
+}
+
 } // namespace
 
 void McuTcpZephyrTests()
@@ -192,4 +223,5 @@ void McuTcpZephyrTests()
     TestZephyrRoundTripFragmentedAndAck();
     TestZephyrCloseUnblocksReceive();
     TestZephyrMidFrameStallWithinFrameTimeout();
+    TestZephyrAcceptFailureBacksOff();
 }

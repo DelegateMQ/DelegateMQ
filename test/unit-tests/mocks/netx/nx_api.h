@@ -43,6 +43,8 @@ using CHAR  = char;
 #define NX_SIZE_ERROR              0x09u
 #define NX_NOT_CONNECTED           0x38u
 #define NX_CONNECTION_PENDING      0x48u
+#define NX_IN_PROGRESS             0x37u
+#define NX_TCP_ESTABLISHED         5u
 
 struct TX_MUTEX {
     std::recursive_mutex* mtx = nullptr;
@@ -272,6 +274,17 @@ inline UINT nx_tcp_server_socket_accept(NX_TCP_SOCKET* s, ULONG waitTicks) {
     client->peerClosed = false;
     s->ip->cv.notify_all();
     return NX_SUCCESS;
+}
+
+inline UINT nx_tcp_socket_state_wait(NX_TCP_SOCKET* s, UINT state, ULONG) {
+    if (!s || !s->ip) return 1;
+    std::lock_guard<std::mutex> lock(s->ip->mtx);
+    return (state == NX_TCP_ESTABLISHED && s->connected) ? NX_SUCCESS : NX_NOT_CONNECTED;
+}
+
+inline ULONG tx_time_get() {
+    return static_cast<ULONG>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 inline UINT nx_tcp_client_socket_bind(NX_TCP_SOCKET* s, UINT port, ULONG) {

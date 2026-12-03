@@ -45,6 +45,7 @@
 #include <cerrno>
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 namespace dmq::transport {
@@ -60,7 +61,9 @@ public:
 
     /// @brief Open and bind a SocketCAN interface (e.g. "vcan0", "can0").
     /// @param ifName Linux network interface name.
-    /// @param enableFd Enable CAN-FD frames (requires interface MTU >= 72).
+    /// @param enableFd Enable CAN-FD frames if the interface supports them
+    ///        (MTU 72); on a classic interface the bus stays classic, and
+    ///        MaxFrameLen() reports 8.
     /// @param recvOwnMsgs Enable CAN_RAW_RECV_OWN_MSGS (useful for single-socket loopback tests).
     /// @return 0 on success, -1 on failure.
     int Open(const char* ifName, bool enableFd = false, bool recvOwnMsgs = false)
@@ -88,8 +91,16 @@ public:
 
         bool fdEnabled = false;
         if (enableFd) {
+            // CAN_RAW_FD_FRAMES succeeds on any interface (it's a socket flag),
+            // so check the interface itself: CAN-FD needs MTU CANFD_MTU (72).
+            // A classic interface (MTU 16) rejects every canfd_frame write.
+            struct ifreq mtuReq{};
+            std::strncpy(mtuReq.ifr_name, ifName, IFNAMSIZ - 1u);
+            const bool fdCapable = (::ioctl(fd, SIOCGIFMTU, &mtuReq) == 0) &&
+                                   (mtuReq.ifr_mtu == static_cast<int>(CANFD_MTU));
             int enable = 1;
-            if (::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable, sizeof(enable)) == 0) {
+            if (fdCapable &&
+                ::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable, sizeof(enable)) == 0) {
                 fdEnabled = true;
             }
         }
@@ -215,6 +226,12 @@ public:
             return -1;
         }
 
+        // One deadline for the call: skipped frames (RTR, error) must not
+        // restart the wait, or a steady stream of them keeps RecvFrame() from
+        // ever returning
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        bool first = true;
+
         for (;;) {
             if (m_closing.load(std::memory_order_acquire)) {
                 return -1;
@@ -223,7 +240,16 @@ public:
             struct pollfd pfd{};
             pfd.fd = fd;
             pfd.events = POLLIN;
-            const int pollTimeout = (timeoutMs > 0x7FFFFFFFu) ? 0x7FFFFFFF : static_cast<int>(timeoutMs);
+            int pollTimeout = 0;
+            if (timeoutMs > 0u) {
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                if (rem <= 0 && !first) {
+                    return ITransport::RECEIVE_NO_DATA;
+                }
+                pollTimeout = (rem <= 0) ? 0 : ((rem > 0x7FFFFFFF) ? 0x7FFFFFFF : static_cast<int>(rem));
+            }
+            first = false;
             int prc = 0;
             do {
                 prc = ::poll(&pfd, 1, pollTimeout);

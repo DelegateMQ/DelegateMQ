@@ -302,6 +302,13 @@
 /// is DMQ_CAN_MAX_PAYLOAD + 10 bytes. A message that finds it full is
 /// dropped and reported (CAN_ERR_RX_QUEUE_FULL).
 #define DMQ_CAN_RX_QUEUE_DEPTH          2
+/// ISO-TP N_WFTmax: Flow Control WAIT frames a Send() accepts in a row (0..255).
+#define DMQ_CAN_MAX_WAIT_FRAMES         10
+/// How long a CAN adapter's SendFrame() waits for a free TX mailbox (ms).
+#define DMQ_CAN_TX_TIMEOUT_MS           20
+/// RX frames buffered per STM32 CAN adapter and per CanLoopbackDemux
+/// endpoint (power of 2). A full ring drops the frame and counts it.
+#define DMQ_CAN_RX_SLOTS                32
 
 /// serialize (msg_serialize.h, DMQ_SERIALIZE_SERIALIZE): max string length and max
 /// container element count, on write and on read. Both must be <= 65535 (16-bit

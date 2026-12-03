@@ -24,7 +24,8 @@ enum CanError : int
     CAN_ERR_FC_TIMEOUT   = -7,   ///< Send(): Flow Control (N_Bs) timeout or N_WFTmax WAIT limit exceeded
     CAN_ERR_CF_TIMEOUT   = -8,   ///< Receive(): Consecutive Frame (N_Cr) timeout mid-message
     CAN_ERR_OVERFLOW     = -9,   ///< Peer sent FC OVFLW, or incoming First Frame exceeds MaxPayload
-    CAN_ERR_RX_QUEUE_FULL = -10  ///< Receive(): a message completed while DMQ_CAN_RX_QUEUE_DEPTH messages awaited Receive(); dropped
+    CAN_ERR_RX_QUEUE_FULL = -10, ///< Receive(): a message completed while DMQ_CAN_RX_QUEUE_DEPTH messages awaited Receive(); dropped
+    CAN_ERR_RX_ABORTED   = -11   ///< A new SF/FF arrived mid-reassembly: the half-received message was dropped (N_UNEXP_PDU)
 };
 
 } // namespace dmq::transport

@@ -636,6 +636,22 @@ namespace dmq
         "DMQ_CAN_RX_QUEUE_DEPTH must be at least 2 (Send() and Receive() can each complete a message)");
     static_assert(DMQ_CAN_MAX_PAYLOAD > 0 && DMQ_CAN_MAX_PAYLOAD <= 4085,
         "DMQ_CAN_MAX_PAYLOAD must be 1 to 4085 (4095 - 10-byte DmqHeader)");
+    // Narrowed to uint8_t above: out of range would wrap silently (256 -> 0,
+    // an unlimited block size)
+    static_assert(DMQ_CAN_BLOCK_SIZE >= 0 && DMQ_CAN_BLOCK_SIZE <= 255,
+        "DMQ_CAN_BLOCK_SIZE must be 0 (no limit) to 255");
+    static_assert(DMQ_CAN_STMIN_MS >= 0 && DMQ_CAN_STMIN_MS <= 127,
+        "DMQ_CAN_STMIN_MS must be 0 to 127 ms (the ISO-TP STmin millisecond range)");
+    /// ISO-TP N_WFTmax default (DMQ_CAN_MAX_WAIT_FRAMES).
+    inline constexpr uint8_t CAN_MAX_WAIT_FRAMES = DMQ_CAN_MAX_WAIT_FRAMES;
+    static_assert(DMQ_CAN_MAX_WAIT_FRAMES >= 0 && DMQ_CAN_MAX_WAIT_FRAMES <= 255,
+        "DMQ_CAN_MAX_WAIT_FRAMES must be 0 to 255");
+    /// CAN adapter TX mailbox wait, ms (DMQ_CAN_TX_TIMEOUT_MS).
+    inline constexpr uint32_t CAN_TX_TIMEOUT_MS = DMQ_CAN_TX_TIMEOUT_MS;
+    /// RX ring slots per CAN adapter / demux endpoint (DMQ_CAN_RX_SLOTS).
+    inline constexpr size_t CAN_RX_SLOTS = DMQ_CAN_RX_SLOTS;
+    static_assert(DMQ_CAN_RX_SLOTS >= 2 && (DMQ_CAN_RX_SLOTS & (DMQ_CAN_RX_SLOTS - 1)) == 0,
+        "DMQ_CAN_RX_SLOTS must be a power of 2, at least 2");
 
     // --- MUTEX / LOCK SELECTION ---
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)

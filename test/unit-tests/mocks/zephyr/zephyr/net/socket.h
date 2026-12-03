@@ -86,6 +86,10 @@ inline int zsock_setsockopt(int s, int level, int optname, const void* optval, s
     if (level == SOL_SOCKET && optname == SO_RCVTIMEO && optval && optlen >= sizeof(struct timeval)) {
         const auto* tv = static_cast<const struct timeval*>(optval);
         int ms = static_cast<int>(tv->tv_sec * 1000L + tv->tv_usec / 1000L);
+        if (dmq_tcp_sim::Simulator::Instance().RcvTimeoFails()) {
+            errno = ENOPROTOOPT;
+            return -1;
+        }
         dmq_tcp_sim::Simulator::Instance().SetRecvTimeout(s, ms);
     }
     return 0;

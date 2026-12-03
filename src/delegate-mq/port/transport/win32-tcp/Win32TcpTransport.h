@@ -148,7 +148,18 @@ public:
     /// @brief Close all sockets and clean up.
     void Close()
     {
-        // m_mutex: Receive() may close the client socket on another thread
+        // Receive() reads without m_mutex (Send() must not wait behind it), so
+        // a socket can't be closed while a read is on it: the handle could be
+        // reused at once and the read would consume another socket's bytes.
+        // shutdown() first ends the connections (a blocked recv() returns at
+        // the latest after SO_RCVTIMEO), then m_recvMutex waits for Receive()
+        // to leave before the sockets are closed.
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_clientSocket != INVALID_SOCKET) shutdown(m_clientSocket, SD_BOTH);
+            for (auto s : m_serverClients) shutdown(s, SD_BOTH);
+        }
+        const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
 
         // Close Client Socket
@@ -208,40 +219,20 @@ public:
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
         is.assign(nullptr, 0);   // nothing until a message arrives
-        Type type;
-        SOCKET clientSock = INVALID_SOCKET;
-        DWORD timeoutMs = 2000;
+        DWORD idleMs = 0;
         {
-            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-            type = m_type;
-            clientSock = m_clientSocket;
-            timeoutMs = m_recvTimeoutMs;
+            // Held for the whole receive: Close() waits on it before closing
+            // the sockets this call reads (see Close()).
+            const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            const int rc = ReceiveLocked(is, header, idleMs);
+            if (idleMs == 0) return rc;
         }
-
-        if (type == Type::SERVER) {
-            return ReceiveServer(is, header);
-        } else {
-            if (clientSock == INVALID_SOCKET) {
-                // The connection was dropped (see below). Wait out one receive
-                // timeout before reporting it again, so a caller polling in a
-                // tight loop (RemoteDispatcher's receive thread) doesn't spin.
-                DWORD sleepMs = (timeoutMs > 0) ? timeoutMs : 10;
-                std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
-                return -1;
-            }
-            int result = ReceiveSocket(clientSock, is, header, false);
-            if (result == -2) {
-                // Disconnected, or the stream lost framing (bad header, partial
-                // frame). Either way nothing more on it can be trusted. Close it.
-                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-                if (m_clientSocket == clientSock && m_clientSocket != INVALID_SOCKET) {
-                    shutdown(m_clientSocket, SD_BOTH);
-                    closesocket(m_clientSocket);
-                    m_clientSocket = INVALID_SOCKET;
-                }
-            }
-            return result;
-        }
+        // The connection was dropped. Wait out one receive timeout before
+        // reporting it again, so a caller polling in a tight loop
+        // (RemoteDispatcher's receive thread) doesn't spin. Not under
+        // m_recvMutex, so Close() doesn't wait for the sleep.
+        std::this_thread::sleep_for(std::chrono::milliseconds(idleMs));
+        return -1;
     }
 
     /// @brief True if a CLIENT is connected, or a SERVER has at least one client.
@@ -260,6 +251,42 @@ public:
     void SetRecvTransport(ITransport* rt) { m_recvTransport = rt; }
 
 private:
+    /// @brief Receive() body, under m_recvMutex. Sets idleMs (and returns -1)
+    /// when a CLIENT has no connection, for the caller to sleep unlocked.
+    int ReceiveLocked(dmq::ByteReader& is, DmqHeader& header, DWORD& idleMs)
+    {
+        Type type;
+        SOCKET clientSock = INVALID_SOCKET;
+        DWORD timeoutMs = 2000;
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            type = m_type;
+            clientSock = m_clientSocket;
+            timeoutMs = m_recvTimeoutMs;
+        }
+
+        if (type == Type::SERVER) {
+            return ReceiveServer(is, header);
+        } else {
+            if (clientSock == INVALID_SOCKET) {
+                idleMs = (timeoutMs > 0) ? timeoutMs : 10;
+                return -1;
+            }
+            int result = ReceiveSocket(clientSock, is, header, false);
+            if (result == -2) {
+                // Disconnected, or the stream lost framing (bad header, partial
+                // frame). Either way nothing more on it can be trusted. Close it.
+                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+                if (m_clientSocket == clientSock && m_clientSocket != INVALID_SOCKET) {
+                    shutdown(m_clientSocket, SD_BOTH);
+                    closesocket(m_clientSocket);
+                    m_clientSocket = INVALID_SOCKET;
+                }
+            }
+            return result;
+        }
+    }
+
     /// @brief Internal helper to send to a specific socket.
     int SendToSocket(SOCKET s, const dmq::ByteWriter& os, const DmqHeader& header) {
         if (s == INVALID_SOCKET || os.fail()) return -1;
@@ -331,6 +358,7 @@ private:
         }
 
         // 2. Snapshot connected clients and poll without holding m_mutex
+        // (m_recvMutex, held by Receive(), keeps Close() from closing them)
         std::vector<WSAPOLLFD> pfds;
         {
             const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
@@ -446,7 +474,8 @@ private:
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;
     ITransportMonitor* m_transportMonitor = nullptr;
-    dmq::RecursiveMutex m_mutex;
+    dmq::RecursiveMutex m_mutex;       // sockets, client list, send buffer
+    dmq::RecursiveMutex m_recvMutex;   // held by Receive(); lock order m_recvMutex, then m_mutex
 };
 
 } // namespace dmq::transport

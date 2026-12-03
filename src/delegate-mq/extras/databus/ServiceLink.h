@@ -275,6 +275,46 @@ public:
     bool AddRoute(uint8_t nodeId, dmq::transport::ITransport& out, bool faultWhenFull)
     {
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
+        bool genChanged = false;
+        const bool ok = AddRouteLocked(nodeId, out, faultWhenFull, genChanged);
+        if (genChanged)
+            SyncSendGensLocked();
+        return ok;
+    }
+
+    /// A route to keep, for RemoveRouteKeeping()
+    struct RouteSpec
+    {
+        uint8_t node = 0;
+        dmq::transport::ITransport* transport = nullptr;
+    };
+
+    /// RemoveRoute(out), then add the remaining peers' routes again, under
+    /// one lock: a peer that got no route (a 3rd node-0 peer, or a full
+    /// table) may get one now, so the table always matches the peer set.
+    bool RemoveRouteKeeping(dmq::transport::ITransport& out, const RouteSpec* keep, size_t keepCount)
+    {
+        return RemoveRoutes(&out, 0, /*clearAll=*/false, keep, keepCount);
+    }
+
+    /// True while this thread is inside Send() (a send failure callback,
+    /// e.g. NetworkNode::OnDeliveryFailed, runs there). m_sendLock is held.
+    bool IsSendingOnThisThread() const
+    {
+        return m_sending.load() && m_sendOwner.load() == dmq::ThisThread::CurrentKey();
+    }
+
+    /// Wait for a Send() in progress on another thread to finish.
+    void WaitSendIdle()
+    {
+        if (IsSendingOnThisThread())
+            return;
+        dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
+    }
+
+private:
+    bool AddRouteLocked(uint8_t nodeId, dmq::transport::ITransport& out, bool faultWhenFull, bool& genChanged)
+    {
         Route* free = nullptr;
         size_t noIdCount = 0;
         for (size_t i = 0; i < m_routes.size(); ++i) {
@@ -285,8 +325,7 @@ public:
                 if (r.transport != &out) {
                     r.transport = &out;
                     ++r.gen;
-                    dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
-                    m_sendRouteGen[i] = r.gen;
+                    genChanged = true;
                 }
                 return true;
             }
@@ -308,6 +347,24 @@ public:
         return true;
     }
 
+    /// Mirror every route's gen into m_sendRouteGen. Caller holds m_lock.
+    /// Taking m_sendLock (lock order: m_lock, then m_sendLock) waits for a
+    /// send in progress on a changed route. Not on the sending thread itself
+    /// (a failure callback inside Send() removing a peer): it already holds
+    /// m_sendLock, a non-recursive mutex.
+    void SyncSendGensLocked()
+    {
+        if (IsSendingOnThisThread()) {
+            for (size_t i = 0; i < m_routes.size(); ++i)
+                m_sendRouteGen[i] = m_routes[i].gen;
+            return;
+        }
+        dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
+        for (size_t i = 0; i < m_routes.size(); ++i)
+            m_sendRouteGen[i] = m_routes[i].gen;
+    }
+
+public:
     void AddService(dmq::DelegateRemoteId id, dmq::TypeId reqType, dmq::TypeId repType, void* reqSer, void* repSer)
     {
         // The ACK ID: Participant consumes it before any channel sees it
@@ -714,7 +771,8 @@ private:
         void* repSer = nullptr;
     };
 
-    bool RemoveRoutes(dmq::transport::ITransport* byTransport, uint8_t byNode, bool clearAll)
+    bool RemoveRoutes(dmq::transport::ITransport* byTransport, uint8_t byNode, bool clearAll,
+                      const RouteSpec* keep = nullptr, size_t keepCount = 0)
     {
         std::array<std::shared_ptr<AsyncCompletionBase>, dmq::SERVICE_MAX_PENDING> cancelled;
         size_t cancelCount = 0;
@@ -738,14 +796,17 @@ private:
                 }
             }
             if (removed) {
-                {
-                    // Lock order: m_lock, then m_sendLock (matching Attach()).
-                    // Taking m_sendLock waits for any active Send() on the removed
-                    // route to finish and invalidates only the removed slot(s).
-                    dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
-                    for (size_t i = 0; i < m_routes.size(); ++i)
-                        m_sendRouteGen[i] = m_routes[i].gen;
+                // The remaining peers' routes again: one that had none (a 3rd
+                // node-0 peer, or a full table) takes the freed slot, and node
+                // 0 stays ambiguous while two or more node-0 peers remain.
+                for (size_t k = 0; k < keepCount; ++k) {
+                    bool genChanged = false;
+                    if (keep[k].transport != nullptr)
+                        (void)AddRouteLocked(keep[k].node, *keep[k].transport, /*faultWhenFull=*/false, genChanged);
                 }
+                // Waits for any active Send() on a removed route to finish, and
+                // invalidates only the changed slot(s).
+                SyncSendGensLocked();
                 for (auto& p : m_pending) {
                     if (p.id == 0) continue;
                     bool matchPending = clearAll;
@@ -911,6 +972,17 @@ private:
                        WriteFn write, void* serializer, const void* value)
     {
         dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
+        // Marks this thread as the sender while m_sendLock is held, so a send
+        // failure callback that removes a route (IsSendingOnThisThread())
+        // doesn't take m_sendLock again. Declared after sendLock: cleared first.
+        struct SendingMark {
+            ServiceLinkState& s;
+            explicit SendingMark(ServiceLinkState& st) : s(st) {
+                s.m_sendOwner.store(dmq::ThisThread::CurrentKey());
+                s.m_sending.store(true);
+            }
+            ~SendingMark() { s.m_sending.store(false); }
+        } mark(*this);
         if (!m_sendAlive)
             return RequestStatus::CANCELLED;
         if (routeIdx >= m_sendRouteGen.size() || routeGen != m_sendRouteGen[routeIdx])
@@ -1027,6 +1099,8 @@ private:
     bool m_alive = true;                        // under m_lock: messages handled, drops reported
     bool m_sendAlive = true;                    // under m_sendLock: sends allowed
     std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> m_sendRouteGen{}; // under m_sendLock: mirrored from m_routes[i].gen
+    std::atomic<bool> m_sending{ false };       // Send() in progress (set under m_sendLock)
+    std::atomic<uintptr_t> m_sendOwner{ 0 };    // its thread (ThisThread::CurrentKey())
     size_t m_inMessage = 0;                     // OnMessage() calls in progress
     std::array<Route, dmq::SERVICE_MAX_ROUTES> m_routes{};
     std::array<Service, dmq::SERVICE_MAX_SERVICES> m_services{};
@@ -1162,6 +1236,24 @@ public:
     ///        requests waiting on that route with NO_ROUTE.
     /// @return true if a matching route was removed.
     bool RemoveRoute(uint8_t nodeId) { return m_state->RemoveRoute(nodeId); }
+
+    /// @brief RemoveRoute(out), then add the given remaining routes again in
+    ///        the same step. A route that was skipped (a third node-0 peer,
+    ///        or a full table) takes a freed slot, and node 0 stays ambiguous
+    ///        while two or more node-0 routes remain. For a link whose peer
+    ///        set shrinks (NetworkNode::RemovePeer()).
+    using RouteSpec = detail::ServiceLinkState::RouteSpec;
+    bool RemoveRouteKeeping(dmq::transport::ITransport& out, const RouteSpec* keep, size_t keepCount)
+    {
+        return m_state->RemoveRouteKeeping(out, keep, keepCount);
+    }
+
+    /// @brief True while the calling thread is inside this link's send (a
+    ///        transport's failure callback, e.g. OnDeliveryFailed, runs there).
+    bool IsSendingOnThisThread() const { return m_state->IsSendingOnThisThread(); }
+
+    /// @brief Wait for a send in progress on another thread to finish.
+    void WaitSendIdle() { m_state->WaitSendIdle(); }
 
     /// @brief Cancels every request (blocked callers return CANCELLED) and
     /// stops serving. Waits for blocked callers to leave.

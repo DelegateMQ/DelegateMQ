@@ -194,6 +194,24 @@ private:
     std::atomic<uint32_t> m_lastRxMs{ 0 };
     std::atomic<bool> m_rxSeen{ false };
 };
+
+/// Log and report RELIABLE messages a node discarded (stop, peer removal):
+/// ReliabilityError::DELIVERY_FAILED, aux = the larger of the two counts.
+/// Shared by NetworkNode and LinkNode so both report it the same way.
+inline void ReportDiscardedReliable(const char* tag, const char* peerName,
+                                    size_t retries, size_t pending, const char* reason)
+{
+    const size_t dropped = (retries > pending) ? retries : pending;
+    DMQ_LOG_WRN(tag, "[%s] discarded %lu pending retry / %lu unacked message(s) on %s",
+                peerName ? peerName : "",
+                static_cast<unsigned long>(retries),
+                static_cast<unsigned long>(pending),
+                reason);
+    dmq::ReportError(dmq::ErrorSource::RELIABILITY,
+                     static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED),
+                     static_cast<int>(dropped), 0, 0,
+                     (peerName && *peerName) ? peerName : nullptr);
+}
 } // namespace detail
 
 /// DelegateRemoteId reserved for LinkNode / NetworkNode heartbeats (SetHeartbeat())
@@ -522,7 +540,7 @@ public:
     ///                request/reply (Services()): replies to its requests are
     ///                routed by it. 0: unknown; fine while it's the only such peer.
     /// @return true if the peer transport was created and added; false if arguments
-    ///         are invalid, an active peer with the same name already exists, a
+    ///         are invalid (including a name over 47 chars), an active peer with the same name already exists, a
     ///         slot removal is still draining when all other slots are full, or
     ///         the transport failed to open. Faults (DMQ_ASSERT_TRUE) if all
     ///         MaxPeers slots are active.
@@ -533,7 +551,13 @@ public:
 
         char truncName[sizeof(RemoteNode::name)]{};
         size_t nameLen = std::strlen(name);
-        if (nameLen >= sizeof(truncName)) nameLen = sizeof(truncName) - 1;
+        if (nameLen >= sizeof(truncName)) {
+            // Cut short, RemovePeer()/IsPeerUp() with the full name would
+            // never match it, and two names alike up to the cut would clash
+            DMQ_LOG_ERR("NetworkNode", "peer name longer than %u chars: %.20s...",
+                        static_cast<unsigned>(sizeof(truncName) - 1), name);
+            return false;
+        }
         std::memcpy(truncName, name, nameLen);
         truncName[nameLen] = '\0';
 
@@ -678,7 +702,11 @@ public:
     ///          drain before the socket is closed and the slot is released (when
     ///          called from the node's own thread, socket close and slot release
     ///          are deferred to a message posted behind queued sends; during that
-    ///          window AddPeer() returns false if no other slot is free). Pending
+    ///          window AddPeer() returns false if no other slot is free; the same
+    ///          applies when called from OnDeliveryFailed/OnPeerCapExceeded
+    ///          inside a Services() send). The remaining peers' request/reply
+    ///          routes are rebuilt, so a peer that had none (a third node-0
+    ///          peer, or DMQ_SERVICE_MAX_ROUTES full) gets one. Pending
     ///          retries/unacked entries for the removed peer are discarded, logged
     ///          via DMQ_LOG_WRN, and reported via dmq::ReportError()
     ///          (ReliabilityError::DELIVERY_FAILED with aux = dropped count).
@@ -696,6 +724,8 @@ public:
         dmq::IThread* sendThread = nullptr;
         bool wasRunning = false;
         bool onNodeThread = false;
+        std::array<ServiceLink::RouteSpec, MaxPeers> keepRoutes{};
+        size_t keepCount = 0;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             for (size_t i = 0; i < MaxPeers; ++i) {
@@ -722,18 +752,33 @@ public:
                     break;
                 }
             }
+            // The remaining peers' routes (only while running: Stop() clears
+            // them), re-added with the removal so the table matches the peers
+            if (peerPtr && m_running) {
+                for (auto& node : m_peers) {
+                    if (!node.active) continue;
+                    keepRoutes[keepCount].node = node.nodeId;
+                    keepRoutes[keepCount].transport = &node.reliableTransport;
+                    ++keepCount;
+                }
+            }
         }
 
         if (!peerPtr)
             return false;
 
+        // Called from a send failure callback (OnDeliveryFailed,
+        // OnPeerCapExceeded) inside a ServiceLink send: that send is still on
+        // the stack, in this peer's transport. Defer closing it, as on m_thread.
+        const bool inServiceSend = m_services.IsSendingOnThisThread();
+
         // Unregister outside m_mutex to avoid lock inversion with DataBus / ServiceLink.
-        // RemoveRoute() also completes any in-flight ServiceLink requests to this peer with NO_ROUTE.
+        // RemoveRouteKeeping() also completes any in-flight ServiceLink requests to this peer with NO_ROUTE.
         DataBus::RemoveParticipant(reliablePart);
         DataBus::RemoveParticipant(unreliablePart);
-        m_services.RemoveRoute(peerPtr->reliableTransport);
+        m_services.RemoveRouteKeeping(peerPtr->reliableTransport, keepRoutes.data(), keepCount);
 
-        if (onNodeThread) {
+        if (onNodeThread || inServiceSend) {
             // Running on m_thread itself: queued Participant::Send calls for this peer
             // may still sit behind the current message. Keep the slot in `removing`
             // and defer Close()/Clear()/slot release behind them on m_thread (or to
@@ -987,16 +1032,7 @@ private:
 
     static void ReportDiscardedReliable(const char* peerName, size_t retries, size_t pending, const char* reason)
     {
-        const size_t dropped = (retries > pending) ? retries : pending;
-        DMQ_LOG_WRN("NetworkNode", "[%s] discarded %lu pending retry / %lu unacked message(s) on %s",
-                    peerName ? peerName : "",
-                    static_cast<unsigned long>(retries),
-                    static_cast<unsigned long>(pending),
-                    reason);
-        dmq::ReportError(dmq::ErrorSource::RELIABILITY,
-                         static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED),
-                         static_cast<int>(dropped), 0, 0,
-                         (peerName && *peerName) ? peerName : nullptr);
+        detail::ReportDiscardedReliable("NetworkNode", peerName, retries, pending, reason);
     }
 
     void FinalizePeerRemoval(size_t peerIdx,
@@ -1034,6 +1070,9 @@ private:
                 return;
             m_peers[peerIdx].deferredCleanup = false;
         }
+        // A ServiceLink send that deferred this (RemovePeer() from its failure
+        // callback) may still be returning through the peer's transport
+        m_services.WaitSendIdle();
         FinalizePeerRemoval(peerIdx, std::move(reliablePart), std::move(unreliablePart));
     }
 

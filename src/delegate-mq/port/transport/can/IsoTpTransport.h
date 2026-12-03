@@ -45,6 +45,7 @@
 #include <optional>
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -182,7 +183,9 @@ public:
     }
 
     /// @brief Optional callback for receive/protocol errors (bad frame, seq mismatch,
-    /// N_Cr timeout, overflow). Called outside transport locks.
+    /// N_Cr timeout, overflow, aborted reassembly). Called outside the send and
+    /// receive locks, so it may Send() or Close(); it must not call
+    /// SetRecvErrorHandler() (it runs under the handler's own lock).
     void SetRecvErrorHandler(dmq::UnicastDelegate<void(CanError)> handler)
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
@@ -208,8 +211,29 @@ public:
             return CAN_ERR_TOO_LARGE;
         }
 
-        const dmq::LockGuard<dmq::Mutex> sendLock(m_sendMutex);
+        // Receive errors found while Send() pumps the bus for Flow Control are
+        // reported after m_sendMutex is released (the handler may Send() or Close()).
+        std::array<CanError, MAX_SEND_PUMP_ERRORS> pumpErrs{};
+        size_t pumpErrCount = 0;
+        int rc = 0;
+        {
+            const dmq::LockGuard<dmq::Mutex> sendLock(m_sendMutex);
+            m_sendPumpErrCount = 0;
+            rc = SendLocked(os, header, payloadLen);
+            pumpErrCount = m_sendPumpErrCount;
+            for (size_t i = 0; i < pumpErrCount; ++i)
+                pumpErrs[i] = m_sendPumpErrs[i];
+        }
+        for (size_t i = 0; i < pumpErrCount; ++i)
+            ReportRecvError(pumpErrs[i]);
+        ReportRxAborts();
+        return rc;
+    }
 
+private:
+    /// Send() body, under m_sendMutex.
+    int SendLocked(const dmq::ByteWriter& os, const DmqHeader& header, size_t payloadLen)
+    {
         ICanBus* bus = nullptr;
         IsoTpConfig cfg{};
         bool useFd = false;
@@ -347,8 +371,17 @@ public:
         return 0;
     }
 
+public:
     /// @brief Receive and reassemble one complete DMQ message over ISO-TP.
     int Receive(dmq::ByteReader& is, DmqHeader& header) override
+    {
+        const int rc = ReceiveImpl(is, header);
+        ReportRxAborts();
+        return rc;
+    }
+
+private:
+    int ReceiveImpl(dmq::ByteReader& is, DmqHeader& header)
     {
         is.assign(nullptr, 0);
 
@@ -517,6 +550,7 @@ private:
     static constexpr uint8_t FC_OVFLW = 0x02u;
 
     static constexpr uint32_t POLL_SLICE_MS = 5u;
+    static constexpr size_t MAX_SEND_PUMP_ERRORS = 4u;   ///< Receive errors one Send() reports (local scratch)
 
     static void InitTxFrame(CanFrame& f, const IsoTpConfig& cfg, bool useFd)
     {
@@ -584,9 +618,21 @@ private:
         m_fcReady = false;
     }
 
+    /// A receive error found while Send() pumps the bus (under m_sendMutex):
+    /// kept for Send() to report once the lock is released. Past
+    /// MAX_SEND_PUMP_ERRORS the last slot holds the newest (all are counted).
+    void DeferSendPumpError(CanError err)
+    {
+        if (m_sendPumpErrCount < MAX_SEND_PUMP_ERRORS)
+            m_sendPumpErrs[m_sendPumpErrCount++] = err;
+        else
+            m_sendPumpErrs[MAX_SEND_PUMP_ERRORS - 1u] = err;
+    }
+
     int WaitForFlowControl(ICanBus* bus, const IsoTpConfig& cfg, uint8_t& outBs, uint8_t& outStMin)
     {
-        uint8_t waitCount = 0u;
+        // Wider than maxWaitFrames (uint8_t): 255 must still end the wait
+        uint32_t waitCount = 0u;
 
         for (;;) {
             const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(cfg.fcTimeoutMs);
@@ -683,7 +729,7 @@ private:
                     if (rrc == 0) {
                         if (!pumped) {
                             IncRecvError();
-                            ReportRecvError(pumpErr);
+                            DeferSendPumpError(pumpErr);
                         }
                     } else if (rrc < 0) {
                         return CAN_ERR_CLOSED;
@@ -754,6 +800,7 @@ private:
 
             if (pci == PCI_SF) {
                 // Any new SF aborts an incomplete prior multi-frame reassembly
+                NoteRxAbortLocked();
                 ResetRxStateLocked();
 
                 size_t sfLen = static_cast<size_t>(frame.data[0] & 0x0Fu);
@@ -790,6 +837,8 @@ private:
             }
 
             if (pci == PCI_FF) {
+                // A new FF likewise aborts one in progress
+                NoteRxAbortLocked();
                 ResetRxStateLocked();
 
                 if (frame.len < 3u) {
@@ -927,6 +976,30 @@ private:
         return true;
     }
 
+    /// A new SF/FF while a multi-frame message is half received: the partial
+    /// message is lost (ISO 15765-2 N_UNEXP_PDU). Counted here, reported as
+    /// CAN_ERR_RX_ABORTED by ReportRxAborts() once the locks are released.
+    void NoteRxAbortLocked()
+    {
+        if (m_rxActive)
+            ++m_rxAbortsUnreported;
+    }
+
+    /// Report aborts NoteRxAbortLocked() counted. Outside every lock.
+    void ReportRxAborts()
+    {
+        uint32_t n = 0u;
+        {
+            const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
+            n = m_rxAbortsUnreported;
+            m_rxAbortsUnreported = 0u;
+            if (n > 0u)
+                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+        }
+        if (n > 0u)
+            ReportRecvError(CAN_ERR_RX_ABORTED);
+    }
+
     void ResetRxStateLocked()
     {
         m_rxActive = false;
@@ -1000,6 +1073,7 @@ private:
     std::atomic<uint32_t> m_sendErrors{ 0u };
     std::atomic<uint32_t> m_recvErrors{ 0u };
     std::atomic<uint32_t> m_rxQueueDrops{ 0u };   ///< Written under m_stateMutex only
+    uint32_t m_rxAbortsUnreported = 0u;           ///< NoteRxAbortLocked() (guarded by m_stateMutex)
 
     // Lock order DAG: m_sendMutex / m_recvMutex -> m_rxPollMutex -> m_stateMutex -> m_txBusMutex
     dmq::Mutex         m_sendMutex;
@@ -1010,6 +1084,8 @@ private:
     dmq::Mutex         m_handlerMutex;
 
     uint8_t m_txMsgBuf[MAX_FRAME_SIZE]{};     ///< Outbound DmqHeader + payload (guarded by m_sendMutex)
+    std::array<CanError, MAX_SEND_PUMP_ERRORS> m_sendPumpErrs{};  ///< Deferred by Send() (guarded by m_sendMutex)
+    size_t m_sendPumpErrCount = 0u;                               ///< (guarded by m_sendMutex)
     uint8_t m_rxReasmBuf[MAX_FRAME_SIZE]{};   ///< Active RX reassembly (guarded by m_stateMutex)
     uint8_t m_completedBuf[RxQueueDepth][MAX_FRAME_SIZE]{}; ///< Completed RX messages awaiting Receive() (guarded by m_stateMutex)
     uint8_t m_deliveredBuf[MAX_FRAME_SIZE]{}; ///< Last message handed to Receive()'s ByteReader (guarded by m_recvMutex)
