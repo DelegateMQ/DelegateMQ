@@ -319,6 +319,66 @@ void TestLinkReconnect()
     DataBus::ResetForTesting();
 }
 
+// RecvMode::INTERNAL_BLOCKING: the receive thread sleeps in Receive() (no
+// timer). Requests round-trip, heartbeats keep the link up, Stop() returns
+// within about one receive timeout. Over a transport whose Receive() blocks
+// (PipeTransport) and one that returns at once when idle (ShmRingTransport
+// with no signal: the loop's spin guard).
+template <typename Link, typename Setup>
+void RunBlockingModeCase(const char* label, Setup setup)
+{
+    DataBus::ResetForTesting();
+    Serializer<void(int)> ser;
+    Link a("BlkA"), b("BlkB");
+    setup(a, b);
+    constexpr DelegateRemoteId PLUS7_ID = 8300;
+    a.Services().template AddService<int, int>(PLUS7_ID, ser, ser);
+    b.Services().template AddService<int, int>(PLUS7_ID, ser, ser);
+    b.Services().template Serve<int, int>(PLUS7_ID, MakeDelegate(+[](const int& v) {
+        return dmq::databus::RequestResult<int>(v + 7);
+    }));
+    a.SetHeartbeat(std::chrono::milliseconds(50), std::chrono::milliseconds(300));
+    b.SetHeartbeat(std::chrono::milliseconds(50), std::chrono::milliseconds(300));
+
+    DMQ_ASSERT_TRUE(a.Start("B", Link::RecvMode::INTERNAL_BLOCKING, std::chrono::seconds(5)));
+    DMQ_ASSERT_TRUE(b.Start("A", Link::RecvMode::INTERNAL_BLOCKING, std::chrono::seconds(5)));
+    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp() && b.IsLinkUp(); }, std::chrono::milliseconds(2000)));
+
+    for (int i = 0; i < 20; ++i) {
+        auto r = a.Services().template Request<int, int>(PLUS7_ID, i, std::chrono::seconds(2));
+        DMQ_ASSERT_TRUE(r && *r.value == i + 7);
+    }
+    // Idle for a while: the link stays up on heartbeats alone
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    DMQ_ASSERT_TRUE(a.IsLinkUp() && b.IsLinkUp());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    a.Stop();
+    b.Stop();
+    const auto took = std::chrono::steady_clock::now() - t0;
+    DMQ_ASSERT_TRUE(took < std::chrono::milliseconds(1500));
+    DMQ_ASSERT_TRUE(!a.IsRunning() && !b.IsRunning());
+    std::cout << "  INTERNAL_BLOCKING over " << label << ": OK" << std::endl;
+    DataBus::ResetForTesting();
+}
+
+void TestLinkBlockingMode()
+{
+    PipeWire wire;
+    RunBlockingModeCase<LinkNode<PipeTransport>>("PipeTransport (blocking Receive)",
+        [&](LinkNode<PipeTransport>& a, LinkNode<PipeTransport>& b) {
+            a.GetTransport().Attach(wire, 0);
+            b.GetTransport().Attach(wire, 1);
+        });
+
+    TestShm::ControlBlock block;
+    RunBlockingModeCase<LinkNode<TestShm>>("ShmRingTransport, no signal (non-blocking Receive)",
+        [&](LinkNode<TestShm>& a, LinkNode<TestShm>& b) {
+            DMQ_ASSERT_TRUE(a.GetTransport().Create(block, TestShm::Side::A) == 0);
+            DMQ_ASSERT_TRUE(b.GetTransport().Create(block, TestShm::Side::B) == 0);
+        });
+}
+
 } // namespace
 
 int LinkNodeTestMain() {
@@ -844,6 +904,7 @@ int LinkNodeTestMain() {
 
     TestLinkHeartbeat();
     TestLinkReconnect();
+    TestLinkBlockingMode();
 
     std::cout << "LinkNodeTest PASSED!" << std::endl;
     return 0;

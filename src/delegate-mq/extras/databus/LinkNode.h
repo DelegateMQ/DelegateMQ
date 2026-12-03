@@ -49,6 +49,13 @@
 ///   - `RecvMode::INTERNAL_THREAD` — an internal timer-driven receive thread
 ///     (`GetRecvThread()`) calls `Poll()` periodically; suited to transports
 ///     whose `Receive()` returns on a short timeout (e.g. `SerialTransport`).
+///   - `RecvMode::INTERNAL_BLOCKING` — the receive thread loops on `Poll()`,
+///     sleeping inside the transport's `Receive()` until data arrives: no timer,
+///     no wake-ups while idle. For transports whose `Receive()` waits on a
+///     semaphore, socket or queue (`Stm32UartTransport`, the TCP transports,
+///     `IsoTpTransport`, `ShmRingTransport` with a signal, RPMsg). The loop owns
+///     the thread: nothing else can be queued to `GetRecvThread()`, and it runs
+///     with no watchdog (the send thread keeps it).
 ///   - `RecvMode::EXTERNAL_POLL` — the caller drives `Poll()` from its own
 ///     task; suited to transports whose `Receive()` blocks until an interrupt
 ///     or doorbell wakes it (e.g. `Stm32UartTransport`, `ShmRingTransport`).
@@ -100,85 +107,7 @@ struct HasLinkNodeTransportApi<T, std::void_t<
         static_cast<dmq::transport::ITransportMonitor*>(nullptr))),
     decltype(std::declval<T&>().Close())>> : std::true_type {};
 
-/// True if a transport reports its peer connection (the TCP transports).
-template <typename T, typename = void>
-struct HasIsConnected : std::false_type {};
-
-template <typename T>
-struct HasIsConnected<T, std::void_t<decltype(std::declval<T&>().IsConnected())>> : std::true_type {};
-
-/// Milliseconds as a 32-bit count (wrap-safe unsigned differences, no 64-bit atomics).
-inline uint32_t LinkNowMs()
-{
-    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        dmq::Clock::now().time_since_epoch()).count());
-}
-
-/// @brief Sits between LinkNode's transport and its receive Participant.
-/// @details Records when the last frame arrived (ACKs included), consumes
-/// heartbeat frames, and while the transport reports itself disconnected turns
-/// its receive errors into "no data": the link state reports that once,
-/// instead of an ERR_TRANSPORT_RECEIVE on every poll. Not a template, so it
-/// adds no code per LinkNode instantiation.
-class LinkRxTap : public dmq::transport::ITransport
-{
-public:
-    void Init(dmq::transport::ITransport* inner, bool (*isConnected)(void*), void* ctx)
-    {
-        m_inner = inner;
-        m_isConnected = isConnected;
-        m_ctx = ctx;
-        ResetRx();
-    }
-
-    void ResetRx() { m_rxSeen.store(false, std::memory_order_relaxed); }
-    bool RxSeen() const { return m_rxSeen.load(std::memory_order_acquire); }
-    uint32_t LastRxMs() const { return m_lastRxMs.load(std::memory_order_acquire); }
-
-    int Send(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header) override
-    {
-        return m_inner ? m_inner->Send(os, header) : -1;
-    }
-
-    int Receive(dmq::ByteReader& is, dmq::transport::DmqHeader& header) override
-    {
-        if (!m_inner) {
-            return -1;
-        }
-        // Before as well as after: a call that started on a dropped connection
-        // can return its error after a reconnect has completed
-        const bool connectedBefore = !m_isConnected || m_isConnected(m_ctx);
-        const int rc = m_inner->Receive(is, header);
-        if (rc == 0) {
-            m_lastRxMs.store(LinkNowMs(), std::memory_order_release);
-            m_rxSeen.store(true, std::memory_order_release);
-            if (header.GetId() == LINK_HEARTBEAT_REMOTE_ID) {
-                // Consumed: the Participant ignores ACK-id frames
-                header = dmq::transport::DmqHeader(dmq::ACK_REMOTE_ID, header.GetSeqNum());
-                is.assign(nullptr, 0);
-            }
-            return 0;
-        }
-        if (rc < 0 && m_isConnected && (!connectedBefore || !m_isConnected(m_ctx))) {
-            return RECEIVE_NO_DATA;   // known down: reported by OnLinkStateChanged
-        }
-        return rc;
-    }
-
-    /// DelegateRemoteId of LinkNode heartbeat frames (empty payload)
-    static constexpr dmq::DelegateRemoteId LINK_HEARTBEAT_REMOTE_ID = 0xFFFA;
-
-private:
-    dmq::transport::ITransport* m_inner = nullptr;
-    bool (*m_isConnected)(void*) = nullptr;
-    void* m_ctx = nullptr;
-    std::atomic<uint32_t> m_lastRxMs{ 0 };
-    std::atomic<bool> m_rxSeen{ false };
-};
 } // namespace detail
-
-/// DelegateRemoteId reserved for LinkNode heartbeats (see LinkNode::SetHeartbeat())
-inline constexpr dmq::DelegateRemoteId LINK_HEARTBEAT_REMOTE_ID = detail::LinkRxTap::LINK_HEARTBEAT_REMOTE_ID;
 
 /// @brief Single-peer DataBus link node for any full-duplex ITransport.
 template <typename Transport, size_t MaxTopics = dmq::NETWORK_NODE_MAX_TOPICS>
@@ -235,8 +164,9 @@ public:
 
     /// Who drives the receive path.
     enum class RecvMode {
-        INTERNAL_THREAD, ///< LinkNode starts its own timer-driven receive thread.
-        EXTERNAL_POLL    ///< Caller drives Poll() from its own task/thread.
+        INTERNAL_THREAD,   ///< LinkNode starts its own timer-driven receive thread.
+        EXTERNAL_POLL,     ///< Caller drives Poll() from its own task/thread.
+        INTERNAL_BLOCKING  ///< LinkNode's receive thread blocks in Receive(): event-driven, no timer.
     };
 
     /// @brief Construct a LinkNode.
@@ -272,7 +202,7 @@ public:
     ///        core affinity before Start() or register with ThreadMonitor.
     dmq::os::Thread& GetSendThread() { return m_sendThread; }
 
-    /// @brief Receive thread (used only in RecvMode::INTERNAL_THREAD), exposed
+    /// @brief Receive thread (used in RecvMode::INTERNAL_THREAD and INTERNAL_BLOCKING), exposed
     ///        for RTOS priority/stack/affinity setup and ThreadMonitor registration.
     dmq::os::Thread& GetRecvThread() { return m_recvThread; }
 
@@ -337,7 +267,7 @@ public:
 
     /// @brief Wire the reliability stack, register with DataBus, and start link threads.
     /// @param peerName        Name of the remote peer, passed to status signals and logs.
-    /// @param mode            Receive mode (INTERNAL_THREAD or EXTERNAL_POLL).
+    /// @param mode            Receive mode (INTERNAL_THREAD, INTERNAL_BLOCKING or EXTERNAL_POLL).
     /// @param watchdog        Optional watchdog timeout for the link threads.
     /// @param recvPollPeriod  Poll interval for INTERNAL_THREAD mode (ignored in EXTERNAL_POLL).
     /// @param monitorPeriod   Interval for TransportMonitor::Process() and ServiceLink timeout sweeps.
@@ -407,7 +337,8 @@ public:
             // Request/reply: in on the receive participant, out (to the one peer) reliable.
             m_services.Attach(*m_rxParticipant);
             m_services.AddRoute(0, m_reliable);
-            if (mode == RecvMode::INTERNAL_THREAD)
+            const bool ownRecv = (mode == RecvMode::INTERNAL_THREAD || mode == RecvMode::INTERNAL_BLOCKING);
+            if (ownRecv)
                 m_services.SetReceiveThread(&m_recvThread);
 
             for (size_t i = 0; i < m_outCount; ++i)
@@ -417,8 +348,12 @@ public:
             if (!m_sendThread.CreateThread(watchdog)) {
                 CleanupStartFailure(false);
                 startFailed = true;
-            } else if (mode == RecvMode::INTERNAL_THREAD) {
-                if (!m_recvThread.CreateThread(watchdog)) {
+            } else if (ownRecv) {
+                // A blocking loop never returns to the thread's queue, which is
+                // what feeds the watchdog: that thread runs without one
+                const std::optional<dmq::Duration> recvWatchdog =
+                    (mode == RecvMode::INTERNAL_BLOCKING) ? std::nullopt : watchdog;
+                if (!m_recvThread.CreateThread(recvWatchdog)) {
                     CleanupStartFailure(true);
                     startFailed = true;
                 } else {
@@ -440,7 +375,11 @@ public:
                     dmq::util::MakeTimerDelegate(this, &LinkNode::ProcessMonitor, m_sendThread));
                 m_monitorTimer.Start(monitorPeriod);
 
-                if (m_ownRecvThread) {
+                if (m_ownRecvThread && mode == RecvMode::INTERNAL_BLOCKING) {
+                    // One message that loops until Stop()
+                    auto loop = dmq::MakeDelegate(this, &LinkNode::BlockingRecvLoop, m_recvThread);
+                    loop();
+                } else if (m_ownRecvThread) {
                     m_recvConn = m_recvTimer.OnExpired.Connect(
                         dmq::util::MakeTimerDelegate(this, &LinkNode::PollTick, m_recvThread));
                     m_recvTimer.Start(recvPollPeriod);
@@ -461,6 +400,9 @@ public:
     ///          dmq::ReportError() (ReliabilityError::DELIVERY_FAILED with aux =
     ///          dropped count). After Stop() returns, the link may be restarted
     ///          by re-opening GetTransport() and calling Start() again.
+    /// @note With RecvMode::INTERNAL_BLOCKING, Stop() waits for the receive
+    ///       loop's current Receive() to return: up to the transport's receive
+    ///       timeout.
     void Stop()
     {
         std::shared_ptr<Participant> reliablePart;
@@ -681,6 +623,21 @@ private:
         m_reliableParticipant.reset();
         m_unreliableParticipant.reset();
         m_ownRecvThread = false;
+    }
+
+    /// @brief RecvMode::INTERNAL_BLOCKING: sleep in Receive() until data, until Stop().
+    void BlockingRecvLoop()
+    {
+        while (!m_stopping.load(std::memory_order_acquire)) {
+            const auto t0 = dmq::Clock::now();
+            const int n = Poll();
+            if (n < 0)
+                break;   // not running
+            // A transport whose Receive() returns at once when idle would spin:
+            // sleep a moment after an idle pass that didn't block
+            if (n == 0 && (dmq::Clock::now() - t0) < std::chrono::milliseconds(1))
+                dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     void PollTick()

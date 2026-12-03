@@ -118,6 +118,87 @@ void AddReceivedTopic(void* serializer, const dmq::xstring& topic, dmq::Delegate
 }
 } // namespace detail
 
+namespace detail {
+/// True if a transport reports its peer connection (the TCP transports).
+template <typename T, typename = void>
+struct HasIsConnected : std::false_type {};
+
+template <typename T>
+struct HasIsConnected<T, std::void_t<decltype(std::declval<T&>().IsConnected())>> : std::true_type {};
+
+/// Milliseconds as a 32-bit count (wrap-safe unsigned differences, no 64-bit atomics).
+inline uint32_t LinkNowMs()
+{
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        dmq::Clock::now().time_since_epoch()).count());
+}
+
+/// @brief Sits between LinkNode's transport and its receive Participant.
+/// @details Records when the last frame arrived (ACKs included), consumes
+/// heartbeat frames, and while the transport reports itself disconnected turns
+/// its receive errors into "no data": the link state reports that once,
+/// instead of an ERR_TRANSPORT_RECEIVE on every poll. Not a template, so it
+/// adds no code per LinkNode instantiation.
+class LinkRxTap : public dmq::transport::ITransport
+{
+public:
+    void Init(dmq::transport::ITransport* inner, bool (*isConnected)(void*), void* ctx)
+    {
+        m_inner = inner;
+        m_isConnected = isConnected;
+        m_ctx = ctx;
+        ResetRx();
+    }
+
+    void ResetRx() { m_rxSeen.store(false, std::memory_order_relaxed); }
+    bool RxSeen() const { return m_rxSeen.load(std::memory_order_acquire); }
+    uint32_t LastRxMs() const { return m_lastRxMs.load(std::memory_order_acquire); }
+
+    int Send(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header) override
+    {
+        return m_inner ? m_inner->Send(os, header) : -1;
+    }
+
+    int Receive(dmq::ByteReader& is, dmq::transport::DmqHeader& header) override
+    {
+        if (!m_inner) {
+            return -1;
+        }
+        // Before as well as after: a call that started on a dropped connection
+        // can return its error after a reconnect has completed
+        const bool connectedBefore = !m_isConnected || m_isConnected(m_ctx);
+        const int rc = m_inner->Receive(is, header);
+        if (rc == 0) {
+            m_lastRxMs.store(LinkNowMs(), std::memory_order_release);
+            m_rxSeen.store(true, std::memory_order_release);
+            if (header.GetId() == LINK_HEARTBEAT_REMOTE_ID) {
+                // Consumed: the Participant ignores ACK-id frames
+                header = dmq::transport::DmqHeader(dmq::ACK_REMOTE_ID, header.GetSeqNum());
+                is.assign(nullptr, 0);
+            }
+            return 0;
+        }
+        if (rc < 0 && m_isConnected && (!connectedBefore || !m_isConnected(m_ctx))) {
+            return RECEIVE_NO_DATA;   // known down: reported by OnLinkStateChanged
+        }
+        return rc;
+    }
+
+    /// DelegateRemoteId of LinkNode heartbeat frames (empty payload)
+    static constexpr dmq::DelegateRemoteId LINK_HEARTBEAT_REMOTE_ID = 0xFFFA;
+
+private:
+    dmq::transport::ITransport* m_inner = nullptr;
+    bool (*m_isConnected)(void*) = nullptr;
+    void* m_ctx = nullptr;
+    std::atomic<uint32_t> m_lastRxMs{ 0 };
+    std::atomic<bool> m_rxSeen{ false };
+};
+} // namespace detail
+
+/// DelegateRemoteId reserved for LinkNode / NetworkNode heartbeats (SetHeartbeat())
+inline constexpr dmq::DelegateRemoteId LINK_HEARTBEAT_REMOTE_ID = detail::LinkRxTap::LINK_HEARTBEAT_REMOTE_ID;
+
 /// @brief Generic multi-peer DataBus network node.
 ///
 /// All member functions are safe to call before Start() or AddPeer(); registrations
@@ -164,6 +245,45 @@ public:
 
     NetworkNode(const NetworkNode&)            = delete;
     NetworkNode& operator=(const NetworkNode&) = delete;
+
+    /// Fired on this node's thread when a peer goes up or down: (peerName, up).
+    /// Needs SetHeartbeat(). Also fired with `false` by Stop() for peers that
+    /// were up (not by RemovePeer()).
+    dmq::Signal<void(const dmq::xstring&, bool)> OnPeerStateChanged;
+
+    /// @brief Send each peer a heartbeat every `interval`, and treat a peer as
+    ///        down when it has acknowledged nothing for `timeout`.
+    /// @details UDP has no connection: a pulled cable, a powered-off board or a
+    ///          lost Wi-Fi association looks like silence. Each peer's transport
+    ///          ACKs the heartbeat to the socket this node sends that peer from,
+    ///          so ACKs tell the peers apart (ACKs of RELIABLE messages count too).
+    ///          Heartbeats are empty frames with `LINK_HEARTBEAT_REMOTE_ID`
+    ///          (0xFFFA), numbered from the shared Dispatcher sequence. A peer
+    ///          that is a NetworkNode or LinkNode drops them; any other peer
+    ///          still ACKs them but reports ERR_NO_DISPATCHER. Checked on this
+    ///          node's thread every tick (Start()'s `tickPeriod`).
+    /// @param interval Zero turns heartbeats and peer states off (the default).
+    /// @param timeout  Zero means 3 x interval.
+    void SetHeartbeat(dmq::Duration interval, dmq::Duration timeout = dmq::Duration::zero())
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        const auto ivMs = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
+        const auto toMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
+        m_hbIntervalMs = (ivMs > 0) ? static_cast<uint32_t>(ivMs) : 0u;
+        m_hbTimeoutMs = (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
+        m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;   // first heartbeat at once
+    }
+
+    /// @brief True while the named peer is up (see OnPeerStateChanged).
+    ///        False for an unknown peer, and always without SetHeartbeat().
+    bool IsPeerUp(const char* name) const
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        for (const auto& p : m_peers)
+            if (p.active && name && std::strcmp(p.name, name) == 0)
+                return p.up;
+        return false;
+    }
 
     /// @brief Run this node's thread (it receives, and sends to every peer) only
     ///        on the cores in coreMask, as dmq::os::Thread::SetCoreAffinity():
@@ -233,7 +353,9 @@ public:
         // m_sendTransport; using self means ACKs go out via sendto on this socket.
         m_recvTransport.SetSendTransport(&m_recvTransport);
 
-        m_recvParticipant = dmq::xmake_shared<Participant>(m_recvTransport);
+        // Read through m_recvTap: it drops heartbeats before the Participant
+        m_recvTap.Init(&m_recvTransport, nullptr, nullptr);
+        m_recvParticipant = dmq::xmake_shared<Participant>(m_recvTap);
         m_stopping.store(false, std::memory_order_release);
 
         // Forward receive-side errors (bad frame, deserialization failure, unknown ID)
@@ -330,6 +452,8 @@ public:
         };
         std::array<DroppedPeer, MaxPeers> droppedPeers{};
         size_t droppedPeerCount = 0;
+        std::array<PeerStateEvent, MaxPeers> downEvents{};
+        size_t downCount = 0;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             m_recvErrorConn.Disconnect();
@@ -338,6 +462,11 @@ public:
             for (size_t i = MaxPeers; i > 0; --i) {
                 RemoteNode& node = m_peers[i - 1];
                 if (!node.active && !node.deferredCleanup) continue;
+                if (node.active && node.up) {
+                    std::memcpy(downEvents[downCount].name, node.name, sizeof(node.name));
+                    downEvents[downCount++].up = false;
+                    node.up = false;
+                }
                 if (node.active) {
                     DataBus::RemoveParticipant(node.reliableParticipant);
                     DataBus::RemoveParticipant(node.unreliableParticipant);
@@ -369,6 +498,8 @@ public:
         }
         for (size_t i = 0; i < droppedPeerCount; ++i)
             ReportDiscardedReliable(droppedPeers[i].name, droppedPeers[i].retries, droppedPeers[i].pending, "stop");
+        for (size_t i = 0; i < downCount; ++i)
+            OnPeerStateChanged(dmq::xstring(downEvents[i].name), false);
     }
 
     /// @brief Number of currently active remote peers.
@@ -511,6 +642,8 @@ public:
                         }
 
                         node.nodeId = nodeId;
+                        node.up = false;
+                        node.heard = false;
                         node.active = true;
                         m_peerCount++;
 
@@ -742,8 +875,13 @@ private:
         // completion callbacks may call back into this node).
         m_services.ProcessTimeouts();
 
+        std::array<PeerStateEvent, MaxPeers> events{};
+        size_t eventCount = 0;
+        uint32_t hbTimeoutMs = 0;
+        {   // m_mutex held: ACK drain, heartbeats, peer states, monitors
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (!m_running) return;
+        uint32_t nowMs = detail::LinkNowMs();
 
         // Drain ACKs that arrived on each peer's PUB socket (ephemeral source port).
         // Remote peers send ACKs to the source address they received from, which is
@@ -757,6 +895,35 @@ private:
                 dmq::transport::DmqHeader ackHeader;
                 dmq::ByteReader ackStream;
                 if (peer.rawTransport.Receive(ackStream, ackHeader) != 0) break;
+                // Only this peer ACKs to this socket: it is alive
+                peer.heard = true;
+                peer.lastAckMs = nowMs;
+            }
+        }
+
+        // Heartbeats and peer states (SetHeartbeat())
+        hbTimeoutMs = m_hbTimeoutMs;
+        if (m_hbIntervalMs > 0u) {
+            nowMs = detail::LinkNowMs();
+            if (static_cast<uint32_t>(nowMs - m_lastHbSentMs) >= m_hbIntervalMs) {
+                m_lastHbSentMs = nowMs;
+                for (auto& peer : m_peers) {
+                    if (!peer.active) continue;
+                    dmq::Dispatcher hb;   // the shared sequence: its ACK can't clear another message
+                    hb.SetTransport(&peer.rawTransport);
+                    (void)hb.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);
+                }
+            }
+            for (auto& peer : m_peers) {
+                if (!peer.active) continue;
+                // Signed age: an ACK stamped after nowMs was read is fresh
+                const int32_t age = static_cast<int32_t>(nowMs - peer.lastAckMs);
+                const bool up = peer.heard && age <= static_cast<int32_t>(m_hbTimeoutMs);
+                if (up != peer.up) {
+                    peer.up = up;
+                    std::memcpy(events[eventCount].name, peer.name, sizeof(peer.name));
+                    events[eventCount++].up = up;
+                }
             }
         }
 
@@ -768,6 +935,17 @@ private:
                     peer.transportMonitor.Process();
             }
             m_lastMonitorCheck = now;
+        }
+        }
+
+        // Logged and emitted with m_mutex released (handlers may call this node)
+        for (size_t i = 0; i < eventCount; ++i) {
+            if (events[i].up)
+                DMQ_LOG_INF("NetworkNode", "[%s] peer up", events[i].name);
+            else
+                DMQ_LOG_WRN("NetworkNode", "[%s] peer down: no ACK for %u ms",
+                            events[i].name, static_cast<unsigned>(hbTimeoutMs));
+            OnPeerStateChanged(dmq::xstring(events[i].name), events[i].up);
         }
     }
 
@@ -795,7 +973,16 @@ private:
         bool removing = false;              // true while RemovePeer() drains outside m_mutex
         bool deferredCleanup = false;       // true when RemovePeer() on m_thread deferred cleanup
         uint8_t nodeId = 0;                 // AddPeer(); routes replies to its requests
+        bool up = false;                    // SetHeartbeat(): acknowledged within the timeout
+        bool heard = false;                 // an ACK arrived since AddPeer()
+        uint32_t lastAckMs = 0;             // detail::LinkNowMs() of the last ACK
         char name[48] = {};
+    };
+
+    /// A peer state change, recorded under m_mutex and reported after it
+    struct PeerStateEvent {
+        char name[sizeof(RemoteNode::name)] = {};
+        bool up = false;
     };
 
     static void ReportDiscardedReliable(const char* peerName, size_t retries, size_t pending, const char* reason)
@@ -870,6 +1057,7 @@ private:
 
     // Inbound path — one participant handles all incoming traffic on listenPort.
     Transport                    m_recvTransport;
+    detail::LinkRxTap            m_recvTap;      // drops heartbeats before m_recvParticipant
     std::shared_ptr<Participant> m_recvParticipant;
     dmq::ScopedConnection        m_recvErrorConn;
     dmq::ScopedConnection        m_dupDroppedConn;
@@ -893,6 +1081,11 @@ private:
     dmq::Duration                    m_tickPeriod{};
     dmq::TimePoint                   m_lastMonitorCheck{};
     uint32_t                         m_coreMask = 0;     // SetCoreAffinity(); 0 = any core
+    // SetHeartbeat(), guarded by m_mutex
+    uint32_t                         m_hbIntervalMs = 0;
+    uint32_t                         m_hbTimeoutMs = 0;
+    uint32_t                         m_lastHbSentMs = 0;
+    dmq::ByteWriter                  m_hbWriter;         // empty payload
     bool                             m_running = false;
     mutable dmq::RecursiveMutex      m_mutex;
 

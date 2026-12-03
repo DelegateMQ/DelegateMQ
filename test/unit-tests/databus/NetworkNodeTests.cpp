@@ -3,6 +3,7 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <functional>
 
 #if defined(DMQ_DATABUS)
 
@@ -571,6 +572,59 @@ int NetworkNodeTestMain() {
         DMQ_ASSERT_TRUE(s_discardReports.load() >= 1);
         DMQ_ASSERT_TRUE(s_discardAux.load() >= 1);
         DMQ_ASSERT_TRUE(hub.GetPeerCount() == 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Peer supervision (SetHeartbeat / OnPeerStateChanged): both peers come
+    // up; a peer that goes silent (Stop(), like a pulled cable) is reported
+    // down after the timeout and up again when it returns. Heartbeats never
+    // reach the DataBus.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+        NetworkNode<NetworkNodeTestTransport> nodeA;
+        NetworkNode<NetworkNodeTestTransport> nodeB;
+        nodeA.SetHeartbeat(std::chrono::milliseconds(50), std::chrono::milliseconds(300));
+        nodeB.SetHeartbeat(std::chrono::milliseconds(50), std::chrono::milliseconds(300));
+
+        std::atomic<int> aUps{ 0 }, aDowns{ 0 };
+        auto stateConn = nodeA.OnPeerStateChanged.Connect(dmq::MakeDelegate(
+            std::function<void(const dmq::xstring&, bool)>([&](const dmq::xstring& peer, bool up) {
+                if (peer == "NodeB") { if (up) aUps.store(aUps.load() + 1); else aDowns.store(aDowns.load() + 1); }
+            })));
+        std::atomic<int> busErrors{ 0 };
+        auto errConn = DataBus::SubscribeError(std::function<void(const dmq::xstring&, dmq::DelegateError)>(
+            [&](const dmq::xstring&, dmq::DelegateError) { busErrors.store(busErrors.load() + 1); }));
+
+        DMQ_ASSERT_TRUE(!nodeA.IsPeerUp("NodeB"));
+        DMQ_ASSERT_TRUE(nodeA.Start("NodeA_Hb", 15330));
+        DMQ_ASSERT_TRUE(nodeB.Start("NodeB_Hb", 15331));
+        DMQ_ASSERT_TRUE(nodeA.AddPeer("NodeB", "127.0.0.1", 15331));
+        DMQ_ASSERT_TRUE(nodeB.AddPeer("NodeA", "127.0.0.1", 15330));
+
+        DMQ_ASSERT_TRUE(WaitFor([&] { return nodeA.IsPeerUp("NodeB") && nodeB.IsPeerUp("NodeA"); },
+                                std::chrono::milliseconds(3000)));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return aUps.load() == 1; }, std::chrono::milliseconds(1000)));   // emitted just after the state changes
+
+        // B goes silent: A reports it down after about the 300 ms timeout
+        const auto t0 = std::chrono::steady_clock::now();
+        nodeB.Stop();
+        DMQ_ASSERT_TRUE(WaitFor([&] { return !nodeA.IsPeerUp("NodeB"); }, std::chrono::milliseconds(3000)));
+        DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(200));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return aDowns.load() == 1; }, std::chrono::milliseconds(1000)));
+
+        // B returns
+        DMQ_ASSERT_TRUE(nodeB.Start("NodeB_Hb", 15331));
+        DMQ_ASSERT_TRUE(nodeB.AddPeer("NodeA", "127.0.0.1", 15330));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return nodeA.IsPeerUp("NodeB"); }, std::chrono::milliseconds(3000)));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return aUps.load() == 2; }, std::chrono::milliseconds(1000)));
+
+        DMQ_ASSERT_TRUE(busErrors.load() == 0);   // heartbeats consumed by the nodes
+
+        nodeA.Stop();
+        DMQ_ASSERT_TRUE(aDowns.load() == 2);      // Stop() reports up peers down
+        nodeB.Stop();
+        DataBus::ResetForTesting();
     }
 
     std::cout << "NetworkNodeTest PASSED!" << std::endl;

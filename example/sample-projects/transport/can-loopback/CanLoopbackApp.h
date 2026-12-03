@@ -285,8 +285,15 @@ inline bool RunLinkNodeTest(dmq::transport::ICanBus& hwBus, bool useFd)
             return r;
         }));
 
-    st->linkA.Start("canB", CanLink::RecvMode::INTERNAL_THREAD);
-    st->linkB.Start("canA", CanLink::RecvMode::INTERNAL_THREAD);
+#if defined(CAN_TARGET_STM32F4) || defined(CAN_TARGET_STM32H755) || defined(CAN_TARGET_ESP32S3)
+    // MCU: the receive threads sleep in Receive() until the CAN interrupt's
+    // queue has a frame (event-driven, no 5 ms poll timer)
+    constexpr auto recvMode = CanLink::RecvMode::INTERNAL_BLOCKING;
+#else
+    constexpr auto recvMode = CanLink::RecvMode::INTERNAL_THREAD;
+#endif
+    st->linkA.Start("canB", recvMode);
+    st->linkB.Start("canA", recvMode);
 
     // 1. Multi-frame DataBus telemetry publish (note makes payload > 80 bytes -> multi-frame ISO-TP!)
     TelemetryMsg pubMsg;

@@ -348,8 +348,15 @@ inline bool RunSpiLinkNodeTest()
     st->nodeS.Services().Serve<int, int>(501u, dmq::MakeDelegate(
         +[](const int& x) -> RequestResult<int> { return x * 5 + 2; }));
 
-    st->nodeM.Start("SpiS", SpiNode::RecvMode::INTERNAL_THREAD);
-    st->nodeS.Start("SpiM", SpiNode::RecvMode::INTERNAL_THREAD);
+#if defined(STREAM_TARGET_STM32F4) || defined(STREAM_TARGET_STM32H755) || defined(STREAM_TARGET_ESP32S3)
+    // MCU: the receive threads sleep in Receive() until the SPI receive ring
+    // has bytes (event-driven, no 5 ms poll timer)
+    constexpr auto recvMode = SpiNode::RecvMode::INTERNAL_BLOCKING;
+#else
+    constexpr auto recvMode = SpiNode::RecvMode::INTERNAL_THREAD;
+#endif
+    st->nodeM.Start("SpiS", recvMode);
+    st->nodeS.Start("SpiM", recvMode);
 
     auto rep = st->nodeM.Services().Request<int, int>(501u, 11, std::chrono::milliseconds(2000));
     const bool ok = static_cast<bool>(rep) && (*rep.value == 57);

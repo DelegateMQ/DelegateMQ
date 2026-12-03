@@ -193,7 +193,8 @@ extern "C" void app_main(void)
         printf("TCPMCU FAIL link server Create()\n");
         return;
     }
-    link.GetTransport().SetRecvTimeout(std::chrono::milliseconds(20));
+    // INTERNAL_BLOCKING below: the receive thread sleeps in Receive() until a
+    // frame arrives; the default 100 ms timeout only bounds Stop()
     link.Receive<int>(PC_VALUE, RID_PC_VALUE, serInt);
     link.Send<int>(MCU_VALUE, RID_MCU_VALUE, serInt, Reliability::RELIABLE);
     static auto valueConn = DataBus::Subscribe<int>(PC_VALUE, &OnPcValue);
@@ -204,7 +205,7 @@ extern "C" void app_main(void)
     link.SetHeartbeat(std::chrono::milliseconds(500), std::chrono::milliseconds(2000));
     link.Services().AddService<int, int>(SERVICE_ID, serInt, serInt);
     link.Services().Serve<int, int>(SERVICE_ID, dmq::MakeDelegate(&Compute));
-    if (!link.Start("PC", Link::RecvMode::INTERNAL_THREAD)) {
+    if (!link.Start("PC", Link::RecvMode::INTERNAL_BLOCKING)) {
         printf("TCPMCU FAIL LinkNode Start()\n");
         return;
     }
