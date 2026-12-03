@@ -9,7 +9,7 @@
 - **Multithreading with active objects**: each subsystem owns its thread, and asynchronous delegates pass data between threads, so the state machines need no locks.
 - **Signals and slots**: `dmq::Signal` with RAII `ScopedConnection` for events inside each node.
 - **RTOS portability**: the controller and safety nodes run on the FreeRTOS or ThreadX simulator, the GUI on Windows/Linux, and the application source is identical across them.
-- **Health monitoring**: cross-node heartbeats (`DeadlineSubscription`) trigger a coordinated system-wide fault; a Last Value Cache gives late joiners the current state; bus monitoring feeds audit logs.
+- **Health monitoring**: cross-node heartbeats (`DeadlineSubscription`) trigger a coordinated system-wide fault; each node's `NetworkNode` also supervises its peers (`SetHeartbeat()`, logging `link to <peer> up/DOWN`); a Last Value Cache gives late joiners the current state; bus monitoring feeds audit logs.
 - **Terminal GUI**: an FTXUI operator console.
 
 <img src="cellutron.png" width="1280">

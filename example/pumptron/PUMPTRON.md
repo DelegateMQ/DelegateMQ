@@ -86,6 +86,7 @@ Demo scenarios built into the model:
 - **Press the blue button** → local E-STOP.
 - **Hold the blue button for 5 s** → deliberate test crash; see [Crash Dumps](#crash-dumps).
 - **Unplug the serial cable** while running → the controller loses the GUI heartbeat and safe-stops the pump (`GUI LINK LOST`), and the GUI shows `OFFLINE`. Plug it back in and both sides resync automatically.
+- **Link state** → every link runs heartbeats of its own (`SetHeartbeat()` on the `LinkNode` or `NetworkNode`), below the application's `sys/heartbeat/*` topics. The GUI's header shows `LINK` (green) or `NO LINK` (red) and counts outages (`down N`); the controllers log `link to GUI up/DOWN`. On the NUCLEO-H755, pull the Ethernet cable: the gateway prints `Gateway: link to GUI DOWN` 3 s later, the M4 safe-stops the pump, and both come back within a second of replugging.
 
 LEDs:
 
@@ -297,7 +298,7 @@ On the PC: pumptron_gui --udp 192.168.0.69
 [M4] [INF] Pump: -> IDLE
 ```
 
-Then on the PC: `python run_pumptron.py --udp 192.168.0.69`, as for the ESP32-S3. `sn=` picks the board's ST-LINK when another board's is connected too (`STM32_Programmer_CLI -l st-link` lists them). After an OpenOCD session on this board, STM32CubeProgrammer has failed to erase the flash; OpenOCD flashed fine then: `openocd -c "adapter serial <sn>" -f board/st_nucleo_h745zi.cfg -c "init; reset halt; program build/h755/pumptron_h755_cm7.elf verify; program build/h755/pumptron_h755_cm4.elf verify; reset run; shutdown"`.
+Then on the PC: `python run_pumptron.py --udp 192.168.0.69`, as for the ESP32-S3. With the cable out every send fails, so the gateway prints the first failed send and then every 100th; `link to GUI DOWN` / `UP` report the outage. `sn=` picks the board's ST-LINK when another board's is connected too (`STM32_Programmer_CLI -l st-link` lists them). After an OpenOCD session on this board, STM32CubeProgrammer has failed to erase the flash; OpenOCD flashed fine then: `openocd -c "adapter serial <sn>" -f board/st_nucleo_h745zi.cfg -c "init; reset halt; program build/h755/pumptron_h755_cm7.elf verify; program build/h755/pumptron_h755_cm4.elf verify; reset run; shutdown"`.
 
 The board's hardware (`cm4/H755Board.h`):
 

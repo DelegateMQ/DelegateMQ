@@ -10,11 +10,11 @@
 
 **Lightweight C++ messaging middleware: delegates, signals, remote calls and publish/subscribe, from bare metal to the desktop.**
 
-Write a function call once, then choose where it runs: on the calling thread, on a worker thread, or on another processor over serial, Ethernet or shared memory. DelegateMQ does the queuing, argument copying and message packing in between, so callbacks, inter-thread messages and inter-processor communication share one type-safe API.
+Write a function call once, then choose where it runs: on the calling thread, on a worker thread, or on another processor over a link such as serial, Ethernet, Wi-Fi, CAN, SPI or shared memory. DelegateMQ does the queuing, argument copying and message packing in between, so callbacks, inter-thread messages and inter-processor communication share one type-safe API.
 
 - **Location is configuration.** Moving a handler to another thread or another CPU changes where the delegate is created, not the calling code. Multi-hop systems (PC ⇄ Ethernet ⇄ MCU ⇄ shared memory ⇄ second core) use the same API, with nodes relaying topics between links.
 - **Embedded code on the PC.** The same application code runs on Windows or Linux and on the target, so most of a design is built and tested without hardware.
-- **Portable.** Bare metal, FreeRTOS, ThreadX, Zephyr and more, Windows and Linux; any transport (UDP, TCP, serial, shared memory, MQTT, ...) and any serializer.
+- **Portable.** Bare metal, FreeRTOS, ThreadX, Zephyr and more, Windows and Linux; any transport (UDP, TCP, serial, CAN, SPI, USB, shared memory, MQTT, ...) and any serializer.
 - **Built for MCUs.** No external dependencies, works with `-fno-exceptions` and `-fno-rtti`, heap-free with static fixed-block pools and static thread stacks and queues. Bare-metal Cortex-M0 builds fit under 20 KB flash and 1 KB static RAM (`-Os`, including `Signal`, `Timer`, `IsrDelegate` and `SpscRing`).
 
 A C++17 library with a header-only core plus optional components: **delegates and signals** (sync, async, blocking or fire-and-forget), **remote calls (RPC)** between processes and processors, and **DataBus**, DDS-style publish/subscribe with quality-of-service options. Unit-tested, full source, MIT license.
@@ -297,6 +297,8 @@ void EXTI0_IRQHandler() { onButton.Post(GPIOA->IDR); }   // ISR: copy only, no h
 dmq::util::IsrDelegates::ProcessAll();                     // task or main loop
 ```
 
+The transports work the same way: a UART, CAN or DMA interrupt fills a ring and wakes the link's task, which sleeps until then (`LinkNode`'s `RecvMode::INTERNAL_BLOCKING`). See [From interrupt to task](docs/PORTING.md#from-interrupt-to-task).
+
 ## Fixed-Block Allocator (Optional)
 
 Build with `DMQ_ALLOCATOR` to route all library allocations through a fixed-block pool instead of the heap. This gives deterministic allocation times and no heap fragmentation. Application code can use the same allocator through `dmq::` aliases. Without `DMQ_ALLOCATOR` they fall back to their `std::` equivalents, so the same source builds either way:
@@ -322,7 +324,7 @@ auto msg = dmq::xmake_shared<SensorMsg>();         // object and control block f
 
 DataBus creates no internal threads and is small enough for embedded targets, unlike full DDS systems. Quality of Service (QoS) options such as Last Value Cache (LVC) deliver the most recent value to new subscribers immediately.
 
-Remote topics travel over any supported transport — multi-peer UDP (`NetworkNode`) or point-to-point UART, shared memory, or RPMsg (`LinkNode`) — using any supported serializer. See [Supported Integrations](#supported-integrations).
+Remote topics travel over any supported transport — multi-peer UDP (`NetworkNode`) or a point-to-point link such as TCP, UART, CAN, SPI, shared memory or RPMsg (`LinkNode`, which also reports link state, sends heartbeats and reconnects) — using any supported serializer. See [Supported Integrations](#supported-integrations).
 
 Publishing and subscribing are shown in the [Quick Tour](#a-quick-tour). QoS is set per subscription:
 
@@ -386,7 +388,7 @@ Numerous platform, serialization, transport, and tool integrations are available
 | **Operating Systems** | Windows, Linux, POSIX, FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2, NuttX, Qt, Bare-metal (see [Platform Support](#platform-support)) |
 | **Build** | [CMake](https://cmake.org/), [PlatformIO](https://platformio.org/), or any build system (Keil, IAR, STM32CubeIDE, Makefiles, ...) |
 | **Serialization** | [MessagePack](https://msgpack.org/index.html), [RapidJSON](https://github.com/Tencent/rapidjson), [Cereal](https://github.com/USCiLab/cereal), [Bitsery](https://github.com/fraillt/bitsery), [MessageSerialize](https://github.com/endurodave/MessageSerialize), and a built-in [raw binary copy](src/delegate-mq/port/serialize/README.md#raw-serializer) with no dependencies (for peers that share an ABI, such as two cores over shared memory) |
-| **Transport** | [ZeroMQ](https://zeromq.org/), [NNG](https://github.com/nanomsg/nng), [MQTT](https://github.com/eclipse-paho/paho.mqtt.c), [Serial Port](https://github.com/sigrokproject/libserialport), TCP, UDP, ARM LwIP, ThreadX NetX/Duo, Zephyr Networking, data pipe, Unix domain socket, shared memory (between cores of a dual-core MCU, or processes), OpenAMP / Linux RPMsg, memory buffer |
+| **Transport** | [ZeroMQ](https://zeromq.org/), [NNG](https://github.com/nanomsg/nng), [MQTT](https://github.com/eclipse-paho/paho.mqtt.c), [Serial Port](https://github.com/sigrokproject/libserialport), TCP and UDP (Windows, Linux, lwIP incl. ESP-IDF, ThreadX NetX/Duo, Zephyr), UART (STM32 HAL, ESP-IDF, Zephyr), USB-CDC (TinyUSB, STM32, ESP32), RS-485, SPI between MCUs, CAN / CAN-FD with ISO-TP (Linux SocketCAN, STM32 FDCAN/bxCAN, ESP32 TWAI), data pipe, Unix domain socket, shared memory (between cores of a dual-core MCU, or processes), OpenAMP / Linux RPMsg, memory buffer |
 | **Bridges & Tools** | [MQTT gateway](tools/TOOLS.md#json-bridges--jsontopics-and-mqttbridge) (standard MQTT with JSON payloads, for MQTT tools such as [Node-RED](https://nodered.org/), [Home Assistant](https://www.home-assistant.io/) and [Grafana](https://grafana.com/)); [PlotJuggler](https://github.com/facontidavide/PlotJuggler) live plots; [Wireshark](https://www.wireshark.org/) dissector |
 | **Logging** | Built-in `DMQ_LOG_*` to printf, ESP-IDF, Zephyr, NuttX or `dmq-spy`; [spdlog](https://github.com/gabime/spdlog) optional (`DMQ_LOG`) |
 

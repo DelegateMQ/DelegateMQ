@@ -269,6 +269,42 @@ logThread.SetPriority(dmq::os::ThreadPriority::BELOW_NORMAL);
 - **Desktop.** Raising a thread on Linux, also back to `NORMAL` after lowering it, needs `CAP_SYS_NICE` (or `RLIMIT_NICE`); without it `SetPriority()` on a running thread returns false and the thread keeps its priority. A band set before `CreateThread()` applies as the thread starts, best effort. macOS: any band but `NORMAL` returns false. The desktop ports ignore a step and the `DMQ_PRIORITY_BAND_*` values. Don't call `SetPriority()` while another thread runs `ExitThread()` on the same thread: the OS may reuse an exited thread's id.
 - **Tested** by `test/portable/PriorityPortableTest.h` on every port: the band arithmetic, every band set before and after `CreateThread()`, and on the single-core RTOS samples (FreeRTOS simulator, Zephyr, CMSIS-RTOS2, NuttX, and `os/freertos-bare-metal` on QEMU's Cortex-M3) that of two threads made ready together, the more urgent band runs first. The portable tests' consumer threads use `SetPriority(LOWEST)`, which replaced each sample's own priority numbers.
 
+#### From interrupt to task
+
+Every transport works in three layers: an interrupt (or the driver underneath) moves bytes, a task turns them into messages, and application threads use the messages. No layer busy-waits:
+
+```text
+interrupt / driver            link task                        application threads
+──────────────────            ─────────                        ───────────────────
+UART byte, DMA idle line ─►   ring ─give─► semaphore ─wakes─►  Receive(): frame, CRC, ACK ─►  DataBus subscribers,
+CAN frame (FDCAN/bxCAN)                                                                       ServiceLink handlers
+lwIP / NetX / Zephyr stack ─► socket or packet queue ─wakes─►  Receive()
+                              Send() ─► TX interrupt or DMA ─► completion ─give─► Send() wakes
+```
+
+| Transport | What wakes `Receive()` | What `Send()` waits on |
+| :--- | :--- | :--- |
+| `Stm32UartTransport` | `Create()`: one interrupt per byte. `CreateDma()`: one per burst (idle line, half or full buffer). Either fills an `IsrByteStream` ring that gives a semaphore | the transmit-complete interrupt (`OnTxCplt()`), by interrupt or by DMA (a linked `hdmatx`) |
+| `Esp32UartTransport`, `ZephyrUartTransport` | the vendor driver's interrupt-fed queue (Zephyr: or polled, without `CONFIG_UART_INTERRUPT_DRIVEN`) | the driver's TX queue; Zephyr `uart_poll_out()` busy-waits per byte |
+| `IsoTpTransport` | the bus adapter: an interrupt-fed ring (`Stm32FdcanBus`/`Stm32BxcanBus` with `isrDriven`), the TWAI driver's queue, a SocketCAN `poll()` | Flow Control frames from the peer |
+| TCP / UDP (lwIP, Zephyr, NetX, desktop) | the socket (the stack's own task did the interrupt-to-task step) | room in the TCP send window, at most `DMQ_TCP_SEND_TIMEOUT_MS` |
+| `ShmRingTransport`, RPMsg | a doorbell (`IShmSignal`, e.g. HSEM) or the RPMsg callback giving a semaphore; without a signal, nothing (poll it) | never waits (a full ring fails the send) |
+
+Who calls `Receive()` is the last layer. `LinkNode` offers three ways:
+
+| `RecvMode` | Receive thread | Idle cost | Use for |
+| :--- | :--- | :--- | :--- |
+| `INTERNAL_BLOCKING` | sleeps inside `Receive()` until data | none, beyond the transport's receive timeout | transports in the table above whose `Receive()` waits: the default choice on an RTOS |
+| `INTERNAL_THREAD` | a timer posts a `Poll()` every `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms) | a wake-up every 5 ms | transports whose `Receive()` returns at once (desktop `Win32TcpTransport`, `ShmRingTransport` without a signal); a receive thread that must also run other queued work or keep a watchdog |
+| `EXTERNAL_POLL` | none: your task loops on `Poll()` | yours to choose | a task you already have, or one with its own stack, priority and watchdog |
+
+Rules that keep the layers working:
+
+- **Interrupts that call RTOS functions need a low enough priority.** On FreeRTOS for Cortex-M, the interrupt's NVIC priority number must be at or above `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` (lower urgency; 5 in the STM32 samples, whose UART, DMA and CAN interrupts use 6). One more urgent than that which gives a semaphore corrupts the kernel. Zephyr, ThreadX and CMSIS-RTOS2 have the same rule under their own names.
+- **One producer per ring.** The UART and its DMA stream's interrupts feed one ring: give them the same preemption priority so neither interrupts the other. Likewise, only one interrupt per CAN bus adapter.
+- **Pick the UART mode by line rate.** One interrupt per byte is about 11,500 interrupts a second at 115200 baud, which is fine. At 1 Mbaud and above, use `CreateDma()`: one interrupt per burst. Size the DMA buffer for the bytes between two events (the half-buffer event bounds it). On a Cortex-M7, keep it out of DTCM, 32-byte aligned and a multiple of 32 bytes.
+- **Keep handlers short on the link task.** Work that takes time goes to its own thread (`Serve(..., &thread)`, `Subscribe(..., &thread)`), at its own priority.
+
 #### Link threads and the network stack
 
 A link's threads send through the network stack, so they belong **below** the stack's own tasks and above the application work that feeds them. An RTOS port's default priority is near the top (FreeRTOS: `configMAX_PRIORITIES - 2`), which puts a busy link level with, or above, the tasks it depends on:
