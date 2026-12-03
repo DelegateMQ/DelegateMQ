@@ -269,6 +269,22 @@ logThread.SetPriority(dmq::os::ThreadPriority::BELOW_NORMAL);
 - **Desktop.** Raising a thread on Linux, also back to `NORMAL` after lowering it, needs `CAP_SYS_NICE` (or `RLIMIT_NICE`); without it `SetPriority()` on a running thread returns false and the thread keeps its priority. A band set before `CreateThread()` applies as the thread starts, best effort. macOS: any band but `NORMAL` returns false. The desktop ports ignore a step and the `DMQ_PRIORITY_BAND_*` values. Don't call `SetPriority()` while another thread runs `ExitThread()` on the same thread: the OS may reuse an exited thread's id.
 - **Tested** by `test/portable/PriorityPortableTest.h` on every port: the band arithmetic, every band set before and after `CreateThread()`, and on the single-core RTOS samples (FreeRTOS simulator, Zephyr, CMSIS-RTOS2, NuttX, and `os/freertos-bare-metal` on QEMU's Cortex-M3) that of two threads made ready together, the more urgent band runs first. The portable tests' consumer threads use `SetPriority(LOWEST)`, which replaced each sample's own priority numbers.
 
+#### Link threads and the network stack
+
+A link's threads send through the network stack, so they belong **below** the stack's own tasks and above the application work that feeds them. An RTOS port's default priority is near the top (FreeRTOS: `configMAX_PRIORITIES - 2`), which puts a busy link level with, or above, the tasks it depends on:
+
+| Platform | Network stack tasks | Port default for a `Thread` | `LinkNode` default (`NORMAL`) |
+| :--- | :--- | :--- | :--- |
+| ESP-IDF (25 levels) | lwIP `tcpip` 18 (`CONFIG_LWIP_TCPIP_TASK_PRIO`), Wi-Fi 23 | 23 | 12 |
+| STM32 + FreeRTOS + lwIP, 7 levels (the H755 samples) | `TCPIP_THREAD_PRIO` 5 (`lwipopts.h`) | 5 | 3 |
+| ThreadX + NetX Duo | the IP thread, at the priority passed to `nx_ip_create()` (often 1-3) | `DMQ_THREADX_THREAD_PRIORITY` | 15 of 32 |
+| Zephyr | network RX/TX threads and work queue, cooperative or high preemptible | the port's default | the middle preemptible priority |
+
+- **`LinkNode` sets its send and receive threads to `NORMAL` when constructed.** Call `GetSendThread()`/`GetRecvThread().SetPriority()` (or `SetThreadPriority()`) after constructing it to choose another; that call wins. `NetworkNode`, `RemoteDispatcher` and the reporters keep the port's default: set theirs the same way.
+- **Handlers run at the link's priority.** DataBus subscribers given no thread (`Subscribe(..., nullptr)`) and `ServiceLink` handlers run on the link's receive thread. Keep them short, or give them their own thread (`Serve(..., &thread)`, `Subscribe(..., &thread)`), so a slow handler neither stalls the link nor runs above work it shouldn't.
+- **Event-driven receive.** A transport whose `Receive()` sleeps on a semaphore or socket (`Stm32UartTransport`, `ShmRingTransport` with a signal, the TCP transports) costs nothing while idle under `RecvMode::EXTERNAL_POLL` with a task looping on `Poll()`. `INTERNAL_THREAD` instead wakes every `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms).
+- **Sending blocks the sending thread, boundedly.** `Stm32UartTransport` sleeps while the UART shifts a frame out (interrupt-driven, at most `DMQ_UART_TX_TIMEOUT_MS`); the MCU TCP transports wait at most `DMQ_TCP_SEND_TIMEOUT_MS` for the send window, then drop the connection; `IsoTpTransport` waits for Flow Control (`N_Bs`). A thread that must never wait sends through a link's send thread rather than calling the transport itself.
+
 ### Core Affinity
 
 On a multicore CPU, `SetCoreAffinity(coreMask)`, called before `CreateThread()`, restricts a thread to a set of cores: bit 0 = core 0, bit 1 = core 1, ...; 0 (the default) = any core. A typical split puts time-critical work on one core and networking on another. Calls between threads on different cores are ordinary async delegates: on an SMP system (one OS, shared memory, such as the ESP32's two cores under ESP-IDF) they need no transport.
