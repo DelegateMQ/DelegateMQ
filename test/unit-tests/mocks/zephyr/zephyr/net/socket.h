@@ -35,6 +35,8 @@
 #define ZSOCK_POLLERR   0x08
 #define ZSOCK_POLLHUP   0x10
 #define ZSOCK_POLLNVAL  0x20
+#define ZSOCK_POLLOUT   0x04
+#define ZSOCK_MSG_DONTWAIT 0x40
 
 #if defined(_MSC_VER)
 using ssize_t = ptrdiff_t;
@@ -88,8 +90,8 @@ inline int zsock_setsockopt(int s, int level, int optname, const void* optval, s
     }
     return 0;
 }
-inline ssize_t zsock_send(int s, const void* buf, size_t len, int) {
-    return static_cast<ssize_t>(dmq_tcp_sim::Simulator::Instance().Send(s, buf, len));
+inline ssize_t zsock_send(int s, const void* buf, size_t len, int flags) {
+    return static_cast<ssize_t>(dmq_tcp_sim::Simulator::Instance().Send(s, buf, len, (flags & ZSOCK_MSG_DONTWAIT) != 0));
 }
 inline ssize_t zsock_recv(int s, void* buf, size_t len, int) {
     return static_cast<ssize_t>(dmq_tcp_sim::Simulator::Instance().Recv(s, buf, len));
@@ -97,10 +99,12 @@ inline ssize_t zsock_recv(int s, void* buf, size_t len, int) {
 inline int zsock_poll(struct zsock_pollfd* fds, int nfds, int timeout) {
     int fdList[16]{};
     short revList[16]{};
+    short evList[16]{};
     const size_t n = (nfds < 0) ? 0u : ((nfds > 16) ? 16u : static_cast<size_t>(nfds));
-    for (size_t i = 0; i < n; ++i) fdList[i] = fds[i].fd;
+    for (size_t i = 0; i < n; ++i) { fdList[i] = fds[i].fd; evList[i] = fds[i].events; }
     int r = dmq_tcp_sim::Simulator::Instance().Poll(fdList, revList, n, timeout,
-                                                    ZSOCK_POLLIN, ZSOCK_POLLHUP, ZSOCK_POLLNVAL);
+                                                    ZSOCK_POLLIN, ZSOCK_POLLHUP, ZSOCK_POLLNVAL,
+                                                    evList, ZSOCK_POLLOUT);
     for (size_t i = 0; i < n; ++i) fds[i].revents = revList[i];
     return r;
 }

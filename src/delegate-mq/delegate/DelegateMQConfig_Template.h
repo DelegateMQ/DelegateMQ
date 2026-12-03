@@ -248,6 +248,15 @@
 #define DMQ_TCP_MAX_CLIENTS             4
 #define DMQ_TCP_RECV_TIMEOUT_MS         100
 #define DMQ_TCP_FRAME_TIMEOUT_MS        2000
+/// How long a frame may wait for room in the TCP send window before the peer
+/// is treated as dead and the connection shut down.
+#define DMQ_TCP_SEND_TIMEOUT_MS         2000
+/// TCP keepalive (0 = off): a silent peer is detected after IDLE + INTERVAL *
+/// COUNT seconds. Needs LWIP_TCP_KEEPALIVE=1 (lwIP), CONFIG_NET_TCP_KEEPALIVE=y
+/// (Zephyr) or NX_ENABLE_TCP_KEEPALIVE (NetX, which uses its own timing).
+#define DMQ_TCP_KEEPALIVE_IDLE_S        0
+#define DMQ_TCP_KEEPALIVE_INTERVAL_S    1
+#define DMQ_TCP_KEEPALIVE_COUNT         3
 
 /// Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 /// SerialTransport, any UART/USB-CDC link): RX ring buffer bytes (absorbs

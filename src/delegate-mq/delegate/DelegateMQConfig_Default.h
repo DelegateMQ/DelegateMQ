@@ -219,6 +219,26 @@
 #ifndef DMQ_TCP_FRAME_TIMEOUT_MS
     #define DMQ_TCP_FRAME_TIMEOUT_MS        2000
 #endif
+// MCU TCP transports: how long a frame may wait for room in the TCP send
+// window. A peer that hasn't taken a frame in this long is treated as dead:
+// the connection is shut down (a partly written frame can't be recovered).
+#ifndef DMQ_TCP_SEND_TIMEOUT_MS
+    #define DMQ_TCP_SEND_TIMEOUT_MS         2000
+#endif
+// MCU TCP transports: TCP keepalive, off by default (0). With an idle time set,
+// a silent peer is detected after IDLE + INTERVAL * COUNT seconds. lwIP needs
+// LWIP_TCP_KEEPALIVE=1, Zephyr CONFIG_NET_TCP_KEEPALIVE=y, NetX
+// NX_ENABLE_TCP_KEEPALIVE (NetX takes its timing from its own NX_TCP_KEEPALIVE_*).
+// LinkNode::SetHeartbeat() detects a silent peer on any transport.
+#ifndef DMQ_TCP_KEEPALIVE_IDLE_S
+    #define DMQ_TCP_KEEPALIVE_IDLE_S        0
+#endif
+#ifndef DMQ_TCP_KEEPALIVE_INTERVAL_S
+    #define DMQ_TCP_KEEPALIVE_INTERVAL_S    1
+#endif
+#ifndef DMQ_TCP_KEEPALIVE_COUNT
+    #define DMQ_TCP_KEEPALIVE_COUNT         3
+#endif
 
 // Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 // SerialTransport, any UART/USB-CDC link): RX ring buffer bytes

@@ -374,6 +374,89 @@ void TestMidFrameStallBeyondFrameTimeoutDrops()
     server.Close();
 }
 
+// A peer whose receive buffer is full for a while (it reads again within
+// DMQ_TCP_SEND_TIMEOUT_MS) gets the whole frame: Send() waits for room.
+void TestSendWaitsForSlowPeer()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(64);   // peer buffer: 64 bytes
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5006) == 0);
+    server.SetRecvTimeout(20ms);
+    const int fd = ConnectRawSocket(5006);
+    {
+        ByteReader in;
+        DmqHeader h;
+        (void)server.Receive(in, h);   // accept
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    // The peer reads nothing for 300 ms, then drains
+    std::vector<char> got;
+    std::thread reader([&]() {
+        std::this_thread::sleep_for(300ms);
+        char buf[64];
+        const auto end = std::chrono::steady_clock::now() + 3s;
+        while (got.size() < DmqHeader::HEADER_SIZE + 500 && std::chrono::steady_clock::now() < end) {
+            const ssize_t r = lwip_recv(fd, buf, sizeof(buf), 0);
+            if (r > 0) got.insert(got.end(), buf, buf + r);
+        }
+    });
+
+    std::vector<char> payload(500, 'p');
+    ByteWriter w;
+    w.write(payload.data(), payload.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(60, 1)) == 0);
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    reader.join();
+
+    DMQ_ASSERT_TRUE(waited >= 250ms);                       // it did wait for room
+    DMQ_ASSERT_TRUE(got.size() == DmqHeader::HEADER_SIZE + 500);
+    DMQ_ASSERT_TRUE(std::memcmp(got.data() + DmqHeader::HEADER_SIZE, payload.data(), 500) == 0);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    (void)lwip_close(fd);
+    server.Close();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(0);
+}
+
+// A peer that never reads: Send() gives up after DMQ_TCP_SEND_TIMEOUT_MS
+// (it used to block until TCP itself gave up, minutes on a real stack), and
+// the connection is shut down and then dropped by Receive().
+void TestSendStalledPeerDropped()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(64);
+
+    ArmLwipTcpTransport client;
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5007) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5007) == 0);
+    client.SetRecvTimeout(20ms);
+    // The server never calls Receive(): it never reads what the client sends
+
+    std::vector<char> payload(500, 's');
+    ByteWriter w;
+    w.write(payload.data(), payload.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(client.Send(w, DmqHeader(61, 1)) == -1);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    DMQ_ASSERT_TRUE(elapsed >= dmq::TCP_SEND_TIMEOUT - 100ms);
+    DMQ_ASSERT_TRUE(elapsed < dmq::TCP_SEND_TIMEOUT + 1s);
+
+    // Receive() sees the shut-down connection and drops it
+    ByteReader in;
+    DmqHeader h;
+    DMQ_ASSERT_TRUE(client.Receive(in, h) == -2);
+    DMQ_ASSERT_TRUE(!client.IsConnected());
+
+    client.Close();
+    server.Close();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(0);
+}
+
 } // namespace
 
 void McuTcpLwipTests()
@@ -384,4 +467,6 @@ void McuTcpLwipTests()
     TestCloseUnblocksReceive();
     TestMidFrameStallWithinFrameTimeout();
     TestMidFrameStallBeyondFrameTimeoutDrops();
+    TestSendWaitsForSlowPeer();
+    TestSendStalledPeerDropped();
 }

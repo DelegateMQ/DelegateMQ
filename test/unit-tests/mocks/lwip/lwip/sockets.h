@@ -52,6 +52,12 @@
 #ifndef POLLNVAL
 #define POLLNVAL 0x20
 #endif
+#ifndef POLLOUT
+#define POLLOUT 0x04
+#endif
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x08   // lwIP's value; Winsock has no MSG_DONTWAIT
+#endif
 
 #if defined(_MSC_VER)
 using ssize_t = ptrdiff_t;
@@ -93,8 +99,8 @@ inline int lwip_setsockopt(int s, int level, int optname, const void* optval, so
     }
     return 0;
 }
-inline ssize_t lwip_send(int s, const void* data, size_t size, int) {
-    return static_cast<ssize_t>(dmq_tcp_sim::Simulator::Instance().Send(s, data, size));
+inline ssize_t lwip_send(int s, const void* data, size_t size, int flags) {
+    return static_cast<ssize_t>(dmq_tcp_sim::Simulator::Instance().Send(s, data, size, (flags & MSG_DONTWAIT) != 0));
 }
 inline ssize_t lwip_recv(int s, void* mem, size_t len, int) {
     return static_cast<ssize_t>(dmq_tcp_sim::Simulator::Instance().Recv(s, mem, len));
@@ -102,9 +108,11 @@ inline ssize_t lwip_recv(int s, void* mem, size_t len, int) {
 inline int lwip_poll(struct pollfd* fds, nfds_t nfds, int timeout) {
     int fdList[16]{};
     short revList[16]{};
+    short evList[16]{};
     const size_t n = (nfds > 16u) ? 16u : static_cast<size_t>(nfds);
-    for (size_t i = 0; i < n; ++i) fdList[i] = fds[i].fd;
-    int r = dmq_tcp_sim::Simulator::Instance().Poll(fdList, revList, n, timeout, POLLIN, POLLHUP, POLLNVAL);
+    for (size_t i = 0; i < n; ++i) { fdList[i] = fds[i].fd; evList[i] = fds[i].events; }
+    int r = dmq_tcp_sim::Simulator::Instance().Poll(fdList, revList, n, timeout, POLLIN, POLLHUP, POLLNVAL,
+                                                    evList, POLLOUT);
     for (size_t i = 0; i < n; ++i) fds[i].revents = revList[i];
     return r;
 }

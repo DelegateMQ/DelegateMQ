@@ -38,6 +38,12 @@
 ///   take up to `DMQ_TCP_FRAME_TIMEOUT_MS`. A frame that stalls longer drops the
 ///   connection, since TCP has no resync point after a partial frame; the log
 ///   says why.
+/// - **Bounded sends**: a packet waits at most `DMQ_TCP_SEND_TIMEOUT_MS` for the
+///   TCP send window; `Send()` then fails (NetX sends whole packets, so the
+///   stream stays in sync and the connection stays up).
+/// - **Keepalive (opt-in)**: `DMQ_TCP_KEEPALIVE_IDLE_S` > 0 requires NetX built
+///   with `NX_ENABLE_TCP_KEEPALIVE`, which applies NetX's own timing
+///   (`NX_TCP_KEEPALIVE_INITIAL`, `_RETRY`, `_RETRIES`) to every TCP socket.
 
 #include "delegate/DelegateOpt.h"
 #include "port/transport/common/ITransport.h"
@@ -45,6 +51,10 @@
 #include "port/transport/common/DmqHeader.h"
 #include "port/transport/common/ITransportMonitor.h"
 #include "nx_api.h"
+
+#if (DMQ_TCP_KEEPALIVE_IDLE_S > 0) && !defined(NX_ENABLE_TCP_KEEPALIVE)
+    #error "DMQ_TCP_KEEPALIVE_IDLE_S needs NetX built with NX_ENABLE_TCP_KEEPALIVE (timing: NX_TCP_KEEPALIVE_INITIAL/_RETRY/_RETRIES)"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -301,7 +311,6 @@ public:
 
 private:
     static constexpr uint64_t POLL_SLICE_MS = 10;
-    static constexpr uint64_t SEND_TIMEOUT_MS = 500;
     static constexpr uint64_t DISCONNECT_TIMEOUT_MS = 200;
 
     enum class ReadStatus
@@ -335,7 +344,7 @@ private:
     int SendFrameLocked(const void* headerData, size_t headerLen,
                         const void* payloadData, size_t payloadLen)
     {
-        const ULONG sendTicks = MsToTicks(SEND_TIMEOUT_MS);
+        const ULONG sendTicks = MsToTicks(static_cast<uint64_t>(dmq::TCP_SEND_TIMEOUT.count()));
 
         NX_PACKET* packet_ptr = nullptr;
         UINT ret = nx_packet_allocate(m_pool, &packet_ptr, NX_TCP_PACKET, sendTicks);

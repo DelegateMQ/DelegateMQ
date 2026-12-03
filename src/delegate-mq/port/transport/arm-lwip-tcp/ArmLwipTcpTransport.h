@@ -36,6 +36,13 @@
 ///   take up to `DMQ_TCP_FRAME_TIMEOUT_MS` (Wi-Fi retransmits can pause a stream
 ///   for hundreds of ms). A frame that stalls longer drops the connection,
 ///   since TCP has no resync point after a partial frame; the log says why.
+/// - **Bounded sends**: a frame waits at most `DMQ_TCP_SEND_TIMEOUT_MS` for room
+///   in the TCP send window (non-blocking sends, 10 ms poll slices). A peer that
+///   hasn't taken it by then is treated as dead: the connection is shut down,
+///   logged, and cleaned up by `Receive()`.
+/// - **Keepalive (opt-in)**: `DMQ_TCP_KEEPALIVE_IDLE_S` > 0 sets `SO_KEEPALIVE`
+///   and `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` on every connection, so a
+///   peer that vanished without closing is detected (needs `LWIP_TCP_KEEPALIVE=1`).
 /// - **Interoperable**: Compatible with `LinkNode<ArmLwipTcpTransport>`,
 ///   `Participant`, `RemoteChannel`, and `ReliableTransport`.
 
@@ -68,6 +75,10 @@
 #if (!defined(LWIP_SOCKET_POLL) || LWIP_SOCKET_POLL == 0) && \
     (!defined(LWIP_SOCKET_SELECT) || LWIP_SOCKET_SELECT == 0)
     #error "ArmLwipTcpTransport requires LWIP_SOCKET_POLL=1 or LWIP_SOCKET_SELECT=1 in lwipopts.h"
+#endif
+#if (DMQ_TCP_KEEPALIVE_IDLE_S > 0) && (!defined(LWIP_TCP_KEEPALIVE) || LWIP_TCP_KEEPALIVE == 0)
+    // Without it, SO_KEEPALIVE uses lwIP's 2-hour default idle time
+    #error "DMQ_TCP_KEEPALIVE_IDLE_S needs LWIP_TCP_KEEPALIVE=1 in lwipopts.h (per-socket keepalive timing)"
 #endif
 
 namespace dmq::transport {
@@ -171,6 +182,7 @@ public:
             }
 
             ApplySliceTimeout(fd);
+            ApplyKeepalive(fd);
             m_clientFd = fd;
             DMQ_LOG_INF("ArmLwipTcpTransport", "client connected to %s:%u",
                         addr ? addr : "", static_cast<unsigned>(port));
@@ -347,6 +359,23 @@ private:
 #endif
     }
 
+    /// @brief TCP keepalive on a connection (DMQ_TCP_KEEPALIVE_IDLE_S > 0).
+    static void ApplyKeepalive(int fd)
+    {
+#if (DMQ_TCP_KEEPALIVE_IDLE_S > 0)
+        int on = 1;
+        int idle = dmq::TCP_KEEPALIVE_IDLE_S;
+        int intvl = dmq::TCP_KEEPALIVE_INTERVAL_S;
+        int cnt = dmq::TCP_KEEPALIVE_COUNT;
+        (void)lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+        (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+        (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#else
+        (void)fd;
+#endif
+    }
+
     void SleepInterruptible(std::chrono::milliseconds dur)
     {
         auto remaining = dur.count();
@@ -499,6 +528,7 @@ private:
         int nodelay = 1;
         (void)lwip_setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         ApplySliceTimeout(client);
+        ApplyKeepalive(client);
 
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_listenFd < 0 || m_closing.load(std::memory_order_acquire)) {
@@ -710,20 +740,60 @@ private:
         return 0;
     }
 
-    static bool WriteAll(int fd, const char* buf, size_t len)
+    /// @brief Write a whole frame within DMQ_TCP_SEND_TIMEOUT_MS: non-blocking
+    /// sends, waiting for room in 10 ms poll slices so Close() is seen promptly.
+    /// @return false if the frame couldn't be written. The connection is then
+    /// shut down (not closed: Receive() sees the EOF and cleans up, so a
+    /// reused descriptor number can't be closed by mistake), since a partly
+    /// written frame leaves the stream unrecoverable.
+    bool WriteAll(int fd, const char* buf, size_t len)
     {
+        const auto deadline = dmq::Clock::now() + dmq::TCP_SEND_TIMEOUT;
         size_t total = 0;
         while (total < len) {
-            ssize_t w = lwip_send(fd, buf + total, len - total, 0);
+            if (m_closing.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const ssize_t w = lwip_send(fd, buf + total, len - total, MSG_DONTWAIT);
+            if (w > 0) {
+                total += static_cast<size_t>(w);
+                continue;
+            }
             if (w < 0 && errno == EINTR) {
                 continue;
             }
-            if (w <= 0) {
-                return false;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (dmq::Clock::now() < deadline) {
+                    PollWritable(fd, POLL_SLICE_MS);
+                    continue;
+                }
+                DMQ_LOG_WRN("ArmLwipTcpTransport", "send stalled (%u of %u bytes in %u ms), dropping connection",
+                            static_cast<unsigned>(total), static_cast<unsigned>(len),
+                            static_cast<unsigned>(dmq::TCP_SEND_TIMEOUT.count()));
+            } else {
+                DMQ_LOG_WRN("ArmLwipTcpTransport", "send error %d, dropping connection", errno);
             }
-            total += static_cast<size_t>(w);
+            (void)lwip_shutdown(fd, SHUT_RDWR);
+            return false;
         }
         return true;
+    }
+
+    /// @brief Wait up to timeoutMs for room to send on fd.
+    static void PollWritable(int fd, int timeoutMs)
+    {
+#if defined(LWIP_SOCKET_POLL) && LWIP_SOCKET_POLL
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        (void)lwip_poll(&pfd, 1, timeoutMs);
+#else
+        fd_set writeSet;
+        FD_ZERO(&writeSet);
+        FD_SET(fd, &writeSet);
+        struct timeval tv = ToTimeval(std::chrono::milliseconds(timeoutMs));
+        (void)lwip_select(fd + 1, nullptr, &writeSet, nullptr, &tv);
+#endif
     }
 
     /// @brief Read exactly `len` bytes of a frame by `deadline`, one poll slice

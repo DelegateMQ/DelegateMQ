@@ -580,6 +580,12 @@ namespace dmq
     inline constexpr size_t TCP_MAX_CLIENTS = DMQ_TCP_MAX_CLIENTS;
     inline constexpr std::chrono::milliseconds TCP_RECV_TIMEOUT{ DMQ_TCP_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds TCP_FRAME_TIMEOUT{ DMQ_TCP_FRAME_TIMEOUT_MS };
+    /// @brief MCU TCP send window wait before the peer is treated as dead (DMQ_TCP_SEND_TIMEOUT_MS).
+    inline constexpr std::chrono::milliseconds TCP_SEND_TIMEOUT{ DMQ_TCP_SEND_TIMEOUT_MS };
+    /// @brief MCU TCP keepalive (DMQ_TCP_KEEPALIVE_IDLE_S, 0 = off; _INTERVAL_S; _COUNT).
+    inline constexpr int TCP_KEEPALIVE_IDLE_S = DMQ_TCP_KEEPALIVE_IDLE_S;
+    inline constexpr int TCP_KEEPALIVE_INTERVAL_S = DMQ_TCP_KEEPALIVE_INTERVAL_S;
+    inline constexpr int TCP_KEEPALIVE_COUNT = DMQ_TCP_KEEPALIVE_COUNT;
     static_assert(DMQ_TCP_BUFFER_SIZE > 10 && DMQ_TCP_BUFFER_SIZE <= 65545,
         "DMQ_TCP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit 16-bit payload length");
     static_assert(DMQ_TCP_MAX_CLIENTS >= 1,

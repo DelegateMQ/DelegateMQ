@@ -34,6 +34,12 @@
 ///   take up to `DMQ_TCP_FRAME_TIMEOUT_MS`. A frame that stalls longer drops the
 ///   connection, since TCP has no resync point after a partial frame; the log
 ///   says why.
+/// - **Bounded sends**: a frame waits at most `DMQ_TCP_SEND_TIMEOUT_MS` for room
+///   in the TCP send window. A peer that hasn't taken it by then is treated as
+///   dead: the connection is shut down, logged, and cleaned up by `Receive()`.
+/// - **Keepalive (opt-in)**: `DMQ_TCP_KEEPALIVE_IDLE_S` > 0 sets `SO_KEEPALIVE`
+///   and `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` on every connection
+///   (needs `CONFIG_NET_TCP_KEEPALIVE=y`).
 /// - **Interoperable**: Compatible with `LinkNode<ZephyrTcpTransport>`,
 ///   `Participant`, `RemoteChannel`, and `ReliableTransport`.
 
@@ -45,6 +51,10 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>
+
+#if (DMQ_TCP_KEEPALIVE_IDLE_S > 0) && !defined(CONFIG_NET_TCP_KEEPALIVE)
+    #error "DMQ_TCP_KEEPALIVE_IDLE_S needs CONFIG_NET_TCP_KEEPALIVE=y in prj.conf"
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -155,6 +165,7 @@ public:
             }
 
             ApplySliceTimeout(fd);
+            ApplyKeepalive(fd);
             m_clientFd = fd;
             DMQ_LOG_INF("ZephyrTcpTransport", "client connected to %s:%u",
                         addr ? addr : "", static_cast<unsigned>(port));
@@ -323,6 +334,23 @@ private:
     {
         struct timeval tv = ToTimeval(std::chrono::milliseconds(POLL_SLICE_MS));
         (void)zsock_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+
+    /// @brief TCP keepalive on a connection (DMQ_TCP_KEEPALIVE_IDLE_S > 0).
+    static void ApplyKeepalive(int fd)
+    {
+#if (DMQ_TCP_KEEPALIVE_IDLE_S > 0)
+        int on = 1;
+        int idle = dmq::TCP_KEEPALIVE_IDLE_S;
+        int intvl = dmq::TCP_KEEPALIVE_INTERVAL_S;
+        int cnt = dmq::TCP_KEEPALIVE_COUNT;
+        (void)zsock_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+        (void)zsock_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        (void)zsock_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+        (void)zsock_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#else
+        (void)fd;
+#endif
     }
 
     void SleepInterruptible(std::chrono::milliseconds dur)
@@ -500,6 +528,7 @@ private:
         (void)zsock_setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 #endif
         ApplySliceTimeout(client);
+        ApplyKeepalive(client);
 
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_listenFd < 0 || m_closing.load(std::memory_order_acquire)) {
@@ -582,18 +611,43 @@ private:
         return 0;
     }
 
-    static bool WriteAll(int fd, const char* buf, size_t len)
+    /// @brief Write a whole frame within DMQ_TCP_SEND_TIMEOUT_MS: non-blocking
+    /// sends, waiting for room in 10 ms poll slices so Close() is seen promptly.
+    /// @return false if the frame couldn't be written. The connection is then
+    /// shut down (not closed: Receive() sees the EOF and cleans up), since a
+    /// partly written frame leaves the stream unrecoverable.
+    bool WriteAll(int fd, const char* buf, size_t len)
     {
+        const auto deadline = dmq::Clock::now() + dmq::TCP_SEND_TIMEOUT;
         size_t total = 0;
         while (total < len) {
-            ssize_t w = zsock_send(fd, buf + total, len - total, 0);
+            if (m_closing.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const ssize_t w = zsock_send(fd, buf + total, len - total, ZSOCK_MSG_DONTWAIT);
+            if (w > 0) {
+                total += static_cast<size_t>(w);
+                continue;
+            }
             if (w < 0 && errno == EINTR) {
                 continue;
             }
-            if (w <= 0) {
-                return false;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (dmq::Clock::now() < deadline) {
+                    struct zsock_pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = ZSOCK_POLLOUT;
+                    (void)zsock_poll(&pfd, 1, POLL_SLICE_MS);
+                    continue;
+                }
+                DMQ_LOG_WRN("ZephyrTcpTransport", "send stalled (%u of %u bytes in %u ms), dropping connection",
+                            static_cast<unsigned>(total), static_cast<unsigned>(len),
+                            static_cast<unsigned>(dmq::TCP_SEND_TIMEOUT.count()));
+            } else {
+                DMQ_LOG_WRN("ZephyrTcpTransport", "send error %d, dropping connection", errno);
             }
-            total += static_cast<size_t>(w);
+            (void)zsock_shutdown(fd, ZSOCK_SHUT_RDWR);
+            return false;
         }
         return true;
     }

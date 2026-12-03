@@ -49,6 +49,15 @@ public:
         m_nextFd = 10;
         m_maxSendChunk = 0; // 0 = unlimited
         m_maxRecvChunk = 0; // 0 = unlimited
+        m_sendCapacity = 0; // 0 = unlimited
+    }
+
+    /// Bytes a peer's receive buffer holds before a non-blocking send gets
+    /// EAGAIN (a peer that stops reading fills up). 0 = unlimited.
+    void SetSendCapacity(size_t bytes) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_sendCapacity = bytes;
+        m_cv.notify_all();
     }
 
     void SetChunkLimits(size_t maxSend, size_t maxRecv) {
@@ -124,17 +133,28 @@ public:
         }
     }
 
-    ptrdiff_t Send(int fd, const void* buf, size_t len) {
+    /// @param dontWait MSG_DONTWAIT: with a send capacity set, a full peer
+    ///        buffer returns -1 / EAGAIN (a blocking send ignores the capacity).
+    ptrdiff_t Send(int fd, const void* buf, size_t len, bool dontWait = false) {
         std::lock_guard<std::mutex> lock(m_mtx);
         auto it = m_sockets.find(fd);
-        if (it == m_sockets.end() || !it->second->open || it->second->shutDown) return -1;
-        if (it->second->peerFd < 0 || it->second->peerClosed) return -1;
+        if (it == m_sockets.end() || !it->second->open || it->second->shutDown) { errno = EPIPE; return -1; }
+        if (it->second->peerFd < 0 || it->second->peerClosed) { errno = EPIPE; return -1; }
         auto pit = m_sockets.find(it->second->peerFd);
-        if (pit == m_sockets.end() || !pit->second->open || pit->second->shutDown) return -1;
+        if (pit == m_sockets.end() || !pit->second->open || pit->second->shutDown) { errno = EPIPE; return -1; }
 
         size_t toWrite = len;
         if (m_maxSendChunk > 0 && toWrite > m_maxSendChunk) {
             toWrite = m_maxSendChunk;
+        }
+        if (dontWait && m_sendCapacity > 0) {
+            const size_t used = pit->second->rxBuf.size();
+            const size_t room = (used >= m_sendCapacity) ? 0u : (m_sendCapacity - used);
+            if (room == 0) {
+                errno = EAGAIN;
+                return -1;
+            }
+            toWrite = (std::min)(toWrite, room);
         }
         const auto* bytes = static_cast<const uint8_t*>(buf);
         pit->second->rxBuf.insert(pit->second->rxBuf.end(), bytes, bytes + toWrite);
@@ -195,8 +215,10 @@ public:
     }
 
     /// Generic poll helper: returns count of ready entries and populates revents[i].
+    /// @param events Requested events per fd (only flagOut is looked at); may be null
     int Poll(const int* fds, short* revents, size_t count, int timeoutMs,
-             short flagIn, short flagHup, short flagNval) {
+             short flagIn, short flagHup, short flagNval,
+             const short* events = nullptr, short flagOut = 0) {
         std::unique_lock<std::mutex> lock(m_mtx);
         auto check = [&]() -> int {
             int ready = 0;
@@ -220,6 +242,9 @@ public:
                     }
                     if (s->peerClosed || s->shutDown) {
                         revents[i] = static_cast<short>(revents[i] | flagHup);
+                    }
+                    if (events && flagOut && (events[i] & flagOut) && WritableLocked(*s)) {
+                        revents[i] = static_cast<short>(revents[i] | flagOut);
                     }
                     if (revents[i] != 0) {
                         ++ready;
@@ -292,6 +317,13 @@ public:
     }
 
 private:
+    bool WritableLocked(const SocketEntry& s) const {
+        if (s.peerFd < 0 || s.peerClosed || s.shutDown) return false;
+        auto pit = m_sockets.find(s.peerFd);
+        if (pit == m_sockets.end() || !pit->second->open) return false;
+        return m_sendCapacity == 0 || pit->second->rxBuf.size() < m_sendCapacity;
+    }
+
     std::mutex m_mtx;
     std::condition_variable m_cv;
     std::map<int, std::shared_ptr<SocketEntry>> m_sockets;
@@ -299,6 +331,7 @@ private:
     int m_nextFd = 10;
     size_t m_maxSendChunk = 0;
     size_t m_maxRecvChunk = 0;
+    size_t m_sendCapacity = 0;
 };
 
 } // namespace dmq_tcp_sim
