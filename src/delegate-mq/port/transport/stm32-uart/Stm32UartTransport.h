@@ -12,8 +12,15 @@
 ///   IsrByteStream ring (HAL_UART_RxCpltCallback() calls OnRxCplt()), and
 ///   Receive() sleeps on a semaphore until bytes arrive, so an idle link costs
 ///   nothing. A full ring drops the byte and counts it (GetRxOverflowCount()).
-/// - **Send:** HAL_UART_Transmit(), blocking, at most DMQ_UART_TX_TIMEOUT_MS
-///   per call.
+/// - **Send:** HAL_UART_Transmit_IT(), and the sending thread sleeps until the
+///   frame is out (at most DMQ_UART_TX_TIMEOUT_MS), so other tasks run while
+///   the UART shifts bytes. HAL_UART_TxCpltCallback() -> OnTxCplt() wakes it at
+///   once; without that hook it sees the transfer end within 1 ms (the HAL's
+///   state, checked every 1 ms). Bare metal (no semaphore): HAL_UART_Transmit(),
+///   polled.
+/// - **Reception never stays off:** if re-arming the receive interrupt fails
+///   (HAL_BUSY: the interrupt landed while a Transmit call held the HAL's
+///   handle lock), the next Send() or Receive() re-arms it.
 ///
 /// Receive() returns RECEIVE_NO_DATA after DMQ_UART_RECV_TIMEOUT_MS with no
 /// frame (SetRecvTimeout()). Sizes and timeouts: DMQ_UART_* in
@@ -27,6 +34,9 @@
 ///     { if (g_uartTransportInstance) g_uartTransportInstance->OnRxCplt(); }
 /// extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef* h)
 ///     { if (g_uartTransportInstance) g_uartTransportInstance->OnRxError(); }
+/// // Optional: wakes Send() the moment a frame is out
+/// extern "C" void HAL_UART_TxCpltCallback(UART_HandleTypeDef* h)
+///     { if (g_uartTransportInstance) g_uartTransportInstance->OnTxCplt(); }
 /// @endcode
 /// (check `h` against the transport's UART if other UARTs use these callbacks).
 
@@ -51,6 +61,7 @@
 #include "delegate/DelegateOpt.h"
 #include "port/transport/framed-stream/FramedStreamTransport.h"
 #include "port/transport/framed-stream/IsrByteStream.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -120,7 +131,18 @@ public:
         if (!m_huart)
             return;
         m_rx.PutFromIsr(m_rxByte);   // wakes Receive()
-        HAL_UART_Receive_IT(m_huart, &m_rxByte, 1);
+        if (HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
+            m_rxRearm.store(true, std::memory_order_release);   // Send()/Receive() retry it
+        }
+    }
+
+    /// @brief From HAL_UART_TxCpltCallback(): a transmit finished. Interrupt
+    /// context. Optional: without it, Send() notices within 1 ms.
+    void OnTxCplt()
+    {
+#if defined(DMQ_HAS_SEMAPHORE)
+        m_txDone.Signal();
+#endif
     }
 
     /// @brief From HAL_UART_ErrorCallback(). Interrupt context.
@@ -137,8 +159,10 @@ public:
         __HAL_UART_CLEAR_OREFLAG(m_huart);
         __HAL_UART_CLEAR_NEFLAG(m_huart);
         __HAL_UART_CLEAR_FEFLAG(m_huart);
-        if (m_huart->RxState == HAL_UART_STATE_READY)
-            HAL_UART_Receive_IT(m_huart, &m_rxByte, 1);
+        if (m_huart->RxState == HAL_UART_STATE_READY &&
+            HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
+            m_rxRearm.store(true, std::memory_order_release);
+        }
     }
 
     /// @brief Received bytes dropped because the receive ring was full.
@@ -150,26 +174,70 @@ private:
     // IByteStream
     bool Write(const uint8_t* data, size_t len) override
     {
+#if defined(DMQ_HAS_SEMAPHORE)
+        const auto deadline = dmq::Clock::now() + dmq::UART_TX_TIMEOUT;
+        while (len > 0) {
+            const uint16_t chunk = static_cast<uint16_t>(len > 0xFFFF ? 0xFFFF : len);
+            while (m_txDone.Wait(std::chrono::milliseconds(0))) {}   // a stale completion
+            const HAL_StatusTypeDef rc = HAL_UART_Transmit_IT(m_huart, const_cast<uint8_t*>(data), chunk);
+            RearmRxIfNeeded();
+            if (rc != HAL_OK)
+                return false;
+            // Sleep until the frame is out: OnTxCplt() wakes this at once;
+            // without it, the HAL's state is checked every 1 ms
+            while (m_huart->gState != HAL_UART_STATE_READY) {
+                if (dmq::Clock::now() >= deadline) {
+                    (void)HAL_UART_AbortTransmit(m_huart);
+                    return false;
+                }
+                (void)m_txDone.Wait(std::chrono::milliseconds(1));
+            }
+            data += chunk;
+            len -= chunk;
+        }
+        return true;
+#else
+        // Bare metal: no semaphore to sleep on, so the HAL's polled transmit
         const uint32_t timeout = static_cast<uint32_t>(dmq::UART_TX_TIMEOUT.count());
         while (len > 0) {
             const uint16_t chunk = static_cast<uint16_t>(len > 0xFFFF ? 0xFFFF : len);
-            if (HAL_UART_Transmit(m_huart, const_cast<uint8_t*>(data), chunk, timeout) != HAL_OK)
+            const HAL_StatusTypeDef rc = HAL_UART_Transmit(m_huart, const_cast<uint8_t*>(data), chunk, timeout);
+            RearmRxIfNeeded();
+            if (rc != HAL_OK)
                 return false;
             data += chunk;
             len -= chunk;
         }
         return true;
+#endif
     }
 
     int Read(uint8_t* buf, size_t len, dmq::Duration timeout) override
     {
+        RearmRxIfNeeded();
         return m_rx.Read(buf, len, timeout);
+    }
+
+    /// @brief Re-arm reception that an interrupt couldn't (HAL_BUSY). Task context.
+    void RearmRxIfNeeded()
+    {
+        if (m_rxRearm.load(std::memory_order_acquire) && m_receiving && m_huart) {
+            m_rxRearm.store(false, std::memory_order_release);
+            if (m_huart->RxState == HAL_UART_STATE_READY &&
+                HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
+                m_rxRearm.store(true, std::memory_order_release);   // try again next time
+            }
+        }
     }
 
     UART_HandleTypeDef* m_huart = nullptr;
     bool m_receiving = false;  ///< Create() started reception; Close() stops it
     uint8_t m_rxByte = 0;      ///< The HAL's one-byte receive target
     IsrByteStream<> m_rx;      ///< Interrupt -> Receive()
+    std::atomic<bool> m_rxRearm{ false };   ///< An interrupt couldn't re-arm reception
+#if defined(DMQ_HAS_SEMAPHORE)
+    dmq::Semaphore m_txDone;   ///< OnTxCplt() -> Write()
+#endif
 };
 
 } // namespace dmq::transport

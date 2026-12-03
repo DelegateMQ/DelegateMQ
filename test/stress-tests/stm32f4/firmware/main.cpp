@@ -698,6 +698,14 @@ extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
         g_uartTransportInstance->OnRxError();
 }
 
+// Wakes Stm32UartTransport's Send() the moment a frame is out (without it,
+// Send() notices within 1 ms)
+extern "C" void HAL_UART_TxCpltCallback(UART_HandleTypeDef* huart)
+{
+    if (g_uartTransportInstance && huart->Instance == USART6)
+        g_uartTransportInstance->OnTxCplt();
+}
+
 extern "C" void TIM6_DAC_IRQHandler(void)
 {
     HAL_TIM_IRQHandler(&htim6);
