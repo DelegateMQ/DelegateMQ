@@ -153,7 +153,24 @@ private:
             int rc = ITransport::RECEIVE_NO_DATA;
             bool routedToOther = false;
             {
-                const dmq::LockGuard<dmq::Mutex> rxLock(m_rxMutex);
+                // One endpoint at a time reads the controller, for both. If the
+                // other one holds the lock, it routes our frames into our ring
+                // and signals us: wait for that, not for the lock. Waiting for
+                // the lock starves us when the reader blocks in RecvFrame() with
+                // it held and loops straight back to it (equal priorities, no
+                // yield between unlock and lock): found with both LinkNodes in
+                // RecvMode::INTERNAL_BLOCKING on an H755.
+                if (!m_rxMutex.try_lock()) {
+                    if (timeoutMs == 0u || dmq::Clock::now() >= deadline) {
+                        return PopFor(idx, out) ? 0 : ITransport::RECEIVE_NO_DATA;
+                    }
+                    WaitForRoute(idx);
+                    if (PopFor(idx, out)) {
+                        return 0;
+                    }
+                    continue;
+                }
+                const RxUnlock rxUnlock{ m_rxMutex };
                 // Re-check ring after acquiring m_rxMutex in case peer just pumped our frame
                 if (PopFor(idx, out)) {
                     return 0;
@@ -211,12 +228,7 @@ private:
                 // Block briefly on our own semaphore (NOT just yield()) so a higher-priority
                 // task on a preemptive RTOS (e.g. FreeRTOS) actually lets a lower-priority
                 // peer task run, while waking immediately if the peer routes a reply back.
-#if defined(DMQ_HAS_SEMAPHORE)
-                auto& mySem = (idx == 0) ? m_semA : m_semB;
-                (void)mySem.Wait(std::chrono::milliseconds(1));
-#else
-                dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
-#endif
+                WaitForRoute(idx);
                 if (PopFor(idx, out)) {
                     return 0;
                 }
@@ -229,6 +241,24 @@ private:
                 return ITransport::RECEIVE_NO_DATA;
             }
         }
+    }
+
+    /// Unlocks m_rxMutex when RecvFor() leaves the block it took it in
+    struct RxUnlock {
+        dmq::Mutex& m;
+        ~RxUnlock() { m.unlock(); }
+    };
+
+    /// Wait up to 1 ms for the other endpoint to route a frame to `idx`
+    void WaitForRoute(int idx)
+    {
+#if defined(DMQ_HAS_SEMAPHORE)
+        auto& mySem = (idx == 0) ? m_semA : m_semB;
+        (void)mySem.Wait(std::chrono::milliseconds(1));
+#else
+        (void)idx;
+        dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+#endif
     }
 
     ICanBus& m_phy;

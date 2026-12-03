@@ -756,6 +756,7 @@ namespace dmq
     // NullMutex satisfies BasicLockable; PortableLockGuard compiles to nothing meaningful.
     struct NullMutex {
         void lock() {}
+        bool try_lock() { return true; }
         void unlock() {}
     };
     using Mutex = NullMutex;
