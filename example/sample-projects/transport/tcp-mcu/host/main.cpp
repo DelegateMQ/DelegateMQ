@@ -22,6 +22,9 @@
 ///   6. CLIENT mode on the board: it connects back to this PC (port 9302).
 ///   7. LinkNode on both ends: 50 RELIABLE DataBus values each way and 20
 ///      ServiceLink requests over TCP.
+///   8. Link supervision: heartbeats on both ends, then this end's connection
+///      is dropped: OnLinkStateChanged reports it down, SetReconnect()
+///      reconnects on its own, and requests flow again.
 ///
 /// Exits 0 and prints "TCP-MCU HOST: ALL TESTS PASSED" when every test passes.
 
@@ -505,6 +508,20 @@ void TestLinkNode()
 
     link->Services().AddService<int, int>(SERVICE_ID, serInt, serInt);
 
+    // Test 8's supervision: heartbeats (the board sends them too), and
+    // reconnect by calling Create() again while the link is down
+    std::atomic<int> ups{ 0 };
+    std::atomic<int> downs{ 0 };
+    auto stateConn = link->OnLinkStateChanged.Connect(dmq::MakeDelegate(
+        std::function<void(const dmq::xstring&, bool)>([&](const dmq::xstring&, bool up) {
+            (up ? ups : downs).fetch_add(1);
+        })));
+    link->SetHeartbeat(500ms, 2000ms);
+    Link* linkPtr = link.get();
+    link->SetReconnect(dmq::MakeDelegate(std::function<int()>([linkPtr] {
+        return linkPtr->GetTransport().Create(HostTcp::Type::CLIENT, g_boardIp, LINK_PORT);
+    })), 500ms);
+
     if (!link->Start("Board", Link::RecvMode::INTERNAL_THREAD)) {
         Report(false, "7 LinkNode", "Start() failed");
         return;
@@ -545,14 +562,42 @@ void TestLinkNode()
         }
     }
 
+    const int failuresBefore8 = deliveryFailed.load();
+
+    // 8. Drop the connection under the running LinkNode
+    auto waitFor = [](auto pred, std::chrono::milliseconds timeout) {
+        const auto end = std::chrono::steady_clock::now() + timeout;
+        while (!pred() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(20ms);
+        return pred();
+    };
+    const bool upBefore = waitFor([&] { return link->IsLinkUp(); }, 3000ms);
+    const int upsBefore = ups.load();
+    link->GetTransport().Close();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool wentDown = waitFor([&] { return !link->IsLinkUp(); }, 3000ms);
+    const bool cameBack = waitFor([&] { return link->IsLinkUp(); }, 15000ms);
+    const double backMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    int rpcAfter = 0;
+    for (int i = 0; i < 5; ++i) {
+        auto rep = link->Services().Request<int, int>(SERVICE_ID, 100 + i, std::chrono::milliseconds(3000));
+        if (rep && *rep.value == (100 + i) * 5 + 2) ++rpcAfter;
+    }
+
     link->Stop();
     DataBus::ResetForTesting();
 
     char detail[200];
     std::snprintf(detail, sizeof(detail),
                   "%zu/%d RELIABLE values round-tripped in order, %d/20 service replies (avg %.1f ms), delivery failures %d",
-                  got, N, rpcOk, rpcMs / 20.0, deliveryFailed.load());
-    Report(topicsOk && rpcOk == 20 && deliveryFailed.load() == 0, "7 LinkNode + ServiceLink", detail);
+                  got, N, rpcOk, rpcMs / 20.0, failuresBefore8);
+    Report(topicsOk && rpcOk == 20 && failuresBefore8 == 0, "7 LinkNode + ServiceLink", detail);
+
+    std::snprintf(detail, sizeof(detail),
+                  "link up=%s, down after drop=%s, reconnected=%s in %.0f ms, %d/5 requests after, %d down / %d up events",
+                  upBefore ? "yes" : "NO", wentDown ? "yes" : "NO", cameBack ? "yes" : "NO", backMs,
+                  rpcAfter, downs.load(), ups.load());
+    Report(upBefore && wentDown && cameBack && rpcAfter == 5 && ups.load() == upsBefore + 1,
+           "8 link supervision (heartbeat + reconnect)", detail);
 }
 
 std::atomic<bool> g_timerExit{ false };

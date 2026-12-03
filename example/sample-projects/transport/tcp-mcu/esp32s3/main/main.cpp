@@ -11,6 +11,8 @@
 ///   transport to the PC (port 9302) that echoes until ID_BYE.
 /// - LinkNode<ArmLwipTcpTransport> SERVER on port 9301: "pc/value" in,
 ///   "mcu/value" (value + 1000) out RELIABLE, and service 501 (x * 5 + 2).
+///   Heartbeats every 500 ms; each link state change prints "TCPMCU LINK up"
+///   or "TCPMCU LINK down".
 ///
 /// Prints "TCPMCU READY ip=<address>" once both servers listen, then a
 /// statistics line every 5 s.
@@ -158,6 +160,11 @@ RequestResult<int> Compute(const int& x)
     return x * 5 + 2;
 }
 
+void OnLinkState(const dmq::xstring& peer, bool up)
+{
+    printf("TCPMCU LINK %s (%s)\n", up ? "up" : "down", peer.c_str());
+}
+
 void OnPcValue(const int& v)
 {
     g_linkValues.fetch_add(1);
@@ -191,6 +198,10 @@ extern "C" void app_main(void)
     link.Send<int>(MCU_VALUE, RID_MCU_VALUE, serInt, Reliability::RELIABLE);
     static auto valueConn = DataBus::Subscribe<int>(PC_VALUE, &OnPcValue);
     static auto failConn = link.OnDeliveryFailed.Connect(dmq::MakeDelegate(&OnDeliveryFailed));
+    static auto stateConn = link.OnLinkStateChanged.Connect(dmq::MakeDelegate(&OnLinkState));
+    // A silent PC (unplugged, Wi-Fi gone) is noticed within 2 s. A TCP server
+    // needs no SetReconnect(): it accepts the PC's next connection on its own.
+    link.SetHeartbeat(std::chrono::milliseconds(500), std::chrono::milliseconds(2000));
     link.Services().AddService<int, int>(SERVICE_ID, serInt, serInt);
     link.Services().Serve<int, int>(SERVICE_ID, dmq::MakeDelegate(&Compute));
     if (!link.Start("PC", Link::RecvMode::INTERNAL_THREAD)) {

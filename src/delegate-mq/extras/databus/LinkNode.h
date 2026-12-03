@@ -99,7 +99,86 @@ struct HasLinkNodeTransportApi<T, std::void_t<
     decltype(std::declval<T&>().SetTransportMonitor(
         static_cast<dmq::transport::ITransportMonitor*>(nullptr))),
     decltype(std::declval<T&>().Close())>> : std::true_type {};
+
+/// True if a transport reports its peer connection (the TCP transports).
+template <typename T, typename = void>
+struct HasIsConnected : std::false_type {};
+
+template <typename T>
+struct HasIsConnected<T, std::void_t<decltype(std::declval<T&>().IsConnected())>> : std::true_type {};
+
+/// Milliseconds as a 32-bit count (wrap-safe unsigned differences, no 64-bit atomics).
+inline uint32_t LinkNowMs()
+{
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        dmq::Clock::now().time_since_epoch()).count());
+}
+
+/// @brief Sits between LinkNode's transport and its receive Participant.
+/// @details Records when the last frame arrived (ACKs included), consumes
+/// heartbeat frames, and while the transport reports itself disconnected turns
+/// its receive errors into "no data": the link state reports that once,
+/// instead of an ERR_TRANSPORT_RECEIVE on every poll. Not a template, so it
+/// adds no code per LinkNode instantiation.
+class LinkRxTap : public dmq::transport::ITransport
+{
+public:
+    void Init(dmq::transport::ITransport* inner, bool (*isConnected)(void*), void* ctx)
+    {
+        m_inner = inner;
+        m_isConnected = isConnected;
+        m_ctx = ctx;
+        ResetRx();
+    }
+
+    void ResetRx() { m_rxSeen.store(false, std::memory_order_relaxed); }
+    bool RxSeen() const { return m_rxSeen.load(std::memory_order_acquire); }
+    uint32_t LastRxMs() const { return m_lastRxMs.load(std::memory_order_acquire); }
+
+    int Send(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header) override
+    {
+        return m_inner ? m_inner->Send(os, header) : -1;
+    }
+
+    int Receive(dmq::ByteReader& is, dmq::transport::DmqHeader& header) override
+    {
+        if (!m_inner) {
+            return -1;
+        }
+        // Before as well as after: a call that started on a dropped connection
+        // can return its error after a reconnect has completed
+        const bool connectedBefore = !m_isConnected || m_isConnected(m_ctx);
+        const int rc = m_inner->Receive(is, header);
+        if (rc == 0) {
+            m_lastRxMs.store(LinkNowMs(), std::memory_order_release);
+            m_rxSeen.store(true, std::memory_order_release);
+            if (header.GetId() == LINK_HEARTBEAT_REMOTE_ID) {
+                // Consumed: the Participant ignores ACK-id frames
+                header = dmq::transport::DmqHeader(dmq::ACK_REMOTE_ID, header.GetSeqNum());
+                is.assign(nullptr, 0);
+            }
+            return 0;
+        }
+        if (rc < 0 && m_isConnected && (!connectedBefore || !m_isConnected(m_ctx))) {
+            return RECEIVE_NO_DATA;   // known down: reported by OnLinkStateChanged
+        }
+        return rc;
+    }
+
+    /// DelegateRemoteId of LinkNode heartbeat frames (empty payload)
+    static constexpr dmq::DelegateRemoteId LINK_HEARTBEAT_REMOTE_ID = 0xFFFA;
+
+private:
+    dmq::transport::ITransport* m_inner = nullptr;
+    bool (*m_isConnected)(void*) = nullptr;
+    void* m_ctx = nullptr;
+    std::atomic<uint32_t> m_lastRxMs{ 0 };
+    std::atomic<bool> m_rxSeen{ false };
+};
 } // namespace detail
+
+/// DelegateRemoteId reserved for LinkNode heartbeats (see LinkNode::SetHeartbeat())
+inline constexpr dmq::DelegateRemoteId LINK_HEARTBEAT_REMOTE_ID = detail::LinkRxTap::LINK_HEARTBEAT_REMOTE_ID;
 
 /// @brief Single-peer DataBus link node for any full-duplex ITransport.
 template <typename Transport, size_t MaxTopics = dmq::NETWORK_NODE_MAX_TOPICS>
@@ -147,6 +226,13 @@ public:
     /// because the send thread queue is full (FullPolicy::DROP).
     dmq::Signal<void(size_t)> OnSendDropped;
 
+    /// Fired on the send thread when the link goes up or down: (peerName, up).
+    /// Up means the transport reports its peer connected (transports with
+    /// IsConnected(), e.g. TCP; others count as connected) and, with a
+    /// heartbeat set, a frame arrived within its timeout. Also fired with
+    /// `false` by Stop() if the link was up.
+    dmq::Signal<void(const dmq::xstring&, bool)> OnLinkStateChanged;
+
     /// Who drives the receive path.
     enum class RecvMode {
         INTERNAL_THREAD, ///< LinkNode starts its own timer-driven receive thread.
@@ -163,6 +249,14 @@ public:
         , m_sendThread(m_txName.data(), dmq::DEFAULT_QUEUE_SIZE, dmq::os::FullPolicy::DROP)
         , m_recvThread(m_rxName.data(), dmq::DEFAULT_QUEUE_SIZE, dmq::os::FullPolicy::DROP)
     {
+        // Mid-range by default, below the network stack's own tasks: an RTOS
+        // port's default is near the top (FreeRTOS: configMAX_PRIORITIES - 2,
+        // level with ESP-IDF's Wi-Fi task and above lwIP's tcpip task), where a
+        // busy link starves the stack it sends through. NORMAL is 12 of 24 on
+        // ESP-IDF, 3 of 6 on a 7-priority STM32 build. Set your own with
+        // GetSendThread()/GetRecvThread().SetPriority() after construction.
+        (void)m_sendThread.SetPriority(dmq::os::ThreadPriority::NORMAL);
+        (void)m_recvThread.SetPriority(dmq::os::ThreadPriority::NORMAL);
     }
 
     ~LinkNode() { Stop(); }
@@ -192,6 +286,54 @@ public:
     /// @brief Request/reply on this link (see ServiceLink.h), as NetworkNode::Services():
     ///        set up before or after Start(); requests and replies go out RELIABLE.
     ServiceLink& Services() { return m_services; }
+
+    /// @brief True while the link is up (see OnLinkStateChanged). False before
+    ///        Start(), after Stop(), and until the first check after Start()
+    ///        (one monitor period).
+    bool IsLinkUp() const { return m_linkUp.load(std::memory_order_acquire); }
+
+    /// @brief Send a heartbeat every `interval`, and treat the link as down when
+    ///        nothing (no message, ACK or heartbeat) arrives for `timeout`.
+    /// @details Detects a peer that went silent without closing: a powered-off
+    ///          board, a pulled cable, a lost Wi-Fi association (TCP alone can
+    ///          take hours to notice). Works on any transport. Enable it on both
+    ///          ends: a heartbeat is an empty frame with
+    ///          `LINK_HEARTBEAT_REMOTE_ID` (0xFFFA), which a peer that is not a
+    ///          LinkNode reports as ERR_NO_DISPATCHER. The transport ACKs each
+    ///          heartbeat, so a peer that only ACKs still counts as alive.
+    ///          Checked every monitor period (Start()'s `monitorPeriod`).
+    /// @param interval Zero turns heartbeats off (the default).
+    /// @param timeout  Zero means 3 x interval.
+    void SetHeartbeat(dmq::Duration interval, dmq::Duration timeout = dmq::Duration::zero())
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        const auto ivMs = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
+        const auto toMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
+        m_hbIntervalMs = (ivMs > 0) ? static_cast<uint32_t>(ivMs) : 0u;
+        m_hbTimeoutMs = (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
+    }
+
+    /// @brief Reopen the transport while the link is down, every `retryInterval`.
+    /// @details `reopen` calls the transport's Create() again (the LinkNode keeps
+    ///          running; topics, services and pending retries carry over) and
+    ///          returns 0 on success, e.g. a TCP client reconnecting:
+    ///          `link.SetReconnect(dmq::MakeDelegate(std::function<int()>(
+    ///              [&]{ return link.GetTransport().Create(Tcp::Type::CLIENT, ip, port); })));`
+    ///          Attempts start as soon as the link goes down. Use it on the side
+    ///          that connects (a TCP client, a serial port), not on a TCP server,
+    ///          which accepts a new client on its own.
+    /// @note `reopen` runs on the link's send thread, which sends nothing
+    ///       while it runs: a blocking connect (lwIP, Winsock: up to about 20 s
+    ///       to an unreachable host) delays retries and request timeouts too.
+    ///       Pass an empty delegate to turn reconnecting off.
+    void SetReconnect(dmq::UnicastDelegate<int()> reopen,
+                      dmq::Duration retryInterval = std::chrono::seconds(1))
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        m_reopen = std::move(reopen);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(retryInterval).count();
+        m_retryIntervalMs = (ms > 0) ? static_cast<uint32_t>(ms) : 1000u;
+    }
 
     /// @brief Wire the reliability stack, register with DataBus, and start link threads.
     /// @param peerName        Name of the remote peer, passed to status signals and logs.
@@ -241,7 +383,14 @@ public:
 
             // One inbound participant (all incoming topics) and one outbound
             // participant per reliability tier -- all sharing the one transport.
-            m_rxParticipant         = dmq::xmake_shared<Participant>(m_transport);
+            // The receive Participant reads through m_rxTap (frame times,
+            // heartbeats, quiet errors while disconnected)
+            m_rxTap.Init(&m_transport, &LinkNode::TransportConnectedThunk, this);
+            m_linkUp.store(false, std::memory_order_release);
+            m_hbDispatcher.SetTransport(&m_transport);
+            m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;   // first heartbeat at once
+            m_reopenAttempts = 0;
+            m_rxParticipant         = dmq::xmake_shared<Participant>(m_rxTap);
             m_reliableParticipant   = dmq::xmake_shared<Participant>(m_reliable);
             m_unreliableParticipant = dmq::xmake_shared<Participant>(m_transport);
 
@@ -383,6 +532,13 @@ public:
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             m_stoppingInProgress = false;
+        }
+
+        // The send thread (the only other writer) has exited: a plain
+        // load/store, no atomic read-modify-write (none on Cortex-M0)
+        if (m_linkUp.load(std::memory_order_acquire)) {
+            m_linkUp.store(false, std::memory_order_release);
+            OnLinkStateChanged(peerName, false);
         }
 
         if (droppedRetries > 0 || droppedPending > 0) {
@@ -540,6 +696,97 @@ private:
             return;
         m_monitor.Process();
         m_services.ProcessTimeouts();
+        SuperviseLink();
+    }
+
+    static bool TransportConnectedThunk(void* self)
+    {
+        return static_cast<LinkNode*>(self)->TransportConnected();
+    }
+
+    bool TransportConnected()
+    {
+        if constexpr (detail::HasIsConnected<Transport>::value) {
+            return m_transport.IsConnected();
+        } else {
+            return true;   // no connection concept (UART, CAN, shared memory): heartbeats tell
+        }
+    }
+
+    /// @brief Heartbeats, link state and reconnects. Send thread, every monitor period.
+    void SuperviseLink()
+    {
+        uint32_t hbIntervalMs = 0;
+        uint32_t hbTimeoutMs = 0;
+        uint32_t retryMs = 0;
+        dmq::UnicastDelegate<int()> reopen;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            hbIntervalMs = m_hbIntervalMs;
+            hbTimeoutMs = m_hbTimeoutMs;
+            retryMs = m_retryIntervalMs;
+            reopen = m_reopen;
+        }
+        uint32_t now = detail::LinkNowMs();
+
+        if (hbIntervalMs > 0u && static_cast<uint32_t>(now - m_lastHbSentMs) >= hbIntervalMs) {
+            m_lastHbSentMs = now;
+            (void)m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable, own seq
+        }
+
+        const bool connected = TransportConnected();
+        bool fresh = true;
+        if (hbIntervalMs > 0u) {
+            // Signed age: the receive thread can stamp a frame after `now` was
+            // read (the heartbeat send above takes time). Unsigned, that newer
+            // stamp wraps to ~49 days and a busy link looks silent.
+            now = detail::LinkNowMs();
+            const int32_t age = static_cast<int32_t>(now - m_rxTap.LastRxMs());
+            fresh = m_rxTap.RxSeen() && age <= static_cast<int32_t>(hbTimeoutMs);
+        }
+        const bool up = connected && fresh;
+
+        if (up != m_linkUp.load(std::memory_order_acquire)) {
+            m_linkUp.store(up, std::memory_order_release);
+            if (up) {
+                DMQ_LOG_INF("LinkNode", "[%s] link up", m_peerName.c_str());
+                m_reopenAttempts = 0;
+            } else if (!connected) {
+                DMQ_LOG_WRN("LinkNode", "[%s] link down: transport disconnected", m_peerName.c_str());
+            } else {
+                DMQ_LOG_WRN("LinkNode", "[%s] link down: nothing received for %u ms",
+                            m_peerName.c_str(), static_cast<unsigned>(hbTimeoutMs));
+            }
+            if (!up) {
+                m_lastReopenMs = now;
+                m_reopenWaitMs = 0;               // first reconnect attempt at once
+            }
+            OnLinkStateChanged(m_peerName, up);
+        }
+
+        if (!up && reopen && static_cast<uint32_t>(now - m_lastReopenMs) >= m_reopenWaitMs) {
+            ++m_reopenAttempts;
+            const int rc = reopen();
+            now = detail::LinkNowMs();
+            m_lastReopenMs = now;
+            if (rc == 0) {
+                DMQ_LOG_INF("LinkNode", "[%s] transport reopened (attempt %u)",
+                            m_peerName.c_str(), static_cast<unsigned>(m_reopenAttempts));
+                m_rxTap.ResetRx();                        // up again once the peer is heard
+                m_lastHbSentMs = now - hbIntervalMs;      // and greet it at once
+                // Give the new connection a heartbeat timeout to hear the peer
+                // before tearing it down for another attempt
+                m_reopenWaitMs = (hbTimeoutMs > retryMs) ? hbTimeoutMs : retryMs;
+            } else {
+                m_reopenWaitMs = retryMs;
+            }
+            if (rc != 0 && (m_reopenAttempts == 1u || (m_reopenAttempts % 30u) == 0u)) {
+                // Rate-limited: the first failure, then every 30th
+                DMQ_LOG_WRN("LinkNode", "[%s] reopen failed (rc=%d, attempt %u), retrying every %u ms",
+                            m_peerName.c_str(), rc, static_cast<unsigned>(m_reopenAttempts),
+                            static_cast<unsigned>(retryMs));
+            }
+        }
     }
 
     void HandleCapExceeded(size_t n)
@@ -583,6 +830,7 @@ private:
     }
 
     Transport                       m_transport;
+    detail::LinkRxTap               m_rxTap;       // m_rxParticipant reads through it
     TransportMonitor                m_monitor;
     RetryMonitor                    m_retry;       // Init(m_transport, m_monitor)
     ReliableTransport               m_reliable;    // Init(m_transport, m_retry)
@@ -615,6 +863,21 @@ private:
     dmq::ScopedConnection   m_deliveryFailedConn;
 
     dmq::xstring            m_peerName;
+
+    // Link supervision. Settings guarded by m_mutex; the rest is touched only
+    // on the send thread (SuperviseLink()) or in Start() before it runs.
+    std::atomic<bool>           m_linkUp{ false };
+    uint32_t                    m_hbIntervalMs = 0;
+    uint32_t                    m_hbTimeoutMs = 0;
+    uint32_t                    m_retryIntervalMs = 1000;
+    dmq::UnicastDelegate<int()> m_reopen;
+    dmq::Dispatcher             m_hbDispatcher;    // heartbeats share the global sequence counter
+    dmq::ByteWriter             m_hbWriter;        // empty payload
+    uint32_t                    m_lastHbSentMs = 0;
+    uint32_t                    m_lastReopenMs = 0;
+    uint32_t                    m_reopenWaitMs = 0;
+    uint32_t                    m_reopenAttempts = 0;
+
     bool                    m_running = false;
     bool                    m_stoppingInProgress = false;
     mutable dmq::RecursiveMutex m_mutex;

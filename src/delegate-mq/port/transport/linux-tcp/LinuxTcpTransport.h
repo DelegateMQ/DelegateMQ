@@ -223,6 +223,17 @@ public:
         }
     }
 
+    /// @brief True if a CLIENT is connected, or a SERVER has at least one client.
+    /// @note A connection is known lost once Receive() sees it close.
+    bool IsConnected()
+    {
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        if (m_type == Type::CLIENT) {
+            return m_connFd >= 0;
+        }
+        return !m_serverClients.empty();
+    }
+
     void SetTransportMonitor(ITransportMonitor* tm) {
         m_transportMonitor = tm;
     }
