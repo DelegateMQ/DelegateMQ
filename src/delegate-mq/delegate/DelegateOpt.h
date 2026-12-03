@@ -624,6 +624,10 @@ namespace dmq
     inline constexpr uint32_t CAN_CF_TIMEOUT_MS = DMQ_CAN_CF_TIMEOUT_MS;
     inline constexpr uint8_t CAN_BLOCK_SIZE = DMQ_CAN_BLOCK_SIZE;
     inline constexpr uint8_t CAN_STMIN_MS = DMQ_CAN_STMIN_MS;
+    /// Completed messages IsoTpTransport holds for Receive() (DMQ_CAN_RX_QUEUE_DEPTH).
+    inline constexpr size_t CAN_RX_QUEUE_DEPTH = DMQ_CAN_RX_QUEUE_DEPTH;
+    static_assert(DMQ_CAN_RX_QUEUE_DEPTH >= 2,
+        "DMQ_CAN_RX_QUEUE_DEPTH must be at least 2 (Send() and Receive() can each complete a message)");
     static_assert(DMQ_CAN_MAX_PAYLOAD > 0 && DMQ_CAN_MAX_PAYLOAD <= 4085,
         "DMQ_CAN_MAX_PAYLOAD must be 1 to 4085 (4095 - 10-byte DmqHeader)");
 

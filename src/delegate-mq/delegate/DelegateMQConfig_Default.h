@@ -290,6 +290,12 @@
 #ifndef DMQ_CAN_STMIN_MS
     #define DMQ_CAN_STMIN_MS                0
 #endif
+// Completed messages an IsoTpTransport holds for Receive() (at least 2: a
+// Send() waiting for Flow Control and Receive() can each complete one).
+// Each slot is DMQ_CAN_MAX_PAYLOAD + 10 bytes.
+#ifndef DMQ_CAN_RX_QUEUE_DEPTH
+    #define DMQ_CAN_RX_QUEUE_DEPTH          2
+#endif
 
 // Maximum number of distinct fixed-block allocator buckets (heap-blocks mode only).
 // Each unique power-of-two allocation size gets one bucket. Most applications use

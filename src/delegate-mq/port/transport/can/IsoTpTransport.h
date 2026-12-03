@@ -24,6 +24,11 @@
 ///   `Receive()` threads, `SetTransportMonitor()`, `Close()`, `SetRecvTimeout()`,
 ///   and `SetRecvErrorHandler()`. Zero heap allocation, zero libatomic RMWs,
 ///   works on bare metal, RTOS, Linux, and Windows.
+/// - **Receive queue:** a `Send()` waiting for Flow Control reads the bus when
+///   no `Receive()` is, and can complete incoming messages. They wait in a queue
+///   of `RxQueueDepth` messages (`DMQ_CAN_RX_QUEUE_DEPTH`, >= 2) for `Receive()`.
+///   `Send()` stops reading while the queue is full; a message that still finds
+///   it full is dropped and reported (`CAN_ERR_RX_QUEUE_FULL`, `GetRxQueueDropCount()`).
 
 #include "../../../delegate/DelegateOpt.h"
 #include "../../../delegate/UnicastDelegate.h"
@@ -48,12 +53,15 @@
 namespace dmq::transport {
 
 /// @brief ISO 15765-2 (ISO-TP) point-to-point CAN / CAN-FD transport.
-/// @tparam MaxPayload Maximum DelegateMQ payload bytes (1..4085; default DMQ_CAN_MAX_PAYLOAD).
-template <size_t MaxPayload = dmq::CAN_MAX_PAYLOAD>
+/// @tparam MaxPayload   Maximum DelegateMQ payload bytes (1..4085; default DMQ_CAN_MAX_PAYLOAD).
+/// @tparam RxQueueDepth Completed messages held for Receive() (>= 2; default DMQ_CAN_RX_QUEUE_DEPTH).
+template <size_t MaxPayload = dmq::CAN_MAX_PAYLOAD, size_t RxQueueDepth = dmq::CAN_RX_QUEUE_DEPTH>
 class IsoTpTransport : public ITransport
 {
     static_assert(MaxPayload > 0 && MaxPayload <= (4095u - DmqHeader::HEADER_SIZE),
         "IsoTpTransport MaxPayload must be 1 to 4085 (12-bit ISO-TP limit minus 10-byte DmqHeader)");
+    static_assert(RxQueueDepth >= 2,
+        "IsoTpTransport RxQueueDepth must be at least 2: Send() and Receive() can each complete a message at once");
 
 public:
     static constexpr size_t MAX_FRAME_SIZE = DmqHeader::HEADER_SIZE + MaxPayload;
@@ -96,8 +104,8 @@ public:
         }
 
         ResetRxStateLocked();
-        m_hasCompleted = false;
-        m_completedLen = 0u;
+        m_cqHead = 0u;
+        m_cqCount = 0u;
         m_recvSeen = false;
         m_fcReady = false;
         m_fcWaiting = false;
@@ -134,8 +142,8 @@ public:
 
         m_bus = nullptr;
         ResetRxStateLocked();
-        m_hasCompleted = false;
-        m_completedLen = 0u;
+        m_cqHead = 0u;
+        m_cqCount = 0u;
         m_recvSeen = false;
         m_fcReady = false;
         m_fcWaiting = false;
@@ -185,6 +193,8 @@ public:
     uint32_t GetRxFrameCount()   const { return m_rxFrames.load(std::memory_order_relaxed); }
     uint32_t GetSendErrorCount() const { return m_sendErrors.load(std::memory_order_relaxed); }
     uint32_t GetRecvErrorCount() const { return m_recvErrors.load(std::memory_order_relaxed); }
+    /// Messages dropped because DMQ_CAN_RX_QUEUE_DEPTH completed messages were already waiting
+    uint32_t GetRxQueueDropCount() const { return m_rxQueueDrops.load(std::memory_order_relaxed); }
 
     /// @brief Segment and transmit one DMQ message (DmqHeader + payload) using ISO-TP.
     int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
@@ -410,13 +420,22 @@ public:
 
                     CanFrame frame{};
                     int rrc = RECEIVE_NO_DATA;
+                    bool pumped = true;
+                    CanError pumpErr = static_cast<CanError>(0);
                     {
+                        // Read and process under one lock: a Send() waiting for
+                        // Flow Control may also read the bus, and frames must be
+                        // processed in the order they were read (a CF handled
+                        // before the one read just ahead of it is a sequence error)
                         const dmq::LockGuard<dmq::Mutex> pollLock(m_rxPollMutex);
                         if (m_closing.load(std::memory_order_acquire)) {
                             leaveRecv();
                             return CAN_ERR_CLOSED;
                         }
                         rrc = bus->RecvFrame(frame, sliceMs);
+                        if (rrc == 0) {
+                            pumped = PumpRxFrame(bus, frame, pumpErr);
+                        }
                     }
 
                     if (rrc == RECEIVE_NO_DATA) {
@@ -431,8 +450,7 @@ public:
                         return CAN_ERR_CLOSED;
                     }
 
-                    CanError pumpErr = static_cast<CanError>(0);
-                    if (!PumpRxFrame(bus, frame, pumpErr)) {
+                    if (!pumped) {
                         hasError = true;
                         errCode = pumpErr;
                         break;
@@ -618,12 +636,17 @@ private:
                 bool deferToRecv = m_recvActive.load(std::memory_order_acquire);
                 if (!deferToRecv) {
                     const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-                    if (m_recvSeen) {
+                    if (m_cqCount >= RxQueueDepth) {
+                        // Receive queue full: reading another frame could complete
+                        // a message with nowhere to go. Wait for Receive() to drain
+                        // it (with no Receive() at all this ends in FC timeout).
+                        deferToRecv = true;
+                    } else if (m_recvSeen) {
                         const auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now - m_lastRecvExit).count();
                         // Give an active Receive() loop time to re-enter between calls so
-                        // Send() does not hijack RX polling or overwrite an unconsumed message.
-                        if (idleMs < 5 || (m_hasCompleted && idleMs < 50)) {
+                        // Send() does not hijack RX polling from it.
+                        if (idleMs < 5 || (m_cqCount > 0u && idleMs < 50)) {
                             deferToRecv = true;
                         }
                     }
@@ -644,16 +667,21 @@ private:
                     // No Receive() thread is polling; pump the bus directly
                     CanFrame frame{};
                     int rrc = RECEIVE_NO_DATA;
+                    bool pumped = true;
+                    CanError pumpErr = static_cast<CanError>(0);
                     {
+                        // Read and process under one lock (see Receive())
                         const dmq::LockGuard<dmq::Mutex> pollLock(m_rxPollMutex);
                         if (m_closing.load(std::memory_order_acquire)) {
                             return CAN_ERR_CLOSED;
                         }
                         rrc = bus->RecvFrame(frame, sliceMs);
+                        if (rrc == 0) {
+                            pumped = PumpRxFrame(bus, frame, pumpErr);
+                        }
                     }
                     if (rrc == 0) {
-                        CanError pumpErr = static_cast<CanError>(0);
-                        if (!PumpRxFrame(bus, frame, pumpErr)) {
+                        if (!pumped) {
                             IncRecvError();
                             ReportRecvError(pumpErr);
                         }
@@ -754,9 +782,10 @@ private:
                     return false;
                 }
 
-                std::memcpy(m_completedBuf, frame.data + dataOffset, sfLen);
-                m_completedLen = sfLen;
-                m_hasCompleted = true;
+                if (!PushCompletedLocked(frame.data + dataOffset, sfLen)) {
+                    outErr = CAN_ERR_RX_QUEUE_FULL;
+                    return false;
+                }
                 return true;
             }
 
@@ -826,10 +855,12 @@ private:
                 m_rxLastCfTime = dmq::Clock::now();
 
                 if (m_rxReceived >= m_rxExpectedLen) {
-                    std::memcpy(m_completedBuf, m_rxReasmBuf, m_rxExpectedLen);
-                    m_completedLen = m_rxExpectedLen;
-                    m_hasCompleted = true;
+                    const bool queued = PushCompletedLocked(m_rxReasmBuf, m_rxExpectedLen);
                     ResetRxStateLocked();
+                    if (!queued) {
+                        outErr = CAN_ERR_RX_QUEUE_FULL;
+                        return false;
+                    }
                 } else if (m_cfg.blockSize > 0u) {
                     ++m_rxBlockCount;
                     if (m_rxBlockCount >= m_cfg.blockSize) {
@@ -868,16 +899,31 @@ private:
         return false;
     }
 
+    /// @brief Queue a completed message for Receive(). Caller holds m_stateMutex.
+    /// @return false (message dropped and counted) if the queue is full.
+    bool PushCompletedLocked(const uint8_t* data, size_t len)
+    {
+        if (m_cqCount >= RxQueueDepth) {
+            m_rxQueueDrops.store(m_rxQueueDrops.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+            return false;
+        }
+        const size_t slot = (m_cqHead + m_cqCount) % RxQueueDepth;
+        std::memcpy(m_completedBuf[slot], data, len);
+        m_completedLen[slot] = len;
+        ++m_cqCount;
+        return true;
+    }
+
     bool TakeCompletedMessage(size_t& outLen)
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-        if (!m_hasCompleted) {
+        if (m_cqCount == 0u) {
             return false;
         }
-        std::memcpy(m_deliveredBuf, m_completedBuf, m_completedLen);
-        outLen = m_completedLen;
-        m_hasCompleted = false;
-        m_completedLen = 0u;
+        std::memcpy(m_deliveredBuf, m_completedBuf[m_cqHead], m_completedLen[m_cqHead]);
+        outLen = m_completedLen[m_cqHead];
+        m_cqHead = (m_cqHead + 1u) % RxQueueDepth;
+        --m_cqCount;
         return true;
     }
 
@@ -924,9 +970,10 @@ private:
     uint8_t        m_rxBlockCount = 0u;
     dmq::TimePoint m_rxLastCfTime{};
 
-    // Completed message staging buffer (guarded by m_stateMutex)
-    bool           m_hasCompleted = false;
-    size_t         m_completedLen = 0u;
+    // Completed messages awaiting Receive(): ring of RxQueueDepth (guarded by m_stateMutex)
+    size_t         m_completedLen[RxQueueDepth]{};
+    size_t         m_cqHead = 0u;
+    size_t         m_cqCount = 0u;
     bool           m_recvSeen = false;
     dmq::TimePoint m_lastRecvExit{};
 
@@ -952,6 +999,7 @@ private:
     std::atomic<uint32_t> m_rxFrames{ 0u };
     std::atomic<uint32_t> m_sendErrors{ 0u };
     std::atomic<uint32_t> m_recvErrors{ 0u };
+    std::atomic<uint32_t> m_rxQueueDrops{ 0u };   ///< Written under m_stateMutex only
 
     // Lock order DAG: m_sendMutex / m_recvMutex -> m_rxPollMutex -> m_stateMutex -> m_txBusMutex
     dmq::Mutex         m_sendMutex;
@@ -963,7 +1011,7 @@ private:
 
     uint8_t m_txMsgBuf[MAX_FRAME_SIZE]{};     ///< Outbound DmqHeader + payload (guarded by m_sendMutex)
     uint8_t m_rxReasmBuf[MAX_FRAME_SIZE]{};   ///< Active RX reassembly (guarded by m_stateMutex)
-    uint8_t m_completedBuf[MAX_FRAME_SIZE]{}; ///< Completed RX message awaiting Receive() (guarded by m_stateMutex)
+    uint8_t m_completedBuf[RxQueueDepth][MAX_FRAME_SIZE]{}; ///< Completed RX messages awaiting Receive() (guarded by m_stateMutex)
     uint8_t m_deliveredBuf[MAX_FRAME_SIZE]{}; ///< Last message handed to Receive()'s ByteReader (guarded by m_recvMutex)
 };
 

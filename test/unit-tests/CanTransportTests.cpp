@@ -573,9 +573,16 @@ static void TestFullDuplexConcurrent()
         constexpr int kCount = 15;
         std::atomic<int> aRecv{ 0 }, bRecv{ 0 };
         std::atomic<bool> stop{ false };
+        // A lost message must fail the test, not hang it: the receive loops
+        // give up 5 s after the senders finish
+        std::atomic<int64_t> giveUpAt{ INT64_MAX };
+        auto nowMs = [] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
 
         std::thread aRx([&] {
-            while (!stop.load() || aRecv.load() < kCount) {
+            while ((!stop.load() || aRecv.load() < kCount) && nowMs() < giveUpAt.load()) {
                 dmq::ByteReader br;
                 DmqHeader rh;
                 if (a.Receive(br, rh) == 0) {
@@ -588,7 +595,7 @@ static void TestFullDuplexConcurrent()
         });
 
         std::thread bRx([&] {
-            while (!stop.load() || bRecv.load() < kCount) {
+            while ((!stop.load() || bRecv.load() < kCount) && nowMs() < giveUpAt.load()) {
                 dmq::ByteReader br;
                 DmqHeader rh;
                 if (b.Receive(br, rh) == 0) {
@@ -620,6 +627,7 @@ static void TestFullDuplexConcurrent()
 
         aTx.join();
         bTx.join();
+        giveUpAt = nowMs() + 5000;
         stop = true;
         aRx.join();
         bRx.join();
@@ -630,6 +638,73 @@ static void TestFullDuplexConcurrent()
         a.Close();
         b.Close();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test 9b: Receive queue. A Send() waiting for Flow Control reads the bus
+//          when no Receive() is, and completes incoming messages into a queue
+//          of DMQ_CAN_RX_QUEUE_DEPTH. It used to hold one: a second message
+//          overwrote the first, unreported (found by Test 9 under load).
+//          Now Send() stops reading at a full queue (its FC then times out,
+//          reported), and every queued message still reaches Receive().
+// ---------------------------------------------------------------------------
+static void TestRxQueueNoSilentDrop()
+{
+    // CAN-FD: B's small messages are Single Frames; A's 110-byte one is multi-frame
+    MockCanNetwork net(CanFrame::FD_MAX_LEN);
+    IsoTpTransport<256> a, b;
+    a.SetSendTransport(nullptr);
+    b.SetSendTransport(nullptr);
+    DMQ_ASSERT_TRUE(a.Create(net.busA, MakeCfg(0x120u, 0x121u, true)) == 0);
+    DMQ_ASSERT_TRUE(b.Create(net.busB, MakeCfg(0x121u, 0x120u, true)) == 0);
+    a.SetRecvTimeout(50ms);
+    b.SetRecvTimeout(50ms);
+
+    // Three single-frame messages from B wait on A's bus before A sends
+    constexpr size_t kQueued = 3;
+    for (uint16_t i = 1; i <= kQueued; ++i) {
+        dmq::ByteWriter bw;   // empty payload: one 10-byte Single Frame
+        DMQ_ASSERT_TRUE(b.Send(bw, DmqHeader(30u, i)) == 0);
+    }
+
+    // B answers A's First Frame with Flow Control (B's Receive() runs)
+    std::atomic<bool> stop{ false };
+    std::thread bRx([&] {
+        while (!stop.load()) {
+            dmq::ByteReader br;
+            DmqHeader rh;
+            (void)b.Receive(br, rh);
+        }
+    });
+
+    // A sends with no Receive() of its own: its FC wait reads the bus
+    const auto p = MakePattern(100u);
+    dmq::ByteWriter bw;
+    bw.write(reinterpret_cast<const char*>(p.data()), p.size());
+    const int rc = a.Send(bw, DmqHeader(31u, 1u));
+    stop = true;
+    bRx.join();
+
+    // Nothing was overwritten or dropped, whatever Send() returned
+    DMQ_ASSERT_TRUE(a.GetRxQueueDropCount() == 0u);
+    (void)rc;
+
+    // Every message B sent reaches A's Receive(), in order
+    uint16_t expectSeq = 1;
+    const auto end = std::chrono::steady_clock::now() + 3s;
+    while (expectSeq <= kQueued && std::chrono::steady_clock::now() < end) {
+        dmq::ByteReader br;
+        DmqHeader rh;
+        if (a.Receive(br, rh) == 0 && rh.GetId() == 30u) {
+            DMQ_ASSERT_TRUE(rh.GetSeqNum() == expectSeq);
+            ++expectSeq;
+        }
+    }
+    DMQ_ASSERT_TRUE(expectSeq == kQueued + 1);
+    DMQ_ASSERT_TRUE(a.GetRxQueueDropCount() == 0u);
+
+    a.Close();
+    b.Close();
 }
 
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
@@ -841,6 +916,7 @@ void CanTransportTests()
     TestDroppedCfAndRecovery();             std::cout << "  [7] DroppedCfAndRecovery OK" << std::endl;
     TestCfTimeout();                        std::cout << "  [8] CfTimeout OK" << std::endl;
     TestFullDuplexConcurrent();             std::cout << "  [9] FullDuplexConcurrent OK" << std::endl;
+    TestRxQueueNoSilentDrop();              std::cout << "  [9b] RxQueueNoSilentDrop OK" << std::endl;
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
     TestLinkNodeOverCan();                  std::cout << "  [10] LinkNodeOverCan OK" << std::endl;
 #endif

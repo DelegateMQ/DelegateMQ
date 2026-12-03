@@ -23,7 +23,8 @@ enum CanError : int
     CAN_ERR_SEQ_MISMATCH = -6,   ///< Receive(): Consecutive Frame sequence number out of order / lost
     CAN_ERR_FC_TIMEOUT   = -7,   ///< Send(): Flow Control (N_Bs) timeout or N_WFTmax WAIT limit exceeded
     CAN_ERR_CF_TIMEOUT   = -8,   ///< Receive(): Consecutive Frame (N_Cr) timeout mid-message
-    CAN_ERR_OVERFLOW     = -9    ///< Peer sent FC OVFLW, or incoming First Frame exceeds MaxPayload
+    CAN_ERR_OVERFLOW     = -9,   ///< Peer sent FC OVFLW, or incoming First Frame exceeds MaxPayload
+    CAN_ERR_RX_QUEUE_FULL = -10  ///< Receive(): a message completed while DMQ_CAN_RX_QUEUE_DEPTH messages awaited Receive(); dropped
 };
 
 } // namespace dmq::transport
