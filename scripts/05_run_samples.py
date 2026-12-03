@@ -110,14 +110,31 @@ CROSS_PAIRS = {
         "server_subdir":  "server",
         "client_cmd":     [sys.executable, "-u", "main.py"],
         "client_cwd":     "client",
+        "python_modules": ["msgpack", "zmq"],
     },
     "databus/interop": {
         "server_project": "databus/interop",
         "server_subdir":  "server",
         "client_cmd":     [sys.executable, "-u", "main.py"],
         "client_cwd":     "python-client",
+        "python_modules": ["msgpack"],
     },
 }
+
+# pip package for each Python module a Python client imports
+PIP_PACKAGES = {"msgpack": "msgpack", "zmq": "pyzmq"}
+
+
+def missing_python_modules(modules):
+    """The skip reason when a Python client's third-party modules aren't
+    installed (so the run reports SKIPPED, not a FAILED traceback), else None."""
+    import importlib.util
+    missing = [m for m in modules if importlib.util.find_spec(m) is None]
+    if not missing:
+        return None
+    return ("missing Python module(s): " + ", ".join(missing)
+            + " (pip install " + " ".join(PIP_PACKAGES.get(m, m) for m in missing) + ")")
+
 
 # Projects made of more than two node apps, each in its own sub-directory with
 # its own CMakeLists.txt. Values list the node sub-directories in start order;
@@ -452,6 +469,10 @@ def run_interop(repo_root, samples_dir, passed, failed, skipped):
     csharp = find_dotnet_exe(os.path.join(base, "csharp")) if IS_WINDOWS else None
     if not server or (IS_WINDOWS and not csharp):
         skipped.append((label, "not built"))
+        return
+    reason = missing_python_modules(["msgpack"])
+    if reason:
+        skipped.append((label, reason))
         return
     procs = [
         # The server outlives the clients, so they all finish on their own
@@ -1233,6 +1254,10 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
 
             if not server_exe:
                 skipped.append((project_name, f"{spec['server_project']} server not built"))
+                continue
+            reason = missing_python_modules(spec.get("python_modules", []))
+            if reason:
+                skipped.append((project_name, reason))
                 continue
 
             client_cwd = os.path.join(project_dir, spec["client_cwd"])
