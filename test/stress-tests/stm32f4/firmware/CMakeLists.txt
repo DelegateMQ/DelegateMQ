@@ -123,6 +123,13 @@ target_compile_definitions(stm32f4_stress PRIVATE
     DMQ_USER_CONFIG="DelegateMQConfig.h"
 )
 
+# USART6 by DMA (Stm32UartTransport::CreateDma(): DMA2 stream 1 RX circular +
+# idle line, stream 6 TX) instead of one interrupt per received byte
+option(STRESS_UART_DMA "USART6 by DMA instead of per-byte interrupts" OFF)
+if(STRESS_UART_DMA)
+    target_compile_definitions(stm32f4_stress PRIVATE STRESS_UART_DMA)
+endif()
+
 target_include_directories(stm32f4_stress PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"      # FreeRTOSConfig.h, DelegateMQConfig.h
     "${COMMON_DIR}"                    # StressProtocol.h

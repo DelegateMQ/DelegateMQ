@@ -27,6 +27,10 @@ Host (SerialTransport, COM3 / /dev/ttyUSB0, 115200 8N1)
 ```powershell
 # Build firmware + host, flash the Discovery board, and run a 30s stress test
 python test/stress-tests/stm32f4/run.py --duration 30
+
+# The same with USART6 by DMA (Stm32UartTransport::CreateDma(): DMA2 stream 1
+# RX circular + idle line, stream 6 TX; built in build-fw-dma/)
+python test/stress-tests/stm32f4/run.py --duration 30 --dma
 ```
 
 Or build and run manually:

@@ -52,6 +52,13 @@ dmq::transport::Stm32UartTransport* g_uartTransportInstance = nullptr;
 
 extern "C" {
 UART_HandleTypeDef huart6;
+#if defined(STRESS_UART_DMA)
+// USART6 by DMA: DMA2 channel 5, stream 1 RX (circular), stream 6 TX
+DMA_HandleTypeDef hdma_usart6_rx;
+DMA_HandleTypeDef hdma_usart6_tx;
+// Holds the bytes between two receive events (half of it per interrupt at most)
+alignas(32) static uint8_t s_uartDmaRx[256];
+#endif
 TIM_HandleTypeDef  htim6;
 __attribute__((section(".ccmram"), aligned(8))) uint8_t ucHeap[configTOTAL_HEAP_SIZE];
 DMQ_NORETURN void StressFaultHalt(const char* reason);
@@ -219,6 +226,7 @@ std::atomic<uint32_t> s_recentBp{ 0 };
 uint32_t s_uartRecvErrBase     = 0;
 uint32_t s_uartSendErrBase     = 0;
 uint32_t s_uartOverflowBase    = 0;
+uint32_t s_uartLineErrBase     = 0;
 uint32_t s_isrRingDropBase     = 0;
 uint32_t s_isrDelegateDropBase = 0;
 
@@ -266,6 +274,7 @@ void ResetSessionStats(uint32_t sessionId)
     s_uartRecvErrBase     = s_uart.GetRecvErrorCount();
     s_uartSendErrBase     = s_uart.GetSendErrorCount();
     s_uartOverflowBase    = s_uart.GetRxOverflowCount();
+    s_uartLineErrBase     = s_uart.GetUartErrorCount();
     s_isrRingDropBase     = s_isrRing.GetDroppedCount();
     s_isrDelegateDropBase = s_isrDelegate ? static_cast<uint32_t>(s_isrDelegate->GetDroppedCount()) : 0u;
 
@@ -454,6 +463,7 @@ void OnControlFromHost(const StressControl& ctrl)
     ack.uartRecvErr       = s_uart.GetRecvErrorCount() - s_uartRecvErrBase;
     ack.uartSendErr       = s_uart.GetSendErrorCount() - s_uartSendErrBase;
     ack.uartRxOverflow    = s_uart.GetRxOverflowCount() - s_uartOverflowBase;
+    ack.uartLineErr       = s_uart.GetUartErrorCount() - s_uartLineErrBase;
     ack.queueDrop         = s_queueDrop.load(std::memory_order_relaxed);
     ack.postInitAllocs    = s_postInitAllocs.load(std::memory_order_relaxed);
     ack.freeHeapBytes     = static_cast<uint32_t>(xPortGetFreeHeapSize());
@@ -488,8 +498,13 @@ void StartupTask(void*)
     dmq::SetLogHandler(&dmq::log::StdioSink);
 
     // 2. Open interrupt-driven USART6 transport (disable auto-ACKs: Pong verifies end-to-end)
+#if defined(STRESS_UART_DMA)
+    if (s_uart.CreateDma(&huart6, s_uartDmaRx, sizeof(s_uartDmaRx)) != 0)
+        StressFaultHalt("USART6 CreateDma failed");
+#else
     if (s_uart.Create(&huart6) != 0)
         StressFaultHalt("USART6 Create failed");
+#endif
     s_uart.SetSendTransport(nullptr);
     s_uart.SetRecvTimeout(std::chrono::milliseconds(DMQ_UART_RECV_TIMEOUT_MS));
     s_uart.SetRecvErrorHandler(MakeDelegate(&OnUartStreamError));
@@ -676,10 +691,67 @@ extern "C" void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     gpio.Alternate = GPIO_AF8_USART6;
     HAL_GPIO_Init(GPIOC, &gpio);
 
+#if defined(STRESS_UART_DMA)
+    __HAL_RCC_DMA2_CLK_ENABLE();
+
+    hdma_usart6_rx.Instance                 = DMA2_Stream1;
+    hdma_usart6_rx.Init.Channel             = DMA_CHANNEL_5;
+    hdma_usart6_rx.Init.Direction           = DMA_PERIPH_TO_MEMORY;
+    hdma_usart6_rx.Init.PeriphInc           = DMA_PINC_DISABLE;
+    hdma_usart6_rx.Init.MemInc              = DMA_MINC_ENABLE;
+    hdma_usart6_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_usart6_rx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
+    hdma_usart6_rx.Init.Mode                = DMA_CIRCULAR;
+    hdma_usart6_rx.Init.Priority            = DMA_PRIORITY_HIGH;
+    hdma_usart6_rx.Init.FIFOMode            = DMA_FIFOMODE_DISABLE;
+    if (HAL_DMA_Init(&hdma_usart6_rx) != HAL_OK)
+        StressFaultHalt("USART6 RX DMA init");
+    __HAL_LINKDMA(uartHandle, hdmarx, hdma_usart6_rx);
+
+    hdma_usart6_tx.Instance                 = DMA2_Stream6;
+    hdma_usart6_tx.Init.Channel             = DMA_CHANNEL_5;
+    hdma_usart6_tx.Init.Direction           = DMA_MEMORY_TO_PERIPH;
+    hdma_usart6_tx.Init.PeriphInc           = DMA_PINC_DISABLE;
+    hdma_usart6_tx.Init.MemInc              = DMA_MINC_ENABLE;
+    hdma_usart6_tx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_usart6_tx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
+    hdma_usart6_tx.Init.Mode                = DMA_NORMAL;
+    hdma_usart6_tx.Init.Priority            = DMA_PRIORITY_MEDIUM;
+    hdma_usart6_tx.Init.FIFOMode            = DMA_FIFOMODE_DISABLE;
+    if (HAL_DMA_Init(&hdma_usart6_tx) != HAL_OK)
+        StressFaultHalt("USART6 TX DMA init");
+    __HAL_LINKDMA(uartHandle, hdmatx, hdma_usart6_tx);
+
+    // Same rule as the UART: >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
+    HAL_NVIC_SetPriority(DMA2_Stream1_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(DMA2_Stream1_IRQn);
+    HAL_NVIC_SetPriority(DMA2_Stream6_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(DMA2_Stream6_IRQn);
+#endif
+
     // Priority 6 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY (5)
     HAL_NVIC_SetPriority(USART6_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(USART6_IRQn);
 }
+
+#if defined(STRESS_UART_DMA)
+extern "C" void DMA2_Stream1_IRQHandler(void)
+{
+    HAL_DMA_IRQHandler(&hdma_usart6_rx);
+}
+
+extern "C" void DMA2_Stream6_IRQHandler(void)
+{
+    HAL_DMA_IRQHandler(&hdma_usart6_tx);
+}
+
+// DMA reception reached `size` bytes into s_uartDmaRx (idle line, half or full)
+extern "C" void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef* huart, uint16_t size)
+{
+    if (g_uartTransportInstance && huart->Instance == USART6)
+        g_uartTransportInstance->OnRxEvent(size);
+}
+#endif
 
 extern "C" void USART6_IRQHandler(void)
 {

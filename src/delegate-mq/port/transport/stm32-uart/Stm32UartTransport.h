@@ -18,6 +18,15 @@
 ///   once; without that hook it sees the transfer end within 1 ms (the HAL's
 ///   state, checked every 1 ms). Bare metal (no semaphore): HAL_UART_Transmit(),
 ///   polled.
+/// - **DMA (optional):** CreateDma() receives by DMA into a buffer the
+///   application supplies, with one interrupt per burst (the line going idle,
+///   or half/all of the buffer filled: HAL_UARTEx_ReceiveToIdle_DMA()) instead
+///   of one per byte; HAL_UARTEx_RxEventCallback() -> OnRxEvent(). A UART with a
+///   TX DMA stream linked (huart->hdmatx) also sends by DMA. Needs a HAL with
+///   receive-to-idle (HAL_UART_RECEPTION_TOIDLE: STM32Cube F4 1.26+, H7 1.10+).
+///   On a Cortex-M7 with the D-cache on, the transport keeps the DMA buffers
+///   coherent; the receive buffer must be 32-byte aligned and a multiple of 32
+///   bytes, in RAM the DMA can reach (not DTCM).
 /// - **Reception never stays off:** if re-arming the receive interrupt fails
 ///   (HAL_BUSY: the interrupt landed while a Transmit call held the HAL's
 ///   handle lock), the next Send() or Receive() re-arms it.
@@ -37,6 +46,9 @@
 /// // Optional: wakes Send() the moment a frame is out
 /// extern "C" void HAL_UART_TxCpltCallback(UART_HandleTypeDef* h)
 ///     { if (g_uartTransportInstance) g_uartTransportInstance->OnTxCplt(); }
+/// // With CreateDma():
+/// extern "C" void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef* h, uint16_t size)
+///     { if (g_uartTransportInstance) g_uartTransportInstance->OnRxEvent(size); }
 /// @endcode
 /// (check `h` against the transport's UART if other UARTs use these callbacks).
 
@@ -100,9 +112,11 @@ public:
         __HAL_UART_CLEAR_FEFLAG(m_huart);
 
         m_rx.Clear();   // reception is off: no producer running
+        m_dmaBuf = nullptr;
+        m_dmaLen = 0;
         g_uartTransportInstance = this;
         // One byte at a time: OnRxCplt() re-arms for the next
-        if (HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
+        if (StartRx() != HAL_OK) {
             g_uartTransportInstance = nullptr;   // nothing hooked on failure
             m_huart = nullptr;
             return -1;
@@ -111,6 +125,71 @@ public:
         SetStream(this);
         return 0;
     }
+
+#if defined(HAL_UART_RECEPTION_TOIDLE)
+    /// @brief Start DMA reception: circular DMA into `dmaBuf`, an interrupt
+    /// (OnRxEvent()) each time the line goes idle or half/all the buffer fills.
+    /// @param huart  A UART with an RX DMA stream linked (huart->hdmarx,
+    ///               __HAL_LINKDMA), preferably in DMA_CIRCULAR mode (normal
+    ///               mode works: reception restarts after each event).
+    /// @param dmaBuf Receive buffer, owned by the application, alive until
+    ///               Close(); size it for the bytes between two events (half of
+    ///               it fills at most per interrupt). Cortex-M7 with D-cache:
+    ///               32-byte aligned, a multiple of 32 bytes, not in DTCM.
+    /// @return 0, or -1 (no handle or RX DMA, a cache-misaligned buffer, or
+    ///         reception didn't start)
+    int CreateDma(UART_HandleTypeDef* huart, uint8_t* dmaBuf, uint16_t dmaLen)
+    {
+        Close();
+        if (huart == nullptr || huart->hdmarx == nullptr || dmaBuf == nullptr || dmaLen < 2)
+            return -1;
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+        if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U &&
+            ((reinterpret_cast<uintptr_t>(dmaBuf) % 32u) != 0u || (dmaLen % 32u) != 0u))
+            return -1;   // invalidating it would discard neighbouring data
+#endif
+        m_huart = huart;
+        __HAL_UART_CLEAR_OREFLAG(m_huart);
+        __HAL_UART_CLEAR_NEFLAG(m_huart);
+        __HAL_UART_CLEAR_FEFLAG(m_huart);
+
+        m_rx.Clear();
+        m_dmaBuf = dmaBuf;
+        m_dmaLen = dmaLen;
+        g_uartTransportInstance = this;
+        if (StartRx() != HAL_OK) {
+            g_uartTransportInstance = nullptr;
+            m_huart = nullptr;
+            m_dmaBuf = nullptr;
+            return -1;
+        }
+        m_receiving = true;
+        SetStream(this);
+        return 0;
+    }
+
+    /// @brief From HAL_UARTEx_RxEventCallback(huart, size): DMA reception
+    /// moved on (idle line, half or full buffer). Interrupt context. Copies
+    /// the new bytes into the receive ring.
+    /// @details The position comes from the DMA stream's counter, not `size`:
+    /// the idle-line event (UART interrupt) and the half/full events (DMA
+    /// interrupt) can arrive out of order around a wrap, and a late "full"
+    /// event's `size` would copy the whole buffer again. The UART and DMA
+    /// interrupts must share one preemption priority (neither may interrupt
+    /// the other: the receive ring has one producer).
+    void OnRxEvent(uint16_t size)
+    {
+        if (!m_huart || !m_dmaBuf || !m_huart->hdmarx || size > m_dmaLen)
+            return;
+        const uint16_t remaining = static_cast<uint16_t>(__HAL_DMA_GET_COUNTER(m_huart->hdmarx));
+        if (remaining > m_dmaLen)
+            return;
+        TakeDmaBytes(static_cast<uint16_t>(m_dmaLen - remaining));
+        // DMA in normal (not circular) mode stops after an event: restart it
+        if (m_huart->RxState == HAL_UART_STATE_READY && StartRx() != HAL_OK)
+            m_rxRearm.store(true, std::memory_order_release);
+    }
+#endif
 
     /// @brief Stop: Send() and Receive() fail from here on, and reception
     /// stops. Waits for a Send() or Receive() in progress. Does nothing to a
@@ -156,11 +235,22 @@ public:
     {
         if (!m_huart)
             return;
+#if defined(HAL_UART_RECEPTION_TOIDLE)
+        // With DMA, the HAL treats every error (noise and framing too) as
+        // blocking and aborts reception. Keep what arrived since the last
+        // event before restarting at the buffer's start; the stream's counter
+        // still holds where it stopped.
+        if (m_dmaBuf && m_huart->hdmarx) {
+            const uint16_t remaining = static_cast<uint16_t>(__HAL_DMA_GET_COUNTER(m_huart->hdmarx));
+            if (remaining <= m_dmaLen)
+                TakeDmaBytes(static_cast<uint16_t>(m_dmaLen - remaining));
+        }
+#endif
+        m_uartErrors.store(m_uartErrors.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
         __HAL_UART_CLEAR_OREFLAG(m_huart);
         __HAL_UART_CLEAR_NEFLAG(m_huart);
         __HAL_UART_CLEAR_FEFLAG(m_huart);
-        if (m_huart->RxState == HAL_UART_STATE_READY &&
-            HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
+        if (m_huart->RxState == HAL_UART_STATE_READY && StartRx() != HAL_OK) {
             m_rxRearm.store(true, std::memory_order_release);
         }
     }
@@ -169,6 +259,11 @@ public:
     /// Non-zero means DMQ_UART_RX_RING_SIZE is too small for the traffic, or
     /// Receive() isn't called often enough.
     uint32_t GetRxOverflowCount() const { return m_rx.GetOverflowCount(); }
+
+    /// @brief UART errors reported to OnRxError() (noise, framing, overrun).
+    /// With CreateDma() each one aborts and restarts the DMA reception (the
+    /// bytes received so far are kept); the byte in error may fail its frame.
+    uint32_t GetUartErrorCount() const { return m_uartErrors.load(std::memory_order_relaxed); }
 
 private:
     // IByteStream
@@ -179,7 +274,13 @@ private:
         while (len > 0) {
             const uint16_t chunk = static_cast<uint16_t>(len > 0xFFFF ? 0xFFFF : len);
             while (m_txDone.Wait(std::chrono::milliseconds(0))) {}   // a stale completion
-            const HAL_StatusTypeDef rc = HAL_UART_Transmit_IT(m_huart, const_cast<uint8_t*>(data), chunk);
+            HAL_StatusTypeDef rc;
+            if (m_huart->hdmatx != nullptr) {
+                CleanTxCache(data, chunk);
+                rc = HAL_UART_Transmit_DMA(m_huart, const_cast<uint8_t*>(data), chunk);
+            } else {
+                rc = HAL_UART_Transmit_IT(m_huart, const_cast<uint8_t*>(data), chunk);
+            }
             RearmRxIfNeeded();
             if (rc != HAL_OK)
                 return false;
@@ -223,11 +324,65 @@ private:
     {
         if (m_rxRearm.load(std::memory_order_acquire) && m_receiving && m_huart) {
             m_rxRearm.store(false, std::memory_order_release);
-            if (m_huart->RxState == HAL_UART_STATE_READY &&
-                HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
+            if (m_huart->RxState == HAL_UART_STATE_READY && StartRx() != HAL_OK) {
                 m_rxRearm.store(true, std::memory_order_release);   // try again next time
             }
         }
+    }
+
+    /// @brief Arm reception in the active mode: one byte by interrupt, or DMA
+    /// from the start of the buffer.
+    HAL_StatusTypeDef StartRx()
+    {
+#if defined(HAL_UART_RECEPTION_TOIDLE)
+        if (m_dmaBuf) {
+            m_dmaPos = 0;
+            return HAL_UARTEx_ReceiveToIdle_DMA(m_huart, m_dmaBuf, m_dmaLen);
+        }
+#endif
+        return HAL_UART_Receive_IT(m_huart, &m_rxByte, 1);
+    }
+
+    /// @brief Move the DMA buffer's new bytes, up to `pos`, into the receive ring.
+    /// Interrupt context.
+    void TakeDmaBytes(uint16_t pos)
+    {
+        if (pos == m_dmaPos)
+            return;
+        InvalidateRxCache();
+        if (pos > m_dmaPos) {
+            m_rx.PutFromIsr(m_dmaBuf + m_dmaPos, static_cast<size_t>(pos - m_dmaPos));
+        } else {   // wrapped around the circular buffer
+            m_rx.PutFromIsr(m_dmaBuf + m_dmaPos, static_cast<size_t>(m_dmaLen - m_dmaPos));
+            if (pos > 0)
+                m_rx.PutFromIsr(m_dmaBuf, pos);
+        }
+        m_dmaPos = (pos == m_dmaLen) ? 0 : pos;
+    }
+
+    /// @brief Cortex-M7 D-cache: drop stale lines over the DMA receive buffer.
+    void InvalidateRxCache()
+    {
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+        if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U)
+            SCB_InvalidateDCache_by_Addr(reinterpret_cast<uint32_t*>(m_dmaBuf), static_cast<int32_t>(m_dmaLen));
+#endif
+    }
+
+    /// @brief Cortex-M7 D-cache: write the frame to RAM before the DMA reads it.
+    static void CleanTxCache(const uint8_t* data, uint16_t len)
+    {
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+        if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
+            // Cleaning whole 32-byte lines around the frame only writes back
+            const uintptr_t start = reinterpret_cast<uintptr_t>(data) & ~static_cast<uintptr_t>(31u);
+            const uintptr_t end = (reinterpret_cast<uintptr_t>(data) + len + 31u) & ~static_cast<uintptr_t>(31u);
+            SCB_CleanDCache_by_Addr(reinterpret_cast<uint32_t*>(start), static_cast<int32_t>(end - start));
+        }
+#else
+        (void)data;
+        (void)len;
+#endif
     }
 
     UART_HandleTypeDef* m_huart = nullptr;
@@ -235,6 +390,10 @@ private:
     uint8_t m_rxByte = 0;      ///< The HAL's one-byte receive target
     IsrByteStream<> m_rx;      ///< Interrupt -> Receive()
     std::atomic<bool> m_rxRearm{ false };   ///< An interrupt couldn't re-arm reception
+    uint8_t* m_dmaBuf = nullptr;   ///< CreateDma(): the application's receive buffer
+    uint16_t m_dmaLen = 0;
+    uint16_t m_dmaPos = 0;         ///< Where the next new byte starts (interrupt context only)
+    std::atomic<uint32_t> m_uartErrors{ 0 };   ///< OnRxError() calls (written in the interrupt only)
 #if defined(DMQ_HAS_SEMAPHORE)
     dmq::Semaphore m_txDone;   ///< OnTxCplt() -> Write()
 #endif

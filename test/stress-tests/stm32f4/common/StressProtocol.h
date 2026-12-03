@@ -107,6 +107,7 @@ struct StressControlAck : public serialize::I
     uint32_t uartRecvErr       = 0;
     uint32_t uartSendErr       = 0;
     uint32_t uartRxOverflow    = 0;
+    uint32_t uartLineErr       = 0;   ///< UART hardware errors (noise, framing, overrun)
     uint32_t queueDrop         = 0;
     uint32_t postInitAllocs    = 0;
     uint32_t freeHeapBytes     = 0;
@@ -135,6 +136,7 @@ struct StressControlAck : public serialize::I
         ms.write(os, uartRecvErr);
         ms.write(os, uartSendErr);
         ms.write(os, uartRxOverflow);
+        ms.write(os, uartLineErr);
         ms.write(os, queueDrop);
         ms.write(os, postInitAllocs);
         ms.write(os, freeHeapBytes);
@@ -165,6 +167,7 @@ struct StressControlAck : public serialize::I
         ms.read(is, uartRecvErr);
         ms.read(is, uartSendErr);
         ms.read(is, uartRxOverflow);
+        ms.read(is, uartLineErr);
         ms.read(is, queueDrop);
         ms.read(is, postInitAllocs);
         ms.read(is, freeHeapBytes);

@@ -628,7 +628,8 @@ int main(int argc, char* argv[])
                   << " qDrop=" << finalAck.queueDrop << "\n";
         std::cout << "STM32F4 USART6:      recvErr=" << finalAck.uartRecvErr
                   << " sendErr=" << finalAck.uartSendErr
-                  << " rxOverflow=" << finalAck.uartRxOverflow << "\n";
+                  << " rxOverflow=" << finalAck.uartRxOverflow
+                  << " lineErr=" << finalAck.uartLineErr << "\n";
         std::cout << "STM32F4 TIM6 ISR:    isr=" << finalAck.isrCount
                   << " ring=" << finalAck.ringCount
                   << " orderErr=" << finalAck.isrOrderErr

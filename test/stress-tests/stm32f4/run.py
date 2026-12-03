@@ -113,8 +113,9 @@ def run_cmd(cmd, cwd=None):
         sys.exit(r.returncode)
 
 
-def build_firmware():
-    run_cmd(["cmake", "-S", FW_SRC, "-B", FW_BUILD, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"])
+def build_firmware(dma=False):
+    run_cmd(["cmake", "-S", FW_SRC, "-B", FW_BUILD, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+             "-DSTRESS_UART_DMA=" + ("ON" if dma else "OFF")])
     run_cmd(["cmake", "--build", FW_BUILD])
     elf = os.path.join(FW_BUILD, "stm32f4_stress.elf")
     if not os.path.isfile(elf):
@@ -160,6 +161,7 @@ def flash_elf(cli, sn, elf):
 
 
 def main():
+    global FW_BUILD
     ap = argparse.ArgumentParser(description="Build, flash, and run the STM32F4 Discovery stress test.")
     ap.add_argument("--port", default=DEFAULT_PORT, help=f"Serial port (default {DEFAULT_PORT})")
     ap.add_argument("--baud", type=int, default=115200, help="Baud rate (default 115200)")
@@ -170,6 +172,8 @@ def main():
     ap.add_argument("--sn", default=None, help="ST-LINK serial number (auto-detected by default)")
     ap.add_argument("--no-build", action="store_true", help="Skip building firmware and host")
     ap.add_argument("--no-flash", action="store_true", help="Skip flashing firmware")
+    ap.add_argument("--dma", action="store_true",
+                    help="USART6 by DMA (Stm32UartTransport::CreateDma(), build-fw-dma/) instead of per-byte interrupts")
     ap.add_argument("--check", action="store_true", help="Exit 0 if board and serial port are connected, 2 otherwise")
     args = ap.parse_args()
 
@@ -183,8 +187,10 @@ def main():
         print(f"STM32F4 Discovery not ready (ST-LINK={sn}, port {args.port} present={port_present(args.port)})")
         return 2
 
+    if args.dma:
+        FW_BUILD = os.path.join(HERE, "build-fw-dma")
     if not args.no_build:
-        elf = build_firmware()
+        elf = build_firmware(args.dma)
         host_exe = build_host()
     else:
         elf = os.path.join(FW_BUILD, "stm32f4_stress.elf")
