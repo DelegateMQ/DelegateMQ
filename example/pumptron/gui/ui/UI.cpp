@@ -331,7 +331,11 @@ void UI::Run(const std::string& linkDescription)
             text("ack " + std::to_string(stats.acked.load()) +
                  "  retry " + std::to_string(stats.retries.load()) +
                  "  fail " + std::to_string(stats.deliveryFailed.load()) +
-                 "  drop " + std::to_string(stats.sendDropped.load()) + "  ") | dim,
+                 "  drop " + std::to_string(stats.sendDropped.load()) +
+                 "  down " + std::to_string(stats.linkDowns.load()) + "  ") | dim,
+            stats.linkUp.load() ? text(" LINK ") | bold | color(Color::Black) | bgcolor(Color::Green)
+                                : text(" NO LINK ") | bold | color(Color::Black) | bgcolor(Color::Red),
+            text(" "),
             linkState,
         });
 

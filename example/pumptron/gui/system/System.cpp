@@ -47,6 +47,8 @@ bool System::Initialize(const Options& options, std::string& error)
         }
         ConfigureGuiLink(*m_serial);
         ConnectLinkSignals(*m_serial);
+        m_serial->SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
+        m_linkStateConn = m_serial->OnLinkStateChanged.Connect(MakeDelegate(this, &System::OnLinkState));
         m_sendDroppedConn = m_serial->OnSendDropped.Connect(MakeDelegate(this, &System::OnSendDropped));
         if (!m_serial->Start("Controller", SerialLinkT::RecvMode::INTERNAL_THREAD, WATCHDOG_TIMEOUT)) {
             error = "failed to start serial link";
@@ -61,6 +63,8 @@ bool System::Initialize(const Options& options, std::string& error)
         m_udp.emplace();
         ConfigureGuiLink(*m_udp);
         ConnectLinkSignals(*m_udp);
+        m_udp->SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
+        m_linkStateConn = m_udp->OnPeerStateChanged.Connect(MakeDelegate(this, &System::OnLinkState));
         // Add the peer before Start() so an immediate QUERY sent in response to
         // the first incoming heartbeat already has an outbound route.
         if (!m_udp->AddPeer("Controller", options.udpHost.c_str(), CONTROLLER_UDP_PORT)) {
@@ -106,6 +110,7 @@ void System::Shutdown()
 {
     m_heartbeatTimer.Stop();
     m_heartbeatConn.Disconnect();
+    m_linkStateConn.Disconnect();   // Stop() reports the link down: not during shutdown
 
 #if defined(PUMPTRON_HAVE_SERIAL)
     if (m_serial) m_serial->Stop();
@@ -241,6 +246,17 @@ void System::OnDeliveryFailed(const dmq::xstring&, dmq::DelegateRemoteId id, uin
     // Commands are the only RELIABLE GUI -> controller topic.
     Emit(id == RID_CMD ? "ERROR  command NOT delivered to controller (retries exhausted)"
                        : "ERROR  delivery failed, id " + std::to_string(id));
+}
+
+void System::OnLinkState(const dmq::xstring& peer, bool up)
+{
+    m_stats.linkUp = up;
+    if (up) {
+        Emit("INFO   link to " + std::string(peer.c_str()) + " up");
+    } else {
+        m_stats.linkDowns++;
+        Emit("ERROR  link to " + std::string(peer.c_str()) + " DOWN (no heartbeat ACK)");
+    }
 }
 
 void System::OnSendDropped(size_t)

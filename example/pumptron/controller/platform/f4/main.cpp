@@ -150,6 +150,7 @@ static void StartupTask(void*)
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.GetSendThread().SetStackMem(s_linkTxStack, LINK_TX_STACK_WORDS);
     link.GetSendThread().SetThreadPriority(PRIORITY_LINK);
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
     link.Start("GUI", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT);
 
     xTaskCreateStatic(LinkRxTask, "LinkRx", LINK_RX_STACK_WORDS, nullptr, PRIORITY_LINK,

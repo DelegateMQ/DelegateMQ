@@ -228,6 +228,13 @@ void SysTimerCallback(TimerHandle_t)
     dmq::util::Timer::ProcessTimers();
 }
 
+/// The GUI link's state (NetworkNode::SetHeartbeat()): Ethernet cable,
+/// GUI process or the PC's network. Runs on the link's thread.
+void OnGuiLinkState(const dmq::xstring& peer, bool up)
+{
+    printf("Gateway: link to %s %s\n", peer.c_str(), up ? "UP" : "DOWN (no heartbeat ACK)");
+}
+
 void StartupTask(void*)
 {
     // The cycle counter: lwIP's random numbers (DHCP) are seeded from it
@@ -272,6 +279,9 @@ void StartupTask(void*)
     ConfigureControllerLink(guiLink, dmq::databus::Delivery::RELAY);
     guiLink.Services().Serve<StatusRequestMsg, PumpStatusMsg>(RID_GET_STATUS,
         dmq::MakeDelegate(&ForwardGetStatus), &serviceThread);
+    guiLink.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
+    static dmq::ScopedConnection guiStateConn =
+        guiLink.OnPeerStateChanged.Connect(dmq::MakeDelegate(&OnGuiLinkState));
     if (!guiLink.Start("Gateway", CONTROLLER_UDP_PORT))
         BoardHalt("can't open the GUI link's UDP port", nullptr, 0);
     if (!guiLink.AddPeer("GUI", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT))
@@ -336,6 +346,20 @@ static void OnGatewayDmqError(const dmq::ErrorEvent& e)
     if (e.source == dmq::ErrorSource::TIMER &&
         e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
         e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    // With the Ethernet cable out every send fails: telemetry and heartbeats
+    // (REMOTE), dmq-spy and dmq-monitor (REPORTER, aux = their drop count).
+    // The link state reports the outage; print the first and every 100th.
+    static uint32_t s_remoteErrors = 0;   // several threads: a lost count only shifts which line prints
+    if (e.source == dmq::ErrorSource::REMOTE) {
+        if (++s_remoteErrors != 1 && (s_remoteErrors % 100) != 0)
+            return;
+        DMQ_LOG_ERR("DmqErr", "REMOTE code=%d id=%u (%lu so far)", e.code,
+                    static_cast<unsigned>(e.id), static_cast<unsigned long>(s_remoteErrors));
+        return;
+    }
+    if (e.source == dmq::ErrorSource::REPORTER && e.aux != 1 && (e.aux % 100) != 0)
         return;
 
     DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",

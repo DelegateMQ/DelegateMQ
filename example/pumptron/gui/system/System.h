@@ -47,6 +47,8 @@ public:
         std::atomic<uint32_t> deliveryFailed{0};  ///< RELIABLE frames abandoned after all retries
         std::atomic<uint32_t> sendDropped{0};     ///< Frames dropped by a full send queue
         std::atomic<uint32_t> busErrors{0};       ///< DataBus errors + unhandled publishes
+        std::atomic<uint32_t> linkDowns{0};       ///< Times the link went down (SetHeartbeat())
+        std::atomic<bool>     linkUp{false};      ///< The link's heartbeats are ACKed
     };
 
     /// Human-readable error/status events (DataBus errors, delivery failures,
@@ -111,6 +113,7 @@ private:
     void OnSendStatus(const dmq::xstring& peer, dmq::DelegateRemoteId id, uint16_t seq,
                       dmq::util::TransportMonitor::Status status);
     void OnDeliveryFailed(const dmq::xstring& peer, dmq::DelegateRemoteId id, uint16_t seq);
+    void OnLinkState(const dmq::xstring& peer, bool up);
     void OnSendDropped(size_t depth);
     void OnCapExceeded(const dmq::xstring& peer, size_t count);
     void OnPendingExceeded(const dmq::xstring& peer, size_t remaining);
@@ -139,6 +142,7 @@ private:
 
     dmq::ScopedConnection m_sendStatusConn;
     dmq::ScopedConnection m_deliveryFailedConn;
+    dmq::ScopedConnection m_linkStateConn;
     dmq::ScopedConnection m_sendDroppedConn;
     dmq::ScopedConnection m_capExceededConn;
     dmq::ScopedConnection m_pendingExceededConn;

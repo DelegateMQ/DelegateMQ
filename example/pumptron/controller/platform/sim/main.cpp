@@ -113,6 +113,7 @@ static void MainTask(void*)
 
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
     if (!link.Start("Controller", CONTROLLER_UDP_PORT)) {
         DMQ_LOG_ERR("Controller", "could not open UDP port %u", CONTROLLER_UDP_PORT);
         DMQ_ASSERT();

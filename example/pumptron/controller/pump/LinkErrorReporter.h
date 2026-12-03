@@ -1,6 +1,7 @@
 #ifndef PUMPTRON_LINK_ERROR_REPORTER_H
 #define PUMPTRON_LINK_ERROR_REPORTER_H
 
+#include <type_traits>
 #include "DelegateMQ.h"
 #include "pump/PumpController.h"
 #include "util/Constants.h"
@@ -9,6 +10,19 @@
 
 namespace pumptron {
 namespace pump {
+
+namespace detail {
+// The link's up/down signal: NetworkNode::OnPeerStateChanged or
+// LinkNode::OnLinkStateChanged (same signature)
+template <typename L, typename = void>
+struct HasPeerState : std::false_type {};
+template <typename L>
+struct HasPeerState<L, std::void_t<decltype(std::declval<L&>().OnPeerStateChanged)>> : std::true_type {};
+template <typename L, typename = void>
+struct HasLinkState : std::false_type {};
+template <typename L>
+struct HasLinkState<L, std::void_t<decltype(std::declval<L&>().OnLinkStateChanged)>> : std::true_type {};
+} // namespace detail
 
 /// @brief Routes every DelegateMQ error/status channel on the controller to
 ///        PumpController.
@@ -26,6 +40,10 @@ namespace pump {
 ///   OnPeerPendingExceeded          -> LINK_DEGRADED
 /// - link OnDuplicateDropped        -> log warning (retry or restarted peer)
 /// - send-queue drops (LinkNode)    -> LINK_DEGRADED, via WatchSendDropped()
+/// - link up/down (OnPeerStateChanged /
+///   OnLinkStateChanged)            -> log only: the link's SetHeartbeat() must be
+///                                     on. The pump's safe stop on a lost GUI stays
+///                                     with the GUI heartbeat (GUI_LINK_LOST).
 ///
 /// Owns the connections: keep it alive as long as the link.
 class LinkErrorReporter {
@@ -48,6 +66,12 @@ public:
             dmq::MakeDelegate(this, &LinkErrorReporter::OnPendingExceeded));
         m_dupConn = link.OnDuplicateDropped.Connect(
             dmq::MakeDelegate(this, &LinkErrorReporter::OnDuplicateDropped));
+        if constexpr (detail::HasPeerState<Link>::value)
+            m_stateConn = link.OnPeerStateChanged.Connect(
+                dmq::MakeDelegate(this, &LinkErrorReporter::OnLinkState));
+        else if constexpr (detail::HasLinkState<Link>::value)
+            m_stateConn = link.OnLinkStateChanged.Connect(
+                dmq::MakeDelegate(this, &LinkErrorReporter::OnLinkState));
     }
 
     ~LinkErrorReporter()
@@ -123,6 +147,14 @@ private:
                     static_cast<unsigned>(id), static_cast<unsigned>(seq), static_cast<unsigned>(nodeId));
     }
 
+    void OnLinkState(const dmq::xstring& peer, bool up)
+    {
+        if (up)
+            DMQ_LOG_INF("Link", "link to %s up", peer.c_str());
+        else
+            DMQ_LOG_WRN("Link", "link to %s DOWN (no heartbeat ACK)", peer.c_str());
+    }
+
     void OnCapExceeded(const dmq::xstring&, size_t)       { m_pump.ReportLinkError("unacked-message cap exceeded"); }
     void OnPendingExceeded(const dmq::xstring&, size_t)   { m_pump.ReportLinkError("retry backlog not draining"); }
     void OnSendDropped(size_t)                             { m_pump.ReportLinkError("send queue full, frame dropped"); }
@@ -135,6 +167,7 @@ private:
     dmq::ScopedConnection m_pendingConn;
     dmq::ScopedConnection m_dupConn;
     dmq::ScopedConnection m_droppedConn;
+    dmq::ScopedConnection m_stateConn;
 };
 
 } // namespace pump

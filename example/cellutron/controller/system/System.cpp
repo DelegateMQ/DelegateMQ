@@ -116,6 +116,13 @@ void System::OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error)
     DMQ_LOG_ERR("Controller", "DataBus ERROR - topic=%s error=%d", topic.c_str(), static_cast<int>(error));
 }
 
+void System::OnPeerStateChanged(const dmq::xstring& peerName, bool up) {
+    if (up)
+        DMQ_LOG_INF("Controller", "link to %s up", peerName.c_str());
+    else
+        DMQ_LOG_WRN("Controller", "link to %s DOWN (no heartbeat ACK)", peerName.c_str());
+}
+
 void System::OnDeliveryFailed(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum) {
     DMQ_LOG_ERR("Controller", "delivery to %s failed (id=%u seq=%u, retries exhausted)",
            peerName.c_str(), id, seqNum);
@@ -160,6 +167,9 @@ void System::SetupNetwork() {
         DMQ_LOG_ERR("Controller", "failed to start network on UDP 5011");
 
     m_deliveryFailedConn = m_network.OnDeliveryFailed.Connect(dmq::MakeDelegate(this, &System::OnDeliveryFailed));
+    // Peer up/down from heartbeat ACKs: a peer that crashed, or a lost network
+    m_peerStateConn = m_network.OnPeerStateChanged.Connect(dmq::MakeDelegate(this, &System::OnPeerStateChanged));
+    m_network.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
     m_capExceededConn = m_network.OnPeerCapExceeded.Connect(dmq::MakeDelegate(this, &System::OnPeerCapExceeded));
     m_pendingExceededConn = m_network.OnPeerPendingExceeded.Connect(dmq::MakeDelegate(this, &System::OnPeerPendingExceeded));
     m_sendStatusConn = m_network.OnPeerSendStatus.Connect(dmq::MakeDelegate(this, &System::OnPeerSendStatus));

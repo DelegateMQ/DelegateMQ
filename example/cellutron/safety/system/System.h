@@ -41,6 +41,7 @@ private:
 
     void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error);
     void OnDeliveryFailed(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum);
+    void OnPeerStateChanged(const dmq::xstring& peerName, bool up);
     void OnPeerCapExceeded(const dmq::xstring& peerName, size_t count);
     void OnPeerPendingExceeded(const dmq::xstring& peerName, size_t remaining);
     void OnPeerSendStatus(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum,
@@ -57,6 +58,7 @@ private:
     // Error/status reporting connections
     dmq::ScopedConnection m_dataBusErrorConn;
     dmq::ScopedConnection m_deliveryFailedConn;
+    dmq::ScopedConnection m_peerStateConn;
     dmq::ScopedConnection m_capExceededConn;
     dmq::ScopedConnection m_pendingExceededConn;
     dmq::ScopedConnection m_sendStatusConn;

@@ -199,6 +199,7 @@ extern "C" void app_main()
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.SetCoreAffinity(NET_CORE_MASK);
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
     if (!link.Start("Controller", CONTROLLER_UDP_PORT)) {
         printf("Controller: ERROR - could not open UDP port %u\n", CONTROLLER_UDP_PORT);
         abort();
