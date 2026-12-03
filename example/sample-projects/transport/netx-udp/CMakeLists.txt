@@ -8,6 +8,9 @@
 #   cmake -B build .
 #   cmake --build build
 #   ./build/delegate_netx_udp
+#
+# -DNETX_TCP=ON builds the same app over NetXTcpTransport instead (a TCP
+# server and client through the same loopback interface).
 
 cmake_minimum_required(VERSION 3.16)
 
@@ -23,7 +26,12 @@ set(DMQ_ALLOCATOR "OFF")
 set(DMQ_UTIL "ON")
 set(DMQ_THREAD "DMQ_THREAD_THREADX")
 set(DMQ_SERIALIZE "DMQ_SERIALIZE_SERIALIZE")
-set(DMQ_TRANSPORT "DMQ_TRANSPORT_THREADX_UDP")
+option(NETX_TCP "NetXTcpTransport instead of NetXUdpTransport" OFF)
+if(NETX_TCP)
+    set(DMQ_TRANSPORT "DMQ_TRANSPORT_THREADX_TCP")
+else()
+    set(DMQ_TRANSPORT "DMQ_TRANSPORT_THREADX_UDP")
+endif()
 include("${CMAKE_SOURCE_DIR}/../../../../src/delegate-mq/DelegateMQ.cmake")
 
 # NetX Duo's own build, against the ThreadX target DelegateMQ.cmake created.
@@ -58,5 +66,8 @@ target_include_directories(${DELEGATE_APP} PRIVATE
 # DelegateMQ's ThreadX threads run the Sender, the Receiver and their
 # serializers: give them more than the 2 KB default.
 target_compile_definitions(${DELEGATE_APP} PRIVATE DMQ_THREADX_STACK_BYTES=16384)
+if(NETX_TCP)
+    target_compile_definitions(${DELEGATE_APP} PRIVATE SAMPLE_NETX_TCP)
+endif()
 
 target_link_libraries(${DELEGATE_APP} PRIVATE azrtos::netxduo ${THREADX_LIBRARIES})

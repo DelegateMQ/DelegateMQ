@@ -17,6 +17,9 @@
 #
 #   west build -b native_sim/native/64 . -d build
 #   ./build/zephyr/zephyr.exe
+#
+# -DZEPHYR_TCP=ON builds the same app over ZephyrTcpTransport instead
+# (the Receiver a TCP server, the Sender its client; prj.conf enables TCP).
 
 cmake_minimum_required(VERSION 3.20.0)
 
@@ -32,7 +35,12 @@ set(DMQ_ALLOCATOR "OFF")
 set(DMQ_UTIL "ON")
 set(DMQ_THREAD "DMQ_THREAD_ZEPHYR")
 set(DMQ_SERIALIZE "DMQ_SERIALIZE_SERIALIZE")
-set(DMQ_TRANSPORT "DMQ_TRANSPORT_ZEPHYR_UDP")
+option(ZEPHYR_TCP "ZephyrTcpTransport instead of ZephyrUdpTransport" OFF)
+if(ZEPHYR_TCP)
+    set(DMQ_TRANSPORT "DMQ_TRANSPORT_ZEPHYR_TCP")
+else()
+    set(DMQ_TRANSPORT "DMQ_TRANSPORT_ZEPHYR_UDP")
+endif()
 include("${CMAKE_SOURCE_DIR}/../../../../src/delegate-mq/DelegateMQ.cmake")
 
 # Organize delegate source files within IDE (Visual Studio)
@@ -42,3 +50,6 @@ source_group("DelegateMQ/Extras Files" FILES ${DMQ_EXTRAS_SOURCES})
 
 target_sources(app PRIVATE main_delegate.cpp data.cpp ${DMQ_LIB_SOURCES} ${DMQ_PORT_SOURCES})
 target_include_directories(app PRIVATE ${DMQ_INCLUDE_DIR} .)
+if(ZEPHYR_TCP)
+    target_compile_definitions(app PRIVATE SAMPLE_ZEPHYR_TCP)
+endif()

@@ -147,11 +147,19 @@ elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_ARM_LWIP_UDP")
 elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP")
     dmq_compile_definitions(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP)
     file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
- "${DMQ_ROOT_DIR}/port/transport/arm-lwip-netconn-udp/*.h")    
+ "${DMQ_ROOT_DIR}/port/transport/arm-lwip-netconn-udp/*.h")
+elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_ARM_LWIP_TCP")
+    dmq_compile_definitions(DMQ_TRANSPORT_ARM_LWIP_TCP)
+    file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
+ "${DMQ_ROOT_DIR}/port/transport/arm-lwip-tcp/*.h")
 elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_THREADX_UDP")
     dmq_compile_definitions(DMQ_TRANSPORT_THREADX_UDP)
     file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
  "${DMQ_ROOT_DIR}/port/transport/netx-udp/*.h")
+elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_THREADX_TCP")
+    dmq_compile_definitions(DMQ_TRANSPORT_THREADX_TCP)
+    file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
+ "${DMQ_ROOT_DIR}/port/transport/netx-tcp/*.h")
 elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_STM32_UART")
     dmq_compile_definitions(DMQ_TRANSPORT_STM32_UART)
     file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
@@ -160,6 +168,10 @@ elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_ZEPHYR_UDP")
     dmq_compile_definitions(DMQ_TRANSPORT_ZEPHYR_UDP)
     file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
  "${DMQ_ROOT_DIR}/port/transport/zephyr-udp/*.h")
+elseif (DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_ZEPHYR_TCP")
+    dmq_compile_definitions(DMQ_TRANSPORT_ZEPHYR_TCP)
+    file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS
+ "${DMQ_ROOT_DIR}/port/transport/zephyr-tcp/*.h")
 else()
     message(FATAL_ERROR "Must set DMQ_TRANSPORT option.")
 endif()

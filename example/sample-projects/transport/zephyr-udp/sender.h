@@ -10,6 +10,7 @@
 #include "extras/util/RetryMonitor.h"
 #include "extras/util/ReliableTransport.h"
 #include "data.h"
+#include "transport.h"
 
 using namespace dmq;
 using namespace dmq::os;
@@ -44,7 +45,7 @@ public:
         m_sendDelegate.SetErrorHandler(MakeDelegate(this, &Sender::ErrorHandler));
 
         // Set the transport
-        m_transport.Create(UdpTransport::Type::PUB, "127.0.0.1", 8080);
+        CreateSenderTransport(m_transport);
         
         // Create the sender thread
         m_thread.CreateThread();
@@ -120,7 +121,7 @@ private:
     dmq::ByteWriter m_argStream;
     Dispatcher m_dispatcher;
 
-    UdpTransport m_transport;           // 1. Initialized first
+    SampleTransport m_transport;        // 1. Initialized first
     TransportMonitor m_transportMonitor;// 2. Initialized second (Used by RetryMonitor)
     RetryMonitor m_retryMonitor;        // 3. Initialized third (Depends on above)
     ReliableTransport m_reliableTransport;

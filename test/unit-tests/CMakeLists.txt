@@ -18,3 +18,19 @@ endif()
 target_precompile_headers(unit_tests_lib PRIVATE 
     "${CMAKE_CURRENT_SOURCE_DIR}/../../src/delegate-mq/DelegateMQ.h"
 )
+
+# MCU TCP unit tests compile against isolated in-memory mock headers (lwIP,
+# Zephyr zsock_*, NetX Duo) so they must skip the host-socket PCH and keep
+# their mock include directories scoped strictly to each translation unit.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/McuTcpLwipTests.cpp" PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mocks/lwip"
+)
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/McuTcpZephyrTests.cpp" PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mocks/zephyr"
+)
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/McuTcpNetXTests.cpp" PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mocks/netx"
+)

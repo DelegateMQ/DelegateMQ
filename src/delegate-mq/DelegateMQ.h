@@ -245,15 +245,24 @@
 #elif defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP)
     #include "extras/dispatcher/Dispatcher.h"
     #include "port/transport/arm-lwip-netconn-udp/ArmLwipNetconnUdpTransport.h"
+#elif defined(DMQ_TRANSPORT_ARM_LWIP_TCP)
+    #include "extras/dispatcher/Dispatcher.h"
+    #include "port/transport/arm-lwip-tcp/ArmLwipTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_THREADX_UDP)
     #include "extras/dispatcher/Dispatcher.h"
     #include "port/transport/netx-udp/NetXUdpTransport.h"
+#elif defined(DMQ_TRANSPORT_THREADX_TCP)
+    #include "extras/dispatcher/Dispatcher.h"
+    #include "port/transport/netx-tcp/NetXTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_STM32_UART)
     #include "extras/dispatcher/Dispatcher.h"
     #include "port/transport/stm32-uart/Stm32UartTransport.h"
 #elif defined(DMQ_TRANSPORT_ZEPHYR_UDP)
     #include "extras/dispatcher/Dispatcher.h"
     #include "port/transport/zephyr-udp/ZephyrUdpTransport.h"
+#elif defined(DMQ_TRANSPORT_ZEPHYR_TCP)
+    #include "extras/dispatcher/Dispatcher.h"
+    #include "port/transport/zephyr-tcp/ZephyrTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_NONE)
     // No built-in transport. Include the interface and dispatcher so application code
     // can implement a custom ITransport and use RemoteChannel with a mock or stub.
@@ -273,9 +282,10 @@
     defined(DMQ_TRANSPORT_LINUX_TCP) || defined(DMQ_TRANSPORT_LINUX_UDS) || \
     defined(DMQ_TRANSPORT_MQTT) || \
     defined(DMQ_TRANSPORT_SERIAL_PORT) || defined(DMQ_TRANSPORT_ARM_LWIP_UDP) || \
-    defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) || defined(DMQ_TRANSPORT_THREADX_UDP) || \
+    defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) || defined(DMQ_TRANSPORT_ARM_LWIP_TCP) || \
+    defined(DMQ_TRANSPORT_THREADX_UDP) || defined(DMQ_TRANSPORT_THREADX_TCP) || \
     defined(DMQ_TRANSPORT_STM32_UART) || defined(DMQ_TRANSPORT_ZEPHYR_UDP) || \
-    defined(DMQ_TRANSPORT_NONE)
+    defined(DMQ_TRANSPORT_ZEPHYR_TCP) || defined(DMQ_TRANSPORT_NONE)
     #include "extras/dispatcher/RemoteChannel.h"
 #endif
 

@@ -28,6 +28,12 @@ west build -b native_sim/native/64 /path/to/DelegateMQ/example/sample-projects/t
 
 Expect 60 `Data Message: ...` lines (one every 50ms for 3 seconds) with no `ErrorHandler`/`TIMEOUT` output — verified across repeated runs.
 
+### Over TCP (`ZephyrTcpTransport`)
+
+Add `-DZEPHYR_TCP=ON` to build the same app over `ZephyrTcpTransport` (`DMQ_TRANSPORT_ZEPHYR_TCP`): the Receiver is a TCP server on 127.0.0.1:28080 and the Sender its client (`transport.h` picks the transport). Same output, 60 messages. Verified on Zephyr 4.1 `native_sim/native/64`.
+
+`prj.conf` enables `CONFIG_NET_TCP` and raises Zephyr's networking limits. With the defaults (4 file descriptors, 4 connections, 4 RX packets) the client's `connect()` failed with `ETIMEDOUT`: a TCP server here needs three sockets (listen, client, accepted) where UDP needs two, and Zephyr allocates the accepted one when the SYN arrives. The values match Zephyr's own `tests/net/socket/tcp`.
+
 ## Project Structure
 
 * `main_delegate.cpp`: Starts a periodic `k_timer` driving `Timer::ProcessTimers()` (same pattern as `os/zephyr`), constructs a `Receiver` and `Sender`, lets them run for 3 seconds, then exits.

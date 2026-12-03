@@ -202,6 +202,24 @@
     #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 #endif
 
+// MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport):
+// frame buffer size (header + payload), max simultaneous SERVER clients
+// (fixed-size slot array, zero heap), default Receive() timeout (wait for a
+// frame to start), and how long a started frame may stall before the
+// connection is dropped (TCP has no resync point after a partial frame).
+#ifndef DMQ_TCP_BUFFER_SIZE
+    #define DMQ_TCP_BUFFER_SIZE             1536
+#endif
+#ifndef DMQ_TCP_MAX_CLIENTS
+    #define DMQ_TCP_MAX_CLIENTS             4
+#endif
+#ifndef DMQ_TCP_RECV_TIMEOUT_MS
+    #define DMQ_TCP_RECV_TIMEOUT_MS         100
+#endif
+#ifndef DMQ_TCP_FRAME_TIMEOUT_MS
+    #define DMQ_TCP_FRAME_TIMEOUT_MS        2000
+#endif
+
 // Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 // SerialTransport, any UART/USB-CDC link): RX ring buffer bytes
 // (IsrByteStream), max payload per frame, blocking transmit timeout per frame,

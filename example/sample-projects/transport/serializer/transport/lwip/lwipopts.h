@@ -38,7 +38,15 @@
 #define LWIP_IPV4                       1
 #define LWIP_IPV6                       0
 #define LWIP_UDP                        1
+#if defined(SAMPLE_LWIP_TCP)       /* lwip-tcp build: ArmLwipTcpTransport */
+#define LWIP_TCP                        1
+#define DEFAULT_TCP_RECVMBOX_SIZE       64
+#define TCP_MSS                         1460
+#define TCP_WND                         (8 * TCP_MSS)
+#define TCP_SND_BUF                     (8 * TCP_MSS)
+#else
 #define LWIP_TCP                        0
+#endif
 #define LWIP_RAW                        0
 #define LWIP_ICMP                       0
 #define LWIP_IGMP                       0

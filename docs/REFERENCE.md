@@ -102,7 +102,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 Full selection matrices live in [CHOOSING.md](CHOOSING.md) and implementation details in [PORTING.md](PORTING.md).
 
 - **OS / Threading (`DMQ_THREAD_*`):** `STDLIB`, `WIN32`, `POSIX`, `QT`, `FREERTOS`, `THREADX`, `ZEPHYR`, `CMSIS_RTOS2`, `NUTTX`, `NONE` (bare metal)
-- **Transports (`DMQ_TRANSPORT_*`):** `WIN32_UDP`, `WIN32_TCP`, `WIN32_PIPE`, `LINUX_UDP`, `LINUX_TCP`, `LINUX_UDS`, `ZEROMQ`, `NNG`, `MQTT`, `SERIAL_PORT`, `ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`, `THREADX_UDP`, `ZEPHYR_UDP`, `STM32_UART`, `NONE` — plus header-only `ShmRingTransport` (`Stm32HsemSignal`), `Win32ShmTransport`, `LinuxShmTransport`, `OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`
+- **Transports (`DMQ_TRANSPORT_*`):** `WIN32_UDP`, `WIN32_TCP`, `WIN32_PIPE`, `LINUX_UDP`, `LINUX_TCP`, `LINUX_UDS`, `ZEROMQ`, `NNG`, `MQTT`, `SERIAL_PORT`, `ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`, `ARM_LWIP_TCP`, `THREADX_UDP`, `THREADX_TCP`, `ZEPHYR_UDP`, `ZEPHYR_TCP`, `STM32_UART`, `NONE` — plus header-only `ShmRingTransport` (`Stm32HsemSignal`), `Win32ShmTransport`, `LinuxShmTransport`, `OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`
 - **Serializers (`DMQ_SERIALIZE_*`):** `SERIALIZE` (built-in), `MSGPACK`, `RAPIDJSON`, `CEREAL`, `BITSERY`, `NONE` — plus always-available `raw::Serializer`
 
 ---

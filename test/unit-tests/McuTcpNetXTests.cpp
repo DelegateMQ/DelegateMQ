@@ -1,0 +1,338 @@
+/// @file McuTcpNetXTests.cpp
+/// @brief Zero-hardware unit tests for NetXTcpTransport using an in-memory
+/// ThreadX + NetX Duo TCP simulator (mocks/netx/nx_api.h).
+///
+/// Covers:
+/// - ITransport & LinkNode transport API compatibility
+/// - SERVER <-> CLIENT handshake, bidirectional frames, and zero-payload ACKs
+/// - Zero-byte nx_packet_data_append guard (zero NX_SIZE_ERROR attempts)
+/// - Coalesced multi-frame NX_PACKET (two frames packed in one packet)
+/// - Fragmented NX_PACKET stream (3-byte packets split across header & payload)
+/// - SERVER automatic relisten after client #1 disconnects so client #2 connects
+/// - Zero NX_PACKET leaks across all paths (normal RX, disconnect, Close)
+
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
+#include "delegate/DelegateOpt.h"
+#include "extras/util/Fault.h"
+#include "port/transport/netx-tcp/NetXTcpTransport.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+using namespace dmq;
+using namespace dmq::transport;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct CountingMonitor : public ITransportMonitor {
+    std::atomic<int> removedCount{ 0 };
+    std::atomic<uint16_t> lastSeq{ 0 };
+    bool Add(uint16_t, DelegateRemoteId) override { return true; }
+    void Remove(uint16_t seqNum) override {
+        lastSeq.store(seqNum, std::memory_order_relaxed);
+        removedCount.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+template <typename T, typename = void>
+struct HasLinkNodeApi : std::false_type {};
+template <typename T>
+struct HasLinkNodeApi<T, std::void_t<
+    decltype(std::declval<T&>().SetTransportMonitor(static_cast<ITransportMonitor*>(nullptr))),
+    decltype(std::declval<T&>().Close())>> : std::true_type {};
+
+static_assert(std::is_base_of<ITransport, NetXTcpTransport>::value,
+              "NetXTcpTransport must derive from ITransport");
+static_assert(HasLinkNodeApi<NetXTcpTransport>::value,
+              "NetXTcpTransport must satisfy LinkNode transport API");
+
+void TestNetXRoundTripAndZeroByteAckSafety()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    NetXTcpTransport server(&ip, &pool);
+    NetXTcpTransport client(&ip, &pool);
+    CountingMonitor mon;
+    client.SetTransportMonitor(&mon);
+
+    // Invalid IP must fail
+    DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, "300.0.0.1", 7000) == -1);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7000) == 0);
+    server.SetRecvTimeout(100ms);
+    client.SetRecvTimeout(100ms);
+
+    // Connect client concurrently while server accepts in Receive()
+    std::atomic<int> clientRc{ -1 };
+    std::thread connectThr([&]() {
+        clientRc.store(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7000));
+    });
+
+    // Pump server Receive() to accept the incoming connection
+    ByteReader tmpIn;
+    DmqHeader tmpHdr;
+    int rc = server.Receive(tmpIn, tmpHdr);
+    connectThr.join();
+    DMQ_ASSERT_TRUE(clientRc.load() == 0);
+    DMQ_ASSERT_TRUE(server.IsConnected());
+    DMQ_ASSERT_TRUE(client.IsConnected());
+    DMQ_ASSERT_TRUE(rc == ITransport::RECEIVE_NO_DATA);
+
+    // Client -> Server frame
+    ByteWriter out;
+    const char msg[] = "Hello NetX Duo TCP!";
+    out.write(msg, sizeof(msg));
+    DMQ_ASSERT_TRUE(client.Send(out, DmqHeader(21, 9)) == 0);
+
+    ByteReader in;
+    DmqHeader hdr;
+    DMQ_ASSERT_TRUE(server.Receive(in, hdr) == 0);
+    DMQ_ASSERT_TRUE(hdr.GetId() == 21);
+    DMQ_ASSERT_TRUE(hdr.GetSeqNum() == 9);
+    DMQ_ASSERT_TRUE(in.size() == sizeof(msg));
+    DMQ_ASSERT_TRUE(std::memcmp(in.data(), msg, sizeof(msg)) == 0);
+
+    // Server sent zero-payload ACK back; verify zero 0-byte append attempts!
+    ByteReader ackIn;
+    DmqHeader ackHdr;
+    DMQ_ASSERT_TRUE(client.Receive(ackIn, ackHdr) == 0);
+    DMQ_ASSERT_TRUE(ackHdr.GetId() == dmq::ACK_REMOTE_ID);
+    DMQ_ASSERT_TRUE(ackHdr.GetSeqNum() == 9);
+    DMQ_ASSERT_TRUE(mon.removedCount.load() == 1);
+    DMQ_ASSERT_TRUE(pool.zeroByteAppendAttempts.load() == 0);
+
+    client.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0); // zero packet leaks
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
+void TestNetXFragmentedAndCoalescedPackets()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    // Split every sent packet into 3-byte NX_PACKET chunks!
+    ip.rxSplitSize = 3;
+
+    NetXTcpTransport server(&ip, &pool);
+    NetXTcpTransport client(&ip, &pool);
+    server.SetSendTransport(nullptr); // disable auto-ACK for clean stream test
+    client.SetSendTransport(nullptr);
+
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7001) == 0);
+    server.SetRecvTimeout(100ms);
+    client.SetRecvTimeout(100ms);
+
+    std::atomic<int> clientRc{ -1 };
+    std::thread connectThr([&]() {
+        clientRc.store(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7001));
+    });
+    ByteReader dummy;
+    DmqHeader dh;
+    (void)server.Receive(dummy, dh);
+    connectThr.join();
+    DMQ_ASSERT_TRUE(clientRc.load() == 0);
+
+    // 1. Send 64-byte frame split across ~25 tiny 3-byte NX_PACKETs
+    std::vector<char> pat(64);
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = static_cast<char>(i ^ 0x5Au);
+    ByteWriter out;
+    out.write(pat.data(), pat.size());
+    DMQ_ASSERT_TRUE(client.Send(out, DmqHeader(77, 1)) == 0);
+
+    ByteReader in;
+    DmqHeader hdr;
+    DMQ_ASSERT_TRUE(server.Receive(in, hdr) == 0);
+    DMQ_ASSERT_TRUE(hdr.GetId() == 77 && hdr.GetSeqNum() == 1);
+    DMQ_ASSERT_TRUE(in.size() == pat.size());
+    DMQ_ASSERT_TRUE(std::memcmp(in.data(), pat.data(), pat.size()) == 0);
+
+    // 2. Coalesce TWO full DelegateMQ frames into ONE single NX_PACKET
+    ip.rxSplitSize = 0;
+    {
+        NX_PACKET* coalesced = nullptr;
+        DMQ_ASSERT_TRUE(nx_packet_allocate(&pool, &coalesced, NX_TCP_PACKET, NX_NO_WAIT) == NX_SUCCESS);
+
+        const char p1[] = "FIRST";
+        const char p2[] = "SECOND_MSG";
+        UCHAR h1[DmqHeader::HEADER_SIZE];
+        UCHAR h2[DmqHeader::HEADER_SIZE];
+        DmqHeader(80, 10, static_cast<uint16_t>(sizeof(p1))).Encode(h1);
+        DmqHeader(81, 11, static_cast<uint16_t>(sizeof(p2))).Encode(h2);
+
+        DMQ_ASSERT_TRUE(nx_packet_data_append(coalesced, h1, sizeof(h1), &pool, NX_NO_WAIT) == NX_SUCCESS);
+        DMQ_ASSERT_TRUE(nx_packet_data_append(coalesced, const_cast<char*>(p1), sizeof(p1), &pool, NX_NO_WAIT) == NX_SUCCESS);
+        DMQ_ASSERT_TRUE(nx_packet_data_append(coalesced, h2, sizeof(h2), &pool, NX_NO_WAIT) == NX_SUCCESS);
+        DMQ_ASSERT_TRUE(nx_packet_data_append(coalesced, const_cast<char*>(p2), sizeof(p2), &pool, NX_NO_WAIT) == NX_SUCCESS);
+
+        // Push coalesced packet directly onto the server's peer rx queue
+        {
+            std::lock_guard<std::mutex> lock(ip.mtx);
+            NX_TCP_SOCKET* srvSock = ip.listeners[7001];
+            DMQ_ASSERT_TRUE(srvSock != nullptr);
+            ip.rx[srvSock].push_back(coalesced);
+            ip.cv.notify_all();
+        }
+
+        ByteReader r1, r2;
+        DmqHeader dh1, dh2;
+        DMQ_ASSERT_TRUE(server.Receive(r1, dh1) == 0);
+        DMQ_ASSERT_TRUE(dh1.GetId() == 80 && dh1.GetSeqNum() == 10);
+        DMQ_ASSERT_TRUE(r1.size() == sizeof(p1) && std::memcmp(r1.data(), p1, sizeof(p1)) == 0);
+
+        DMQ_ASSERT_TRUE(server.Receive(r2, dh2) == 0);
+        DMQ_ASSERT_TRUE(dh2.GetId() == 81 && dh2.GetSeqNum() == 11);
+        DMQ_ASSERT_TRUE(r2.size() == sizeof(p2) && std::memcmp(r2.data(), p2, sizeof(p2)) == 0);
+    }
+
+    client.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
+void TestNetXServerAutoRelisten()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    NetXTcpTransport server(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7002) == 0);
+    server.SetRecvTimeout(50ms);
+
+    // Client #1 connects, disconnects -> server detects EOF & auto-relistens
+    {
+        NetXTcpTransport c1(&ip, &pool);
+        std::atomic<int> rc1{ -1 };
+        std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7002)); });
+        ByteReader in;
+        DmqHeader h;
+        (void)server.Receive(in, h);
+        t1.join();
+        DMQ_ASSERT_TRUE(rc1.load() == 0);
+        DMQ_ASSERT_TRUE(server.IsConnected());
+
+        c1.Close();
+        // Server observes disconnect, unaccepts, relistens, returns RECEIVE_NO_DATA
+        DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+        DMQ_ASSERT_TRUE(!server.IsConnected());
+    }
+
+    // Client #2 connects to the SAME server without recreating server!
+    {
+        NetXTcpTransport c2(&ip, &pool);
+        std::atomic<int> rc2{ -1 };
+        std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7002)); });
+        ByteReader in;
+        DmqHeader h;
+        (void)server.Receive(in, h);
+        t2.join();
+        DMQ_ASSERT_TRUE(rc2.load() == 0);
+        DMQ_ASSERT_TRUE(server.IsConnected());
+
+        ByteWriter out;
+        const char msg[] = "client-2-ok";
+        out.write(msg, sizeof(msg));
+        DMQ_ASSERT_TRUE(c2.Send(out, DmqHeader(5, 2)) == 0);
+
+        DMQ_ASSERT_TRUE(server.Receive(in, h) == 0);
+        DMQ_ASSERT_TRUE(h.GetId() == 5 && in.size() == sizeof(msg));
+        c2.Close();
+    }
+
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
+// Regression (found with ArmLwipTcpTransport on an ESP32-S3 over Wi-Fi): a
+// frame whose packets pause part way for longer than the receive timeout, but
+// within DMQ_TCP_FRAME_TIMEOUT_MS, must still arrive. NetXTcpTransport used to
+// give a split header only the receive timeout and a payload at most 100 ms.
+void TestNetXMidFrameStallWithinFrameTimeout()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    NetXTcpTransport server(&ip, &pool);
+    NetXTcpTransport client(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7003) == 0);
+    server.SetRecvTimeout(20ms);
+
+    std::atomic<int> crc{ -1 };
+    std::thread ct([&]() { crc.store(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7003)); });
+    {
+        ByteReader in;
+        DmqHeader h;
+        for (int i = 0; i < 50 && !server.IsConnected(); ++i) (void)server.Receive(in, h);
+    }
+    ct.join();
+    DMQ_ASSERT_TRUE(crc.load() == 0 && server.IsConnected());
+
+    char frame[DmqHeader::HEADER_SIZE + 80];
+    DmqHeader fh(33, 8);
+    fh.SetLength(80);
+    fh.Encode(frame);
+    for (size_t i = 0; i < 80; ++i) frame[DmqHeader::HEADER_SIZE + i] = static_cast<char>(i ^ 0x5A);
+
+    auto pushPacket = [&](const char* data, ULONG len) {
+        NX_PACKET* pkt = nullptr;
+        DMQ_ASSERT_TRUE(nx_packet_allocate(&pool, &pkt, NX_TCP_PACKET, NX_NO_WAIT) == NX_SUCCESS);
+        DMQ_ASSERT_TRUE(nx_packet_data_append(pkt, const_cast<char*>(data), len, &pool, NX_NO_WAIT) == NX_SUCCESS);
+        std::lock_guard<std::mutex> lock(ip.mtx);
+        ip.rx[ip.listeners[7003]].push_back(pkt);
+        ip.cv.notify_all();
+    };
+
+    // Two stalls: inside the header, then inside the payload
+    std::thread writer([&]() {
+        pushPacket(frame, 4);
+        std::this_thread::sleep_for(150ms);
+        pushPacket(frame + 4, DmqHeader::HEADER_SIZE - 4 + 30);
+        std::this_thread::sleep_for(150ms);
+        pushPacket(frame + DmqHeader::HEADER_SIZE + 30, 50);
+    });
+
+    ByteReader in;
+    DmqHeader rh;
+    int rc = ITransport::RECEIVE_NO_DATA;
+    const auto end = std::chrono::steady_clock::now() + 2s;
+    while (rc == ITransport::RECEIVE_NO_DATA && std::chrono::steady_clock::now() < end) {
+        rc = server.Receive(in, rh);
+    }
+    writer.join();
+
+    DMQ_ASSERT_TRUE(rc == 0);
+    DMQ_ASSERT_TRUE(rh.GetId() == 33 && rh.GetSeqNum() == 8);
+    DMQ_ASSERT_TRUE(in.size() == 80);
+    DMQ_ASSERT_TRUE(std::memcmp(in.data(), frame + DmqHeader::HEADER_SIZE, 80) == 0);
+    DMQ_ASSERT_TRUE(server.IsConnected());
+
+    client.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
+} // namespace
+
+void McuTcpNetXTests()
+{
+    TestNetXRoundTripAndZeroByteAckSafety();
+    TestNetXFragmentedAndCoalescedPackets();
+    TestNetXServerAutoRelisten();
+    TestNetXMidFrameStallWithinFrameTimeout();
+}

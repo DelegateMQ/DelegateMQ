@@ -569,6 +569,22 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
 
+    /// @brief MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
+    /// NetXTcpTransport): frame buffer size (header + payload), max simultaneous
+    /// SERVER clients (fixed-size array, zero heap), default Receive() timeout
+    /// (wait for a frame to start), and the longest a started frame may stall
+    /// before the connection is dropped. Override via DMQ_TCP_BUFFER_SIZE /
+    /// DMQ_TCP_MAX_CLIENTS / DMQ_TCP_RECV_TIMEOUT_MS / DMQ_TCP_FRAME_TIMEOUT_MS
+    /// in DelegateMQConfig.h.
+    inline constexpr size_t TCP_BUFFER_SIZE = DMQ_TCP_BUFFER_SIZE;
+    inline constexpr size_t TCP_MAX_CLIENTS = DMQ_TCP_MAX_CLIENTS;
+    inline constexpr std::chrono::milliseconds TCP_RECV_TIMEOUT{ DMQ_TCP_RECV_TIMEOUT_MS };
+    inline constexpr std::chrono::milliseconds TCP_FRAME_TIMEOUT{ DMQ_TCP_FRAME_TIMEOUT_MS };
+    static_assert(DMQ_TCP_BUFFER_SIZE > 10 && DMQ_TCP_BUFFER_SIZE <= 65545,
+        "DMQ_TCP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit 16-bit payload length");
+    static_assert(DMQ_TCP_MAX_CLIENTS >= 1,
+        "DMQ_TCP_MAX_CLIENTS must be at least 1");
+
     /// @brief Framed stream (UART) transport sizes and timeouts.
     /// Override via DMQ_UART_RX_RING_SIZE / DMQ_UART_MAX_PAYLOAD /
     /// DMQ_UART_TX_TIMEOUT_MS / DMQ_UART_FRAME_TIMEOUT_MS /

@@ -110,8 +110,10 @@
     !defined(DMQ_TRANSPORT_WIN32_TCP) && !defined(DMQ_TRANSPORT_LINUX_UDP) && \
     !defined(DMQ_TRANSPORT_LINUX_UDS) && !defined(DMQ_TRANSPORT_LINUX_TCP) && \
     !defined(DMQ_TRANSPORT_SERIAL_PORT) && !defined(DMQ_TRANSPORT_ARM_LWIP_UDP) && \
-    !defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) && !defined(DMQ_TRANSPORT_THREADX_UDP) && \
-    !defined(DMQ_TRANSPORT_STM32_UART) && !defined(DMQ_TRANSPORT_ZEPHYR_UDP)
+    !defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) && !defined(DMQ_TRANSPORT_ARM_LWIP_TCP) && \
+    !defined(DMQ_TRANSPORT_THREADX_UDP) && !defined(DMQ_TRANSPORT_THREADX_TCP) && \
+    !defined(DMQ_TRANSPORT_STM32_UART) && !defined(DMQ_TRANSPORT_ZEPHYR_UDP) && \
+    !defined(DMQ_TRANSPORT_ZEPHYR_TCP)
 
     #if defined(DMQ_THREAD_IS_EMBEDDED_RTOS) || !defined(DMQ_HAS_THREADING)
         #define DMQ_TRANSPORT_NONE
@@ -144,8 +146,9 @@
      defined(DMQ_TRANSPORT_WIN32_TCP) + defined(DMQ_TRANSPORT_LINUX_UDP) + defined(DMQ_TRANSPORT_LINUX_UDS) + \
      defined(DMQ_TRANSPORT_LINUX_TCP) + defined(DMQ_TRANSPORT_SERIAL_PORT) + \
      defined(DMQ_TRANSPORT_ARM_LWIP_UDP) + defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) + \
-     defined(DMQ_TRANSPORT_THREADX_UDP) + defined(DMQ_TRANSPORT_STM32_UART) + \
-     defined(DMQ_TRANSPORT_ZEPHYR_UDP)) > 1
+     defined(DMQ_TRANSPORT_ARM_LWIP_TCP) + defined(DMQ_TRANSPORT_THREADX_UDP) + \
+     defined(DMQ_TRANSPORT_THREADX_TCP) + defined(DMQ_TRANSPORT_STM32_UART) + \
+     defined(DMQ_TRANSPORT_ZEPHYR_UDP) + defined(DMQ_TRANSPORT_ZEPHYR_TCP)) > 1
     #error "More than one DMQ_TRANSPORT_* is defined. With CMake, set DMQ_TRANSPORT in CMake only, not in DelegateMQConfig.h."
 #endif
 

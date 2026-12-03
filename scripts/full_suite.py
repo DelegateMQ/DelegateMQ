@@ -164,12 +164,12 @@ TRANSPORT_SAMPLE = "transport/serializer"
 TRANSPORT_COMBOS = [
     ("udp", "builtin"), ("tcp", "builtin"), ("pipe", "builtin"), ("uds", "builtin"),
     ("shm", "builtin"),
-    ("lwip", "builtin"), ("lwip-netconn", "builtin"),
+    ("lwip", "builtin"), ("lwip-netconn", "builtin"), ("lwip-tcp", "builtin"),
     ("zeromq", "builtin"), ("zeromq", "bitsery"), ("zeromq", "cereal"),
     ("zeromq", "msgpack"), ("zeromq", "rapidjson"), ("nng", "bitsery"),
 ]
 TRANSPORT_WINDOWS_ONLY = {"pipe"}   # Windows named pipe
-TRANSPORT_LINUX_ONLY = {"uds", "lwip", "lwip-netconn"}   # Unix domain socket; lwIP's Unix port
+TRANSPORT_LINUX_ONLY = {"uds", "lwip", "lwip-netconn", "lwip-tcp"}   # Unix domain socket; lwIP's Unix port
 TRANSPORT_SUCCESS = "Data Message:"
 
 

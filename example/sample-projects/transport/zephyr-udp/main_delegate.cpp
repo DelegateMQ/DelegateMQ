@@ -39,7 +39,11 @@ int main() {
     k_timer_start(&g_systemTimer, K_MSEC(10), K_MSEC(10));
 
     printf("\n=========================================\n");
+#if defined(SAMPLE_ZEPHYR_TCP)
+    printf("   ZEPHYR TCP REMOTE DELEGATE DEMO        \n");
+#else
     printf("   ZEPHYR UDP REMOTE DELEGATE DEMO        \n");
+#endif
     printf("=========================================\n\n");
 
     const DelegateRemoteId id = 1;
@@ -53,7 +57,11 @@ int main() {
     sender.Start();
     receiver.Start();
 
+#if defined(SAMPLE_ZEPHYR_TCP)
+    printf("Exchanging data over TCP loopback (127.0.0.1:28080) for 3 seconds...\n\n");
+#else
     printf("Exchanging data over UDP loopback (127.0.0.1:8080) for 3 seconds...\n\n");
+#endif
     k_sleep(K_SECONDS(3));
 
     receiver.Stop();

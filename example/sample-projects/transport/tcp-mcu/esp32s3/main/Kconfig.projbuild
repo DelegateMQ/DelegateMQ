@@ -1,0 +1,17 @@
+menu "tcp-mcu"
+
+    config APP_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+        help
+            The network the board joins (2.4 GHz). Set it here, not in
+            sdkconfig.defaults: the generated sdkconfig.esp32s3 that holds it
+            isn't committed.
+
+    config APP_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Empty for an open network.
+
+endmenu
