@@ -10,6 +10,7 @@
 #include "extras/util/Fault.h"
 #include "port/os/common/CoreAffinity.h"
 #include "port/os/common/DesktopPriority.h"
+#include "port/os/common/ThreadMsg.h"
 #include <new>
 #include <QDebug>
 #include <limits>
@@ -50,8 +51,11 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
 
     // ExitPolicy::DISCARD: skip messages queued ahead of the event loop's quit
     if (m_discard.load()) {
-        if (msg)
+        if (msg) {
             msg->Cancel();
+            if (m_thread)
+                m_thread->m_discardedAtExit.store(m_thread->m_discardedAtExit.load() + 1);
+        }
         return;
     }
 
@@ -403,6 +407,7 @@ void QtThread::ExitThread(ExitPolicy policy)
         m_mutex.lock();
         m_exiting.store(true);
         m_mutex.unlock();
+        m_discardedAtExit.store(0);
         const bool selfExit = (QThread::currentThread() == m_thread);
         if (selfExit)
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
@@ -436,6 +441,8 @@ void QtThread::ExitThread(ExitPolicy policy)
         if (!selfExit) {
             m_thread->wait();
             delete m_thread;
+            // A self-exit discards after this returns: those go uncounted
+            ReportDiscarded(m_discardedAtExit.load(), m_threadName.c_str());
         } else {
             m_thread->deleteLater();
         }
@@ -504,7 +511,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                 dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, m_threadName.c_str());
                 if (m_droppedHandler)
                     m_droppedHandler(depth);
-                return false; // silently discard
+                return false; // reported above
             }
 
             if (m_fullPolicy == FullPolicy::FAULT)
@@ -564,6 +571,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         }
         m_mutex.unlock();
     }
+    ReportNotRunning(m_threadName.c_str());
     return false;
 }
 

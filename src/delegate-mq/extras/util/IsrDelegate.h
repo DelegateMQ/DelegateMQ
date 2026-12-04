@@ -49,7 +49,8 @@
 ///   For the lowest latency, make the drain task the consumer: a synchronous
 ///   target, run by the task the post handler wakes.
 /// - A full ring drops the post: Post() returns false and GetDroppedCount()
-///   counts it. Size it (N, DMQ_ISR_DELEGATE_QUEUE_SIZE by default) for the
+///   counts it. The next ProcessAll() reports the drops to the error hook
+///   (`THREAD/ISR_POST_DROPPED`, aux = how many, name = SetName()). Size it (N, DMQ_ISR_DELEGATE_QUEUE_SIZE by default) for the
 ///   most posts that can arrive between two ProcessAll() calls.
 /// - Arguments are copied by value, so each must be trivially copyable (no
 ///   pointers to the ISR's stack, no std::string). The target returns void.
@@ -242,9 +243,27 @@ public:
         return m_dropped;
     }
 
+    /// Optional name for its drop reports (`ErrorEvent::name`). Not copied:
+    /// pass a string literal or one that outlives this IsrDelegate. Task
+    /// context, before the interrupt posts.
+    void SetName(const char* name) { m_name = name; }
+
 private:
     size_t Process() override
     {
+        // Drops since the last pass, reported here in task context: Post()
+        // runs in the interrupt, where the error hook can't be called
+        size_t newDrops = 0;
+        {
+            dmq::LockGuard<dmq::CriticalSection> lock(m_lock);
+            newDrops = m_dropped - m_droppedReported;
+            m_droppedReported = m_dropped;
+        }
+        if (newDrops != 0) {
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::ISR_POST_DROPPED),
+                             static_cast<int>(newDrops), 0, 0, m_name);
+        }
+
         size_t called = 0;
         for (;;) {
             Slot slot;
@@ -268,6 +287,8 @@ private:
     size_t m_head = 0;
     size_t m_count = 0;
     size_t m_dropped = 0;
+    size_t m_droppedReported = 0;           // m_dropped at the last report (task context only, under m_lock)
+    const char* m_name = nullptr;
 };
 
 } // namespace dmq::util

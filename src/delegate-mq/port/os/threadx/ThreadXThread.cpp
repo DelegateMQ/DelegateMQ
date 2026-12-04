@@ -126,6 +126,7 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
         m_watchdogTimeout.store(WatchdogMs(watchdogTimeout.value_or(dmq::Duration(0))));
         m_discard.store(false);
+        m_discardedAtExit = 0;
 
         // 0. Create Synchronization Semaphore (Critical for cleanup)
         if (m_exitSem.tx_semaphore_id == 0) {
@@ -360,7 +361,8 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         tx_thread_terminate(&m_thread);
         tx_thread_delete(&m_thread);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Remove the registry entry before clearing/reusing the control block
@@ -451,7 +453,10 @@ void ThreadXThread::Sleep(dmq::Duration timeout) {
 bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     // Safety check if queue is valid
-    if (!m_queue.IsCreated()) return false;
+    if (!m_queue.IsCreated()) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // Allocate message container
     ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(MSG_DISPATCH_DELEGATE, msg);
@@ -718,6 +723,7 @@ void ThreadXThread::Run()
         {
             // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
             CancelThreadMsg(*msg);
+            m_discardedAtExit = m_discardedAtExit + 1;
         }
         else if (msgId == MSG_DISPATCH_DELEGATE)
         {

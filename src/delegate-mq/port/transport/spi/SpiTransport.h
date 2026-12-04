@@ -288,7 +288,7 @@ private:
     bool               m_txOverflow = false;
     uint8_t            m_txBuf[MAX_WIRE_FRAME]{};
     uint8_t            m_txRxScratch[MAX_WIRE_FRAME]{};
-    IsrByteStream<RxRingSize> m_rx;
+    IsrByteStream<RxRingSize> m_rx{ "SpiTransport" };
 };
 
 } // namespace dmq::transport

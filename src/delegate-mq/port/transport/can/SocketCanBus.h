@@ -34,15 +34,18 @@
 
 #include "CanFrame.h"
 #include "../common/ITransport.h"
+#include "../common/TransportError.h"
 
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <poll.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -110,6 +113,14 @@ public:
             (void)::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &own, sizeof(own));
         }
 
+        // Ask the kernel for its count of frames dropped on this socket
+        // (receive buffer full), delivered with each read: RecvFrame() reports
+        // new drops. Optional: without it nothing is reported.
+        {
+            int ovfl = 1;
+            (void)::setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &ovfl, sizeof(ovfl));
+        }
+
         struct sockaddr_can addr{};
         addr.can_family = AF_CAN;
         addr.can_ifindex = ifr.ifr_ifindex;
@@ -120,6 +131,7 @@ public:
 
         m_fd = fd;
         m_isFd = fdEnabled;
+        m_rxDropsReported = 0;
         return 0;
     }
 
@@ -263,10 +275,23 @@ public:
             }
 
             struct canfd_frame raw{};
+            // recvmsg(), not read(): the kernel's drop count (SO_RXQ_OVFL)
+            // comes as ancillary data
+            struct iovec iov{};
+            iov.iov_base = &raw;
+            iov.iov_len = sizeof(raw);
+            alignas(struct cmsghdr) char ctrl[CMSG_SPACE(sizeof(uint32_t))] = {};
+            struct msghdr mh{};
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            mh.msg_control = ctrl;
+            mh.msg_controllen = sizeof(ctrl);
             ssize_t n = -1;
             do {
-                n = ::read(fd, &raw, sizeof(raw));
+                n = ::recvmsg(fd, &mh, 0);
             } while (n < 0 && errno == EINTR);
+            if (n >= 0)
+                ReportKernelDrops(mh);
 
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -305,8 +330,27 @@ public:
     }
 
 private:
+    // The kernel's cumulative drop count for this socket, from SO_RXQ_OVFL
+    // ancillary data: report what's new since the last frame
+    void ReportKernelDrops(struct msghdr& mh)
+    {
+        for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c != nullptr; c = CMSG_NXTHDR(&mh, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SO_RXQ_OVFL)
+                continue;
+            uint32_t drops = 0;
+            std::memcpy(&drops, CMSG_DATA(c), sizeof(drops));
+            if (drops != m_rxDropsReported) {
+                const uint32_t delta = drops - m_rxDropsReported;
+                m_rxDropsReported = drops;
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
+                                 static_cast<int>(delta), 0, 0, "SocketCanBus");
+            }
+        }
+    }
+
     mutable std::mutex m_mutex;
     int m_fd = -1;
+    uint32_t m_rxDropsReported = 0;   // RecvFrame()'s thread only (and Open())
     bool m_isFd = false;
     std::atomic<bool> m_closing{ false };
 };

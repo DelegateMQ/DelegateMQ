@@ -332,8 +332,9 @@ public:
         {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
-            sendto(m_socket, ackBuf, DmqHeader::HEADER_SIZE, 0,
-                reinterpret_cast<struct sockaddr*>(&fromAddr), sizeof(fromAddr));
+            if (sendto(m_socket, ackBuf, DmqHeader::HEADER_SIZE, 0,
+                    reinterpret_cast<struct sockaddr*>(&fromAddr), sizeof(fromAddr)) < 0)
+                ReportAckFailed(header.GetSeqNum(), errno, "LinuxUdpTransport");
         }
 
         return 0;

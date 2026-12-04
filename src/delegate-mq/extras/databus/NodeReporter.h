@@ -295,7 +295,7 @@ private:
 
     void OnMonitor(const SpyPacket& packet)
     {
-        m_msgCount.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_msgCount, 1u);
         dmq::LockGuard<dmq::Mutex> lock(m_dataMutex);
         if (m_topics.find(packet.topic) == m_topics.end())
             m_topics.insert(packet.topic);
@@ -389,14 +389,14 @@ private:
             Drop();
             return;
         }
-        m_sent.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_sent, 1u);
     }
 
     // --- Any thread ----------------------------------------------------------
 
     void OnQueueFull(size_t /*queueDepth*/) { Drop(); }
     void Drop() {
-        const uint32_t total = m_dropped.fetch_add(1) + 1;
+        const uint32_t total = dmq::detail::LockedAdd<NodeReporter>(m_dropped, 1u);
         dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::DROPPED), static_cast<int>(total), 0, 0, "NodeReporter");
         OnDropped(total);
     }
@@ -418,7 +418,7 @@ private:
 
     void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error)
     {
-        m_dataBusErrors.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_dataBusErrors, 1u);
         SetLastEvent("DataBus error %d on %s", static_cast<int>(error), topic.c_str());
     }
 
@@ -447,25 +447,25 @@ private:
 
     void RecordTimeout(const char* peer, dmq::DelegateRemoteId id, uint16_t seq)
     {
-        m_sendTimeouts.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_sendTimeouts, 1u);
         SetLastEvent("ACK timeout,%s%s id=%u seq=%u, retrying", *peer ? " " : "", peer,
                      static_cast<unsigned>(id), static_cast<unsigned>(seq));
     }
     void RecordDeliveryFailure(const char* peer, dmq::DelegateRemoteId id, uint16_t seq)
     {
-        m_deliveryFailures.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_deliveryFailures, 1u);
         SetLastEvent("delivery failed,%s%s id=%u seq=%u, retries exhausted", *peer ? " " : "", peer,
                      static_cast<unsigned>(id), static_cast<unsigned>(seq));
     }
     void RecordCapExceeded(const char* peer, size_t count)
     {
-        m_capExceeded.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_capExceeded, 1u);
         SetLastEvent("send rejected,%s%s %u messages unacknowledged", *peer ? " " : "", peer,
                      static_cast<unsigned>(count));
     }
     void RecordPendingExceeded(const char* peer, size_t remaining)
     {
-        m_pendingExceeded.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_pendingExceeded, 1u);
         SetLastEvent("retry backlog,%s%s %u expired messages waiting", *peer ? " " : "", peer,
                      static_cast<unsigned>(remaining));
     }

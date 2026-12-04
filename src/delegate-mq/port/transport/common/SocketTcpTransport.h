@@ -36,6 +36,7 @@
 #include "port/transport/common/TransportAck.h"
 #include "port/transport/common/DmqHeader.h"
 #include "port/transport/common/ITransportMonitor.h"
+#include "port/transport/common/TransportError.h"
 
 #include <atomic>
 #include <chrono>
@@ -310,6 +311,11 @@ private:
                 DMQ_LOG_WRN(Api::NAME, "send error %d, dropping connection%s", err,
                             (count > 1) ? " (and other clients)" : "");
             }
+            if (kind == STALLED) {
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_SEND_STALLED, static_cast<int>(count), 0, 0, Api::NAME);
+            } else if (kind == FAILED) {
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_SEND_FAILED, err, 0, 0, Api::NAME);
+            }
         }
     };
 
@@ -580,6 +586,7 @@ private:
                 DMQ_LOG_WRN(Api::NAME, "accept failed (%d), retrying every %d ms (%u failures; descriptor table full?)",
                             err, ACCEPT_RETRY_MS, static_cast<unsigned>(n));
             }
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED, err, 0, 0, Api::NAME);
             return;
         }
 
@@ -589,6 +596,7 @@ private:
             Api::Shutdown(client);
             Api::Close(client);
             DMQ_LOG_ERR(Api::NAME, "SO_RCVTIMEO refused (%d), rejecting connection: check the stack's receive-timeout option", err);
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CLIENT_REJECTED, err, 0, 0, Api::NAME);
             return;
         }
         Api::SetKeepalive(client);
@@ -618,6 +626,7 @@ private:
         if (!closing) {
             DMQ_LOG_WRN(Api::NAME, "max clients (%u) reached, rejecting connection",
                         static_cast<unsigned>(MAX_CLIENTS));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CLIENT_REJECTED, 0, 0, 0, Api::NAME);
         }
     }
 
@@ -659,6 +668,7 @@ private:
         header.Decode(headerBuf);
         if (!header.IsValid()) {
             DMQ_LOG_WRN(Api::NAME, "invalid frame header, dropping connection");
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, Api::NAME);
             return -2;
         }
 
@@ -668,6 +678,7 @@ private:
             if (payloadSize > BUFFER_SIZE) {
                 DMQ_LOG_WRN(Api::NAME, "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
                             static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, Api::NAME);
                 return -2;
             }
             if (!ReadExact(fd, m_recvBuffer, payloadSize, deadline)) {
@@ -760,9 +771,11 @@ private:
                 DMQ_LOG_WRN(Api::NAME, "frame stalled (%u of %u bytes in %u ms), dropping connection",
                             static_cast<unsigned>(total), static_cast<unsigned>(len),
                             static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(total), 0, 0, Api::NAME);
                 return false;
             }
             DMQ_LOG_WRN(Api::NAME, "recv error %d, dropping connection", err);
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RECV_FAILED, err, 0, 0, Api::NAME);
             return false;
         }
         return true;

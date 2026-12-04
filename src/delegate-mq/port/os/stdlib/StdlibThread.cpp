@@ -246,8 +246,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         m_cvNotFull.notify_all();
     }
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    size_t discarded = CancelAll(discardedHigh) + CancelAll(discardedNormal);
 
     // A thread held at its start gate isn't waiting on its queue: wake it so it
     // sees the exit flag (set above) and leaves. Never touches the gate itself,
@@ -290,8 +289,8 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         m_cvNotFull.notify_all();
     }
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    discarded += CancelAll(discardedHigh) + CancelAll(discardedNormal);
+    ReportDiscarded(discarded, THREAD_NAME.c_str());
 }
 
 //----------------------------------------------------------------------------
@@ -300,8 +299,10 @@ void StdlibThread::ExitThread(ExitPolicy policy)
 bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     // Early check, though we re-check inside lock for safety
-    if (m_exit.load())
+    if (m_exit.load()) {
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
+    }
 
     if (!m_thread.has_value())
         throw std::invalid_argument("Thread pointer is null");
@@ -318,7 +319,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
-            return false;  // silently discard — caller is not stalled, no allocation wasted
+            return false;  // reported above; caller is not stalled, no allocation wasted
         }
 
         if (FULL_POLICY == FullPolicy::FAULT)
@@ -354,8 +355,11 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #endif
 
     // If we woke up because of exit (or exit happened while waiting), abort
-    if (m_exit.load())
+    if (m_exit.load()) {
+        lk.unlock();
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
+    }
 
     if (threadMsg->GetPriority() == dmq::Priority::URGENT)
         m_highQueue.push_back(threadMsg);

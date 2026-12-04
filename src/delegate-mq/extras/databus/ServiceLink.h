@@ -304,6 +304,8 @@ public:
         return m_sending.load() && m_sendOwner.load() == dmq::ThisThread::CurrentKey();
     }
 
+    void SetName(const char* name) { m_name.Set(name); }
+
     /// Wait for a Send() in progress on another thread to finish.
     void WaitSendIdle()
     {
@@ -1073,7 +1075,7 @@ private:
         if (completion)
             completion->Complete(env.status, env.status == RequestStatus::OK ? &is : nullptr, repSer);
         else {
-            dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(RequestStatus::TIMEOUT), static_cast<int>(env.requestId), id);
+            dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(RequestStatus::TIMEOUT), static_cast<int>(env.requestId), id, 0, m_name.Get());
             OnDropped(id, env.requestId, RequestStatus::TIMEOUT);
         }
     }
@@ -1087,7 +1089,7 @@ private:
                 return;                 // after Shutdown(): the link's owner may be gone
             m_dropped++;
         }
-        dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(reason), static_cast<int>(requestId), id);
+        dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(reason), static_cast<int>(requestId), id, 0, m_name.Get());
         OnDropped(id, requestId, reason);
     }
 
@@ -1098,6 +1100,7 @@ private:
     dmq::Dispatcher m_dispatcher;
     bool m_alive = true;                        // under m_lock: messages handled, drops reported
     bool m_sendAlive = true;                    // under m_sendLock: sends allowed
+    dmq::ErrorName m_name;                      // SetName(): ErrorEvent::name of drop reports
     std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> m_sendRouteGen{}; // under m_sendLock: mirrored from m_routes[i].gen
     std::atomic<bool> m_sending{ false };       // Send() in progress (set under m_sendLock)
     std::atomic<uintptr_t> m_sendOwner{ 0 };    // its thread (ThisThread::CurrentKey())
@@ -1254,6 +1257,10 @@ public:
 
     /// @brief Wait for a send in progress on another thread to finish.
     void WaitSendIdle() { m_state->WaitSendIdle(); }
+
+    /// @brief Name sent as ErrorEvent::name with this link's drop reports
+    ///        (LinkNode sets its peer name). Call before use.
+    void SetName(const char* name) { m_state->SetName(name); }
 
     /// @brief Cancels every request (blocked callers return CANCELLED) and
     /// stops serving. Waits for blocked callers to leave.

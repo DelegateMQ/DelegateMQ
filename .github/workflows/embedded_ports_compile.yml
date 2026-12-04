@@ -16,8 +16,9 @@ on:
 # macros, and compiler warnings (-Wdangling-pointer, etc.) that a desktop
 # build with DMQ_THREAD_STDLIB can never exercise, since none of these
 # ports are otherwise compiled by any other workflow in this repo.
-# Each job then checks the object file calls no libatomic function, which a
-# link would need and arm-none-eabi toolchains don't have.
+# Each job then checks the object file for symbols the library rules ban
+# (scripts/check_objects.sh): libatomic calls, which a link would need and
+# arm-none-eabi toolchains don't have, guarded statics, iostreams and throws.
 # Least privilege for GITHUB_TOKEN: these jobs only check out code.
 permissions:
   contents: read
@@ -60,20 +61,10 @@ jobs:
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
     # an __atomic_*_8 call, which arm-none-eabi toolchains can't link (see
     # CLAUDE.md, "No 64-bit std::atomic in embedded ports")
-    - name: Check for libatomic calls
-      run: |
-        if arm-none-eabi-nm -u /tmp/freertos_thread.o | grep __atomic_; then
-          echo "::error::freertos_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
-          exit 1
-        fi
-        if arm-none-eabi-nm -C /tmp/freertos_thread.o | grep "_Lock_policy)0"; then
-          echo "::error::freertos_thread.o contains non-atomic std::shared_ptr (_Lock_policy)0)"
-          exit 1
-        fi
-        if arm-none-eabi-nm -u /tmp/freertos_thread.o | grep __cxa_guard_; then
-          echo "::error::freertos_thread.o calls single-threaded __cxa_guard_* (use dmq::detail::Immortal<T>)"
-          exit 1
-        fi
+    # Banned symbols (scripts/check_objects.sh): libatomic calls, guarded
+    # statics, iostreams, throws, and a non-atomic shared_ptr
+    - name: Check object for banned symbols
+      run: bash scripts/check_objects.sh --lock-policy /tmp/freertos_thread.o
 
     # Negative tests: DelegateOpt.h must #error when gthr-single libstdc++ is
     # built under an RTOS without both -D__GTHREADS=1 and the shim header, or
@@ -164,16 +155,8 @@ jobs:
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
     # an __atomic_*_8 call, which arm-none-eabi toolchains can't link (see
     # CLAUDE.md, "No 64-bit std::atomic in embedded ports")
-    - name: Check for libatomic calls
-      run: |
-        if arm-none-eabi-nm -u /tmp/threadx_thread.o | grep __atomic_; then
-          echo "::error::threadx_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
-          exit 1
-        fi
-        if arm-none-eabi-nm -u /tmp/threadx_thread.o | grep __cxa_guard_; then
-          echo "::error::threadx_thread.o calls single-threaded __cxa_guard_* (use dmq::detail::Immortal<T>)"
-          exit 1
-        fi
+    - name: Check object for banned symbols
+      run: bash scripts/check_objects.sh /tmp/threadx_thread.o
 
   cmsis-rtos2:
     name: CMSIS-RTOS2 (Cortex-M4)
@@ -234,16 +217,8 @@ jobs:
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
     # an __atomic_*_8 call, which arm-none-eabi toolchains can't link (see
     # CLAUDE.md, "No 64-bit std::atomic in embedded ports")
-    - name: Check for libatomic calls
-      run: |
-        if arm-none-eabi-nm -u /tmp/cmsis_thread.o | grep __atomic_; then
-          echo "::error::cmsis_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
-          exit 1
-        fi
-        if arm-none-eabi-nm -u /tmp/cmsis_thread.o | grep __cxa_guard_; then
-          echo "::error::cmsis_thread.o calls single-threaded __cxa_guard_* (use dmq::detail::Immortal<T>)"
-          exit 1
-        fi
+    - name: Check object for banned symbols
+      run: bash scripts/check_objects.sh /tmp/cmsis_thread.o
 
   bare-metal-m0:
     name: Bare Metal (Cortex-M0, no atomic RMW)
@@ -263,7 +238,7 @@ jobs:
     # (fetch_add, exchange, CAS) emits undefined __atomic_* calls that cannot
     # link on arm-none-eabi toolchains. Exercise every bare-metal-reachable
     # transport, dispatcher, DataBus, allocator, and timer path here.
-    - name: Compile bare-metal Cortex-M0 components and check for libatomic/__cxa_guard calls
+    - name: Compile bare-metal Cortex-M0 components and check for banned symbols
       run: |
         cat << 'EOF' > /tmp/m0_check.cpp
         #include "DelegateMQ.h"
@@ -316,11 +291,4 @@ jobs:
         arm-none-eabi-g++ src/delegate-mq/extras/allocator/xallocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_xalloc.o
         arm-none-eabi-g++ src/delegate-mq/extras/util/Timer.cpp "${M0_FLAGS[@]}" -o /tmp/m0_timer.o
 
-        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_alloc.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __atomic_; then
-          echo "::error::Cortex-M0 bare-metal object calls libatomic (__atomic_*): remove atomic RMWs"
-          exit 1
-        fi
-        if arm-none-eabi-nm -u /tmp/m0_check.o /tmp/m0_alloc.o /tmp/m0_xalloc.o /tmp/m0_timer.o | grep __cxa_guard_; then
-          echo "::error::Cortex-M0 bare-metal object calls __cxa_guard_* (use dmq::detail::Immortal<T>)"
-          exit 1
-        fi
+        bash scripts/check_objects.sh /tmp/m0_check.o /tmp/m0_alloc.o /tmp/m0_xalloc.o /tmp/m0_timer.o

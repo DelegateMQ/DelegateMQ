@@ -361,7 +361,7 @@ public:
         if (payloadLen > 0u)
             is.assign(reinterpret_cast<const char*>(m_rxBuf + DmqHeader::HEADER_SIZE), payloadLen);
 
-        AckReceived(header, monitor, ackTransport);
+        AckReceived(header, monitor, ackTransport, "LinuxRpmsgTransport");
         return 0;
     }
 
@@ -369,7 +369,7 @@ private:
     void ReportRecvError(RpmsgError err)
     {
         // Global error hook runs outside all locks
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err));
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), 0, 0, 0, "LinuxRpmsgTransport");
         // Dedicated handler mutex (matching FramedStreamTransport): no copy/heap
         const std::lock_guard<std::mutex> lock(m_handlerMutex);
         if (m_recvErrorHandler)

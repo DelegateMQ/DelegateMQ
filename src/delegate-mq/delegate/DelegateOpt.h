@@ -792,6 +792,8 @@ namespace dmq
 
 // Thread-safe immortal singleton helpers (depend on CriticalSection, LockGuard, ThisThread)
 #include "delegate/Immortal.h"
+// Read-modify-write on a std::atomic without atomic RMW instructions (Cortex-M0)
+#include "delegate/LockedAtomic.h"
 
 // Detect if exceptions are disabled at the compiler level
 #if !defined(__cpp_exceptions)

@@ -53,16 +53,24 @@
 /// - **`name` is valid only during the callback** (may be `nullptr`); copy if
 ///   needed.
 /// - **No subsystem dependencies:** uses only `<atomic>`, `<cstddef>`,
-///   `<cstdint>` (and `CriticalSection` / `ThisThread::CurrentKey()` from
+///   `<cstdint>`, `DMQ_LOG_ERR` (`Log.h`, included first by `DelegateOpt.h`)
+///   (and `CriticalSection` / `ThisThread::CurrentKey()` from
 ///   `DelegateOpt.h` on RTOS ports); does not include `DataBus`, `ServiceLink`,
 ///   `Thread`, or any transport header. Subsystem codes travel as `int`, tagged
 ///   with `ErrorSource`.
-/// - **Exclusions and bare-metal timer caveat:** ISR ring drops
-///   (`IsrDelegate::Post()`, `SpscRing::Push()`), log truncation
-///   (`GetLogTruncatedCount()`), and `SpyLogSink` skips (`GetSkipped()`) stay
-///   counter-only; duplicate-frame drops (`OnDuplicateDropped`), `NetworkNode::
-///   AddPeer()` setup failures (`false`), and posts to an exiting thread are
-///   not sent to this hook. On bare metal (`DMQ_THREAD_NONE`), if the
+/// - **No handler set:** events are counted (`dmq::GetErrorUnhandledCount()`)
+///   and the first one is logged (`DMQ_LOG_ERR`), so an application that never
+///   installed a hook still learns that errors happen.
+/// - **Interrupt-side drops are reported late:** a full `IsrDelegate` ring, an
+///   `IsrByteStream` (UART/SPI/USB-CDC) overflow, a full CAN receive ring or a
+///   controller overrun are counted in the interrupt and reported from task
+///   context (the next `ProcessAll()`, `Read()` or `RecvFrame()`), aux = how
+///   many since the last report.
+/// - **Exclusions and bare-metal timer caveat:** log truncation
+///   (`GetLogTruncatedCount()`) and `SpyLogSink` skips (`GetSkipped()`) stay
+///   counter-only (diagnostic output, not messages); duplicate-frame drops
+///   (`OnDuplicateDropped`) and `NetworkNode::AddPeer()` setup failures
+///   (`false`) are reported only there. On bare metal (`DMQ_THREAD_NONE`), if the
 ///   application drives `Timer::ProcessTimers()` from a hardware ISR (e.g.
 ///   `SysTick_Handler`), `ErrorSource::TIMER` events arrive in interrupt
 ///   context — the handler must be ISR-safe for `TIMER` events in that setup
@@ -84,7 +92,9 @@ enum class ErrorSource : uint8_t
 {
     DATABUS = 0,    ///< DataBus / Participant (`code` = dmq::DelegateError)
     REMOTE,         ///< DelegateRemote / RemoteChannel / RemoteDispatcher (`code` = dmq::DelegateError)
-    TRANSPORT,      ///< ITransport framing/IO (`code` = StreamError / ShmRingError / negative)
+    TRANSPORT,      ///< ITransport framing/IO. `name` = the transport ("IsoTpTransport", ...);
+                    ///< `code` = that transport's own list (CanError, RpmsgError, ShmRingError,
+                    ///< MqttError, StreamError) or the shared TransportError (port/transport/common/TransportError.h)
     RELIABILITY,    ///< TransportMonitor / RetryMonitor (`code` = dmq::ReliabilityError)
     SERVICE,        ///< ServiceLink drops/failures (`code` = dmq::databus::RequestStatus)
     THREAD,         ///< OS Thread queue drops (`code` = dmq::ThreadError)
@@ -98,14 +108,28 @@ enum class ReliabilityError : int
     CAP_EXCEEDED     = 1,   ///< TransportMonitor pending cap reached
     PENDING_EXCEEDED = 2,   ///< TransportMonitor::Process() expired batch cap reached
     SEQ_COLLISION    = 3,   ///< 16-bit sequence wraparound collision
-    DELIVERY_FAILED  = 4    ///< RetryMonitor abandoned message (send/add fail or retries exhausted)
+    DELIVERY_FAILED  = 4,   ///< RetryMonitor abandoned one message (send/add fail or retries exhausted): id and seq set, aux 0
+    DISCARDED        = 5,   ///< A node discarded its pending RELIABLE messages (LinkNode::Stop(),
+                            ///< NetworkNode::Stop()/RemovePeer()): aux = how many, name = the peer,
+                            ///< id and seq 0. One event for the batch, not one per message.
+    HEARTBEAT_FAILED = 6    ///< A LinkNode/NetworkNode heartbeat couldn't be sent: aux = the send's
+                            ///< result, name = the peer. Reported when sending starts failing, not
+                            ///< for every heartbeat; the peer's side sees the link go down.
 };
 
 /// @brief Error codes for `ErrorSource::THREAD`.
 enum class ThreadError : int
 {
     QUEUE_DROPPED = 1,      ///< Message dropped under FullPolicy::DROP
-    QUEUE_TIMEOUT = 2       ///< Message dropped after timeout under FullPolicy::TIMEOUT
+    QUEUE_TIMEOUT = 2,      ///< Message dropped after timeout under FullPolicy::TIMEOUT
+    NOT_RUNNING   = 3,      ///< Posted to a thread not created yet, exiting or exited: the
+                            ///< message is not run (DispatchDelegate() returns false). aux 0
+    DISCARDED     = 4,      ///< Messages still queued when the thread exited, not run
+                            ///< (ExitPolicy::DISCARD, or posted while it was exiting).
+                            ///< aux = how many; one event per exit
+    ISR_POST_DROPPED = 5    ///< IsrDelegate ring full: posts from the interrupt dropped. Reported
+                            ///< by the next ProcessAll() (task context): aux = drops since the
+                            ///< last report, name = IsrDelegate::SetName()
 };
 
 /// @brief Error codes for `ErrorSource::TIMER`.
@@ -119,6 +143,28 @@ enum class TimerError : int
 enum class ReporterError : int
 {
     DROPPED = 1             ///< NodeReporter / SpyReporter dropped a packet
+};
+
+/// @brief A name a component reports as `ErrorEvent::name` (e.g. the peer a
+/// RetryMonitor serves). Fixed size, no heap; a longer name is cut short.
+/// @note Set it before the component is in use: reports read it unlocked.
+struct ErrorName
+{
+    static constexpr size_t SIZE = 48;   ///< As NetworkNode peer names (up to 47 chars)
+    char text[SIZE] = {};
+
+    void Set(const char* name) noexcept
+    {
+        size_t i = 0;
+        if (name != nullptr) {
+            for (; name[i] != '\0' && i < SIZE - 1; ++i) {
+                text[i] = name[i];
+            }
+        }
+        text[i] = '\0';
+    }
+    /// The name, or nullptr when none was set.
+    const char* Get() const noexcept { return (text[0] != '\0') ? text : nullptr; }
 };
 
 /// @brief Uniform POD record delivered to `dmq::ErrorHandler`.
@@ -155,6 +201,7 @@ inline const char* ErrorSourceName(ErrorSource source) noexcept
 namespace detail {
     inline std::atomic<ErrorHandler> g_errorHandler{ nullptr };
     inline std::atomic<uint32_t>     g_errorSkipped{ 0 };
+    inline std::atomic<uint32_t>     g_errorUnhandled{ 0 };
 #if defined(DMQ_THREAD_FREERTOS) || defined(DMQ_THREAD_THREADX) || \
     defined(DMQ_THREAD_ZEPHYR) || defined(DMQ_THREAD_CMSIS_RTOS2) || \
     defined(DMQ_THREAD_NUTTX)
@@ -185,12 +232,43 @@ inline uint32_t GetErrorSkippedCount() noexcept
     return detail::g_errorSkipped.load();
 }
 
+/// @brief Errors reported while no handler was set (dmq::SetErrorHandler()).
+/// The first one is also logged (DMQ_LOG_ERR), so an application without a
+/// hook still sees that errors are happening; the rest only count.
+inline uint32_t GetErrorUnhandledCount() noexcept
+{
+    return detail::g_errorUnhandled.load();
+}
+
+namespace detail {
+    /// No handler set: count the event, and log the first one so an
+    /// application that never installed a hook still hears about it.
+    inline void NoteUnhandledError(ErrorSource source, int code, int aux, const char* name) noexcept
+    {
+        // One writer is not guaranteed; a lost increment only miscounts
+        // (no RMW atomics: Cortex-M0 safe, like g_errorSkipped)
+        const uint32_t n = g_errorUnhandled.load();
+        g_errorUnhandled.store(n + 1);
+        if (n == 0) {
+            DMQ_LOG_ERR("Error", "%s error %d (aux %d%s%s) with no error handler set: call "
+                        "dmq::SetErrorHandler(); later errors are only counted "
+                        "(dmq::GetErrorUnhandledCount())",
+                        ErrorSourceName(source), code, aux,
+                        name ? ", " : "", name ? name : "");
+        }
+    }
+} // namespace detail
+
 /// @brief Report a recoverable error to the global error handler, if set.
+/// Without one, the event is counted (GetErrorUnhandledCount()) and the first
+/// is logged.
 inline void ReportError(const ErrorEvent& event)
 {
     const ErrorHandler handler = detail::g_errorHandler.load();
-    if (handler == nullptr)
+    if (handler == nullptr) {
+        detail::NoteUnhandledError(event.source, event.code, event.aux, event.name);
         return;
+    }
 
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_POSIX) || defined(DMQ_THREAD_QT)
     static thread_local bool t_inErrorHandler = false;
@@ -271,8 +349,10 @@ inline void ReportError(ErrorSource source, int code, int aux = 0,
                         uint16_t id = 0, uint16_t seq = 0,
                         const char* name = nullptr)
 {
-    if (detail::g_errorHandler.load() == nullptr)
+    if (detail::g_errorHandler.load() == nullptr) {
+        detail::NoteUnhandledError(source, code, aux, name);
         return;
+    }
     ReportError(ErrorEvent{ source, code, aux, id, seq, name });
 }
 

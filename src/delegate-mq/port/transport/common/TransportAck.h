@@ -21,6 +21,7 @@
 #include "DmqHeader.h"
 #include "ITransport.h"
 #include "ITransportMonitor.h"
+#include "TransportError.h"
 #include "../../../delegate/IDispatcher.h"
 #include <cstdint>
 
@@ -40,20 +41,35 @@ inline bool HandleAck(const DmqHeader& header, ITransportMonitor* monitor)
 /// Send the ACK for sequence number seqNum through transport: an empty
 /// message with id ACK_REMOTE_ID. A failed send is the transport's to report;
 /// the sender's TransportMonitor then times the message out.
-inline void SendAck(ITransport& transport, uint16_t seqNum)
+/// @return transport.Send()'s result: 0 on success
+inline int SendAck(ITransport& transport, uint16_t seqNum)
 {
     const dmq::ByteWriter empty;
     const DmqHeader ack(dmq::ACK_REMOTE_ID, seqNum);
-    transport.Send(empty, ack);
+    return transport.Send(empty, ack);
+}
+
+/// Report an ACK that couldn't be sent: `TRANSPORT/TRANSPORT_ERR_ACK_FAILED`
+/// (aux = the send's result, seq = the message's). The sender retries, then
+/// gives up, on its side; this tells the receiving side why. Call outside locks.
+inline void ReportAckFailed(uint16_t seqNum, int result, const char* name)
+{
+    dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACK_FAILED, result,
+                     dmq::ACK_REMOTE_ID, seqNum, name);
 }
 
 /// The whole ACK step for a transport that ACKs through an ITransport.
 /// @param sendTransport the send path (often the transport itself); nullptr
 /// to send no ACKs
-inline void AckReceived(const DmqHeader& header, ITransportMonitor* monitor, ITransport* sendTransport)
+/// @param name the transport, for a failed ACK's report (`ErrorEvent::name`)
+inline void AckReceived(const DmqHeader& header, ITransportMonitor* monitor, ITransport* sendTransport,
+                        const char* name = nullptr)
 {
-    if (!HandleAck(header, monitor) && sendTransport)
-        SendAck(*sendTransport, header.GetSeqNum());
+    if (!HandleAck(header, monitor) && sendTransport) {
+        const int rc = SendAck(*sendTransport, header.GetSeqNum());
+        if (rc != 0)
+            ReportAckFailed(header.GetSeqNum(), rc, name);
+    }
 }
 
 /// The bytes of the ACK for seqNum (a header only), for a transport that

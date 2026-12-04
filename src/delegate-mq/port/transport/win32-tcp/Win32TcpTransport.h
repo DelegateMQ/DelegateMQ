@@ -36,6 +36,7 @@
 #include "port/transport/common/ITransport.h"
 #include "port/transport/common/TransportAck.h"
 #include "port/transport/common/ITransportMonitor.h"
+#include "port/transport/common/TransportError.h"
 #include "port/transport/common/DmqHeader.h"
 #include <windows.h>
 #include <cstdio>
@@ -420,13 +421,22 @@ private:
         // A stream has no resync point: after a bad header (or a payload we
         // can't hold and so can't skip), the next bytes aren't a header either.
         // Report it like a disconnect (-2) so the connection is dropped.
-        if (!header.IsValid()) return -2;
+        if (!header.IsValid()) {
+            DMQ_LOG_WRN("Win32TcpTransport", "invalid frame header, dropping connection");
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, "Win32TcpTransport");
+            return -2;
+        }
 
         // 2. Read Payload
         uint16_t payloadSize = header.GetLength();
         if (payloadSize > 0)
         {
-            if (payloadSize > BUFFER_SIZE) return -2;
+            if (payloadSize > BUFFER_SIZE) {
+                DMQ_LOG_WRN("Win32TcpTransport", "frame payload %u exceeds the %u-byte buffer, dropping connection",
+                            static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, "Win32TcpTransport");
+                return -2;
+            }
             if (!ReadExact(s, m_recvBuffer, payloadSize)) return -2;
             is.assign(m_recvBuffer, payloadSize);
         }
@@ -437,15 +447,23 @@ private:
         if (!HandleAck(header, m_transportMonitor) && m_sendTransport) {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
-            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);  // don't interleave with Send()
-            const char* ptr = ackBuf;
             int remaining = static_cast<int>(DmqHeader::HEADER_SIZE);
-            while (remaining > 0) {
-                int sent = send(s, ptr, remaining, 0);
-                if (sent == SOCKET_ERROR || sent == 0) break;
-                ptr += sent;
-                remaining -= sent;
+            int err = 0;
+            {
+                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);  // don't interleave with Send()
+                const char* ptr = ackBuf;
+                while (remaining > 0) {
+                    int sent = send(s, ptr, remaining, 0);
+                    if (sent == SOCKET_ERROR || sent == 0) {
+                        err = WSAGetLastError();
+                        break;
+                    }
+                    ptr += sent;
+                    remaining -= sent;
+                }
             }
+            if (remaining > 0)
+                ReportAckFailed(header.GetSeqNum(), err, "Win32TcpTransport");
         }
         return 0;
     }

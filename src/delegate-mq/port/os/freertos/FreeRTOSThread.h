@@ -369,6 +369,7 @@ private:
     bool m_startSync = false; // CreateThread() waits for the start handler (scheduler running)
     std::atomic<bool> m_exit = false;
     std::atomic<bool> m_discard = false; // ExitPolicy::DISCARD: cancel queued messages instead of invoking
+    uint32_t m_discardedAtExit = 0;      // Messages Run() canceled under m_discard; written by the thread, reported by ExitThread()
     bool* m_selfExitPtr = nullptr;
 
     // Static allocation support

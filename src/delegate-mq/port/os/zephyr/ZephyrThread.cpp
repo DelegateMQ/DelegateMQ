@@ -114,6 +114,7 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
         m_watchdogTimeout.store(WatchdogMs(watchdogTimeout.value_or(dmq::Duration(0))));
         m_discard.store(false);
+        m_discardedAtExit = 0;
 
         // 1. Create Message Queues
         DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
@@ -294,7 +295,8 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Reset buffer to mark as exited. This prevents a double-entry deadlock:
@@ -635,6 +637,7 @@ void ZephyrThread::Run()
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
+                m_discardedAtExit = m_discardedAtExit + 1;
             }
             else if (msgId == MSG_DISPATCH_DELEGATE)
             {

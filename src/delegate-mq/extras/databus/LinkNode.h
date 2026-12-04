@@ -298,6 +298,9 @@ public:
             // Clear any leftover state from a previous session before wiring.
             (void)m_retry.Clear();
             (void)m_monitor.Clear();
+            m_monitor.SetName(m_peerName.c_str());
+            m_retry.SetName(m_peerName.c_str());
+            m_services.SetName(m_peerName.c_str());
             m_transport.SetTransportMonitor(&m_monitor);
             m_retry.Init(m_transport, m_monitor);
             m_reliable.Init(m_transport, m_retry);
@@ -319,6 +322,7 @@ public:
             m_linkUp.store(false, std::memory_order_release);
             m_hbDispatcher.SetTransport(&m_transport);
             m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;   // first heartbeat at once
+            m_hbFailing = false;
             m_reopenAttempts = 0;
             m_rxParticipant         = dmq::xmake_shared<Participant>(m_rxTap);
             m_reliableParticipant   = dmq::xmake_shared<Participant>(m_reliable);
@@ -397,7 +401,7 @@ public:
     /// @brief Stop threads, unregister from DataBus, and close the transport.
     /// @details Safe to call repeatedly. Pending retries/unacked messages are
     ///          discarded, logged via DMQ_LOG_WRN, and reported via
-    ///          dmq::ReportError() (ReliabilityError::DELIVERY_FAILED with aux =
+    ///          dmq::ReportError() (ReliabilityError::DISCARDED with aux =
     ///          dropped count). After Stop() returns, the link may be restarted
     ///          by re-opening GetTransport() and calling Start() again.
     /// @note With RecvMode::INTERNAL_BLOCKING, Stop() waits for the receive
@@ -679,7 +683,11 @@ private:
 
         if (hbIntervalMs > 0u && static_cast<uint32_t>(now - m_lastHbSentMs) >= hbIntervalMs) {
             m_lastHbSentMs = now;
-            (void)m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable, own seq
+            const int rc = m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable, own seq
+            // Reported once when sending starts failing, not every interval
+            if (rc != 0 && !m_hbFailing)
+                detail::ReportHeartbeatFailed("LinkNode", m_peerName.c_str(), rc);
+            m_hbFailing = (rc != 0);
         }
 
         const bool connected = TransportConnected();
@@ -822,6 +830,7 @@ private:
     dmq::Dispatcher             m_hbDispatcher;    // heartbeats share the global sequence counter
     dmq::ByteWriter             m_hbWriter;        // empty payload
     uint32_t                    m_lastHbSentMs = 0;
+    bool                        m_hbFailing = false;        // send thread only
     uint32_t                    m_lastReopenMs = 0;
     uint32_t                    m_reopenWaitMs = 0;
     uint32_t                    m_reopenAttempts = 0;

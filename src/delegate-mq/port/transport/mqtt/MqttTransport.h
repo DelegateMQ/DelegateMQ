@@ -278,7 +278,7 @@ public:
             // ACK step (common/TransportAck.h). Only with a send transport set
             // (SetSendTransport()): an ACK published on this transport's own topic
             // would never reach a PUB sender, which doesn't subscribe to it
-            AckReceived(header, m_transportMonitor, m_sendTransport);
+            AckReceived(header, m_transportMonitor, m_sendTransport, "MqttTransport");
             return 0;
         }
 
@@ -375,7 +375,7 @@ private:
         m_rxDropped.store(n);
         if (n == 1 || n % 100 == 0)
             DMQ_LOG_WRN("MqttTransport", "%s (%u dropped so far)", what, static_cast<unsigned>(n));
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), static_cast<int>(n));
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), static_cast<int>(n), 0, 0, "MqttTransport");
     }
 
     static void connlost(void* context, char* cause)

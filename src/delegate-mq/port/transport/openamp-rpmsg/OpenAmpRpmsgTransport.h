@@ -342,7 +342,7 @@ public:
         if (payloadLen > 0u)
             is.assign(reinterpret_cast<const char*>(m_rxBuf), payloadLen);
 
-        AckReceived(header, monitor, ackTransport);
+        AckReceived(header, monitor, ackTransport, "OpenAmpRpmsgTransport");
         return 0;
     }
 
@@ -365,7 +365,7 @@ private:
     void ReportRecvError(RpmsgError err, int aux)
     {
         // Global error hook runs outside all locks
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), aux);
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), aux, 0, 0, "OpenAmpRpmsgTransport");
         // Dedicated handler mutex (matching FramedStreamTransport): no copy/heap
         const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
         if (m_recvErrorHandler)

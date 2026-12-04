@@ -79,7 +79,8 @@ public:
 /// Why Receive() dropped a frame or failed, or Send() failed (SetRecvErrorHandler()).
 enum class StreamError : uint8_t
 {
-    BAD_CRC,        ///< A whole frame whose CRC doesn't match: corrupted on the line
+    // From 1: reported to dmq::ReportError() as the code, where 0 reads as "no error"
+    BAD_CRC = 1,    ///< A whole frame whose CRC doesn't match: corrupted on the line
     BAD_HEADER,     ///< A marker, but an invalid header (another protocol version)
     TOO_LARGE,      ///< A received payload over MaxPayload
     TRUNCATED,      ///< A frame stopped arriving (bytes lost) within the frame timeout
@@ -169,7 +170,7 @@ public:
             return result;   // RECEIVE_NO_DATA
 
         // ACK step (common/TransportAck.h)
-        AckReceived(header, monitor, ackTransport);
+        AckReceived(header, monitor, ackTransport, "FramedStreamTransport");
         return 0;
     }
 
@@ -236,7 +237,7 @@ private:
     void ReportError(StreamError error)
     {
         // Global error hook runs outside m_handlerLock so it cannot invert locks
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(error));
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(error), 0, 0, 0, "FramedStreamTransport");
         // Called under m_handlerLock, not a copy: copying a delegate may allocate
         const dmq::LockGuard<dmq::Mutex> lock(m_handlerLock);
         if (m_errorHandler)

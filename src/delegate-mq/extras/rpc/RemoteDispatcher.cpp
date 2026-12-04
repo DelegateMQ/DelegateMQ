@@ -171,9 +171,12 @@ void RemoteDispatcher::RecvThread()
                 if (!dispatched.has_value() && !m_recvThreadExit)
                 {
                     // The transport already ACKed this packet, so a full-queue drop
-                    // or invoke timeout is a real message loss.
-                    dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_DISPATCH), -1, header.GetId(), header.GetSeqNum());
-                    InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_DISPATCH, -1);
+                    // or invoke timeout is a real message loss. aux 0: no transport
+                    // error (a send-side ERR_DISPATCH carries the transport's code,
+                    // where -1 usually means "closed"); the thread's own
+                    // THREAD/QUEUE_DROPPED or QUEUE_TIMEOUT report says which.
+                    dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_DISPATCH), 0, header.GetId(), header.GetSeqNum());
+                    InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_DISPATCH, 0);
                 }
             }
         }

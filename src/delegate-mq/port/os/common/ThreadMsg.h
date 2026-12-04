@@ -63,19 +63,51 @@ private:
 /// @brief Discard a queued message without invoking it: a sender blocked waiting
 /// on it is released and sees the call fail (DelegateMsg::Cancel()). Used for
 /// dmq::ExitPolicy::DISCARD and for messages still queued when a thread exits.
-inline void CancelThreadMsg(const ThreadMsg& msg)
+/// @return true if it was a delegate message (worth counting as discarded)
+inline bool CancelThreadMsg(const ThreadMsg& msg)
 {
-    if (auto delegateMsg = msg.GetData())
+    if (auto delegateMsg = msg.GetData()) {
         delegateMsg->Cancel();
+        return true;
+    }
+    return false;
 }
 
 /// @brief CancelThreadMsg() every message in a queue of std::shared_ptr<ThreadMsg>, then clear it.
+/// @return how many delegate messages were discarded
 template <typename Queue>
-void CancelAll(Queue& queue)
+size_t CancelAll(Queue& queue)
 {
-    for (auto& msg : queue)
-        CancelThreadMsg(*msg);
+    size_t discarded = 0;
+    for (auto& msg : queue) {
+        if (CancelThreadMsg(*msg))
+            ++discarded;
+    }
     queue.clear();
+    return discarded;
+}
+
+/// @brief Report a post refused because the thread isn't running (not created
+/// yet, exiting or exited): `THREAD/NOT_RUNNING`. Call outside the thread's lock.
+/// Not logged: a timer or signal can keep posting to a stopped thread.
+inline void ReportNotRunning(const char* threadName)
+{
+    dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::NOT_RUNNING),
+                     0, 0, 0, threadName);
+}
+
+/// @brief Report messages a thread discarded at exit without invoking them
+/// (ExitPolicy::DISCARD, or posted while it was exiting): one `THREAD/DISCARDED`
+/// event for the batch, aux = how many. Nothing when count is 0. Call outside
+/// the thread's lock.
+inline void ReportDiscarded(size_t count, const char* threadName)
+{
+    if (count == 0)
+        return;
+    DMQ_LOG_WRN("Thread", "'%s' discarded %u queued message(s) at exit",
+                threadName ? threadName : "", static_cast<unsigned>(count));
+    dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::DISCARDED),
+                     static_cast<int>(count), 0, 0, threadName);
 }
 
 } // namespace dmq::os

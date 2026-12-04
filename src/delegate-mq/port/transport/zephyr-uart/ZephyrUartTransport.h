@@ -157,7 +157,7 @@ private:
 
     const struct device*      m_dev = nullptr;
     std::atomic<bool>         m_open{ false };
-    IsrByteStream<RxRingSize> m_rx;
+    IsrByteStream<RxRingSize> m_rx{ "ZephyrUartTransport" };
 };
 
 /// @brief Zephyr RTOS UART transport built on `FramedStreamTransport`.

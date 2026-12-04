@@ -30,8 +30,9 @@
 ///   `maxQueueSize == 0` falls back to `dmq::THREAD_DESKTOP_QUEUE_SIZE` rather than disabling
 ///   the cap, since this port backs its queue with a plain `std::deque` and would otherwise
 ///   grow without bound if the destination thread is dead/stuck. TIMEOUT waits up to
-///   `dispatchTimeout` for the consumer before logging and dropping; DROP silently discards
-///   immediately. FAULT (the default) triggers a system fault.
+///   `dispatchTimeout` for the consumer before logging and dropping; DROP discards
+///   immediately. Both report `THREAD/QUEUE_*` to the error hook and call the
+///   dropped handler. FAULT (the default) triggers a system fault.
 /// * **Monotonic Timed Waits:** The condition variables are created with `pthread_condattr_setclock(
 ///   CLOCK_MONOTONIC)` so `pthread_cond_timedwait()` deadlines are immune to `CLOCK_REALTIME`
 ///   jumps (NTP steps, manual clock changes) -- unlike a naive POSIX cv using the default clock.

@@ -263,6 +263,8 @@ public:
     /// @brief UART errors reported to OnRxError() (noise, framing, overrun).
     /// With CreateDma() each one aborts and restarts the DMA reception (the
     /// bytes received so far are kept); the byte in error may fail its frame.
+    /// Each new error is also reported to the error hook from the next Read()
+    /// (`TRANSPORT/TRANSPORT_ERR_RX_HW_ERROR`, aux = errors since the last report).
     uint32_t GetUartErrorCount() const { return m_uartErrors.load(std::memory_order_relaxed); }
 
 private:
@@ -316,7 +318,20 @@ private:
     int Read(uint8_t* buf, size_t len, dmq::Duration timeout) override
     {
         RearmRxIfNeeded();
+        ReportUartErrors();
         return m_rx.Read(buf, len, timeout);
+    }
+
+    // Task context: report the UART errors OnRxError() counted since the last call
+    void ReportUartErrors()
+    {
+        const uint32_t errors = m_uartErrors.load(std::memory_order_relaxed);
+        if (errors != m_uartErrorsReported) {
+            const uint32_t delta = errors - m_uartErrorsReported;
+            m_uartErrorsReported = errors;
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
+                             static_cast<int>(delta), 0, 0, "Stm32UartTransport");
+        }
     }
 
     /// @brief Re-arm reception that an interrupt couldn't (HAL_BUSY). Task context.
@@ -388,12 +403,13 @@ private:
     UART_HandleTypeDef* m_huart = nullptr;
     bool m_receiving = false;  ///< Create() started reception; Close() stops it
     uint8_t m_rxByte = 0;      ///< The HAL's one-byte receive target
-    IsrByteStream<> m_rx;      ///< Interrupt -> Receive()
+    IsrByteStream<> m_rx{ "Stm32UartTransport" };      ///< Interrupt -> Receive()
     std::atomic<bool> m_rxRearm{ false };   ///< An interrupt couldn't re-arm reception
     uint8_t* m_dmaBuf = nullptr;   ///< CreateDma(): the application's receive buffer
     uint16_t m_dmaLen = 0;
     uint16_t m_dmaPos = 0;         ///< Where the next new byte starts (interrupt context only)
     std::atomic<uint32_t> m_uartErrors{ 0 };   ///< OnRxError() calls (written in the interrupt only)
+    uint32_t m_uartErrorsReported = 0;          ///< m_uartErrors at the last report (Read() only)
 #if defined(DMQ_HAS_SEMAPHORE)
     dmq::Semaphore m_txDone;   ///< OnTxCplt() -> Write()
 #endif

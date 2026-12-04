@@ -196,8 +196,18 @@ private:
 };
 
 /// Log and report RELIABLE messages a node discarded (stop, peer removal):
-/// ReliabilityError::DELIVERY_FAILED, aux = the larger of the two counts.
+/// ReliabilityError::DISCARDED, aux = the larger of the two counts.
 /// Shared by NetworkNode and LinkNode so both report it the same way.
+/// A heartbeat send started failing (`RELIABILITY/HEARTBEAT_FAILED`): logged
+/// and reported once per failing stretch, outside the node's lock.
+inline void ReportHeartbeatFailed(const char* tag, const char* peerName, int rc)
+{
+    DMQ_LOG_WRN(tag, "[%s] heartbeat send failed (%d)", peerName ? peerName : "", rc);
+    dmq::ReportError(dmq::ErrorSource::RELIABILITY,
+                     static_cast<int>(dmq::ReliabilityError::HEARTBEAT_FAILED),
+                     rc, 0, 0, (peerName && *peerName) ? peerName : nullptr);
+}
+
 inline void ReportDiscardedReliable(const char* tag, const char* peerName,
                                     size_t retries, size_t pending, const char* reason)
 {
@@ -208,7 +218,7 @@ inline void ReportDiscardedReliable(const char* tag, const char* peerName,
                 static_cast<unsigned long>(pending),
                 reason);
     dmq::ReportError(dmq::ErrorSource::RELIABILITY,
-                     static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED),
+                     static_cast<int>(dmq::ReliabilityError::DISCARDED),
                      static_cast<int>(dropped), 0, 0,
                      (peerName && *peerName) ? peerName : nullptr);
 }
@@ -597,6 +607,8 @@ public:
                         // Clear any leftover reliability state before wiring a reused slot.
                         (void)node.retryMonitor.Clear();
                         (void)node.transportMonitor.Clear();
+                        node.transportMonitor.SetName(truncName);
+                        node.retryMonitor.SetName(truncName);
 
                         // Wire the transport monitor so Send() calls TransportMonitor::Add(seqNum)
                         // and incoming ACKs call TransportMonitor::Remove(seqNum). Without this,
@@ -668,6 +680,7 @@ public:
                         node.nodeId = nodeId;
                         node.up = false;
                         node.heard = false;
+                        node.hbFailing = false;
                         node.active = true;
                         m_peerCount++;
 
@@ -709,7 +722,7 @@ public:
     ///          peer, or DMQ_SERVICE_MAX_ROUTES full) gets one. Pending
     ///          retries/unacked entries for the removed peer are discarded, logged
     ///          via DMQ_LOG_WRN, and reported via dmq::ReportError()
-    ///          (ReliabilityError::DELIVERY_FAILED with aux = dropped count).
+    ///          (ReliabilityError::DISCARDED with aux = dropped count).
     /// @param name Peer name previously passed to AddPeer().
     /// @return true if a matching active peer was found and removed; false otherwise.
     bool RemovePeer(const char* name)
@@ -922,6 +935,8 @@ private:
 
         std::array<PeerStateEvent, MaxPeers> events{};
         size_t eventCount = 0;
+        std::array<HeartbeatFailEvent, MaxPeers> hbFails{};
+        size_t hbFailCount = 0;
         uint32_t hbTimeoutMs = 0;
         {   // m_mutex held: ACK drain, heartbeats, peer states, monitors
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -956,7 +971,13 @@ private:
                     if (!peer.active) continue;
                     dmq::Dispatcher hb;   // the shared sequence: its ACK can't clear another message
                     hb.SetTransport(&peer.rawTransport);
-                    (void)hb.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);
+                    const int rc = hb.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);
+                    // Reported once when sending starts failing (after m_mutex)
+                    if (rc != 0 && !peer.hbFailing) {
+                        std::memcpy(hbFails[hbFailCount].name, peer.name, sizeof(peer.name));
+                        hbFails[hbFailCount++].rc = rc;
+                    }
+                    peer.hbFailing = (rc != 0);
                 }
             }
             for (auto& peer : m_peers) {
@@ -984,6 +1005,8 @@ private:
         }
 
         // Logged and emitted with m_mutex released (handlers may call this node)
+        for (size_t i = 0; i < hbFailCount; ++i)
+            detail::ReportHeartbeatFailed("NetworkNode", hbFails[i].name, hbFails[i].rc);
         for (size_t i = 0; i < eventCount; ++i) {
             if (events[i].up)
                 DMQ_LOG_INF("NetworkNode", "[%s] peer up", events[i].name);
@@ -1021,6 +1044,7 @@ private:
         bool up = false;                    // SetHeartbeat(): acknowledged within the timeout
         bool heard = false;                 // an ACK arrived since AddPeer()
         uint32_t lastAckMs = 0;             // detail::LinkNowMs() of the last ACK
+        bool hbFailing = false;             // the last heartbeat send failed (reported once)
         char name[48] = {};
     };
 
@@ -1028,6 +1052,12 @@ private:
     struct PeerStateEvent {
         char name[sizeof(RemoteNode::name)] = {};
         bool up = false;
+    };
+
+    /// A heartbeat send that started failing, recorded under m_mutex and reported after it
+    struct HeartbeatFailEvent {
+        char name[sizeof(RemoteNode::name)] = {};
+        int rc = 0;
     };
 
     static void ReportDiscardedReliable(const char* peerName, size_t retries, size_t pending, const char* reason)

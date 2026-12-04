@@ -349,7 +349,8 @@ public:
         {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
-            sendto(m_socket, ackBuf, static_cast<int>(DmqHeader::HEADER_SIZE), 0, reinterpret_cast<sockaddr*>(&fromAddr), sizeof(fromAddr));
+            if (sendto(m_socket, ackBuf, static_cast<int>(DmqHeader::HEADER_SIZE), 0, reinterpret_cast<sockaddr*>(&fromAddr), sizeof(fromAddr)) == SOCKET_ERROR)
+                ReportAckFailed(header.GetSeqNum(), WSAGetLastError(), "Win32UdpTransport");
         }
 
         return 0;

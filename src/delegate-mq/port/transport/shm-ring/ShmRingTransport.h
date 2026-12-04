@@ -332,7 +332,7 @@ public:
 
         if (badSlot) {
             // Outside m_recvMutex/m_sendMutex: the handler may call back into the transport
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(SHM_ERR_BAD_SLOT));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(SHM_ERR_BAD_SLOT), 0, 0, 0, "ShmRingTransport");
             const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
             if (m_recvErrorHandler)
                 m_recvErrorHandler(SHM_ERR_BAD_SLOT);
@@ -346,7 +346,7 @@ public:
         // TransportMonitor::Remove() fires OnSendStatus, whose subscribers may
         // call back into this transport. A failed ACK (full ring) is counted by
         // Send(); the sender's TransportMonitor then times the message out.
-        AckReceived(header, monitor, ackTransport);
+        AckReceived(header, monitor, ackTransport, "ShmRingTransport");
         return 0;
     }
 

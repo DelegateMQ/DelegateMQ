@@ -41,6 +41,10 @@ class RetryMonitor
 {
     XALLOCATOR
 public:
+    /// @brief Name sent as ErrorEvent::name with this monitor's reports
+    ///        (NetworkNode and LinkNode set the peer name). Call before use.
+    void SetName(const char* name) { m_name.Set(name); }
+
     /// @brief Storage for a message that might need retransmission.
     struct RetryEntry {
         dmq::xstring packetData;    ///< The raw serialized arguments
@@ -133,7 +137,7 @@ public:
             // that is keyed by (remoteId, seqNum), which here names the earlier
             // message, still in flight. Firing it would report that message as failed.
             DMQ_LOG_ERR("RetryMonitor", "seq number wraparound collision for seq %u", static_cast<unsigned>(header.GetSeqNum()));
-            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::SEQ_COLLISION), 0, header.GetId(), header.GetSeqNum());
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::SEQ_COLLISION), 0, header.GetId(), header.GetSeqNum(), m_name.Get());
             return -1;
         }
 
@@ -310,7 +314,7 @@ private:
 
     void ReportDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seqNum)
     {
-        dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED), 0, id, seqNum);
+        dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED), 0, id, seqNum, m_name.Get());
         OnDeliveryFailed(id, seqNum);
     }
 
@@ -320,6 +324,7 @@ private:
     dmq::xmap<uint32_t, RetryEntry> m_retryStore;
     dmq::RecursiveMutex m_lock;
     dmq::ScopedConnection m_connection;
+    dmq::ErrorName m_name;          // SetName(): ErrorEvent::name of its reports
 };
 
 } // namespace dmq::util

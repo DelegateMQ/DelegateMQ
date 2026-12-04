@@ -21,8 +21,9 @@
 ///   `maxQueueSize == 0` falls back to `dmq::THREAD_DESKTOP_QUEUE_SIZE` rather than disabling
 ///   the cap, since this port backs its queue with a plain `std::deque` and would otherwise
 ///   grow without bound if the destination thread is dead/stuck. TIMEOUT waits up to
-///   `dispatchTimeout` for the consumer before logging and dropping; DROP silently discards
-///   immediately. FAULT (the default) triggers a system fault.
+///   `dispatchTimeout` for the consumer before logging and dropping; DROP discards
+///   immediately. Both report `THREAD/QUEUE_*` to the error hook and call the
+///   dropped handler. FAULT (the default) triggers a system fault.
 /// * **Watchdog Integration:** Includes a built-in heartbeat mechanism. If the thread loop 
 ///   stalls (deadlock or infinite loop), the watchdog timer detects the failure.
 /// * **Synchronized Start:** Uses `std::promise` and `std::future` to ensure the thread 

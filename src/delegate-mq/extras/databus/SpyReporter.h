@@ -176,14 +176,14 @@ private:
             Drop();
             return;
         }
-        m_sent.fetch_add(1);
+        dmq::detail::LockedAdd<SpyReporter>(m_sent, 1u);
     }
 
     // Publishing thread: the bridge's queue was full (FullPolicy::DROP)
     void OnQueueFull(size_t /*queueDepth*/) { Drop(); }
 
     void Drop() {
-        const uint32_t total = m_dropped.fetch_add(1) + 1;
+        const uint32_t total = dmq::detail::LockedAdd<SpyReporter>(m_dropped, 1u);
         dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::DROPPED), static_cast<int>(total), 0, 0, "SpyReporter");
         OnDropped(total);
     }

@@ -61,7 +61,8 @@ public:
 
         static std::atomic<uint32_t> s_counter{0};
         std::snprintf(m_name, sizeof(m_name), "/dmq_q_%u_%u",
-                      static_cast<unsigned>(getpid()), s_counter.fetch_add(1));
+                      static_cast<unsigned>(getpid()),
+                      static_cast<unsigned>(dmq::detail::LockedAdd<NuttXDelegateQueue>(s_counter, 1u)));
 
         struct mq_attr attr;
         std::memset(&attr, 0, sizeof(attr));
@@ -139,15 +140,19 @@ public:
     /// shutdown once the owning thread has stopped consuming the queue.
     /// Each message is canceled first (CancelThreadMsg()), releasing a sender
     /// blocked waiting on it.
-    void DrainAndDelete()
+    /// @return how many delegate messages were discarded
+    size_t DrainAndDelete()
     {
+        size_t discarded = 0;
         while (true) {
             ThreadMsg* msg = Receive(dmq::Duration::zero());
             if (!msg)
                 break;
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
+        return discarded;
     }
 
     void Destroy()

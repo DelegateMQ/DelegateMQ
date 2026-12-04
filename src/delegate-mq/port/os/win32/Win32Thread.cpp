@@ -151,7 +151,10 @@ DWORD WINAPI Win32Thread::ThreadProc(LPVOID lpParam)
 //----------------------------------------------------------------------------
 bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    if (m_exit.load() || m_hThread == NULL) return false;
+    if (m_exit.load() || m_hThread == NULL) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     EnterCriticalSection(&m_cs);
 
@@ -165,7 +168,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
-            return false; // silently discard
+            return false; // reported above
         }
 
         if (FULL_POLICY == FullPolicy::FAULT)
@@ -222,6 +225,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     else
     {
         LeaveCriticalSection(&m_cs);
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
 
@@ -492,8 +496,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
 
     LeaveCriticalSection(&m_cs);
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    size_t discarded = CancelAll(discardedHigh) + CancelAll(discardedNormal);
 
     // A thread held at its start gate isn't waiting on its queue: wake it so it
     // sees the exit flag (set above) and leaves. Never touches the gate itself,
@@ -517,8 +520,8 @@ void Win32Thread::ExitThread(ExitPolicy policy)
     discardedHigh.swap(m_highQueue);
     discardedNormal.swap(m_normalQueue);
     LeaveCriticalSection(&m_cs);
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    discarded += CancelAll(discardedHigh) + CancelAll(discardedNormal);
+    ReportDiscarded(discarded, THREAD_NAME.c_str());
 
     // The thread has finished (or, on a self-exit, is in its last handler):
     // stop watchdog checks. Not earlier, so a thread that hangs while

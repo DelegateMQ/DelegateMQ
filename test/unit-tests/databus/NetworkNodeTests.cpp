@@ -561,7 +561,7 @@ int NetworkNodeTestMain() {
         auto prevErrHandler = dmq::GetErrorHandler();
         dmq::SetErrorHandler([](const dmq::ErrorEvent& ev) {
             if (ev.source == dmq::ErrorSource::RELIABILITY &&
-                ev.code == static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED) &&
+                ev.code == static_cast<int>(dmq::ReliabilityError::DISCARDED) &&
                 ev.name != nullptr && std::strcmp(ev.name, "Ghost") == 0) {
                 s_discardAux.store(ev.aux);
                 s_discardReports.fetch_add(1);

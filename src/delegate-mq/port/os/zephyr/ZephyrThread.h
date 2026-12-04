@@ -283,6 +283,7 @@ private:
     // held at it (the watchdog doesn't report a thread waiting by design)
     StartGateClient m_startGate;
     std::atomic<bool> m_discard = false; // ExitPolicy::DISCARD: cancel queued messages instead of invoking
+    uint32_t m_discardedAtExit = 0;      // Messages Run() canceled under m_discard; written by the thread, reported by ExitThread()
     bool* m_selfExitPtr = nullptr;
 
     // Set when the thread terminates itself (ExitThread() called from within

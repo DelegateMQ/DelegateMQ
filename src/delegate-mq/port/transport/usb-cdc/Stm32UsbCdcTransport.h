@@ -183,7 +183,7 @@ private:
     size_t     m_txLen = 0u;
     bool       m_txOverflow = false;
     uint8_t    m_txBuf[MAX_WIRE_FRAME]{};
-    IsrByteStream<RxRingSize> m_rx;
+    IsrByteStream<RxRingSize> m_rx{ "Stm32UsbCdcTransport" };
 };
 
 } // namespace dmq::transport

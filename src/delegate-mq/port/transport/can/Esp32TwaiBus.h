@@ -28,6 +28,7 @@
 
 #include "../../../delegate/DelegateOpt.h"
 #include "../common/ITransport.h"
+#include "../common/TransportError.h"
 #include "CanFrame.h"
 
 #include <atomic>
@@ -54,6 +55,7 @@ public:
         m_useV2 = false;
         m_selfReception = selfReception;
         m_txTimeoutMs = txTimeoutMs;
+        m_rxLossReported = ReadRxLoss();
         m_attached.store(true, std::memory_order_release);
         return 0;
     }
@@ -68,6 +70,7 @@ public:
         m_useV2 = true;
         m_selfReception = selfReception;
         m_txTimeoutMs = txTimeoutMs;
+        m_rxLossReported = ReadRxLoss();
         m_attached.store(true, std::memory_order_release);
         return 0;
     }
@@ -119,6 +122,7 @@ public:
         if (!m_attached.load(std::memory_order_acquire)) {
             return -1;
         }
+        ReportRxLoss();
 
         // One deadline for the call: skipped RTR frames must not restart the
         // wait, or a steady stream of them keeps RecvFrame() from returning
@@ -167,6 +171,35 @@ public:
     }
 
 private:
+    // Frames the driver lost: RX queue full (rx_missed_count) or the
+    // controller's FIFO overran (rx_overrun_count). Cumulative since install.
+    uint32_t ReadRxLoss() const
+    {
+        twai_status_info_t status{};
+        const esp_err_t err = m_useV2
+            ? twai_get_status_info_v2(m_handle, &status)
+            : twai_get_status_info(&status);
+        return (err == ESP_OK) ? (status.rx_missed_count + status.rx_overrun_count) : m_rxLossReported;
+    }
+
+    // RecvFrame()'s task: report frames lost since the last report, checked
+    // at most every RX_LOSS_CHECK_MS so a busy bus doesn't query per frame
+    void ReportRxLoss()
+    {
+        static constexpr uint32_t RX_LOSS_CHECK_MS = 100;
+        const TickType_t now = xTaskGetTickCount();
+        if (static_cast<TickType_t>(now - m_rxLossCheckTick) < pdMS_TO_TICKS(RX_LOSS_CHECK_MS))
+            return;
+        m_rxLossCheckTick = now;
+        const uint32_t lost = ReadRxLoss();
+        if (lost != m_rxLossReported) {
+            const uint32_t delta = lost - m_rxLossReported;
+            m_rxLossReported = lost;
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
+                             static_cast<int>(delta), 0, 0, "Esp32TwaiBus");
+        }
+    }
+
     static TickType_t MsToTicks(uint32_t ms) noexcept
     {
         if (ms == 0u) {
@@ -181,6 +214,8 @@ private:
     bool              m_selfReception = false;
     uint32_t          m_txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS;
     std::atomic<bool> m_attached{ false };
+    uint32_t          m_rxLossReported = 0;    // RecvFrame()'s task only (and Attach())
+    TickType_t        m_rxLossCheckTick = 0;
 };
 
 } // namespace dmq::transport

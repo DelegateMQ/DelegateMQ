@@ -186,6 +186,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // No watchdog unless one is given below; set before the task exists
     m_watchdogTimeout.store(0);
     m_discard.store(false);
+    m_discardedAtExit = 0;
 
     // 1. Create Synchronization Semaphore (Critical for cleanup)
     if (!m_exitSem) {
@@ -425,7 +426,8 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
         m_thread = nullptr;
     }
@@ -475,6 +477,7 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     if (!m_queue.IsCreated()) {
         DMQ_LOG_ERR("Thread", "dispatch to \'%s\' before its queue exists", THREAD_NAME.c_str());
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
 
@@ -521,12 +524,10 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
-    size_t currentDepth = GetQueueSize();
-    size_t oldDepth = m_queueDepthMaxWindow.load();
-    while (currentDepth > oldDepth && !m_queueDepthMaxWindow.compare_exchange_weak(oldDepth, currentDepth));
-    
-    oldDepth = m_queueDepthMaxAll.load();
-    while (currentDepth > oldDepth && !m_queueDepthMaxAll.compare_exchange_weak(oldDepth, currentDepth));
+    // Locked max, not a compare_exchange loop: no atomic RMW on Cortex-M0
+    const size_t currentDepth = GetQueueSize();
+    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxWindow, currentDepth);
+    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxAll, currentDepth);
 #endif
 
     return true;
@@ -709,6 +710,7 @@ void FreeRTOSThread::Run()
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
+                m_discardedAtExit = m_discardedAtExit + 1;
             }
             else if (msgId == MSG_DISPATCH_DELEGATE)
             {
@@ -845,7 +847,7 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;
     stats.queue_depth = GetQueueSize();
-    stats.queue_depth_max_window = m_queueDepthMaxWindow.exchange(0);
+    stats.queue_depth_max_window = dmq::detail::LockedExchange<FreeRTOSThread>(m_queueDepthMaxWindow, size_t{0});
     stats.queue_depth_max_all = m_queueDepthMaxAll.load();
     stats.queue_size_limit = m_queueSize;
     

@@ -138,17 +138,22 @@ public:
     /// consuming the queues.
     /// Each message is canceled first (CancelThreadMsg()), releasing a sender
     /// blocked waiting on it.
-    void DrainAndDelete()
+    /// @return how many delegate messages were discarded
+    size_t DrainAndDelete()
     {
+        size_t discarded = 0;
         ThreadMsg* msg = nullptr;
         while (k_msgq_get(&m_highMsgq, &msg, K_NO_WAIT) == 0) {
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
         while (k_msgq_get(&m_normalMsgq, &msg, K_NO_WAIT) == 0) {
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
+        return discarded;
     }
 
     void Destroy()

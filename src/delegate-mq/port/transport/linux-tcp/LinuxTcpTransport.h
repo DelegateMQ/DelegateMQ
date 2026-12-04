@@ -43,6 +43,7 @@
 #include "port/transport/common/TransportAck.h"
 #include "port/transport/common/DmqHeader.h"
 #include "port/transport/common/ITransportMonitor.h"
+#include "port/transport/common/TransportError.h"
 
 namespace dmq::transport {
 
@@ -405,12 +406,21 @@ private:
         // A stream has no resync point: after a bad header (or a payload we
         // can't hold and so can't skip), the next bytes aren't a header either.
         // Report it like a disconnect (-2) so the connection is dropped.
-        if (!header.IsValid()) return -2;
+        if (!header.IsValid()) {
+            DMQ_LOG_WRN("LinuxTcpTransport", "invalid frame header, dropping connection");
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, "LinuxTcpTransport");
+            return -2;
+        }
 
         // 2. Read Payload
         uint16_t payloadSize = header.GetLength();
         if (payloadSize > 0) {
-            if (payloadSize > BUFFER_SIZE) return -2;
+            if (payloadSize > BUFFER_SIZE) {
+                DMQ_LOG_WRN("LinuxTcpTransport", "frame payload %u exceeds the %u-byte buffer, dropping connection",
+                            static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, "LinuxTcpTransport");
+                return -2;
+            }
             if (!ReadExact(fd, m_recvBuffer, payloadSize)) return -2;
             is.assign(m_recvBuffer, payloadSize);
         }
@@ -421,8 +431,15 @@ private:
         if (!HandleAck(header, m_transportMonitor) && m_sendTransport) {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
-            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);  // don't interleave with Send()
-            (void)WriteAll(fd, ackBuf, DmqHeader::HEADER_SIZE);
+            bool sent = false;
+            int err = 0;
+            {
+                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);  // don't interleave with Send()
+                sent = WriteAll(fd, ackBuf, DmqHeader::HEADER_SIZE);
+                err = errno;
+            }
+            if (!sent)
+                ReportAckFailed(header.GetSeqNum(), err, "LinuxTcpTransport");
         }
         return 0;
     }

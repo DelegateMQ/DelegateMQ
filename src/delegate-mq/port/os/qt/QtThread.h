@@ -331,6 +331,11 @@ private:
     // otherwise queue behind the event loop's quit and never run
     std::atomic<bool> m_exiting{ false };
 
+    // Messages the worker canceled (ExitPolicy::DISCARD) during this exit;
+    // written only by the worker thread, reported by ExitThread()
+    friend class Worker;
+    std::atomic<uint32_t> m_discardedAtExit{ 0 };
+
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)
     dmq::UnicastDelegate<void(size_t)> m_droppedHandler;
 

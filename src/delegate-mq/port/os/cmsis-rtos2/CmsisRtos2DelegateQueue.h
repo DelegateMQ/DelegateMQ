@@ -163,21 +163,26 @@ public:
     /// shutdown once the owning thread has stopped consuming the queue.
     /// Each message is canceled first (CancelThreadMsg()), releasing a sender
     /// blocked waiting on it.
-    void DrainAndDelete()
+    /// @return how many delegate messages were discarded
+    size_t DrainAndDelete()
     {
+        size_t discarded = 0;
         ThreadMsg* msg = nullptr;
         if (m_highQueue) {
             while (osMessageQueueGet(m_highQueue, &msg, NULL, 0) == osOK) {
-                CancelThreadMsg(*msg);  // Release a sender blocked on it
+                if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                    ++discarded;
                 delete msg;
             }
         }
         if (m_normalQueue) {
             while (osMessageQueueGet(m_normalQueue, &msg, NULL, 0) == osOK) {
-                CancelThreadMsg(*msg);  // Release a sender blocked on it
+                if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                    ++discarded;
                 delete msg;
             }
         }
+        return discarded;
     }
 
     void Destroy()

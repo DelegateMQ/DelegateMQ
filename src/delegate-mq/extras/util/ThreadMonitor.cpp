@@ -53,7 +53,7 @@ void ThreadMonitor::Deregister(dmq::os::Thread* thread) {
 
 void ThreadMonitor::Enable(const dmq::xstring& topic) {
     auto& instance = GetInstance();
-    if (instance.m_enabled.exchange(true)) return;
+    if (dmq::detail::LockedExchange<ThreadMonitor>(instance.m_enabled, true)) return;
 
     instance.m_topic = topic;
 
@@ -66,7 +66,7 @@ void ThreadMonitor::Enable(const dmq::xstring& topic) {
 
 void ThreadMonitor::Disable() {
     auto& instance = GetInstance();
-    if (!instance.m_enabled.exchange(false)) return;
+    if (!dmq::detail::LockedExchange<ThreadMonitor>(instance.m_enabled, false)) return;
 
     // ExitThread() must not be called while holding m_mutex: MonitorLoop
     // acquires m_mutex after Sleep() to check m_enabled before re-arming,

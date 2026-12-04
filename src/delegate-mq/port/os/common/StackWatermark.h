@@ -42,9 +42,18 @@ public:
     template <typename Query>
     uint32_t Get(Query query)
     {
-        m_queries.fetch_add(1);
-        uint32_t free = m_live.load() ? query() : m_final.load();
-        m_queries.fetch_sub(1);
+        // Check live and count in as one step against Finish(), which clears
+        // live under the same lock: either Finish() waits for this query, or
+        // this query sees the thread finished. The query itself runs unlocked.
+        // (A CriticalSection, not an atomic RMW: none on Cortex-M0)
+        {
+            dmq::LockGuard<dmq::CriticalSection> lock(Lock());
+            if (!m_live.load())
+                return m_final.load();
+            m_queries.store(m_queries.load() + 1);
+        }
+        const uint32_t free = query();
+        dmq::detail::LockedSub<StackWatermark>(m_queries, 1u);
         return free;
     }
 
@@ -55,8 +64,11 @@ public:
     template <typename Pause>
     void Finish(uint32_t finalFree, Pause pause)
     {
-        m_final.store(finalFree);
-        m_live.store(false);
+        {
+            dmq::LockGuard<dmq::CriticalSection> lock(Lock());
+            m_final.store(finalFree);
+            m_live.store(false);
+        }
         while (m_queries.load() != 0)
             pause();
     }
@@ -64,6 +76,12 @@ public:
     bool IsLive() const { return m_live.load(); }
 
 private:
+    // One lock for every StackWatermark: it guards a load and a store
+    static dmq::CriticalSection& Lock()
+    {
+        return dmq::detail::ImmortalLock<dmq::CriticalSection, StackWatermark>::Get();
+    }
+
     std::atomic<bool> m_live{false};
     std::atomic<uint32_t> m_queries{0};
     std::atomic<uint32_t> m_final{dmq::STACK_UNKNOWN};

@@ -91,8 +91,8 @@ public:
         SpyReporter* spy = Spy().load();
         if (spy == nullptr)
             return;
-        if (Busy().exchange(true)) {
-            Skipped().fetch_add(1);
+        if (dmq::detail::LockedExchange<SpyLogSink>(Busy(), true)) {
+            dmq::detail::LockedAdd<SpyLogSink>(Skipped(), 1u);
             return;
         }
         const ClearOnExit notBusy(Busy());     // also if Report() throws
@@ -105,8 +105,9 @@ public:
 
 private:
     struct Counted {
-        explicit Counted(std::atomic<uint32_t>& n) : m_n(n) { m_n.fetch_add(1); }
-        ~Counted() { m_n.fetch_sub(1); }
+        // Locked, not fetch_add/fetch_sub: no atomic RMW on Cortex-M0
+        explicit Counted(std::atomic<uint32_t>& n) : m_n(n) { dmq::detail::LockedAdd<SpyLogSink>(m_n, 1u); }
+        ~Counted() { dmq::detail::LockedSub<SpyLogSink>(m_n, 1u); }
         std::atomic<uint32_t>& m_n;
     };
     struct ClearOnExit {

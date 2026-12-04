@@ -209,17 +209,22 @@ public:
     /// consuming the queues.
     /// Each message is canceled first (CancelThreadMsg()), releasing a sender
     /// blocked waiting on it.
-    void DrainAndDelete()
+    /// @return how many delegate messages were discarded
+    size_t DrainAndDelete()
     {
+        size_t discarded = 0;
         ThreadMsg* msg = nullptr;
         while (tx_queue_receive(&m_highQueue, &msg, TX_NO_WAIT) == TX_SUCCESS) {
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
         while (tx_queue_receive(&m_normalQueue, &msg, TX_NO_WAIT) == TX_SUCCESS) {
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
+        return discarded;
     }
 
     void Destroy()

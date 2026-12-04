@@ -19,6 +19,7 @@
 #include "../../../delegate/DelegateOpt.h"
 #include "../../../extras/util/SpscRing.h"
 #include "../common/ITransport.h"
+#include "../common/TransportError.h"
 #include "CanFrame.h"
 
 #if defined(DMQ_HAS_SEMAPHORE)
@@ -146,6 +147,7 @@ private:
             if (n == 1u || n % 100u == 0u)
                 DMQ_LOG_WRN("CanLoopbackDemux", "endpoint %c RX ring full (%u slots), frame dropped (%u so far)",
                             (dst == 0) ? 'A' : 'B', static_cast<unsigned>(RingSlots), static_cast<unsigned>(n));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_DROPPED, static_cast<int>(n), 0, 0, "CanLoopbackDemux");
         }
         if (dst >= 0) {
             SignalEndpoint(dst);

@@ -131,8 +131,7 @@ public:
             // ITransport::RECEIVE_NO_DATA (> 0) is an idle timeout, not an error.
             // Suppress during orderly shutdown when closing the transport unblocks Receive().
             if (!m_stopping.load(std::memory_order_acquire)) {
-                dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), result, dmq::INVALID_REMOTE_ID);
-                OnChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, result);
+                ReportChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, result);
             }
             return result;
         }
@@ -140,8 +139,7 @@ public:
         if (result == 0) {
             // Validate header marker and protocol version
             if (!header.IsValid()) {
-                dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), 0, dmq::INVALID_REMOTE_ID);
-                OnChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, 0);
+                ReportChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, 0);
                 return -1; // Protocol error
             }
 
@@ -184,8 +182,7 @@ public:
             if (invoker) {
                 invoker->Invoke(inputStream);
             } else {
-                dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_NO_DISPATCHER), 0, id, seqNum);
-                OnChannelError(id, dmq::DelegateError::ERR_NO_DISPATCHER, 0);
+                ReportChannelError(id, dmq::DelegateError::ERR_NO_DISPATCHER, 0, seqNum);
             }
         }
         return result;
@@ -215,8 +212,7 @@ public:
         }
 
         if (typeMismatch) {
-            dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TYPE_MISMATCH), 0, remoteId, 0, topic.c_str());
-            OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
+            ReportChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0, 0, &topic);
             DMQ_ASSERT();
             return true;
         }
@@ -275,8 +271,7 @@ public:
             }
         }
         if (typeMismatch) {
-            dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TYPE_MISMATCH), 0, remoteId);
-            OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
+            ReportChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
         }
     }
@@ -307,8 +302,7 @@ public:
             }
         }
         if (typeMismatch) {
-            dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(dmq::DelegateError::ERR_TYPE_MISMATCH), 0, remoteId);
-            OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
+            ReportChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
         }
     }
@@ -369,23 +363,53 @@ private:
         delete static_cast<dmq::RemoteChannel<void(T)>*>(p);
     }
 
+    /// The topic mapped to `id`, or "UnknownRemoteId:<id>". Caller holds m_mutex.
+    dmq::xstring TopicForRemoteIdLocked(dmq::DelegateRemoteId id) const {
+        for (auto& [t, rid] : m_topicToRemoteId) {
+            if (rid == id) return t;
+        }
+        // snprintf, not a stringstream: no iostreams in the library (and
+        // under DMQ_ALLOCATOR, xstring and std::string differ, so
+        // std::to_string concatenation wouldn't compile)
+        char name[32];
+        snprintf(name, sizeof(name), "UnknownRemoteId:%u", static_cast<unsigned>(id));
+        return dmq::xstring(name);
+    }
+
+    /// An error this participant found itself: the global hook
+    /// (dmq::ReportError, every time) and SubscribeError (latched), both with
+    /// the same topic name. `topic` when the caller knows it, else looked up.
+    /// Not a template, so the type-mismatch sites add no code per T.
+    void ReportChannelError(dmq::DelegateRemoteId id, dmq::DelegateError error, int aux,
+                            uint16_t seq = 0, const dmq::xstring* topic = nullptr) {
+        dmq::xstring name;
+        if (topic != nullptr) {
+            name = *topic;
+        } else {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            name = TopicForRemoteIdLocked(id);
+        }
+        dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(error), aux, id, seq, name.c_str());
+        FireErrorSignal(name, error);
+    }
+
+    /// RemoteChannel's error handler (the remote layer reports to the global
+    /// hook itself, so only the signal here).
     void OnChannelError(dmq::DelegateRemoteId id, dmq::DelegateError error, dmq::DelegateErrorAux) {
         if (error == dmq::DelegateError::SUCCESS) return;
-        bool shouldFire = false;
         dmq::xstring topic;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            for (auto& [t, rid] : m_topicToRemoteId) {
-                if (rid == id) { topic = t; break; }
-            }
-            if (topic.empty()) {
-                // snprintf, not a stringstream: no iostreams in the library (and
-                // under DMQ_ALLOCATOR, xstring and std::string differ, so
-                // std::to_string concatenation wouldn't compile)
-                char name[32];
-                snprintf(name, sizeof(name), "UnknownRemoteId:%u", static_cast<unsigned>(id));
-                topic = name;
-            }
+            topic = TopicForRemoteIdLocked(id);
+        }
+        FireErrorSignal(topic, error);
+    }
+
+    /// SubscribeError, latched per topic and error unless continuous errors are on.
+    void FireErrorSignal(const dmq::xstring& topic, dmq::DelegateError error) {
+        bool shouldFire = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             uint16_t bit = uint16_t(1u << static_cast<int>(error));
             auto& bits = m_reportedErrors[topic];
             if (!(bits & bit)) {

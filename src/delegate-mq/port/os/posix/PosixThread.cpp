@@ -274,8 +274,7 @@ void PosixThread::ExitThread(ExitPolicy policy)
 
     pthread_mutex_unlock(&m_mutex);
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    size_t discarded = CancelAll(discardedHigh) + CancelAll(discardedNormal);
 
     // A thread held at its start gate isn't waiting on its queue: wake it so it
     // sees the exit flag (set above) and leaves. Never touches the gate itself,
@@ -312,8 +311,8 @@ void PosixThread::ExitThread(ExitPolicy policy)
     pthread_cond_broadcast(&m_cvNotFull);
     pthread_mutex_unlock(&m_mutex);
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    discarded += CancelAll(discardedHigh) + CancelAll(discardedNormal);
+    ReportDiscarded(discarded, THREAD_NAME.c_str());
 }
 
 //----------------------------------------------------------------------------
@@ -321,7 +320,10 @@ void PosixThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    if (m_exit.load() || !m_threadCreated) return false;
+    if (m_exit.load() || !m_threadCreated) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     pthread_mutex_lock(&m_mutex);
 
@@ -335,7 +337,7 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
-            return false; // silently discard
+            return false; // reported above
         }
 
         if (FULL_POLICY == FullPolicy::FAULT)
@@ -389,6 +391,7 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     if (m_exit.load())
     {
         pthread_mutex_unlock(&m_mutex);
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
 

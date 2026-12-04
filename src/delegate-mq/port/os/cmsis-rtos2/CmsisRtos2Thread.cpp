@@ -162,6 +162,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         m_lastAliveTime.store(ClockCount(Timer::GetNow()));
         m_watchdogTimeout.store(ClockCount(watchdogTimeout.value_or(dmq::Duration(0))));
         m_discard.store(false);
+        m_discardedAtExit = 0;
 
         // 1. Create Exit Semaphore (Max 1, Initial 0)
         // We use this to wait for the thread to shut down gracefully. Created
@@ -356,7 +357,8 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Last, as FreeRTOSThread does: a thread polling GetThreadId() for a
@@ -662,6 +664,7 @@ void CmsisRtos2Thread::Run()
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
+                m_discardedAtExit = m_discardedAtExit + 1;
             }
             else if (msgId == MSG_DISPATCH_DELEGATE)
             {

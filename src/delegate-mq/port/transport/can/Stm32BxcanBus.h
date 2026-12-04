@@ -39,6 +39,7 @@
 #include "../../../delegate/DelegateOpt.h"
 #include "../../../extras/util/SpscRing.h"
 #include "../common/ITransport.h"
+#include "../common/TransportError.h"
 #include "CanFrame.h"
 
 #if defined(DMQ_HAS_SEMAPHORE)
@@ -154,6 +155,8 @@ public:
         }
     }
 
+    /// Each new drop is also reported to the error hook by the next RecvFrame()
+    /// (`TRANSPORT/TRANSPORT_ERR_RX_DROPPED`, aux = drops since the last report).
     uint32_t GetRxDroppedCount() const { return m_rxRing.GetDroppedCount(); }
 
     uint8_t MaxFrameLen() const override
@@ -201,6 +204,7 @@ public:
         if (m_hcan == nullptr) {
             return -1;
         }
+        ReportRxLoss();
 
         if (!m_isrDriven) {
             return RecvPolled(frame, timeoutMs);
@@ -242,6 +246,28 @@ public:
     }
 
 private:
+    // RecvFrame()'s task: report frames the ISR dropped (software ring full)
+    // and frames the controller lost (hardware FIFO overrun) since the last call
+    void ReportRxLoss()
+    {
+        const uint32_t drops = m_rxRing.GetDroppedCount();
+        if (drops > m_rxDropsReported) {
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_DROPPED,
+                             static_cast<int>(drops - m_rxDropsReported), 0, 0, "Stm32BxcanBus");
+        }
+        m_rxDropsReported = drops;   // lower: the ring was reset
+        auto* h = m_hcan;
+        if (h != nullptr) {
+            const uint32_t overrun = (m_rxFifo == CAN_RX_FIFO0) ? CAN_FLAG_FOV0 : CAN_FLAG_FOV1;
+            if (__HAL_CAN_GET_FLAG(h, overrun) != 0u) {
+                __HAL_CAN_CLEAR_FLAG(h, overrun);
+                // At least one frame lost; the controller doesn't count them
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
+                                 1, 0, 0, "Stm32BxcanBus");
+            }
+        }
+    }
+
     bool PopRing(CanFrame& out)
     {
         const CanFrame* slot = m_rxRing.TryPeekPop();
@@ -300,6 +326,7 @@ private:
 
     dmq::Mutex m_txMutex;
     dmq::util::SpscRing<CanFrame, RxSlots> m_rxRing;
+    uint32_t m_rxDropsReported = 0;     // RecvFrame()'s task only
 #if defined(DMQ_HAS_SEMAPHORE)
     std::optional<dmq::Semaphore> m_rxSem;
 #endif

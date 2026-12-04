@@ -58,6 +58,7 @@
 #include "port/transport/common/TransportAck.h"
 #include "port/transport/common/DmqHeader.h"
 #include "port/transport/common/ITransportMonitor.h"
+#include "port/transport/common/TransportError.h"
 #include "nx_api.h"
 
 #if (DMQ_TCP_KEEPALIVE_IDLE_S > 0) && !defined(NX_ENABLE_TCP_KEEPALIVE)
@@ -511,6 +512,7 @@ private:
         header.Decode(headerBuf);
         if (!header.IsValid()) {
             DMQ_LOG_WRN("NetXTcpTransport", "invalid frame header, dropping connection");
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, "NetXTcpTransport");
             return HandleDisconnect();
         }
 
@@ -520,6 +522,7 @@ private:
             if (payloadSize > BUFFER_SIZE) {
                 DMQ_LOG_WRN("NetXTcpTransport", "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
                             static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, "NetXTcpTransport");
                 return HandleDisconnect();
             }
             rs = ReadExact(m_recvBuffer, payloadSize, false, 0, frameWait);
@@ -533,11 +536,14 @@ private:
         if (!HandleAck(header, m_transportMonitor) && m_sendTransport) {
             uint8_t ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
+            int rc = -1;    // not connected: no ACK goes out
             tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
             if (m_socketCreated && m_connected) {
-                (void)SendFrameLocked(ackBuf, DmqHeader::HEADER_SIZE, nullptr, 0);
+                rc = SendFrameLocked(ackBuf, DmqHeader::HEADER_SIZE, nullptr, 0);
             }
             tx_mutex_put(&m_mutex);
+            if (rc != 0)
+                ReportAckFailed(header.GetSeqNum(), rc, "NetXTcpTransport");
         }
 
         return 0;
@@ -577,6 +583,7 @@ private:
                         DMQ_LOG_WRN("NetXTcpTransport", "frame stalled (%u of %u bytes in %u ms), dropping connection",
                                     static_cast<unsigned>(copied), static_cast<unsigned>(len),
                                     static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
+                        dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(copied), 0, 0, "NetXTcpTransport");
                         return ReadStatus::DISCONNECTED;
                     }
                     remainingWait -= step;
@@ -681,6 +688,7 @@ private:
         // One writer (the receive thread): plain load/store, no atomic RMW
         m_takeovers.store(m_takeovers.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
         DMQ_LOG_WRN("NetXTcpTransport", "new peer connected, replacing the previous connection");
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CONN_REPLACED, static_cast<int>(m_takeovers.load(std::memory_order_relaxed)), 0, 0, "NetXTcpTransport");
     }
 
     /// @brief Tear down a broken peer connection; SERVER automatically relistens.
