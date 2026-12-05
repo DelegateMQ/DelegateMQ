@@ -69,6 +69,7 @@ SKIP_ALWAYS = {
 MULTI_NODE = {
     "databus/relay": ["gateway", "monitor", "sensor"],
     "transport/mqtt": ["pub", "sub"],
+    "transport/tcp-mcu": ["host"],   # esp32s3/ is the board's firmware (PlatformIO)
 }
 
 WINDOWS_ONLY = {

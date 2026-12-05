@@ -185,6 +185,8 @@ SUCCESS_OVERRIDES = {
 # Keys are project names; values are dicts mapping role ("client"/"server"/"app")
 # to a required substring.  Only roles listed here are checked.
 REQUIRED_OUTPUT = {
+    "transport/can-loopback":      {"app": "ALL CAN LOOPBACK TESTS PASSED"},
+    "transport/stream-loopback":   {"app": "ALL STREAM LOOPBACK TESTS PASSED"},
     "databus/local":               {"app": "ALL TESTS PASSED"},
     "databus/basic":               {"client": "Client received DataMsg"},
     "databus/freertos":            {"client": "[Client] sensor/temp"},
@@ -240,8 +242,19 @@ def find_executable(build_dir, exe_name):
     return None
 
 
+# Executables of samples whose CMakeLists.txt names its target directly (no
+# set(DELEGATE_APP ...)): project folder -> executable name.
+EXE_NAMES = {
+    "can-loopback":    "can_loopback",      # host build; falls back to --mock without vcan0
+    "stream-loopback": "stream_loopback",   # host build: the zero-hardware self-test
+}
+
+
 def get_exe_name(cmake_file):
     """Parse set(DELEGATE_APP "...") from a CMakeLists.txt."""
+    folder = os.path.basename(os.path.dirname(os.path.abspath(cmake_file)))
+    if folder in EXE_NAMES:
+        return EXE_NAMES[folder]
     if not os.path.isfile(cmake_file):
         return "delegate_app"
     with open(cmake_file, "r", errors="replace") as f:
@@ -1216,6 +1229,10 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
             continue
         if project_name == full_suite.ESP32S3_BOARD_SAMPLE:
             run_esp32s3_board(project_dir, passed, failed, skipped)
+            continue
+        if project_name == full_suite.TCP_MCU_SAMPLE:
+            # The host talks to the ESP32-S3 over Wi-Fi: run.py runs it with the board
+            skipped.append((project_name, full_suite.PENDING[project_name]))
             continue
         if project_name == full_suite.SERIAL_SAMPLE:
             run_serial(project_dir, use_clang, passed, failed, skipped)
