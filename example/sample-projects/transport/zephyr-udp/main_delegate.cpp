@@ -26,10 +26,25 @@
 using namespace dmq;
 using namespace dmq::util;
 
+// k_timer expiry runs in ISR context, and Timer::ProcessTimers() takes OS
+// mutexes (a Zephyr k_mutex can't be taken from an ISR), so the handler only
+// signals; TimerThreadEntry() does the processing.
+K_SEM_DEFINE(g_timerTick, 0, 1);
+
 static void SystemTimerHandler(struct k_timer* /*timer*/) {
-    Timer::ProcessTimers();
+    k_sem_give(&g_timerTick);
 }
 K_TIMER_DEFINE(g_systemTimer, SystemTimerHandler, nullptr);
+
+// Highest-priority application thread: processes all delegate-based timers.
+static void TimerThreadEntry(void*, void*, void*) {
+    while (true) {
+        k_sem_take(&g_timerTick, K_FOREVER);
+        Timer::ProcessTimers();
+    }
+}
+K_THREAD_DEFINE(g_timerThread, 8192, TimerThreadEntry, nullptr, nullptr, nullptr,
+                K_HIGHEST_APPLICATION_THREAD_PRIO, 0, 0);
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);

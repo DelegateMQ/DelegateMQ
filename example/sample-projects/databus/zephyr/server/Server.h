@@ -29,9 +29,14 @@
 class Server
 {
 public:
+    /// Never destroyed: native_sim's --stop_at (how this server is stopped)
+    /// calls exit() from the simulator loop, outside every Zephyr thread, with
+    /// SrvPoll frozen while holding its transport's lock. A static Server's
+    /// destructor would run there and close the transports, taking k_mutexes
+    /// from a context that can't wait for one (the lock fails and faults).
     static Server& GetInstance() {
-        static Server instance;
-        return instance;
+        static Server* instance = new Server();
+        return *instance;
     }
 
     /// Set up transports, DataBus participants, and the polling thread.
