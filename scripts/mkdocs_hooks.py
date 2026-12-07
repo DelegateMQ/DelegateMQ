@@ -7,6 +7,8 @@ of truth:
      or duplicating them in docs/.
   2. Rewrites relative links so intra-doc links resolve inside the built site
      and links to C++ source files / unstaged samples point to GitHub.
+  3. Writes llms.txt and llms-full.txt (scripts/llms_full.py) to the site
+     root for coding agents, built from the current sources on every deploy.
 """
 
 from __future__ import annotations
@@ -14,12 +16,15 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from mkdocs.structure.files import File
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import llms_full  # noqa: E402  (scripts/ isn't on the path when MkDocs loads this hook)
 GITHUB_BASE = "https://github.com/DelegateMQ/DelegateMQ"
 
 # (repo-relative source path, mkdocs virtual dest path under docs_dir)
@@ -200,3 +205,12 @@ def on_page_context(context, page, config, nav):
     if repo_rel and page.edit_url:
         page.edit_url = f"{GITHUB_BASE}/edit/master/{repo_rel}"
     return context
+
+
+def on_post_build(config):
+    # llms.txt convention (https://llmstxt.org): the summary and the full docs
+    # at the site root, for coding agents. Generated, never committed.
+    site_dir = Path(config["site_dir"])
+    (site_dir / "llms.txt").write_text(
+        (REPO_ROOT / "llms.txt").read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    (site_dir / "llms-full.txt").write_text(llms_full.build(), encoding="utf-8", newline="\n")

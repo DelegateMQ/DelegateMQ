@@ -500,6 +500,7 @@ Bridges an application links in (`tools/bridge/`):
 - `common/JsonTopics` — shared JSON bridge layer: declare once which topics to expose (`Expose<T>(topic, toJson, {latched, reliable})`) and which commands to accept (`Accept<T>(topic, fromJson)`); every JSON bridge serves that set
 - `mqtt/MqttBridge` — MQTT gateway for JsonTopics: `<prefix>/<topic>` JSON payloads, commands on `<prefix>/<topic>/set`, retained latched state, `<prefix>/online` Last Will. Standard MQTT for any MQTT client; built with `dmq_add_mqtt_bridge(target)` from `tools/bridge/mqtt/MqttBridge.cmake` (Paho MQTT C)
 - `tools/wireshark/dmq.lua` — Wireshark dissector for the DelegateMQ UDP/TCP header
+- `tools/mcp/dmq_mcp.py` — MCP server for coding agents: reads the spy and node reporters' packets (ports 9999/9998) and offers `get_status`, `diagnose`, `list_nodes`, `list_topics`, `read_topic`, `sample_traffic`, `thread_table`, `recent_logs`. Read-only by default; `--mqtt-broker` adds `mqtt_state` (an `MqttBridge`'s JSON topics) and `--allow-commands` adds `send_command` (JSON to a `JsonTopics::Accept<T>()` topic, returns what changed; limited by `--command-topics`). `claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py`; see [tools/mcp/README.md](tools/mcp/README.md)
 
 ## Cross-Language Interop
 

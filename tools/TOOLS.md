@@ -10,6 +10,7 @@ Diagnostic tools and Terminal User Interface (TUI) dashboards for the DelegateMQ
 | **Node Monitor** | `dmq-monitor` | Live network topology view — shows all active nodes, their status, uptime, and published topics |
 | **Thread Monitor**| `dmq-thread` | Real-time per-thread metrics — shows queue depths and dispatch latency across the system |
 | **Wireshark Dissector** | `wireshark/dmq.lua` | Decodes DelegateMQ UDP/TCP traffic in Wireshark — header fields, ACKs, topic labels. See [wireshark/README.md](wireshark/README.md) |
+| **MCP Server** | `mcp/dmq_mcp.py` | Lets a coding agent (Claude Code, Cursor, Copilot, any MCP client) observe the running system: topics, nodes and health, thread queues and latency, logs, and a `diagnose` summary. Reads the same packets as the consoles; optionally sends commands through `MqttBridge` to reproduce problems and check fixes. See [mcp/README.md](mcp/README.md) |
 | **MQTT Gateway** | `bridge/mqtt/MqttBridge` | Exposes chosen DataBus topics as MQTT topics with JSON payloads, and optionally accepts commands — standard MQTT, usable from any MQTT client. See [JSON Bridges](#json-bridges--jsontopics-and-mqttbridge) |
 
 ---

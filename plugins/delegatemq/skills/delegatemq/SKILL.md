@@ -37,6 +37,12 @@ These hold in every application. The guide explains each one.
 
 The repository's `CLAUDE.md` holds rules for changing the library itself (no `std::vector`, no capturing lambdas, no exceptions). Application code doesn't follow them: use whatever the platform allows. See "Library Rules That Don't Apply to Application Code" in `APP-GUIDE.md`.
 
-## 4. Before finishing
+## 4. Debugging a running system
+
+If the `delegatemq` MCP server is connected (its tools: `get_status`, `diagnose`, `thread_table`, ...), look at the live system before reasoning from the code: `get_status` (is data arriving?), then `diagnose`, then `thread_table`, `list_nodes`, `recent_logs` or `sample_traffic` for the detail. It sees only what the application reports through `SpyBridge`/`SpyReporter` and `NodeBridge`/`NodeReporter`; setup and options are in `tools/mcp/README.md`. Without it, the same data is in the `dmq-spy`, `dmq-monitor` and `dmq-thread` consoles (`tools/TOOLS.md`).
+
+If `send_command` is offered, you can drive the system to reproduce a problem or check a fix: state the command and why before sending it, start with values inside the normal range, and read the changes it returns. It acts on the real system, which may be hardware.
+
+## 5. Before finishing
 
 Go through the Checklist at the end of `APP-GUIDE.md` against the code you wrote, and its Pitfalls for the transports and ports in use.

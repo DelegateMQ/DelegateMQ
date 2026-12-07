@@ -32,6 +32,7 @@ Links in Markdown are relative (`scripts/check_md_links.py` reports GitHub URLs 
 
 - Samples that use the changed API: `example/sample-code/`, `example/sample-projects/`, and their READMEs. They are application code and follow `docs/APP-GUIDE.md`.
 - The C API in `interop/native` (`DmqInterop`), `interop/python`, `interop/csharp` and the interop samples (`example/sample-interop`, `example/sample-projects/databus/interop`) change together. Cross-language messages use MessagePack (`MSGPACK_DEFINE`).
+- The diagnostic packets (`extras/databus/SpyPacket.h`, `NodePackets.h`, `extras/util/ThreadMonitorSer.h`) are read by more than the C++ consoles: a field added, removed or reordered also changes `tools/mcp/dmq_wire.py` (with a case in `tools/mcp/test_dmq_wire.py`). Add a field at the end and keep the reader accepting packets without it, as `NodeHealthPacket` does with its pool fields, so an older node still decodes. The DmqHeader layout is also decoded by `tools/wireshark/dmq.lua`.
 
 ## Changelog
 
