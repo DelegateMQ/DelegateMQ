@@ -67,6 +67,7 @@ Rules:
 - **Report-then-fault**: when a hard fault has an existing soft-error channel nearby (`SetErrorHandler`/`SubscribeError`/a `Signal`), report through it immediately before the fault. Reference: `DataBus.h`'s `ERR_TYPE_MISMATCH` sites and `InternalAddParticipant`'s `ERR_CAPACITY_EXCEEDED`. Don't invent a channel just for this.
 - In `extern "C"` functions use `DMQ_ASSERT`/`DMQ_ASSERT_TRUE`, not `BAD_ALLOC()`: MSVC `/EHc` assumes they never throw (warning C4297 in `xallocator.cpp`).
 - No `try`/`catch` in library internals. Exceptions: OS thread dispatch loops catch generic exceptions, `std::bad_alloc`, `std::invalid_argument` and `std::runtime_error`; and code inside `#if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)` (the `#else` of the usual `#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)`) may catch to turn a failure into `BAD_ALLOC()`, an error code or a cleanup before rethrow (`Delegate.h`, `MulticastDelegate.h`, `DelegateRemote.h`, `xnew.h`, `DataBus.h`). Nothing of it compiles with `DMQ_ASSERTS`.
+- `DMQ_ASSERT_TRUE(condition)` never compiles out and evaluates `condition` once; an application may redefine it but must keep both (contract in `Fault.h`). New code still stores an OS call's result first and asserts on that: `const int err = f(); DMQ_ASSERT_TRUE(err == 0); (void)err;`.
 - OS port primitives (`port/os/<os>/*Mutex.h`, `*Semaphore.h`, `*ConditionVariable.h`) check creation with `DMQ_ASSERT_TRUE`, never `assert` (gone under `NDEBUG`) or the RTOS's own `configASSERT`/`__ASSERT` (often defined empty): a failed create otherwise leaves a null handle that a later `lock()` skips. `DelegateOpt.h` includes these headers before it defines `BAD_ALLOC()`, so they can't use it; it includes `Fault.h` ahead of them for `DMQ_ASSERT_TRUE`.
 
 ## `XALLOCATOR` Macro
@@ -89,7 +90,7 @@ The remote path carries bytes in `dmq::ByteWriter` (serializers write, transport
 ## Logging
 
 - Library code logs through `DMQ_LOG_ERR/WRN/INF/DBG(tag, fmt, ...)` (`extras/util/Log.h`), never raw `printf`, `ESP_LOGx` or spdlog (a last message right before a fault may still `printf`).
-- Never log inside a `dmq::CriticalSection` or while holding a lock the log handler could take. Record under the lock, release, then log (see `Timer::ProcessTimers()`, `TransportMonitor`).
+- Never log inside a `dmq::CriticalSection` or while holding a lock the log handler could take. Record under the lock, release, then log (see `Timer::ProcessTimers()`, `TransportMonitor`). A helper that can be called under a lock doesn't log: it returns the failure and the caller logs after releasing (`Api::SetKeepalive()` in the MCU TCP transports, called from `SocketTcpTransport::CreateLocked()`; `LogNote` carries a line out of the lock). Before adding a log line, find every caller's lock state.
 - A message that can repeat on a hot path is rate-limited.
 
 ## Error Reporting
@@ -102,6 +103,11 @@ The remote path carries bytes in `dmq::ByteWriter` (serializers write, transport
   - The caller can react at once: return it (`bool`, an error code, `std::optional`), and don't return success when the call failed (`SetPriority()` returning `true` after `pthread_setschedparam()` failed is the bug this rule exists for).
   - It happens later or on another thread: `dmq::ReportError(source, code, ...)` (`extras/util/Error.h`, reaches `dmq::SetErrorHandler`), plus a `DMQ_LOG_*` line, rate-limited if it can repeat.
   - The object can't work at all (a mutex that didn't create): fault (`DMQ_ASSERT_TRUE`).
+- **A failure path leaves the object as it was, and reports once.** Found in review of the audit that added the rules above, all on new error paths:
+  - A setter stores the new value only after the kernel or driver accepts it. Assigning first and then returning `false` leaves a getter, and the next `CreateThread()`, using the rejected value (`SetThreadPriority()` on three ports).
+  - An error return ends the operation it belongs to: reset its state (`ResetRxStateLocked()`), or a timeout later reports the same failure a second time (ISO-TP's failed flow control followed by a CF timeout).
+  - A log line next to a failure doesn't claim success ("listening again" before "relisten failed"), and the flags that say the object works are cleared, or a separate one is set. Check what else reads a flag before reusing it: NetX's `m_listening` also tells `Close()` to unregister the port.
+  - A persistent failure must not turn a wait into a spin: a call that would fail at once every time waits out its timeout instead, so the caller's loop doesn't run flat out. Report the failure once, not on every call.
 - **Ignoring a result is a decision, written down.** `(void)call()` or a bare call whose result is dropped needs one of: failure is impossible or harmless here (unlock of a mutex this thread holds, giving a binary semaphore that's already given, a warm-up call), or it is reported elsewhere (a rejected `DispatchDelegate()` is reported by the thread's dropped handler). Say which in a comment on that line unless it's one of the obvious cases just listed. A best-effort socket option the transport works without (`TCP_NODELAY`) may be logged once instead of reported.
 - Retry status (`TransportMonitor::OnSendStatus`, `Status::TIMEOUT`, may repeat while retrying) and final failure (`RetryMonitor::OnDeliveryFailed`, once) stay separate signals.
 

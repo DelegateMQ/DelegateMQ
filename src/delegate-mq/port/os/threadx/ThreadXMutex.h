@@ -22,7 +22,11 @@ namespace dmq::os {
         }
 
         void lock() {
-            tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
+            // A wait-forever get fails only on misuse (TX_CALLER_ERROR from an
+            // ISR): carrying on would run the section unlocked
+            const UINT status = tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
+            DMQ_ASSERT_TRUE(status == TX_SUCCESS);
+            (void)status;
         }
 
         // REQUIRED for std::unique_lock compatibility

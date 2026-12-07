@@ -268,6 +268,71 @@ void TestNetXServerAutoRelisten()
     dmq_netx_mock::ActivePool() = nullptr;
 }
 
+// A failed relisten after a disconnect (review of the error-reporting audit):
+// the server must report it once (-1), not log "listening again", and must
+// not spin afterwards. Accept on a socket that isn't listening fails at once,
+// so the old code drained each Receive() timeout in microseconds and the
+// caller's receive loop ran flat out. Close() and Create() recover.
+void TestNetXRelistenFailureNoSpin()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    NetXTcpTransport server(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7005) == 0);
+    server.SetRecvTimeout(50ms);
+
+    // From here every relisten fails: the spare can't be armed when the client
+    // connects, so the disconnect has to relisten the main socket, which fails
+    dmq_netx_mock::RelistenFailure() = NX_NOT_ENABLED;
+    {
+        NetXTcpTransport c1(&ip, &pool);
+        std::atomic<int> rc1{ -1 };
+        std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7005)); });
+        ByteReader in;
+        DmqHeader h;
+        (void)server.Receive(in, h);
+        t1.join();
+        DMQ_ASSERT_TRUE(rc1.load() == 0);
+        DMQ_ASSERT_TRUE(server.IsConnected());
+
+        c1.Close();
+        DMQ_ASSERT_TRUE(server.Receive(in, h) == -1);   // the failure, reported once
+        DMQ_ASSERT_TRUE(!server.IsConnected());
+
+        // Later calls wait out the receive timeout instead of returning at once
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 3; ++i) {
+            DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        DMQ_ASSERT_TRUE(elapsed >= 120ms);   // 3 x 50 ms, with margin
+    }
+    dmq_netx_mock::RelistenFailure() = 0;
+
+    // Close() and Create() set the server up again
+    server.Close();
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7005) == 0);
+    server.SetRecvTimeout(50ms);
+    {
+        NetXTcpTransport c2(&ip, &pool);
+        std::atomic<int> rc2{ -1 };
+        std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7005)); });
+        ByteReader in;
+        DmqHeader h;
+        (void)server.Receive(in, h);
+        t2.join();
+        DMQ_ASSERT_TRUE(rc2.load() == 0);
+        DMQ_ASSERT_TRUE(server.IsConnected());
+        c2.Close();
+    }
+
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
 // Regression (found with ArmLwipTcpTransport on an ESP32-S3 over Wi-Fi): a
 // frame whose packets pause part way for longer than the receive timeout, but
 // within DMQ_TCP_FRAME_TIMEOUT_MS, must still arrive. NetXTcpTransport used to
@@ -408,6 +473,7 @@ void McuTcpNetXTests()
     TestNetXRoundTripAndZeroByteAckSafety();
     TestNetXFragmentedAndCoalescedPackets();
     TestNetXServerAutoRelisten();
+    TestNetXRelistenFailureNoSpin();
     TestNetXMidFrameStallWithinFrameTimeout();
     TestNetXNewPeerReplacesStaleConnection();
 }

@@ -14,6 +14,8 @@
 /// - SetPriority() on every band, before and after CreateThread(): the thread
 ///   still runs. On an RTOS port it always succeeds; on the desktop the OS may
 ///   refuse (Linux, raising a thread unprivileged), which is only reported.
+/// - NativeRejected: on an RTOS port, a native priority the kernel refuses
+///   returns false and leaves the stored priority as it was.
 /// - priorityOrder: two threads made ready together run the more urgent band
 ///   first. Single-core schedulers only: on more than one core both may run
 ///   at once.
@@ -208,6 +210,40 @@ inline void EveryBand()
 /// it, then counts itself done (OrderDone(), release), so a reader that sees
 /// OrderDone() == 2 (acquire) sees both letters, even if it preempted a thread
 /// between its claim and its write.
+/// A native priority the kernel (or the port's range check) refuses, on a
+/// running thread: SetThreadPriority() returns false, the stored priority is
+/// unchanged (GetThreadPriority(), where the port has one), and the thread
+/// still runs. Each port's own API and range, so one branch per RTOS port.
+inline void NativeRejected()
+{
+#if defined(DMQ_THREAD_FREERTOS) || defined(DMQ_THREAD_THREADX) || defined(DMQ_THREAD_CMSIS_RTOS2) ||     defined(DMQ_THREAD_ZEPHYR) || defined(DMQ_THREAD_NUTTX)
+    Ran() = 0;
+    dmq::os::Thread t("PrioNative");
+    DMQ_ASSERT_TRUE(t.CreateThread());
+#if defined(DMQ_THREAD_FREERTOS)
+    DMQ_ASSERT_TRUE(!t.SetThreadPriority(static_cast<int>(configMAX_PRIORITIES)));
+#elif defined(DMQ_THREAD_THREADX)
+    const UINT before = t.GetThreadPriority();
+    DMQ_ASSERT_TRUE(!t.SetThreadPriority(static_cast<UINT>(TX_MAX_PRIORITIES)));
+    DMQ_ASSERT_TRUE(t.GetThreadPriority() == before);
+#elif defined(DMQ_THREAD_CMSIS_RTOS2)
+    const osPriority_t before = t.GetThreadPriority();
+    DMQ_ASSERT_TRUE(!t.SetThreadPriority(osPriorityError));
+    DMQ_ASSERT_TRUE(t.GetThreadPriority() == before);
+#elif defined(DMQ_THREAD_ZEPHYR)
+    DMQ_ASSERT_TRUE(!t.SetThreadPriority(K_LOWEST_APPLICATION_THREAD_PRIO + 1));   // the idle thread's
+#elif defined(DMQ_THREAD_NUTTX)
+    DMQ_ASSERT_TRUE(!t.SetThreadPriority(SCHED_PRIORITY_MAX + 1));
+#endif
+    dmq::MakeDelegate(&Count, t)();
+    DMQ_ASSERT_TRUE(WaitForRan(1));
+    t.ExitThread();
+    dmq::ThisThread::sleep_for(std::chrono::milliseconds(5));
+    printf("PriorityPortableTest: native priority out of range refused, priority unchanged
+");
+#endif
+}
+
 inline std::atomic<int>& OrderClaim() { static std::atomic<int> n{ 0 }; return n; }
 inline std::atomic<int>& OrderDone() { static std::atomic<int> n{ 0 }; return n; }
 inline char* Order() { static char order[3] = { 0, 0, 0 }; return order; }
@@ -271,6 +307,7 @@ inline void Run(bool priorityOrder)
 {
     BandMath();
     EveryBand();
+    NativeRejected();
     if (priorityOrder)
         UrgentRunsFirst();
     printf("PriorityPortableTest PASSED\n");

@@ -71,6 +71,13 @@ extern "C" {
 }
 #endif
 
+// DMQ_ASSERT() and DMQ_ASSERT_TRUE(condition) are always active: they never
+// compile out (unlike assert() under NDEBUG). An application may define its
+// own before this header, but DMQ_ASSERT_TRUE must evaluate `condition`
+// exactly once in every build and must not return when it is false: library
+// code passes calls with side effects (an OS create or lock) and relies on
+// both. New library code still stores an OS call's result first and asserts
+// on that (`const int err = f(); DMQ_ASSERT_TRUE(err == 0);`).
 #ifdef __cplusplus
 #ifndef DMQ_ASSERT
 #define DMQ_ASSERT() \

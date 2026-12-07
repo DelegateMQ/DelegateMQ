@@ -135,25 +135,24 @@ struct LwipSocketApi
         return lwip_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
 #endif
     }
-    /// TCP keepalive on a connection (DMQ_TCP_KEEPALIVE_IDLE_S > 0).
-    static void SetKeepalive(int fd)
+    /// TCP keepalive on a connection (DMQ_TCP_KEEPALIVE_IDLE_S > 0). Returns
+    /// nullptr, or the option the stack refused (`Errno()` has the reason).
+    /// Doesn't log: SocketTcpTransport calls it under its locks.
+    static const char* SetKeepalive(int fd)
     {
 #if (DMQ_TCP_KEEPALIVE_IDLE_S > 0)
         int on = 1;
         int idle = dmq::TCP_KEEPALIVE_IDLE_S;
         int intvl = dmq::TCP_KEEPALIVE_INTERVAL_S;
         int cnt = dmq::TCP_KEEPALIVE_COUNT;
-        // Asked for with DMQ_TCP_KEEPALIVE_IDLE_S: a connection without it can't
-        // detect a dead peer, so a refusal is logged (the connection still works)
-        const bool ok = lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) == 0
-            && lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) == 0
-            && lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl)) == 0
-            && lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt)) == 0;
-        if (!ok)
-            DMQ_LOG_WRN("ArmLwipTcpTransport", "TCP keepalive not set on socket %d", fd);
+        if (lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) != 0) return "SO_KEEPALIVE";
+        if (lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) != 0) return "TCP_KEEPIDLE";
+        if (lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl)) != 0) return "TCP_KEEPINTVL";
+        if (lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt)) != 0) return "TCP_KEEPCNT";
 #else
         (void)fd;
 #endif
+        return nullptr;
     }
 
     static ptrdiff_t SendNoWait(int fd, const char* buf, size_t len) { return lwip_send(fd, buf, len, MSG_DONTWAIT); }

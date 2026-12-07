@@ -236,18 +236,19 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 bool ThreadXThread::SetThreadPriority(UINT priority)
 {
-    m_priority = priority;
-
-    // If the thread is already running, update it live
+    // If the thread is already running, update it live. m_priority changes
+    // only once the kernel accepts the value: GetThreadPriority() and a later
+    // CreateThread() must not see a rejected one.
     if (m_thread.tx_thread_id != 0) {
         UINT oldPriority;
-        const UINT status = tx_thread_priority_change(&m_thread, m_priority, &oldPriority);
+        const UINT status = tx_thread_priority_change(&m_thread, priority, &oldPriority);
         if (status != TX_SUCCESS) {
             DMQ_LOG_WRN("ThreadXThread", "%s: priority %u rejected (status %u)",
-                THREAD_NAME.c_str(), static_cast<unsigned>(m_priority), static_cast<unsigned>(status));
+                THREAD_NAME.c_str(), static_cast<unsigned>(priority), static_cast<unsigned>(status));
             return false;
         }
     }
+    m_priority = priority;
     return true;
 }
 

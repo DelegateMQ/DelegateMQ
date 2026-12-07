@@ -312,6 +312,14 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 bool ZephyrThread::SetThreadPriority(int priority)
 {
+    // k_thread_priority_set() returns nothing and only __ASSERTs (often compiled
+    // out) on a bad value, so the range is checked here, as on FreeRTOS
+    if (priority < K_HIGHEST_APPLICATION_THREAD_PRIO || priority > K_LOWEST_APPLICATION_THREAD_PRIO) {
+        DMQ_LOG_WRN("ZephyrThread", "%s: priority %d out of range %d-%d",
+            THREAD_NAME.c_str(), priority, static_cast<int>(K_HIGHEST_APPLICATION_THREAD_PRIO),
+            static_cast<int>(K_LOWEST_APPLICATION_THREAD_PRIO));
+        return false;
+    }
     m_priority = priority;
     if (m_stackMemory) {
         k_thread_priority_set(&m_thread, m_priority);

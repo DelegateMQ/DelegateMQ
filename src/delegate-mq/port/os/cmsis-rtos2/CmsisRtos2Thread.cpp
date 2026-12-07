@@ -266,17 +266,18 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
 //----------------------------------------------------------------------------
 bool CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
 {
-    m_priority = priority;
-
-    // If the thread is already running, update it live
+    // If the thread is already running, update it live. m_priority changes
+    // only once the kernel accepts the value: GetThreadPriority() and a later
+    // CreateThread() must not see a rejected one.
     if (m_thread != NULL) {
-        const osStatus_t status = osThreadSetPriority(m_thread, m_priority);
+        const osStatus_t status = osThreadSetPriority(m_thread, priority);
         if (status != osOK) {
             DMQ_LOG_WRN("CmsisRtos2Thread", "%s: priority %d rejected (osStatus %d)",
-                THREAD_NAME.c_str(), static_cast<int>(m_priority), static_cast<int>(status));
+                THREAD_NAME.c_str(), static_cast<int>(priority), static_cast<int>(status));
             return false;
         }
     }
+    m_priority = priority;
     return true;
 }
 

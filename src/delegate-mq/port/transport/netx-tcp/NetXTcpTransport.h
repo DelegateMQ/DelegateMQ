@@ -201,6 +201,7 @@ public:
                 return -1;
             }
             m_listening = true;
+            m_relistenFailed = false;
             m_connected = false;
             // The spare listens while m_active is connected (see the file comment)
             m_spareCreated = nx_tcp_socket_create(m_ip, m_spare, const_cast<CHAR*>("DelegateMQ_TcpSpare"),
@@ -268,6 +269,7 @@ public:
                     (void)nx_tcp_server_socket_unlisten(m_ip, m_port);
                     m_listening = false;
                 }
+                m_relistenFailed = false;
                 if (m_spareCreated) {
                     (void)nx_tcp_socket_delete(m_spare);
                     std::memset(m_spare, 0, sizeof(*m_spare));
@@ -456,6 +458,14 @@ private:
 
         // In SERVER mode, accept an incoming client before reading
         if (m_type == Type::SERVER && !m_connected) {
+            if (m_relistenFailed) {
+                // No socket listens (reported once, by HandleDisconnect()):
+                // accept would fail at once and the caller's receive loop would
+                // spin. Wait out the timeout as if no peer came, until
+                // Close() and Create() set the server up again.
+                tx_thread_sleep(totalWaitTicks > 0 ? totalWaitTicks : 1);
+                return RECEIVE_NO_DATA;
+            }
             ULONG remaining = totalWaitTicks;
             for (;;) {
                 if (m_closing.load(std::memory_order_acquire)) {
@@ -722,6 +732,9 @@ private:
                     relistenStatus = nx_tcp_server_socket_relisten(m_ip, m_port, m_active);
                     if (relistenStatus == NX_CONNECTION_PENDING)
                         relistenStatus = NX_SUCCESS;
+                    // The port stays registered (m_listening, so Close() still
+                    // unlistens it), but no socket is attached to accept on
+                    m_relistenFailed = (relistenStatus != NX_SUCCESS);
                 }
             }
         }
@@ -729,15 +742,18 @@ private:
 
         // Logged with m_mutex released (a log sink may lock or dispatch)
         if (report) {
-            DMQ_LOG_WRN("NetXTcpTransport", "peer disconnected%s", server ? ", listening again" : "");
+            DMQ_LOG_WRN("NetXTcpTransport", "peer disconnected%s",
+                        (server && relistenStatus == NX_SUCCESS) ? ", listening again" : "");
         }
         if (relistenStatus != NX_SUCCESS) {
             // The server accepts no new peer until Create() runs again
-            DMQ_LOG_ERR("NetXTcpTransport", "relisten failed (status 0x%x): not accepting connections",
+            DMQ_LOG_ERR("NetXTcpTransport", "relisten failed (status 0x%x): not accepting connections until Create()",
                         static_cast<unsigned>(relistenStatus));
             dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED,
                              static_cast<int>(relistenStatus), 0, 0, "NetXTcpTransport");
         }
+        if (relistenStatus != NX_SUCCESS)
+            return -1;
         return server ? RECEIVE_NO_DATA : -2;
     }
 
@@ -766,6 +782,7 @@ private:
     Type m_type = Type::SERVER;
     bool m_socketCreated = false;
     bool m_listening = false;
+    bool m_relistenFailed = false;   ///< Relisten after a disconnect failed: no socket to accept on
     bool m_connected = false;
 
     std::atomic<ULONG> m_recvTimeoutTicks{ 1 };

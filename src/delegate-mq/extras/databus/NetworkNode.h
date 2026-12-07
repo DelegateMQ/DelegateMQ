@@ -943,7 +943,7 @@ private:
                 if (rc < 0) {
                     // A socket error, not an idle timeout: reported once when it
                     // starts (after m_mutex). ACKs from this peer are lost meanwhile.
-                    if (!peer.ackRecvFailing && !peer.removing) {
+                    if (!peer.ackRecvFailing) {   // (a removing peer is inactive: skipped above)
                         std::memcpy(ackFails[ackFailCount].name, peer.name, sizeof(peer.name));
                         ackFails[ackFailCount++].rc = rc;
                     }
@@ -1007,8 +1007,10 @@ private:
         for (size_t i = 0; i < ackFailCount; ++i) {
             DMQ_LOG_ERR("NetworkNode", "[%s] ACK socket receive failed (%d): ACKs from this peer are lost",
                         ackFails[i].name, ackFails[i].rc);
+            // The peer's name, as ReportHeartbeatFailed() does: the handler
+            // needs to know which link lost its ACKs
             dmq::ReportError(dmq::ErrorSource::TRANSPORT, dmq::transport::TRANSPORT_ERR_RECV_FAILED,
-                             ackFails[i].rc, 0, 0, "NetworkNode");
+                             ackFails[i].rc, 0, 0, ackFails[i].name[0] ? ackFails[i].name : nullptr);
         }
         for (size_t i = 0; i < eventCount; ++i) {
             if (events[i].up)

@@ -931,8 +931,13 @@ private:
                 return false;
             }
             if (!fcSent) {
-                // The sender waits for this FC and will time out (N_Bs); report
-                // the cause here rather than only the later CF timeout.
+                // The sender waits for this FC and will time out (N_Bs), so the
+                // reassembly can't complete: end it now, or CheckCfTimeout()
+                // would report the same failed transfer again as a CF timeout.
+                {
+                    const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
+                    ResetRxStateLocked();
+                }
                 outErr = CAN_ERR_SEND_FAILED;
                 return false;
             }

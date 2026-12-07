@@ -45,6 +45,7 @@ using CHAR  = char;
 #define NX_CONNECTION_PENDING      0x48u
 #define NX_IN_PROGRESS             0x37u
 #define NX_TCP_ESTABLISHED         5u
+#define NX_NOT_ENABLED             0x14u
 
 struct TX_MUTEX {
     std::recursive_mutex* mtx = nullptr;
@@ -125,6 +126,12 @@ namespace dmq_netx_mock {
 inline NX_PACKET_POOL*& ActivePool() {
     static NX_PACKET_POOL* p = nullptr;
     return p;
+}
+/// Non-zero: nx_tcp_server_socket_relisten() fails with this status (and
+/// attaches nothing), to test the transport's handling of a failed relisten.
+inline std::atomic<UINT>& RelistenFailure() {
+    static std::atomic<UINT> status{ 0 };
+    return status;
 }
 } // namespace dmq_netx_mock
 
@@ -212,6 +219,9 @@ inline UINT nx_tcp_server_socket_listen(NX_IP* ip, UINT port, NX_TCP_SOCKET* s, 
 }
 
 inline UINT nx_tcp_server_socket_relisten(NX_IP* ip, UINT port, NX_TCP_SOCKET* s) {
+    if (const UINT fail = dmq_netx_mock::RelistenFailure().load()) {
+        return fail;
+    }
     std::lock_guard<std::mutex> lock(ip->mtx);
     s->port = port;
     s->listening = true;

@@ -23,7 +23,13 @@ namespace dmq::os {
         }
 
         void lock() {
-            if (m_id) osMutexAcquire(m_id, osWaitForever);
+            if (m_id) {
+                // A wait-forever acquire fails only on misuse (osErrorISR from an
+                // interrupt): carrying on would run the section unlocked
+                const osStatus_t status = osMutexAcquire(m_id, osWaitForever);
+                DMQ_ASSERT_TRUE(status == osOK);
+                (void)status;
+            }
         }
 
         // REQUIRED for std::unique_lock compatibility
@@ -62,7 +68,13 @@ namespace dmq::os {
         }
 
         void lock() {
-            if (m_id) osMutexAcquire(m_id, osWaitForever);
+            if (m_id) {
+                // A wait-forever acquire fails only on misuse (osErrorISR from an
+                // interrupt): carrying on would run the section unlocked
+                const osStatus_t status = osMutexAcquire(m_id, osWaitForever);
+                DMQ_ASSERT_TRUE(status == osOK);
+                (void)status;
+            }
         }
 
         bool try_lock() {

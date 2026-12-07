@@ -20,8 +20,10 @@
 /// - `NAME`: the log tag; `Addr`: the IPv4 socket address type
 /// - `MakeAddr(addr, port, out)`: nullptr or "" -> INADDR_ANY
 /// - `Socket()`, `Bind()`, `Listen()`, `Connect()`, `Accept()`, `Shutdown()`, `Close()`
-/// - `SetReuseAddr()`, `SetNoDelay()`, `SetKeepalive()`, and
-///   `SetRecvSlice(fd, ms)` (`SO_RCVTIMEO`; false if the stack refused it)
+/// - `SetReuseAddr()`, `SetNoDelay()`, `SetRecvSlice(fd, ms)` (`SO_RCVTIMEO`;
+///   false if the stack refused it), and `SetKeepalive(fd)` (nullptr, or the
+///   name of the option the stack refused). None of them logs: some run under
+///   this class's locks, so the caller logs after releasing them.
 /// - `SendNoWait()`, `Recv()`: return bytes, 0 (peer closed) or -1 with `Errno()`
 /// - `Poll(fds, revents, n, ms)`: readability of n sockets as `SOCK_POLL_*`
 ///   flags; > 0 ready, 0 timeout (or EINTR), -1 error
@@ -377,9 +379,15 @@ private:
                 Api::Close(fd);
                 return -1;
             }
-            Api::SetKeepalive(fd);
+            // Asked for with DMQ_TCP_KEEPALIVE_IDLE_S: without it a dead peer goes
+            // unnoticed, so a refusal is a warning (the connection still works)
+            const char* keepaliveRefused = Api::SetKeepalive(fd);
             m_clientFd = fd;
-            note.Set(1, "client connected to %s:%u", addr, static_cast<unsigned>(port));
+            if (keepaliveRefused)
+                note.Set(2, "client connected to %s:%u; %s refused (%d): dead peer undetected",
+                         addr, static_cast<unsigned>(port), keepaliveRefused, Api::Errno());
+            else
+                note.Set(1, "client connected to %s:%u", addr, static_cast<unsigned>(port));
             return 0;
         }
 
@@ -599,7 +607,11 @@ private:
             dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CLIENT_REJECTED, err, 0, 0, Api::NAME);
             return;
         }
-        Api::SetKeepalive(client);
+        // Not under a lock here, so logged directly; the connection still works
+        if (const char* keepaliveRefused = Api::SetKeepalive(client)) {
+            DMQ_LOG_WRN(Api::NAME, "client accepted, but %s refused (%d): a dead peer goes unnoticed",
+                        keepaliveRefused, Api::Errno());
+        }
 
         int slot = -1;
         bool closing = false;

@@ -69,6 +69,10 @@ struct MockCanNetwork
 
     int SendFrom(int fromSide, const CanFrame& frame)
     {
+        // Optional hook: the controller refuses the frame (SendFrame() fails)
+        if (failSend && failSend(fromSide)) {
+            return -1;
+        }
         // Optional hook to drop, mutate, or inspect frames before delivery
         CanFrame out = frame;
         if (onFrame) {
@@ -126,6 +130,9 @@ struct MockCanNetwork
 
     /// Optional interceptor: return false to drop frame, or mutate `frame` in place.
     std::function<bool(int fromSide, CanFrame& frame)> onFrame;
+
+    /// Optional: return true to make SendFrame() from that side fail (controller error).
+    std::function<bool(int fromSide)> failSend;
 };
 
 static IsoTpConfig MakeCfg(uint32_t txId, uint32_t rxId, bool useFd, uint8_t bs = 8u)
@@ -554,6 +561,51 @@ static void TestCfTimeout()
 }
 
 // ---------------------------------------------------------------------------
+// Test 8b: The receiver's Flow Control send fails -> CAN_ERR_SEND_FAILED once,
+//          and the abandoned reassembly is not reported again as a CF timeout
+// ---------------------------------------------------------------------------
+static void TestFlowControlSendFailed()
+{
+    MockCanNetwork net(CanFrame::CLASSIC_MAX_LEN);
+    IsoTpTransport<256> b;
+    b.SetSendTransport(nullptr);
+
+    auto cfg = MakeCfg(0x711u, 0x710u, false);
+    cfg.cfTimeoutMs = 40u;
+    DMQ_ASSERT_TRUE(b.Create(net.busB, cfg) == 0);
+    b.SetRecvTimeout(200ms);
+
+    std::atomic<int> errors{ 0 };
+    std::atomic<int> cfTimeouts{ 0 };
+    b.SetRecvErrorHandler(MakeDelegate([&](CanError e) {
+        errors++;
+        if (e == CAN_ERR_CF_TIMEOUT) cfTimeouts++;
+    }));
+
+    net.failSend = [](int fromSide) { return fromSide == 1; };   // B's FC can't be sent
+
+    // A valid FF promising 40 bytes: B must answer with FC CTS, which fails
+    CanFrame ff{};
+    ff.id = 0x710u;
+    ff.len = 8u;
+    ff.data[0] = 0x10u;
+    ff.data[1] = 40u;
+    net.InjectTo(1, ff);
+
+    dmq::ByteReader br;
+    DmqHeader rh;
+    DMQ_ASSERT_TRUE(b.Receive(br, rh) == CAN_ERR_SEND_FAILED);
+
+    // Wait well past cfTimeoutMs (40 ms): the failed transfer must be over,
+    // not reported a second time as CAN_ERR_CF_TIMEOUT
+    DMQ_ASSERT_TRUE(b.Receive(br, rh) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(cfTimeouts == 0);
+    DMQ_ASSERT_TRUE(errors == 1);
+
+    b.Close();
+}
+
+// ---------------------------------------------------------------------------
 // Test 9: Simultaneous full-duplex multi-frame bursts in both directions
 // ---------------------------------------------------------------------------
 static void TestFullDuplexConcurrent()
@@ -915,6 +967,7 @@ void CanTransportTests()
     TestOverflowAndRecovery();              std::cout << "  [6] OverflowAndRecovery OK" << std::endl;
     TestDroppedCfAndRecovery();             std::cout << "  [7] DroppedCfAndRecovery OK" << std::endl;
     TestCfTimeout();                        std::cout << "  [8] CfTimeout OK" << std::endl;
+    TestFlowControlSendFailed();            std::cout << "  [8b] FlowControlSendFailed OK" << std::endl;
     TestFullDuplexConcurrent();             std::cout << "  [9] FullDuplexConcurrent OK" << std::endl;
     TestRxQueueNoSilentDrop();              std::cout << "  [9b] RxQueueNoSilentDrop OK" << std::endl;
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)

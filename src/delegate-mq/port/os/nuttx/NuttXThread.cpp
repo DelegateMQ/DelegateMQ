@@ -275,17 +275,19 @@ void NuttXThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 bool NuttXThread::SetThreadPriority(int priority)
 {
-    m_priority = priority;
+    // m_priority changes only once the kernel accepts the value:
+    // GetThreadPriority() and a later CreateThread() must not see a rejected one
     if (m_created.load()) {
         struct sched_param sp;
-        sp.sched_priority = m_priority;
+        sp.sched_priority = priority;
         const int err = pthread_setschedparam(m_thread, SCHED_FIFO, &sp);
         if (err != 0) {
             DMQ_LOG_WRN("NuttXThread", "%s: priority %d rejected (error %d)",
-                THREAD_NAME.c_str(), m_priority, err);
+                THREAD_NAME.c_str(), priority, err);
             return false;
         }
     }
+    m_priority = priority;
     return true;
 }
 

@@ -474,8 +474,9 @@ private:
         }
 
         // 7. [Caller Thread] Send failed or timed out queueing to the network
-        // thread. 'conn' disconnects on scope exit; 'state' stays alive via
-        // shared_ptr if a late status callback races with our return.
+        // thread. 'conn' disconnects on scope exit. A status callback racing
+        // with our return is bound through a weak_ptr (DelegateMemberSp): it
+        // either runs while 'state' is alive or finds it expired and does nothing.
         dmq::LockGuard<dmq::Mutex> lock(state->mtx);
         return state->success;
     }

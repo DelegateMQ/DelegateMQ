@@ -18,6 +18,7 @@ description: Testing and verifying DelegateMQ changes. Use when writing or chang
 - Document synchronous-dispatch assumptions when a test checks results right after `Publish`.
 - Document cross-layer exception contracts (e.g. "assumes `RemoteChannel` converts serializer exceptions to `ERR_SERIALIZE`").
 - A bug found on real hardware or QEMU gets a test that reproduces it with a fake where one can (mocks for sockets, CAN, UART).
+- A change to an error path gets a test that injects the failure: the error is reported once, the object is usable afterwards, and nothing spins. The mocks have switches for this: `MockCanNetwork::failSend` (`CanTransportTests.cpp`), `dmq_netx_mock::RelistenFailure()` (`mocks/netx/nx_api.h`), the TCP simulator's `RcvTimeoFails()`. Add a switch to a mock rather than skipping the test. A native OS call that only fails on a real kernel goes in the portable suite (`test/portable/PriorityPortableTest.h`'s `NativeRejected()`), which runs on each RTOS port.
 
 ## Quick loop
 
