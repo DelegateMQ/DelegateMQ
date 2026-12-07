@@ -20,6 +20,17 @@ The server only sees what the application reports (see [TOOLS.md](../TOOLS.md) f
 
 `dmq-target` (built with the tools, `DMQ_TOOLS=ON`) sends all of these, for trying the server out.
 
+Verified on hardware against the Pumptron controllers (`example/pumptron`): an ESP32-S3 over Wi-Fi and a dual-core NUCLEO-H755 over Ethernet with multicast, both reporting at once while the Pumptron self-test drove the pump.
+
+## What It Can and Can't See
+
+- **A node's whole DataBus.** A reporter runs on the node itself and sees every message published on its DataBus or received into it, from any thread. On a multi-core chip with one shared program (an ESP32-S3: the pump loop on one core, the network on the other), that includes the traffic between its cores.
+- **Not direct calls.** An async delegate or `Signal` from one thread to another bypasses the DataBus, so it doesn't appear as traffic. Its effect shows in `thread_table`: the target thread's queue depth, dispatch latency and handler time.
+- **A core or MCU without a reporter only through its link.** The Cortex-M4 of a NUCLEO-H755 (a separate program, linked to the M7 over shared memory) or an MCU on a serial link has no network of its own. The agent sees the topics that cross the link, as the linked node (the M7, or the PC application with `SpyBridge`) reports them, and none that stay on the far side. Its threads show only if it forwards its `ThreadMonitor` statistics over the link and the near side passes them on, as Pumptron's M4 does (topic `m4/ThreadStats`).
+- **Health counters since boot.** `NodeReporter` counts from startup, so `diagnose` says how many happened since boot and how many while the server watched; counters that didn't grow are reported as info only.
+- **Values as text.** A topic shows its stringified value; without `DataBus::RegisterStringifier()` it shows `"?"`.
+- **Repeated names.** Two boards may use the same node name (both Pumptron controllers are `Controller`); topics are listed per node, and threads are told apart by the sender's IP address.
+
 ## Install
 
 Python 3.10 or newer:
@@ -73,10 +84,10 @@ With unicast, only one program can listen on a port: close `dmq-spy`/`dmq-monito
 | Tool | Returns |
 |---|---|
 | `get_status` | Ports, packets received, decode errors. Call it first: no data means the application isn't reporting to these ports |
-| `diagnose` | Likely problems: silent nodes, health errors, queues near their limit, slow dispatch or handlers, low stack, a nearly full allocator pool, error logs, topics that stopped |
+| `diagnose` | Likely problems: silent nodes, health errors (since boot and while watched), queues near their limit, slow dispatch or handlers, low stack, a nearly full allocator pool, error logs, topics that stopped |
 | `list_nodes` | Each node's host, IP, uptime, topics and health counters (DataBus errors, ACK timeouts, delivery failures, cap/pending exceeded, last problem, pool peak) |
-| `list_topics` | Topics with count, rate and latest value |
-| `read_topic` | A topic's latest values (up to 50) |
+| `list_topics` | Topics per sending node, with count, rate and latest value |
+| `read_topic` | A topic's latest values (up to 50), from every node or one |
 | `sample_traffic` | The messages that arrive in the next few seconds (up to 30), optionally for one topic prefix |
 | `thread_table` | Per thread: queue depth now/peak/limit, dispatch latency and handler time, dispatch count, stack free |
 | `recent_logs` | `DMQ_LOG_*` lines by level and tag |

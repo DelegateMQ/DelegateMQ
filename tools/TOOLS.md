@@ -120,6 +120,8 @@ You may occasionally see negative values in the Delta columns (e.g., `-0.015` ms
 2.  **The Spy Reporter** (`src/delegate-mq/extras/databus/SpyReporter.h`, library code): subscribes to `DataBus::Monitor()`, queues each message to its own thread and sends it through any DelegateMQ transport, as one message with remote ID `SPY_REMOTE_ID` (a message header, then a serialized `SpyPacket`). It runs on embedded targets as well as desktops.
 3.  **The Spy Bridge** (`bridge/spy/SpyBridge.cpp/.h`): the desktop front end, `SpyBridge::Start()`/`StartMulticast()`. It runs a `SpyReporter` over its own UDP socket, which can also send multicast.
 
+The spy sees DataBus traffic only: every message published on the node's DataBus or received into it, from any thread on any core that shares it. A direct async delegate or `Signal` between threads doesn't pass through the DataBus and doesn't appear. A core or MCU without a reporter of its own (one linked over shared memory or serial) shows only through the topics that cross its link.
+
 `dmq-spy` accepts only these framed messages. Apps built with DelegateMQ before the spy reporter (which sent bare `SpyPacket`s) don't show up in a newer `dmq-spy`, and the reverse; rebuild both.
 
 ### Integrating SpyBridge into Your App

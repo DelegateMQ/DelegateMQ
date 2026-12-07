@@ -66,11 +66,11 @@ class Store:
         self.datagrams = 0
         self.decode_errors = 0
         self.last_decode_error = ""
-        self.topics: dict[str, dict] = {}
+        self.topics: dict[tuple, dict] = {}   # key: (topic, node): nodes can publish the same topic
         self.traffic: collections.deque = collections.deque(maxlen=TRAFFIC_RING)
         self.logs: collections.deque = collections.deque(maxlen=LOG_RING)
         self.nodes: dict[str, dict] = {}      # key: node name + ip
-        self.threads: dict[tuple, dict] = {}  # key: (cpu, thread)
+        self.threads: dict[tuple, dict] = {}  # key: (sender IP, cpu, thread): node names can repeat
         self.seq = 0                          # increments per DataBus message
 
     def add(self, header: wire.Header, packet, src: str) -> None:
@@ -85,10 +85,14 @@ class Store:
             elif isinstance(packet, wire.NodeHealth):
                 n = self._node(packet.node, packet.ip, now, src)
                 n["health"] = asdict(packet)
+                # Counters are totals since the node booted; keep the first ones
+                # seen so diagnose() can tell old problems from new ones
+                n.setdefault("_health_at_start", asdict(packet))
             elif isinstance(packet, wire.ThreadStats):
                 row = asdict(packet)
                 row["last_seen"] = now
-                self.threads[(packet.cpu, packet.thread)] = row
+                row["source"] = src
+                self.threads[(src, packet.cpu, packet.thread)] = row
 
     def _add_spy(self, p: wire.SpyPacket, now: float, src: str) -> None:
         self.seq += 1
@@ -101,9 +105,10 @@ class Store:
                               "tag": parts[2] if len(parts) > 2 else "", "text": p.value,
                               "node": msg["node"]})
             return
-        t = self.topics.get(p.topic)
+        key = (p.topic, msg["node"])
+        t = self.topics.get(key)
         if t is None:
-            t = self.topics[p.topic] = {"count": 0, "first_seen": now,
+            t = self.topics[key] = {"count": 0, "first_seen": now,
                                         "history": collections.deque(maxlen=HISTORY_PER_TOPIC)}
         t["count"] += 1
         t["history"].append(msg)
@@ -217,7 +222,7 @@ def get_status() -> dict:
             "datagrams": STORE.datagrams,
             "decode_errors": STORE.decode_errors,
             "last_decode_error": STORE.last_decode_error,
-            "topics": len(STORE.topics),
+            "topics": len({topic for topic, _ in STORE.topics}),
             "nodes": len(STORE.nodes),
             "threads": len(STORE.threads),
             "log_lines": len(STORE.logs),
@@ -296,7 +301,7 @@ def list_nodes() -> list[dict]:
     with STORE.lock:
         out = []
         for n in STORE.nodes.values():
-            row = {k: v for k, v in n.items() if k not in ("first_seen", "last_seen")}
+            row = {k: v for k, v in n.items() if k not in ("first_seen", "last_seen", "_health_at_start")}
             row["seconds_since_last_packet"] = _age(n["last_seen"])
             out.append(row)
         return out
@@ -304,32 +309,35 @@ def list_nodes() -> list[dict]:
 
 @mcp.tool(annotations=READ_ONLY)
 def list_topics(prefix: str = "") -> list[dict]:
-    """DataBus topics seen by the spy (log lines excluded), with message count,
-    approximate rate and the latest value. `prefix` filters by topic name."""
+    """DataBus topics seen by the spy (log lines excluded), one row per topic
+    and sending node, with message count, approximate rate and the latest
+    value. `prefix` filters by topic name."""
     with STORE.lock:
         out = []
-        for name, t in sorted(STORE.topics.items()):
+        for (name, node), t in sorted(STORE.topics.items()):
             if not name.startswith(prefix):
                 continue
             last = t["history"][-1]
             span = max(last["time"] - t["first_seen"], 1e-3)
-            out.append({"topic": name, "count": t["count"],
+            out.append({"topic": name, "node": node, "count": t["count"],
                         "rate_hz": round((t["count"] - 1) / span, 2) if t["count"] > 1 else None,
-                        "latest_value": last["value"], "node": last["node"],
-                        "seconds_since_last": _age(last["time"])})
+                        "latest_value": last["value"], "seconds_since_last": _age(last["time"])})
         return out
 
 
 @mcp.tool(annotations=READ_ONLY)
-def read_topic(topic: str, history: int = 10) -> dict:
-    """The latest values of one DataBus topic, newest last (at most 50).
-    Values are the application's stringified form ("?" if it registered no stringifier)."""
+def read_topic(topic: str, history: int = 10, node: str = "") -> dict:
+    """The latest values of one DataBus topic, newest last (at most 50), from
+    every node that publishes it or only from `node`. Values are the
+    application's stringified form ("?" if it registered no stringifier)."""
     with STORE.lock:
-        t = STORE.topics.get(topic)
-        if t is None:
-            return {"topic": topic, "error": "not seen", "known_topics": sorted(STORE.topics)[:50]}
-        hist = list(t["history"])[-max(1, min(history, HISTORY_PER_TOPIC)):]
-        return {"topic": topic, "count": t["count"],
+        found = [(n, t) for (name, n), t in STORE.topics.items() if name == topic and (not node or n == node)]
+        if not found:
+            return {"topic": topic, "error": "not seen" + (f" from node '{node}'" if node else ""),
+                    "known_topics": sorted({name for name, _ in STORE.topics})[:50]}
+        hist = sorted((m for _, t in found for m in t["history"]), key=lambda m: m["seq"])
+        hist = hist[-max(1, min(history, HISTORY_PER_TOPIC)):]
+        return {"topic": topic, "nodes": sorted(n for n, _ in found), "count": sum(t["count"] for _, t in found),
                 "values": [{"value": m["value"], "node": m["node"], "timestamp_us": m["timestamp_us"],
                             "seconds_ago": _age(m["time"])} for m in hist]}
 
@@ -387,7 +395,8 @@ def diagnose() -> dict:
     """A summary of likely problems in what has been received: nodes gone
     silent or reporting health errors, queues near their limit, slow
     dispatch or handlers, low stack, a nearly full allocator pool, error
-    and warning logs, and topics that stopped. Each finding names its source."""
+    and warning logs, and topics that stopped. Each finding names its source; health
+    counters say how many happened since boot and how many while watched."""
     findings: list[dict] = []
 
     def add(severity: str, where: str, what: str) -> None:
@@ -408,14 +417,19 @@ def diagnose() -> dict:
                                  ("cap_exceeded", "sends rejected: too many unacknowledged"),
                                  ("pending_exceeded", "expired entries piling up")):
                     if h[k]:
-                        add("error" if k in ("delivery_failures", "cap_exceeded") else "warn", name, f"{h[k]} {label}")
+                        new = h[k] - n["_health_at_start"][k]
+                        if new > 0:
+                            add("error" if k in ("delivery_failures", "cap_exceeded") else "warn", name,
+                                f"{h[k]} {label} since boot, {new} while watched")
+                        else:
+                            add("info", name, f"{h[k]} {label} since boot, none while watched")
                 if h["last_event"]:
                     add("info", name, f"last problem: {h['last_event']}")
                 if h["pool_capacity"] and h["pool_peak"] >= 0.9 * h["pool_capacity"]:
                     add("error", name, f"allocator pool of {h['pool_block_size']} B blocks peaked at "
                         f"{h['pool_peak']}/{h['pool_capacity']}: the next allocation past it faults")
-        for (cpu, th), r in STORE.threads.items():
-            name = f"{cpu}/{th}"
+        for r in STORE.threads.values():
+            name = f"{r['cpu']}/{r['thread']}@{r['source']}"
             if r["queue_size_limit"] and r["queue_depth_max_all"] >= 0.8 * r["queue_size_limit"]:
                 add("warn", name, f"queue peaked at {r['queue_depth_max_all']}/{r['queue_size_limit']}: "
                     "near its limit (FullPolicy decides what happens when full)")
@@ -433,13 +447,17 @@ def diagnose() -> dict:
             add("error", "logs", f"{len(errs)} ERR lines, latest: [{errs[-1]['tag']}] {errs[-1]['text']}")
         if warns:
             add("warn", "logs", f"{len(warns)} WRN lines, latest: [{warns[-1]['tag']}] {warns[-1]['text']}")
-        for name, t in STORE.topics.items():
-            if t["count"] >= 5:
-                hist = t["history"]
-                span = hist[-1]["time"] - hist[0]["time"]
-                period = span / (len(hist) - 1) if len(hist) > 1 else 0
+        for (topic, node), t in STORE.topics.items():
+            name = f"{topic} from {node}"
+            hist = list(t["history"])
+            if len(hist) >= 5:
+                gaps = [b["time"] - a["time"] for a, b in zip(hist, hist[1:])]
+                period = sum(gaps) / len(gaps)
+                spread = (sum((g - period) ** 2 for g in gaps) / len(gaps)) ** 0.5
                 silent = _age(hist[-1]["time"])
-                if period > 0 and silent > max(5 * period, 5):
+                # Only a periodic topic (telemetry, heartbeats) is expected to keep
+                # arriving; an event topic (commands, alarms) is quiet by nature
+                if period > 0 and spread < 0.5 * period and silent > max(5 * period, 5):
                     add("warn", name, f"topic stopped: usually every {period:.2f} s, nothing for {silent} s")
         if MQTT is not None:
             s = MQTT.state()
