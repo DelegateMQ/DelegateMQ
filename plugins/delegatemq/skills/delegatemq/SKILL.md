@@ -1,6 +1,6 @@
 ---
 name: delegatemq
-description: Writing or reviewing application code that uses the DelegateMQ C++ library (DelegateMQ.h, dmq:: namespace) - async/remote delegates, Signal/ScopedConnection, dmq::os::Thread, DataBus publish/subscribe, Timer, IsrDelegate, transports and serializers, on desktop, RTOS or bare metal. Use before generating DelegateMQ code, and when debugging callbacks that never fire, crashes at shutdown, stalls or dropped messages.
+description: "Writing or reviewing application code that uses the DelegateMQ C++ library (DelegateMQ.h, dmq:: namespace) - async/remote delegates, Signal/ScopedConnection, dmq::os::Thread, DataBus publish/subscribe, Timer, IsrDelegate, transports and serializers, on desktop, RTOS or bare metal. Use before generating DelegateMQ code, and when debugging callbacks that never fire, crashes at shutdown, stalls or dropped messages."
 ---
 
 # Using DelegateMQ in an application

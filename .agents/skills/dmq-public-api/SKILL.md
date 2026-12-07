@@ -1,6 +1,6 @@
 ---
 name: dmq-public-api
-description: Checklist for a DelegateMQ change users can see. Use when adding or changing a public type or function, a default behavior, a DMQ_* config macro, an error code, a transport or port, or the interop C API (interop/native), and before calling such a change done: lists the docs, samples, wrappers and changelog to update with it.
+description: "Checklist for a DelegateMQ change users can see. Use when adding or changing a public type or function, a default behavior, a DMQ_* config macro, an error code, a transport or port, or the interop C API (interop/native), and before calling such a change done: lists the docs, samples, wrappers and changelog to update with it."
 ---
 
 # Changing what users see

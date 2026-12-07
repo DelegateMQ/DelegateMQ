@@ -1,6 +1,6 @@
 ---
 name: dmq-library
-description: DelegateMQ library coding rules. Use when adding, changing or reviewing code under src/delegate-mq/ (delegate/, extras/, port/, DelegateOpt.h, DelegateSelect.h, DelegateMQConfig_*.h): memory allocation, includes, self-guarding .cpp files, DMQ_* config constants, faults and asserts, error reporting, logging, byte buffers, lambdas, template cost, the DataBus hot path.
+description: "DelegateMQ library coding rules. Use when adding, changing or reviewing code under src/delegate-mq/ (delegate/, extras/, port/, DelegateOpt.h, DelegateSelect.h, DelegateMQConfig_*.h): memory allocation, includes, self-guarding .cpp files, DMQ_* config constants, faults and asserts, error reporting, logging, byte buffers, lambdas, template cost, the DataBus hot path."
 ---
 
 # DelegateMQ library rules
