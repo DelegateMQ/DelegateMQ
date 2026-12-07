@@ -2,7 +2,7 @@
 # Module: check_objects.sh
 # Description:
 #   Checks compiled embedded object files for symbols the library rules ban
-#   (CLAUDE.md). A source grep can miss these when they come in through a
+#   (CLAUDE.md, skill dmq-library). A source grep can miss these when they come in through a
 #   template or an indirect include; the object file can't hide them.
 #
 #   - __atomic_*          libatomic call (atomic RMW on Cortex-M0, or a 64-bit

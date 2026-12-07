@@ -5,7 +5,7 @@ description: DelegateMQ tools/bridge rules. Use when adding or changing a bridge
 
 # DelegateMQ tools bridges
 
-`tools/` is desktop-only diagnostic code: `std::` primitives are fine here (see "Port Exception" in `CLAUDE.md`).
+`tools/` is desktop-only diagnostic code: `std::` primitives are fine here (see "Port Exception" in skill `dmq-library`).
 
 - `tools/bridge/` is split by purpose: `common/` (shared JSON layer: `JsonTopics`, `BridgeJson.h`), `spy/` (`SpyBridge`), `node/` (`NodeBridge`), `mqtt/` (`MqttBridge`). Put a new bridge in its own `tools/bridge/<name>/` with a `<Name>Bridge.cmake` helper (`dmq_add_<name>_bridge(target)`), following `mqtt/MqttBridge.cmake`.
 - **JSON bridges are `JsonTopics::ISink`s.** Applications declare their JSON view once with `JsonTopics::Expose<T>()` / `Accept<T>()`; a bridge serves whatever is registered and must not grow its own per-topic Publish/Subscribe API.

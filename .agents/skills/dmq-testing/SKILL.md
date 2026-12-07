@@ -1,0 +1,50 @@
+---
+name: dmq-testing
+description: Testing and verifying DelegateMQ changes. Use when writing or changing tests (test/unit-tests, test/portable, test/stress-tests), running the unit tests or the full suite (build_all.py --full, docker/run.sh, --linux-host), running scripts/check_rules.py or check_objects.sh, or fixing a CI failure.
+---
+
+# Testing and verifying DelegateMQ changes
+
+## Where tests live
+
+- `test/unit-tests/`: the unit-test app `delegate_app` (`test/main.cpp`). CMake globs the `.cpp` files there and in `databus/`, `serialize/`, `allocator/`, `dispatcher/` (`CONFIGURE_DEPENDS`), so a new file needs no CMake edit. A new suite is a `void FooTests()` declared `extern` and called in `DelegateUnitTests.cpp`. Fakes go in `mocks/`.
+- `test/portable/`: tests built into the OS samples' own test suites (`PortableTests.cmake`, used by `os/freertos`, `threadx`, `cmsis-rtos2`, `posix`, `qt`), so they run on each port.
+- `test/stress-tests/`: hardware stress tests (`stm32f4`, `h755`, `esp32s3`); the desktop `STRESS_TESTS` build is a `full_suite.py` variant.
+
+## Conventions
+
+- Call `DataBus::ResetForTesting()` at the top of each test block.
+- No `exit(1)` in tests; `return 1` so later suites still run.
+- Document synchronous-dispatch assumptions when a test checks results right after `Publish`.
+- Document cross-layer exception contracts (e.g. "assumes `RemoteChannel` converts serializer exceptions to `ERR_SERIALIZE`").
+- A bug found on real hardware or QEMU gets a test that reproduces it with a fake where one can (mocks for sockets, CAN, UART).
+
+## Quick loop
+
+```
+cmake -B build                  # once, at the repo root
+cmake --build build --config Debug --target delegate_app
+```
+
+Then run `build/delegate_app/delegate_app` (Windows, multi-config: `build\delegate_app\Debug\delegate_app.exe`). `docs/BUILD.md` has the options (`DMQ_ALLOCATOR`, `DMQ_ASSERTS`, the heap check).
+
+## Rule checks (run before committing library changes)
+
+- `python scripts/check_rules.py` (CI `rules.yml`): iostreams, std heap containers, atomic RMW, `throw std::bad_alloc`, raw `ESP_LOGx`/spdlog, direct FreeRTOS includes, self-guarding `.cpp` layout. An exception is a `// dmq-allow: <rule> (reason)` comment on the line or alone above it. `scripts/check_rules_baseline.txt` grandfathers old findings: lower a count when you fix one, never raise it.
+- `scripts/check_objects.sh [--lock-policy] <file.o>...` (in `embedded_ports_compile.yml`): no `__atomic_*`, `__cxa_guard_*`, iostream or `__cxa_throw` symbols in embedded objects. Add any new embedded compile there.
+- Rules the scripts can't see (logging under a lock, capturing lambdas, never dropping without a report) rest on review: skill `dmq-library`.
+
+## Full suite
+
+`python build_all.py --full` builds and runs every sample plus the `test/` variants in `scripts/full_suite.py` (`TEST_VARIANTS`: allocator/asserts, no-RTTI, C++20, stress, sanitizers, QEMU user-mode cross builds) and the QEMU Cortex-M/RISC-V targets. Under `--full` a missing tool or an unbuilt sample is a failure; `full_suite.PENDING` lists what is skipped on purpose. Results: `full-suite-results/<platform>.json`. Builds go in `out/<platform>/...`.
+
+- Resume with `--from N` (steps `scripts/01_*` to `05_*`).
+- Linux half: `docker/run.sh --full` on a Linux machine, or from Windows `python build_all.py --linux-host <user@host>` to run both at once (`scripts/remote.py` copies the working tree, uncommitted changes included).
+- Board samples (`boards/stm32h755-nucleo`, `boards/stm32-freertos`, `boards/esp32s3-devkitc`) run through their own `run.py` when the board is connected, and are skipped otherwise.
+- Machine-specific hosts, ports and build directories: `LOCAL-ENV.md` (gitignored; read it if present).
+
+Details: "Full Test Suite" in `docs/BUILD.md`.
+
+## CI
+
+Workflows in `.github/workflows/`: `cmake_windows`, `cmake_ubuntu`, `cmake_clang`, `cmake_sanitizers`, `cmake_stress`, `cmake_embedded`, `embedded_ports_compile` (cross-compiles with `check_objects.sh`), `platformio`, `qt`, `rules` (`check_rules.py`), `docs` (`mkdocs build --strict`). The build workflows run on pushes and pull requests to `master` only: a working branch isn't CI-tested until its PR, so run the rule checks and the relevant local builds first.

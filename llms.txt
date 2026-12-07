@@ -197,7 +197,7 @@ Must be called periodically, from a main loop or a high-priority task. The timer
 
 On bare metal, a signal's subscriber list has no lock (`RecursiveMutex` is a no-op `NullMutex`). With `ProcessTimers()` in an ISR: connect and disconnect a timer's `OnExpired` only while that timer is stopped (connect before `Start()`, `Stop()` before disconnecting), or with interrupts masked; keep each timer to at most `DMQ_SIGNAL_SBO_COUNT` (8) subscribers, since copying more allocates inside the ISR; and keep synchronous callbacks ISR-safe (post work to the main loop through an `IsrDelegate`). If these don't fit, call `ProcessTimers()` from the main loop, with the ISR only advancing the clock and setting a flag. See "Bare Metal: ProcessTimers() in an ISR" in `Timer.h`.
 
-Implementation per port and how each was verified: see the ISR-Safe Locking section of [CLAUDE.md](CLAUDE.md).
+Implementation per port and how each was verified: see the `dmq-rtos-port` skill ([.claude/skills/dmq-rtos-port/SKILL.md](.claude/skills/dmq-rtos-port/SKILL.md)).
 
 It checks every active timer, collects expired timers, then invokes their `OnExpired` signals **outside the lock** to prevent deadlocks. Frequency must be shorter than the shortest timer period; 5–10 ms is typical.
 
@@ -530,4 +530,4 @@ DelegateMQ differs from Qt signals (requires moc, Qt base class, Qt event loop),
 
 ## Contributor Conventions (Modifying the Library)
 
-These rules are for changing the library, not for application code that uses it; for that, see [APP-GUIDE](docs/APP-GUIDE.md). Code under `src/delegate-mq/` follows strict rules because the library targets embedded/RTOS platforms: no heap in library internals (`std::array`, `xmap`, `xlist`, `xstring` instead of std containers), allocator and platform types selected only through `DelegateOpt.h`, portable `dmq::` locking/thread/clock types, tunable limits as `DMQ_*` config macros, `BAD_ALLOC()`/`DMQ_ASSERT` instead of `throw`/`assert`, and self-guarding `.cpp` files. The complete, authoritative rules are in [CLAUDE.md](CLAUDE.md).
+These rules are for changing the library, not for application code that uses it; for that, see [APP-GUIDE](docs/APP-GUIDE.md). Code under `src/delegate-mq/` follows strict rules because the library targets embedded/RTOS platforms: no heap in library internals (`std::array`, `xmap`, `xlist`, `xstring` instead of std containers), allocator and platform types selected only through `DelegateOpt.h`, portable `dmq::` locking/thread/clock types, tunable limits as `DMQ_*` config macros, `BAD_ALLOC()`/`DMQ_ASSERT` instead of `throw`/`assert`, and self-guarding `.cpp` files. [CLAUDE.md](CLAUDE.md) lists them in one line each; the complete, authoritative rules are in the skills [dmq-library](.claude/skills/dmq-library/SKILL.md) (library code) and [dmq-rtos-port](.claude/skills/dmq-rtos-port/SKILL.md) (OS ports and ISR safety).

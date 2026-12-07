@@ -1,7 +1,7 @@
 """
 Module: check_rules.py
 Description:
-    Source checks for the library rules in CLAUDE.md that a compiler doesn't
+    Source checks for the library rules in CLAUDE.md (details: skill dmq-library) that a compiler doesn't
     enforce: no iostreams or heap containers in code that can run on an MCU,
     no atomic read-modify-write, BAD_ALLOC() instead of throw, logging through
     DMQ_LOG_*, FreeRTOS headers through FreeRTOSHeaders.h, and the self-guarding
@@ -41,7 +41,7 @@ BASELINE = os.path.join(ROOT, "scripts", "check_rules_baseline.txt")
 LIB = os.path.join(ROOT, "src", "delegate-mq")
 UNITY = os.path.join(ROOT, "src", "DelegateMQ.cpp")
 
-# Desktop-only code (CLAUDE.md, "Port Exception"): never compiled for an MCU,
+# Desktop-only code (skill dmq-library, "Port Exception"): never compiled for an MCU,
 # so it may use std:: primitives directly. Paths relative to src/delegate-mq.
 DESKTOP_TRANSPORTS = (
     "port/transport/zeromq/", "port/transport/nng/", "port/transport/mqtt/",
@@ -82,12 +82,12 @@ RULES = [
          r"#\s*include\s*<(iostream|sstream|fstream|ostream|istream|iomanip)>"
          r"|\bstd::(cout|cerr|clog|cin|w?(o|i)?stringstream|ifstream|ofstream|fstream)\b",
          "no iostreams in code that can run on an MCU (~200 KB of flash): use printf/snprintf "
-         "or DMQ_LOG_* (CLAUDE.md, 'Byte Buffers, Not Streams')",
+         "or DMQ_LOG_* (skill dmq-library, 'Byte Buffers, Not Streams')",
          mcu_code, raw=True),
     Rule("heap-container",
          r"\bstd::(vector|deque|list|map|multimap|unordered_map|unordered_set|unordered_multimap|set)\s*<",
          "no std heap containers in library code: use std::array, xlist, xmap, xmultimap "
-         "(CLAUDE.md, 'Memory Allocation')",
+         "(skill dmq-library, 'Memory Allocation')",
          lambda rel: not is_desktop(rel)
          and rel != "delegate/DelegateOpt.h"            # the std:: fallbacks of the x* aliases
          and not rel.startswith("extras/allocator/")    # the x* containers themselves
@@ -96,22 +96,22 @@ RULES = [
          r"\.(fetch_add|fetch_sub|fetch_and|fetch_or|fetch_xor|exchange|compare_exchange_weak|compare_exchange_strong)\s*\(",
          "no atomic read-modify-write in code that builds for every port (no LDREX/STREX on "
          "Cortex-M0): plain load()/store() with one writer, or dmq::detail::LockedAdd/"
-         "LockedExchange/LockedMax (delegate/LockedAtomic.h) (CLAUDE.md, 'ISR-Safe Locking')",
+         "LockedExchange/LockedMax (delegate/LockedAtomic.h) (skill dmq-rtos-port, 'Atomics in embedded code')",
          lambda rel: not is_desktop(rel) and rel != "delegate/LockedAtomic.h"),
     Rule("throw-bad-alloc",
          r"\bthrow\s+std::bad_alloc\b",
          "use BAD_ALLOC(), which faults instead of throwing under DMQ_ASSERTS "
-         "(CLAUDE.md, 'Exception vs. Assert')",
+         "(skill dmq-library, 'Exception vs. Assert')",
          lambda rel: not rel.startswith("extras/util/Fault") and rel != "delegate/DelegateOpt.h"),
     Rule("raw-log",
          r"\bESP_LOG[EWIDV]\s*\(|\bspdlog::(info|warn|error|debug|trace|critical|log)\b",
          "log through DMQ_LOG_ERR/WRN/INF/DBG so the application's SetLogHandler() sees it "
-         "(CLAUDE.md, 'Logging')",
+         "(skill dmq-library, 'Logging')",
          lambda rel: rel not in ("extras/util/Log.h", "extras/util/LogSinks.h")),  # the log handlers themselves
     Rule("freertos-include",
          r"#\s*include\s*[<\"](freertos/)?(FreeRTOS|task|queue|semphr|timers|event_groups)\.h[>\"]",
          "include FreeRTOS through port/os/freertos/FreeRTOSHeaders.h (ESP-IDF puts the headers "
-         "under freertos/) (CLAUDE.md, 'FreeRTOS Port Portability')",
+         "under freertos/) (skill dmq-rtos-port, 'FreeRTOS port portability')",
          lambda rel: rel.startswith("port/os/freertos/") and rel != "port/os/freertos/FreeRTOSHeaders.h",
          raw=True),
 ]
@@ -198,7 +198,7 @@ def check_rules(rel, text, findings):
 
 
 def check_cpp_layout(rel, text, unity_text, findings):
-    """CLAUDE.md, 'Library .cpp Files -- Self-Guarding'."""
+    """Skill dmq-library, 'Library .cpp Files -- Self-Guarding'."""
     code, _ = strip_code(text)
     first = next((i for i, l in enumerate(code) if l.strip()), None)
     always_compiled = rel == "extras/util/Timer.cpp"

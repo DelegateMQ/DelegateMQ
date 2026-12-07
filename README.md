@@ -508,7 +508,7 @@ Yes. DelegateMQ is MIT licensed: use, modify and ship it, closed source included
 | :--- | :--- | :--- |
 | [**Library Reference**](docs/REFERENCE.md) | One-page map of every API, port, tool, and config macro | Whole-Library Index |
 | [**Tutorial**](docs/TUTORIAL.md) | Step-by-step system evolution | Adoption & Use Cases |
-| [**Application Guide**](docs/APP-GUIDE.md) | Rules for writing an app with DelegateMQ (also for coding agents) | Setup, Threads, Shutdown Order |
+| [**Application Guide**](docs/APP-GUIDE.md) | Rules for writing an app with DelegateMQ (also for coding agents; Claude Code plugin: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`) | Setup, Threads, Shutdown Order |
 | [**Choosing a Configuration**](docs/CHOOSING.md) | Which OS port, transport, serializer and topology for your system | Selection Tables |
 | [**Build**](docs/BUILD.md) | Build & configuration guide | CMake & Setup |
 | [**PlatformIO**](example/platformio/PLATFORMIO.md) | Arduino and PlatformIO boards | ESP32, STM32, Pico, Setup |

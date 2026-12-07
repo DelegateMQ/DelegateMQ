@@ -16,6 +16,8 @@ on:
 # the check are listed in scripts/check_rules_baseline.txt; anything new fails.
 # The object-level counterpart (banned symbols in compiled embedded objects)
 # runs in embedded_ports_compile.yml.
+# Also checks that .agents/skills/ mirrors .claude/skills/
+# (scripts/sync_agent_skills.py).
 permissions:
   contents: read
 
@@ -31,3 +33,6 @@ jobs:
 
     - name: Check library rules
       run: python3 scripts/check_rules.py
+
+    - name: Check agent skills mirror
+      run: python3 scripts/sync_agent_skills.py --check

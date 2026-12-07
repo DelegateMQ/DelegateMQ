@@ -47,6 +47,7 @@
       "LICENSE",
       "README.md",
       "CHANGELOG.md",
+      "llms.txt",
       "library.json"
     ],
     "exclude": [

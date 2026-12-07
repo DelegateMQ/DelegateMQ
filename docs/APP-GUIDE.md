@@ -2,6 +2,8 @@
 
 Rules and patterns for writing an application **with** DelegateMQ. It's short on purpose: it lists what an application must get right and points to the detailed docs for the rest. Written for developers and for coding agents (Claude Code and others) that generate application code.
 
+Claude Code users can install the `delegatemq` plugin, which points Claude at this guide in your project's copy of DelegateMQ and applies its main rules. From a terminal: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`. Inside a Claude Code session: `/plugin marketplace add DelegateMQ/DelegateMQ`, then `/plugin install delegatemq@delegatemq`.
+
 [CLAUDE.md](../CLAUDE.md) holds the rules for changing the library itself (`src/delegate-mq/`). Most of them **don't** apply to application code. See [Library Rules That Don't Apply](#library-rules-that-dont-apply-to-application-code).
 
 ## Start From the Nearest Sample

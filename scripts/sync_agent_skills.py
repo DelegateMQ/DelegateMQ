@@ -7,8 +7,10 @@
   python scripts/sync_agent_skills.py --user    # also ~/.claude/skills -> ~/.gemini/antigravity-cli/skills
   python scripts/sync_agent_skills.py --check   # exit 1 if .agents/skills is out of date
 
-Only skill folders that exist in the source are written or checked; other
-skills already in a destination are left alone.
+For the project pair, .agents/skills/ is an exact mirror: a skill folder
+there with no source (a skill renamed or deleted) is removed, and --check
+reports it. For --user, other skills already in the destination are left
+alone, since that folder also holds skills from elsewhere.
 """
 import argparse
 import filecmp
@@ -42,8 +44,17 @@ def same_tree(a: Path, b: Path) -> bool:
     return all(same_tree(a / d, b / d) for d in cmp.common_dirs)
 
 
-def sync(src: Path, dst: Path, check: bool) -> int:
+def sync(src: Path, dst: Path, check: bool, prune: bool) -> int:
     stale = 0
+    if prune and dst.is_dir():
+        names = {s.name for s in skills(src)}
+        for extra in sorted(p for p in dst.iterdir() if p.is_dir() and p.name not in names):
+            stale += 1
+            if check:
+                print(f"no source skill: {extra}")
+                continue
+            shutil.rmtree(extra)
+            print(f"removed: {extra}")
     for skill in skills(src):
         target = dst / skill.name
         if same_tree(skill, target):
@@ -65,8 +76,8 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="report differences, change nothing")
     args = ap.parse_args()
 
-    pairs = [PROJECT] + ([USER] if args.user else [])
-    stale = sum(sync(src, dst, args.check) for src, dst in pairs)
+    pairs = [(*PROJECT, True)] + ([(*USER, False)] if args.user else [])
+    stale = sum(sync(src, dst, args.check, prune) for src, dst, prune in pairs)
     if args.check and stale:
         print("run: python scripts/sync_agent_skills.py")
         return 1

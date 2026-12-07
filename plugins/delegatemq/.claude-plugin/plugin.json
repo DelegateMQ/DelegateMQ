@@ -1,0 +1,11 @@
+{
+  "name": "delegatemq",
+  "description": "Helps Claude Code write correct application code with the DelegateMQ C++ library: reads the docs from the project's own copy and applies the rules that cause most bugs.",
+  "version": "1.0.0",
+  "author": {
+    "name": "David Lafreniere"
+  },
+  "homepage": "https://github.com/DelegateMQ/DelegateMQ",
+  "repository": "https://github.com/DelegateMQ/DelegateMQ",
+  "license": "MIT"
+}
