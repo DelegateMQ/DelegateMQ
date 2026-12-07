@@ -52,7 +52,7 @@
 /// The logic is shared with `ArmLwipTcpTransport` (`common/SocketTcpTransport.h`);
 /// this header supplies the Zephyr socket calls.
 
-#include "port/transport/common/SocketTcpTransport.h"
+#include "delegate-mq/port/transport/common/SocketTcpTransport.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>

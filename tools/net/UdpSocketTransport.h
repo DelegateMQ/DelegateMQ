@@ -6,7 +6,7 @@
 #ifndef UDP_SOCKET_TRANSPORT_H
 #define UDP_SOCKET_TRANSPORT_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UdpSocket.h"
 #include <cstring>
 #include <string>

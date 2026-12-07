@@ -36,14 +36,14 @@
     #error "Stm32BxcanBus: no STM32 bxCAN HAL found; define DMQ_STM32_HAL_HEADER"
 #endif
 
-#include "../../../delegate/DelegateOpt.h"
-#include "../../../extras/util/SpscRing.h"
-#include "../common/ITransport.h"
-#include "../common/TransportError.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/SpscRing.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #include "CanFrame.h"
 
 #if defined(DMQ_HAS_SEMAPHORE)
-#include "../../../delegate/Semaphore.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #include <optional>
 #endif
 

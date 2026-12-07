@@ -13,7 +13,7 @@
 /// layers ISO 15765-2 segmentation/reassembly and DelegateMQ `ITransport`
 /// semantics on top with zero OS or HAL dependencies.
 
-#include "../../../delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstddef>
 #include <cstdint>
 

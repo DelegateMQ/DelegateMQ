@@ -10,7 +10,7 @@
 // - Subscribes to SetpointMsg; the simulated temperature drifts toward it, so a
 //   setpoint sent by the monitor shows up in later readings (full round trip).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 

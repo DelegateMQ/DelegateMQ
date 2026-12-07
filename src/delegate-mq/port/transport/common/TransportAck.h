@@ -22,7 +22,7 @@
 #include "ITransport.h"
 #include "ITransportMonitor.h"
 #include "TransportError.h"
-#include "../../../delegate/IDispatcher.h"
+#include "delegate-mq/delegate/IDispatcher.h"
 #include <cstdint>
 
 namespace dmq::transport {

@@ -23,7 +23,7 @@
 #include <errno.h>
 #include <nuttx/arch.h>
 #include <pthread.h>
-#include "port/os/common/CurrentThreadStorage.h"
+#include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
 namespace dmq::os {

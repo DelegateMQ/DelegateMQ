@@ -17,8 +17,8 @@
 ///     requires STOP_ACK, 0 CRC/DataBus/queue/affinity/ISR-order errors, and
 ///     acceptable packet loss.
 
-#include "DelegateMQ.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include "StressProtocol.h"
 
 #include <algorithm>

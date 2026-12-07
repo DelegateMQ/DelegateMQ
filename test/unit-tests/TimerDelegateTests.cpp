@@ -1,6 +1,6 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
-#include "extras/util/TimerDelegate.h"
+#include "delegate-mq/extras/util/TimerDelegate.h"
 #include <iostream>
 #include <atomic>
 #include <chrono>

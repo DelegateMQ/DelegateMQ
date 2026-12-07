@@ -11,10 +11,10 @@
  * Start the GUI with `--udp` to talk to this process.
  */
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
-#include "extras/util/NetworkConnect.h"
-#include "extras/databus/NetworkNode.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/Topology.h"
@@ -30,10 +30,10 @@
 #include "timers.h"
 
 #if defined(_WIN32)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
     using UdpLink = dmq::databus::NetworkNode<dmq::transport::Win32UdpTransport>;
 #else
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
     using UdpLink = dmq::databus::NetworkNode<dmq::transport::LinuxUdpTransport>;
 #endif
 

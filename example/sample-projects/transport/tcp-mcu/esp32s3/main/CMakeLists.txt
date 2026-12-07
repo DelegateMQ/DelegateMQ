@@ -15,7 +15,7 @@ idf_component_register(
         "."
         "${TCP_MCU_DIR}"
         "${WIFI_DIR}"
-        "${DMQ_ROOT}/src/delegate-mq"
+        "${DMQ_ROOT}/src"
     REQUIRES
         esp_wifi
         esp_netif

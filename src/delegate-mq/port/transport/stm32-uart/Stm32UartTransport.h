@@ -70,9 +70,9 @@
 #else
     #error "Stm32UartTransport: no STM32 HAL found; define DMQ_STM32_HAL_HEADER"
 #endif
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/framed-stream/IsrByteStream.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>

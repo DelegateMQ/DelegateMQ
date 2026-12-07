@@ -24,8 +24,8 @@
 /// @note This class requires `libserialport` to be linked.
 
 #include "libserialport.h"
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
 
 #include <chrono>
 #include <cstdint>

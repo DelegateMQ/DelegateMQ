@@ -22,9 +22,9 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/framed-stream/IsrByteStream.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
 
 #include <atomic>
 #include <chrono>

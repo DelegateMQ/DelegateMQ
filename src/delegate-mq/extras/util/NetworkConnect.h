@@ -11,7 +11,7 @@
 // its DMQ_NETWORK_CONNECT_DESKTOP_HOST_HEADERS block) so that no library
 // file other than DelegateOpt.h ever #includes a platform header directly.
 // This header only reads the resulting macro.
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 
 #include <string>
 

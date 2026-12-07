@@ -9,9 +9,9 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include <windows.h>
 #include <chrono>
 #include <cstdio>

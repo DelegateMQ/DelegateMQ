@@ -8,9 +8,9 @@
  * here differs. See main.cpp for the FreeRTOS version of this same glue.
  */
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "system/System.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include "tx_api.h"
 #include <cstdio>
 

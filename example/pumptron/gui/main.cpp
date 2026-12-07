@@ -16,14 +16,14 @@
  *   "MQTT Gateway").
  */
 
-#include "DelegateMQ.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include "system/System.h"
 #include "ui/UI.h"
 #include "selftest/SelfTest.h"
 #include "util/Constants.h"
 #include "SpyBridge.h"
-#include "extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
 #include "NodeBridge.h"
 #if defined(PUMPTRON_HAVE_MQTT)
 #include "system/MqttGateway.h"

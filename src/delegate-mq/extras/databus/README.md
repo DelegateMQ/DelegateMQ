@@ -111,7 +111,7 @@ receive-loop thread. A new user writes only a `SetupNetwork()` function.
 
 **`shared/Topics.h`** — shared between all nodes:
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/TemperatureMsg.h"
 #include "messages/AlarmMsg.h"
 
@@ -133,8 +133,8 @@ namespace myapp {
 
 **`node_a/System.cpp`** — the sensor node (publishes temperature, receives alarms):
 ```cpp
-#include "extras/databus/NetworkNode.h"
-#include "port/transport/win32-udp/Win32UdpTransport.h"  // or LinuxUdpTransport
+#include "delegate-mq/extras/databus/NetworkNode.h"
+#include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"  // or LinuxUdpTransport
 #include "Topics.h"
 
 using Network = dmq::databus::NetworkNode<dmq::transport::Win32UdpTransport>;
@@ -203,8 +203,8 @@ For the range of network topologies `NetworkNode` supports (star, mesh, broadcas
 For single-peer full-duplex transports that implement `SetTransportMonitor()` and `Close()` — UART (`SerialTransport`, `Stm32UartTransport`), shared memory (`ShmRingTransport`, `Win32ShmTransport`, `LinuxShmTransport`), or RPMsg (`OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`) — include `extras/databus/LinkNode.h` and instantiate `dmq::databus::LinkNode<Transport>`:
 
 ```cpp
-#include "extras/databus/LinkNode.h"
-#include "port/transport/serial/SerialTransport.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/port/transport/serial/SerialTransport.h"
 
 dmq::databus::LinkNode<dmq::transport::SerialTransport> link("Mcu1"); // threads "Mcu1Tx" / "Mcu1Rx"
 link.GetTransport().Create("COM3", 115200);

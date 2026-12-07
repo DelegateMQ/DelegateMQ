@@ -10,7 +10,7 @@
 // 1. Build with -DDMQ_DATABUS_TOOLS=ON.
 // 2. Start dmq-spy.exe before running this application.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #ifdef DMQ_DATABUS_TOOLS

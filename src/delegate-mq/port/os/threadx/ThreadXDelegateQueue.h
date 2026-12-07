@@ -52,7 +52,7 @@
 /// fixed-capacity ThreadX queues in priority order.
 
 #include <tx_api.h>
-#include "port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
 #include <memory>
 #include <new>
 #include <cstring>

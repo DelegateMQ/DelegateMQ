@@ -7,7 +7,7 @@
 #ifndef DMQ_FRAME_H
 #define DMQ_FRAME_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstddef>
 #include <cstdint>
 

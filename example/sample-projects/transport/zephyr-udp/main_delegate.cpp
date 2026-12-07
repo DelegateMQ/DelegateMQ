@@ -16,7 +16,7 @@
 /// compile time -- the same portability the dmq::os::Thread alias already
 /// gives every DMQ_THREAD_* port.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "sender.h"
 #include "receiver.h"
 #include <zephyr/kernel.h>

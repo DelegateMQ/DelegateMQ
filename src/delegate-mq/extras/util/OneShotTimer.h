@@ -46,11 +46,11 @@
 ///   and Stop() don't allocate.
 /// - Thread ports only (it dispatches to a thread); not with DMQ_THREAD_NONE.
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/Delegate.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/UnicastDelegate.h"
-#include "extras/util/Timer.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Delegate.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/extras/util/Timer.h"
 #include <cstdint>
 #include <memory>
 

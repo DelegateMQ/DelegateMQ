@@ -17,7 +17,7 @@
 ///   use `Timer` objects to drive periodic sending and polling.
 
 #include "RemoteCommunication.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <mutex>
 #include <chrono>

@@ -1,15 +1,15 @@
 // Default FaultHandler()/WatchdogHandler(). An application that provides its
 // own defines DMQ_CUSTOM_FAULT_HANDLER, and this file compiles to nothing, so
 // it can stay in a build that adds every DelegateMQ source (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if !defined(DMQ_CUSTOM_FAULT_HANDLER)
 
-#include "extras/util/Fault.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <cstdio>
 #include <cstdlib>
 
 #if defined(_WIN32) || defined(__linux__)
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #endif
 
 #ifdef _WIN32

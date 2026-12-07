@@ -8,12 +8,12 @@
 ///   - Simultaneous full-duplex multi-frame bursts across threads
 ///   - End-to-end `LinkNode<IsoTpTransport<>>` + `DataBus` + `ServiceLink` (Classic CAN & CAN-FD)
 
-#include "DelegateMQ.h"
-#include "port/transport/can/IsoTpTransport.h"
-#include "port/transport/can/CanLoopbackDemux.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/can/IsoTpTransport.h"
+#include "delegate-mq/port/transport/can/CanLoopbackDemux.h"
 
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
-#include "extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
 #endif
 
 #include <atomic>

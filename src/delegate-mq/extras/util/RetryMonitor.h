@@ -1,10 +1,10 @@
 #ifndef DMQ_RETRY_MONITOR_H
 #define DMQ_RETRY_MONITOR_H
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/DelegateRemote.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "TransportMonitor.h"
 #include <cstdint>
 

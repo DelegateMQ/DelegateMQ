@@ -1,22 +1,22 @@
 #ifndef PUMPTRON_GUI_SYSTEM_H
 #define PUMPTRON_GUI_SYSTEM_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/CoreDumpMsg.h"
-#include "extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
 #include <atomic>
 #include <optional>
 #include <string>
 
 #if defined(PUMPTRON_HAVE_SERIAL)
-    #include "extras/databus/LinkNode.h"
-    #include "port/transport/serial/SerialTransport.h"
+    #include "delegate-mq/extras/databus/LinkNode.h"
+    #include "delegate-mq/port/transport/serial/SerialTransport.h"
 #endif
 
 #if defined(_WIN32)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
 #else
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
 #endif
 
 namespace pumptron {

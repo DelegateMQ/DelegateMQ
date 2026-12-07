@@ -23,7 +23,7 @@
 /// prints: on FreeRTOS, dmq::Mutex is a kernel mutex the scheduler can see.
 /// Lines that bypass the sink (a plain printf()) aren't covered.
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdio>
 #include <new>
 

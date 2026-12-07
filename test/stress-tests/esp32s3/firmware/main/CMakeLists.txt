@@ -9,7 +9,7 @@ idf_component_register(
     INCLUDE_DIRS
         "."
         "${STRESS_DIR}/common"
-        "${DMQ_ROOT}/src/delegate-mq"
+        "${DMQ_ROOT}/src"
     REQUIRES
         esp_wifi
         esp_netif

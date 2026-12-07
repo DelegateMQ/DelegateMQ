@@ -1,7 +1,7 @@
 #ifndef PUMPTRON_CONSTANTS_H
 #define PUMPTRON_CONSTANTS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdint>
 
 namespace pumptron {

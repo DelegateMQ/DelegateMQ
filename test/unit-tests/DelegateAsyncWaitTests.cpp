@@ -1,4 +1,4 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include <iostream>
 #include <set>

@@ -22,7 +22,7 @@
 ///   (QoS lastValueCache), then at most one update per 500 ms (minSeparation);
 /// - after the display unsubscribes, it gets nothing more.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "bsp.h"
 #include <chrono>
 #include <cstdio>

@@ -20,7 +20,7 @@
 ///
 /// Ports include this header directly, as they do ThreadMsg.h.
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <atomic>
 #include <cstdint>
 

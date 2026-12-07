@@ -1,11 +1,11 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include "StartGatePortableTest.h"
 #include "StackPortableTest.h"
 #include "ClockPortableTest.h"
 #include "CountingSemaphorePortableTest.h"
 #include "PriorityPortableTest.h"
-#include "port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
 #include <iostream>
 #include <random>
 #include <chrono>

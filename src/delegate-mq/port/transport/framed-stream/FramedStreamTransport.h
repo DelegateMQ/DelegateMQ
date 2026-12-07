@@ -35,12 +35,12 @@
 /// ACK clears its entry in the TransportMonitor, if one is set. A link that
 /// uses no TransportMonitor can SetSendTransport(nullptr) to send none.
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/UnicastDelegate.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "FrameCodec.h"
 #include <atomic>
 #include <chrono>

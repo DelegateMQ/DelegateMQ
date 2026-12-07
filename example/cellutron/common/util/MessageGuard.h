@@ -1,7 +1,7 @@
 #ifndef MESSAGE_GUARD_H
 #define MESSAGE_GUARD_H
 
-#include "extras/util/MonotonicGuard.h"
+#include "delegate-mq/extras/util/MonotonicGuard.h"
 
 namespace cellutron {
 

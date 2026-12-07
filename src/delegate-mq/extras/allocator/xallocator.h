@@ -9,7 +9,7 @@
 // David Lafreniere
 
 #ifdef __cplusplus
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 // Define AUTOMATIC_XALLOCATOR_INIT_DESTROY to automatically call xalloc_init() and
 // xalloc_destroy() when using xallocator in C++ projects. On embedded systems that
 // never exit, you can save 1-byte of RAM storage per translation unit by undefining
@@ -154,7 +154,7 @@ void xalloc_print_pool_config();
     //
     //   // GOOD: Allocates fixed-block memory (Uses XALLOCATOR)
     //   std::shared_ptr<MyMsg> msg(new MyMsg());
-    #include "delegate/DelegateOpt.h"
+    #include "delegate-mq/delegate/DelegateOpt.h"
     #define XALLOCATOR \
         public: \
             void* operator new(size_t size) { \

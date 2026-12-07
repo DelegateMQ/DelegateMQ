@@ -16,7 +16,7 @@
 /// - A pool of 3 tokens: a fourth Wait() times out until another thread gives
 ///   one back.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <chrono>
 #include <cstdio>
 

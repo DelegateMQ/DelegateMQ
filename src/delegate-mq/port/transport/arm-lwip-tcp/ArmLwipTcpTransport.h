@@ -53,7 +53,7 @@
 /// The logic is shared with `ZephyrTcpTransport` (`common/SocketTcpTransport.h`);
 /// this header supplies the lwIP socket calls.
 
-#include "port/transport/common/SocketTcpTransport.h"
+#include "delegate-mq/port/transport/common/SocketTcpTransport.h"
 
 // lwIP Includes
 #include "lwip/sockets.h"

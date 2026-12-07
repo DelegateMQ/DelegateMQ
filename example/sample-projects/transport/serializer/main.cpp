@@ -13,7 +13,7 @@
 #include "sender.h"
 #include <iostream>
 #include "receiver.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include <memory>
 
 std::atomic<bool> processTimerExit = false;

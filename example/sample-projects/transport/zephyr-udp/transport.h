@@ -10,7 +10,7 @@
 /// Receiver a server and the Sender its client. Both over Zephyr's own
 /// network stack and its 127.0.0.1 loopback interface.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <chrono>
 
 #if defined(SAMPLE_ZEPHYR_TCP)

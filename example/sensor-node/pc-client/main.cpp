@@ -13,7 +13,7 @@
 /// with 0 (the default) it keeps printing what the node sends until Ctrl+C.
 /// node-address: where to send commands (default 127.0.0.1).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SensorMessages.h"
 #include "SensorTopics.h"
 #include "SensorStringifiers.h"
@@ -21,7 +21,7 @@
 #if defined(DMQ_DATABUS_TOOLS)
 #include "SpyBridge.h"
 #include "NodeBridge.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #endif
 
 #include <atomic>

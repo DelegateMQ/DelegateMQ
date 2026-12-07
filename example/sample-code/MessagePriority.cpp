@@ -10,7 +10,7 @@
 /// be interrupted; the URGENT message runs as soon as the current handler returns.
 
 #include "MessagePriority.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <future>
 #include <string>

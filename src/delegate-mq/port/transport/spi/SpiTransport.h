@@ -26,9 +26,9 @@
 ///
 /// Zero heap, zero RTTI, zero exceptions, zero libatomic RMWs; fits `LinkNode`.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/framed-stream/IsrByteStream.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
 
 #include <chrono>
 #include <cstddef>

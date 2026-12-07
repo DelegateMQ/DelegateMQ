@@ -37,11 +37,11 @@
 /// One transport per bridge, used only by the bridge: Send() runs on the
 /// bridge's thread.
 
-#include "delegate/DelegateOpt.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/SpyPacket.h"
-#include "port/transport/common/ITransport.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/SpyPacket.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 #include <atomic>
 #include <cstdint>

@@ -1,9 +1,9 @@
 // dmq::SetErrorHandler(), dmq::GetErrorHandler(), dmq::ReportError(), and
 // end-to-end reporting from DelegateMQ subsystems (extras/util/Error.h).
 
-#include "DelegateMQ.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include <atomic>
 #include <cstring>
 #include <iostream>

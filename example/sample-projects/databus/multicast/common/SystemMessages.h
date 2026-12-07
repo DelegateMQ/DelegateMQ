@@ -1,7 +1,7 @@
 #ifndef SYSTEM_MESSAGES_H
 #define SYSTEM_MESSAGES_H
 
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 #include <vector>
 
 // Simulated Actuator data

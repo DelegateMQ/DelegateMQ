@@ -13,7 +13,6 @@ set(DMQ_DATABUS "ON")
 
 # Include DelegateMQ setup
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../../src/delegate-mq/DelegateMQ.cmake")
-get_filename_component(DMQ_SRC_DIR "${DMQ_INCLUDE_DIR}" DIRECTORY)
 
 set(TOOLS_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/bridge")
 set(TOOLS_SRC_DIR    "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/net")
@@ -94,7 +93,6 @@ target_include_directories(cellutron_gui PRIVATE
     ${CELLUTRON_COMMON_DIR}/util
     ${CELLUTRON_COMMON_DIR}/messages
     ${DMQ_INCLUDE_DIR}
-    ${DMQ_SRC_DIR}
     ${SPDLOG_INCLUDE_DIR}
     ${TOOLS_BRIDGE_DIR}/spy
     ${TOOLS_BRIDGE_DIR}/node

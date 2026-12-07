@@ -48,7 +48,7 @@
 /// - Header-only, every port (bare metal included), no OS or DelegateOpt.h
 ///   dependency (uses only delegate/AtomicTraits.h and the standard library).
 
-#include "delegate/AtomicTraits.h"
+#include "delegate-mq/delegate/AtomicTraits.h"
 
 #include <atomic>
 #include <cstddef>

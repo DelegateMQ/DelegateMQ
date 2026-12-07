@@ -50,7 +50,7 @@
 /// null pointer argument or when the buffer overflows (DMQ_MAX_MESSAGE_SIZE).
 /// DelegateRemote reports either as ERR_SERIALIZE / ERR_DESERIALIZE.
 
-#include "delegate/ISerializer.h"
+#include "delegate-mq/delegate/ISerializer.h"
 #include <cstddef>
 #include <type_traits>
 

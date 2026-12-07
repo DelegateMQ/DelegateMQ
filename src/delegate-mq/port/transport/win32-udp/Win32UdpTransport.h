@@ -31,10 +31,10 @@
 #include <mswsock.h>
 #pragma comment(lib, "ws2_32.lib")  // Link with Winsock library
 
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include <windows.h>
 #include <atomic>
 #include <chrono>

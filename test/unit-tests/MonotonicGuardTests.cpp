@@ -1,6 +1,6 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
-#include "extras/util/MonotonicGuard.h"
+#include "delegate-mq/extras/util/MonotonicGuard.h"
 #include <iostream>
 #include <limits>
 

@@ -11,9 +11,9 @@
 /// - Oversized payload rejection, invalid IP rejection, disconnect (-2) cleanup
 /// - Close() interrupting a blocked Receive() promptly
 
-#include "delegate/DelegateOpt.h"
-#include "extras/util/Fault.h"
-#include "port/transport/arm-lwip-tcp/ArmLwipTcpTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/transport/arm-lwip-tcp/ArmLwipTcpTransport.h"
 
 #include <atomic>
 #include <chrono>

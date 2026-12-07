@@ -2,12 +2,12 @@
 // dmq-thread, through a transport that records every message.
 // Heartbeats need Timer::ProcessTimers(), which test/main.cpp runs.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 
 #if defined(DMQ_DATABUS)
 
-#include "extras/databus/NodeReporter.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>

@@ -1,4 +1,4 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>

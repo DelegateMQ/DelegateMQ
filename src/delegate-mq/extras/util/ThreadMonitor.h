@@ -1,7 +1,7 @@
 #ifndef THREAD_MONITOR_H
 #define THREAD_MONITOR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 // ThreadMonitor publishes per-thread stats gathered by Thread::SnapshotStats(),
 // which only exists when DMQ_DATABUS_TOOLS is enabled (desktop default; off on

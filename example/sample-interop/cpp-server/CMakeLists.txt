@@ -18,7 +18,7 @@ source_group("DelegateMQ/Extras Files" FILES ${DMQ_EXTRAS_SOURCES})
 source_group("Source Files" FILES main.cpp)
 
 target_include_directories(InteropServer PUBLIC 
-    "${DMQ_ROOT}"
+    "${DMQ_INCLUDE_DIR}"
     "${MSGPACK_INCLUDE_DIR}"
 )
 

@@ -33,12 +33,12 @@
 /// Wire format is byte-for-byte identical to `LinuxTcpTransport`,
 /// `Win32TcpTransport` and `NetXTcpTransport` (`[10-byte DmqHeader][payload]`).
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/TransportError.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 
 #include <atomic>
 #include <chrono>

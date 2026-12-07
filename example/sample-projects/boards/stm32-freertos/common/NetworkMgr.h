@@ -6,20 +6,20 @@
 #ifndef NETWORK_MGR_H
 #define NETWORK_MGR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "RemoteIds.h"
 #include "AlarmMsg.h"
 #include "DataMsg.h"
 #include "CommandMsg.h"
 #include "ActuatorMsg.h"
 
-#include "extras/rpc/RemoteDispatcher.h"
-#include "extras/util/ReliableTransport.h"
-#include "extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/rpc/RemoteDispatcher.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
 #if defined(DMQ_TRANSPORT_STM32_UART)
-#include "port/transport/stm32-uart/Stm32UartTransport.h"
+#include "delegate-mq/port/transport/stm32-uart/Stm32UartTransport.h"
 #elif defined(DMQ_TRANSPORT_SERIAL_PORT)
-#include "port/transport/serial/SerialTransport.h"
+#include "delegate-mq/port/transport/serial/SerialTransport.h"
 #endif
 
 /// @brief NetworkMgr sends and receives data using a DelegateMQ transport implemented

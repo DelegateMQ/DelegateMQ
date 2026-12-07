@@ -1,7 +1,7 @@
 #include "Alarms.h"
 #include "Constants.h"
 #include "messages/RunStatusMsg.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include <iostream>
 
 using namespace dmq;

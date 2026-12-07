@@ -8,15 +8,15 @@
 /// Each node's System.h declares `cellutron::Network m_network;` — no other
 /// network infrastructure files needed.
 
-#include "extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
 
 #if defined(_WIN32) || defined(_WIN64)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
     namespace cellutron {
         using Network = dmq::databus::NetworkNode<dmq::transport::Win32UdpTransport>;
     }
 #elif defined(__linux__)
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
     namespace cellutron {
         using Network = dmq::databus::NetworkNode<dmq::transport::LinuxUdpTransport>;
     }

@@ -70,14 +70,14 @@
     #error "OpenAmpRpmsgTransport: <openamp/rpmsg.h> not found; add OpenAMP include path or define DMQ_OPENAMP_HEADER"
 #endif
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/UnicastDelegate.h"
-#include "extras/util/SpscRing.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/RpmsgError.h"
-#include "port/transport/common/TransportAck.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/extras/util/SpscRing.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/RpmsgError.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
 
 #include <atomic>
 #include <chrono>

@@ -25,7 +25,7 @@ A C++17 library with a header-only core plus optional components: **delegates an
 A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and invoked later. DelegateMQ lets you invoke it right here or on another thread without changing the calling code:
 
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 void MsgOut(const std::string& msg) { std::cout << msg << std::endl; }
 
@@ -156,7 +156,7 @@ pio run -e esp32dev -t upload -t monitor
 ## Adding DelegateMQ to Your Project
 
 - **CMake:** `FetchContent` or `add_subdirectory()`, then `target_link_libraries(app PRIVATE DelegateMQ::DelegateMQ)`. Options such as `DMQ_THREAD` are set in CMake. See [With CMake](docs/BUILD.md#with-cmake).
-- **Without CMake (Keil, IAR, STM32CubeIDE, Makefiles):** add `src/delegate-mq` to the include path, put your options in a `DelegateMQConfig.h`, and compile either `src/DelegateMQ.cpp` or every `.cpp` in `src/delegate-mq`. See [Without CMake](docs/BUILD.md#without-cmake).
+- **Without CMake (Keil, IAR, STM32CubeIDE, Makefiles):** add `src` to the include path (code includes `"delegate-mq/DelegateMQ.h"`), put your options in a `DelegateMQConfig.h`, and compile either `src/DelegateMQ.cpp` or every `.cpp` in `src/delegate-mq`. See [Without CMake](docs/BUILD.md#without-cmake).
 - **PlatformIO:** add `lib_deps = endurodave/DelegateMQ@^3.2.0`, enable C++17, and put `DelegateMQConfig.h` in `include/`. See [PlatformIO](example/platformio/PLATFORMIO.md).
 
 ## Coding Agents

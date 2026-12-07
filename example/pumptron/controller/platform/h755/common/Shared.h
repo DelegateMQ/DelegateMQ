@@ -15,8 +15,8 @@
 #ifndef PUMPTRON_H755_SHARED_H
 #define PUMPTRON_H755_SHARED_H
 
-#include "DelegateMQ.h"
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include <atomic>
 #include <cstdint>
 

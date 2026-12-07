@@ -41,7 +41,7 @@
 /// queues in priority order.
 
 #include "cmsis_os2.h"
-#include "port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
 #include <cstdint>
 
 namespace dmq::os {

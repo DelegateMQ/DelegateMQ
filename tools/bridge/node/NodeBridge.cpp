@@ -3,7 +3,7 @@
 // Desktop front end of dmq::databus::NodeReporter.
 
 #include "NodeBridge.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include <iostream>
 
 dmq::databus::NodeReporter& NodeBridge::Reporter() {

@@ -7,7 +7,7 @@
 ///
 /// @brief Data classes sent by remote delegate, serialized with Bitsery.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <bitsery/bitsery.h>
 #include <bitsery/adapter/stream.h>
 #include <bitsery/traits/vector.h>

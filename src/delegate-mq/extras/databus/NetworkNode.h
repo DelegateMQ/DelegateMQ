@@ -51,13 +51,13 @@
 
 #include "DataBus.h"
 #include "ServiceLink.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/ReliableTransport.h"
-#include "extras/util/Timer.h"
-#include "extras/util/TimerDelegate.h"
-#include "extras/util/Fault.h"
-#include "port/transport/common/TransportError.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/Timer.h"
+#include "delegate-mq/extras/util/TimerDelegate.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -68,23 +68,23 @@
 
 // Select the OS thread implementation based on the build configuration.
 #if defined(DMQ_THREAD_STDLIB)
-    #include "port/os/stdlib/StdlibThread.h"
+    #include "delegate-mq/port/os/stdlib/StdlibThread.h"
 #elif defined(DMQ_THREAD_WIN32)
-    #include "port/os/win32/Win32Thread.h"
+    #include "delegate-mq/port/os/win32/Win32Thread.h"
 #elif defined(DMQ_THREAD_POSIX)
-    #include "port/os/posix/PosixThread.h"
+    #include "delegate-mq/port/os/posix/PosixThread.h"
 #elif defined(DMQ_THREAD_FREERTOS)
-    #include "port/os/freertos/FreeRTOSThread.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSThread.h"
 #elif defined(DMQ_THREAD_THREADX)
-    #include "port/os/threadx/ThreadXThread.h"
+    #include "delegate-mq/port/os/threadx/ThreadXThread.h"
 #elif defined(DMQ_THREAD_ZEPHYR)
-    #include "port/os/zephyr/ZephyrThread.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrThread.h"
 #elif defined(DMQ_THREAD_CMSIS_RTOS2)
-    #include "port/os/cmsis-rtos2/CmsisRtos2Thread.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Thread.h"
 #elif defined(DMQ_THREAD_NUTTX)
-    #include "port/os/nuttx/NuttXThread.h"
+    #include "delegate-mq/port/os/nuttx/NuttXThread.h"
 #elif defined(DMQ_THREAD_QT)
-    #include "port/os/qt/QtThread.h"
+    #include "delegate-mq/port/os/qt/QtThread.h"
 #endif
 
 namespace dmq::databus {

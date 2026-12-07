@@ -26,9 +26,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "../../../delegate/DelegateOpt.h"
-#include "../common/ITransport.h"
-#include "../common/TransportError.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #include "CanFrame.h"
 
 #include <atomic>

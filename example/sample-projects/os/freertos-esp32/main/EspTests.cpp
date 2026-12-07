@@ -22,7 +22,7 @@
 /// CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT the panic handler halts, so the output
 /// ends there.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "PortableTests.h"
 #include "EspTests.h"
 

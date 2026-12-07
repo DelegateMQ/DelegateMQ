@@ -1,7 +1,7 @@
 #ifndef PUMPTRON_SERIALIZERS_H
 #define PUMPTRON_SERIALIZERS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/PumpCommandMsg.h"
 #include "messages/PumpStatusMsg.h"
 #include "messages/TelemetryMsg.h"

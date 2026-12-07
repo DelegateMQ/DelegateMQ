@@ -70,14 +70,14 @@
 /// Thread ports only (it waits on a semaphore and dispatches to threads).
 
 #include "Participant.h"
-#include "delegate/DelegateOpt.h"
-#include "delegate/UnicastDelegate.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/Signal.h"
-#include "delegate/Semaphore.h"     // dmq::Semaphore on the desktop ports
-#include "extras/dispatcher/Dispatcher.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/delegate/Semaphore.h"     // dmq::Semaphore on the desktop ports
+#include "delegate-mq/extras/dispatcher/Dispatcher.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include <array>
 #include <chrono>
 #include <cstdint>

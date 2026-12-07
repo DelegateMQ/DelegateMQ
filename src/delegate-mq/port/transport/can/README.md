@@ -38,9 +38,9 @@ A raw CAN frame carries only 8 bytes (Classic CAN) or 64 bytes (CAN-FD), whereas
 ## Quick Usage
 
 ```cpp
-#include "port/transport/can/IsoTpTransport.h"
-#include "port/transport/can/SocketCanBus.h"   // or Stm32FdcanBus.h / Stm32BxcanBus.h / Esp32TwaiBus.h
-#include "extras/databus/LinkNode.h"
+#include "delegate-mq/port/transport/can/IsoTpTransport.h"
+#include "delegate-mq/port/transport/can/SocketCanBus.h"   // or Stm32FdcanBus.h / Stm32BxcanBus.h / Esp32TwaiBus.h
+#include "delegate-mq/extras/databus/LinkNode.h"
 
 dmq::transport::SocketCanBus bus;
 bus.Open("vcan0", /*enableFd=*/true);

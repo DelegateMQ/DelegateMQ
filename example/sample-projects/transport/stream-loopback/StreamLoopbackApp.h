@@ -12,15 +12,15 @@
 ///   - Plus direct hardware loopback helpers for Esp32UartTransport, Rs485Transport,
 ///     SpiTransport, and Esp32UsbSerialJtagTransport.
 
-#include "DelegateMQ.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/LinkNode.h"
-#include "extras/databus/ServiceLink.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/framed-stream/IsrByteStream.h"
-#include "port/transport/rs485/Rs485Transport.h"
-#include "port/transport/spi/SpiTransport.h"
-#include "port/transport/usb-cdc/Stm32UsbCdcTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/ServiceLink.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
+#include "delegate-mq/port/transport/rs485/Rs485Transport.h"
+#include "delegate-mq/port/transport/spi/SpiTransport.h"
+#include "delegate-mq/port/transport/usb-cdc/Stm32UsbCdcTransport.h"
 
 #include <chrono>
 #include <cstdint>

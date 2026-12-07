@@ -1,13 +1,13 @@
 #ifndef DMQ_PARTICIPANT_H
 #define DMQ_PARTICIPANT_H
 
-#include "delegate/DelegateRemote.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
-#include "extras/dispatcher/RemoteChannel.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/extras/dispatcher/RemoteChannel.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <algorithm>
 #include <array>
 #include <atomic>

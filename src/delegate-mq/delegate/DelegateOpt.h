@@ -65,7 +65,7 @@
     #include <mutex>
     #if !defined(__cpp_lib_scoped_lock)
         // No std::scoped_lock on this toolchain; see dmq::ScopedLock below.
-        #include "port/os/common/PortableScopedLock.h"
+        #include "delegate-mq/port/os/common/PortableScopedLock.h"
     #endif
 
     // arm-none-eabi-g++ ships libstdc++ built with --enable-threads=single
@@ -107,8 +107,8 @@
 // Some OS port headers below (e.g. ThreadXMutex.h, ThreadXConditionVariable.h) use
 // DMQ_ASSERT_TRUE in constructors. Include Fault.h here, ahead of those port headers,
 // so the macro is defined before first use. Fault.h is include-guarded, so the
-// later #include "extras/util/Fault.h" below is a harmless no-op.
-#include "extras/util/Fault.h"
+// later #include "delegate-mq/extras/util/Fault.h" below is a harmless no-op.
+#include "delegate-mq/extras/util/Fault.h"
 
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     // Windows / Linux / macOS / Qt (Standard Library) / POSIX (raw pthreads,
@@ -116,47 +116,47 @@
     // see port/os/posix/PosixThread.h, the only file this port adds)
     #include <condition_variable>
     #include <thread>
-    #include "port/os/stdlib/StdlibThisThread.h"
+    #include "delegate-mq/port/os/stdlib/StdlibThisThread.h"
 #elif defined(DMQ_THREAD_FREERTOS)
-    #include "port/os/freertos/FreeRTOSClock.h"
-    #include "port/os/freertos/FreeRTOSMutex.h"
-    #include "port/os/freertos/FreeRTOSConditionVariable.h"
-    #include "port/os/freertos/FreeRTOSSemaphore.h"
-    #include "port/os/freertos/FreeRTOSCriticalSection.h"
-    #include "port/os/freertos/FreeRTOSThisThread.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSClock.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSMutex.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSConditionVariable.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSSemaphore.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSCriticalSection.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSThisThread.h"
 #elif defined(DMQ_THREAD_THREADX)
-    #include "port/os/threadx/ThreadXClock.h"
-    #include "port/os/threadx/ThreadXMutex.h"
-    #include "port/os/threadx/ThreadXConditionVariable.h"
-    #include "port/os/threadx/ThreadXSemaphore.h"
-    #include "port/os/threadx/ThreadXCriticalSection.h"
-    #include "port/os/threadx/ThreadXThisThread.h"
+    #include "delegate-mq/port/os/threadx/ThreadXClock.h"
+    #include "delegate-mq/port/os/threadx/ThreadXMutex.h"
+    #include "delegate-mq/port/os/threadx/ThreadXConditionVariable.h"
+    #include "delegate-mq/port/os/threadx/ThreadXSemaphore.h"
+    #include "delegate-mq/port/os/threadx/ThreadXCriticalSection.h"
+    #include "delegate-mq/port/os/threadx/ThreadXThisThread.h"
 #elif defined(DMQ_THREAD_ZEPHYR)
-    #include "port/os/zephyr/ZephyrClock.h"
-    #include "port/os/zephyr/ZephyrMutex.h"
-    #include "port/os/zephyr/ZephyrCriticalSection.h"
-    #include "port/os/zephyr/ZephyrSemaphore.h"
-    #include "port/os/zephyr/ZephyrThisThread.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrClock.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrMutex.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrCriticalSection.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrSemaphore.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrThisThread.h"
 #elif defined(DMQ_THREAD_CMSIS_RTOS2)
-    #include "port/os/cmsis-rtos2/CmsisRtos2Clock.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2Mutex.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2CriticalSection.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2Semaphore.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2ThisThread.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Clock.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Mutex.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2CriticalSection.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Semaphore.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2ThisThread.h"
 #elif defined(DMQ_THREAD_NUTTX)
-    #include "port/os/nuttx/NuttXClock.h"
-    #include "port/os/nuttx/NuttXMutex.h"
-    #include "port/os/nuttx/NuttXCriticalSection.h"
-    #include "port/os/nuttx/NuttXSemaphore.h"
-    #include "port/os/nuttx/NuttXThisThread.h"
+    #include "delegate-mq/port/os/nuttx/NuttXClock.h"
+    #include "delegate-mq/port/os/nuttx/NuttXMutex.h"
+    #include "delegate-mq/port/os/nuttx/NuttXCriticalSection.h"
+    #include "delegate-mq/port/os/nuttx/NuttXSemaphore.h"
+    #include "delegate-mq/port/os/nuttx/NuttXThisThread.h"
 #elif defined(DMQ_THREAD_NONE)
-    #include "port/os/bare-metal/BareMetalClock.h"
-    #include "port/os/bare-metal/BareMetalCriticalSection.h"
-    #include "port/os/bare-metal/BareMetalThisThread.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalClock.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalCriticalSection.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalThisThread.h"
 #else
-    #include "port/os/bare-metal/BareMetalClock.h"
-    #include "port/os/bare-metal/BareMetalCriticalSection.h"
-    #include "port/os/bare-metal/BareMetalThisThread.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalClock.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalCriticalSection.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalThisThread.h"
 #endif
 
 namespace dmq
@@ -795,9 +795,9 @@ namespace dmq
 }
 
 // Thread-safe immortal singleton helpers (depend on CriticalSection, LockGuard, ThisThread)
-#include "delegate/Immortal.h"
+#include "delegate-mq/delegate/Immortal.h"
 // Read-modify-write on a std::atomic without atomic RMW instructions (Cortex-M0)
-#include "delegate/LockedAtomic.h"
+#include "delegate-mq/delegate/LockedAtomic.h"
 
 // Detect if exceptions are disabled at the compiler level
 #if !defined(__cpp_exceptions)
@@ -812,11 +812,11 @@ namespace dmq
 // to replace the handler, define DMQ_CUSTOM_FAULT_HANDLER and provide
 // FaultHandler(). See "Capturing the Failure" in docs/PORTING.md.
 #ifdef DMQ_ASSERTS
-    #include "extras/util/Fault.h"
+    #include "delegate-mq/extras/util/Fault.h"
     // Use assert error handling (FaultHandler())
     #define BAD_ALLOC() DMQ_ASSERT()
 #else
-    #include "extras/util/Fault.h"
+    #include "delegate-mq/extras/util/Fault.h"
     #include <new>
     // Use exception error handling
     #define BAD_ALLOC() throw std::bad_alloc()
@@ -831,14 +831,14 @@ namespace dmq
 // pools (DMQ_XALLOC_POOL_<size>): see "No Heap After Startup" in docs/SAFETY.md.
 #ifdef DMQ_ALLOCATOR
     // Use stl_allocator fixed-block allocator for dynamic storage allocation
-    #include "extras/allocator/xstring.h"
-    #include "extras/allocator/xlist.h"
-    #include "extras/allocator/xmap.h"
-    #include "extras/allocator/xset.h"
-    #include "extras/allocator/xqueue.h"
-    #include "extras/allocator/stl_allocator.h"
-    #include "extras/allocator/xnew.h"
-    #include "extras/allocator/xmake_shared.h"
+    #include "delegate-mq/extras/allocator/xstring.h"
+    #include "delegate-mq/extras/allocator/xlist.h"
+    #include "delegate-mq/extras/allocator/xmap.h"
+    #include "delegate-mq/extras/allocator/xset.h"
+    #include "delegate-mq/extras/allocator/xqueue.h"
+    #include "delegate-mq/extras/allocator/stl_allocator.h"
+    #include "delegate-mq/extras/allocator/xnew.h"
+    #include "delegate-mq/extras/allocator/xmake_shared.h"
 #else
     #include <string>
     #include <list>
@@ -906,11 +906,11 @@ namespace dmq
 // Logging: dmq::Log(), DMQ_LOG_ERR/WRN/INF/DBG and dmq::SetLogHandler(), on
 // every port (extras/util/Log.h). With DMQ_LOG (spdlog, desktop) the handler
 // starts as spdlog.
-#include "extras/util/Log.h"
+#include "delegate-mq/extras/util/Log.h"
 
 // Global recoverable error hook: dmq::SetErrorHandler() / dmq::ReportError(),
 // POD ErrorEvent on every port with no subsystem dependencies (extras/util/Error.h).
-#include "extras/util/Error.h"
+#include "delegate-mq/extras/util/Error.h"
 
 // @TODO: Select the desired template optimization level.
 // Enable DMQ_FORCE_OPTIMIZE_DEBUG in your build system (e.g. CMake) to force

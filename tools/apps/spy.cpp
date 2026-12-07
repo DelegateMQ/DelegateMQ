@@ -26,14 +26,14 @@
 #include <regex>
 
 #include "UdpSocket.h"
-#include "extras/databus/SpyPacket.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/extras/databus/SpyPacket.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 #include "DmqFrame.h"
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
 
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 using namespace ftxui;
 

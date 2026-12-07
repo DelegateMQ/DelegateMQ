@@ -2,7 +2,7 @@
 #define PUMPTRON_LINK_ERROR_REPORTER_H
 
 #include <type_traits>
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "pump/PumpController.h"
 #include "util/Constants.h"
 #include <atomic>

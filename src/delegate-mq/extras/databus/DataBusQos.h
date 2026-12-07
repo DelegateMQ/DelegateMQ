@@ -1,7 +1,7 @@
 #ifndef DMQ_DATABUSQOS_H
 #define DMQ_DATABUSQOS_H
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <optional>
 
 namespace dmq::databus {

@@ -24,7 +24,7 @@
 ///
 /// Ports include this header directly, as they do StackWatermark.h.
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdint>
 
 namespace dmq::os {

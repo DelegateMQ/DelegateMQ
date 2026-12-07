@@ -5,7 +5,7 @@
 /// @brief DataBus topics and network ports shared by the sensor node and the PC
 /// client. The remote IDs must match on both sides.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <chrono>
 #include <cstdint>
 

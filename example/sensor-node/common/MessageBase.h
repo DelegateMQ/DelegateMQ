@@ -5,8 +5,8 @@
 /// @brief Base class for every sensor-node message (the same pattern as
 /// Cellutron's and Pumptron's MessageBase).
 
-#include "DelegateMQ.h"
-#include "extras/util/MonotonicGuard.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/MonotonicGuard.h"
 
 #include <atomic>
 #include <cstdint>

@@ -24,10 +24,10 @@
 ///   `StartGate::Open()` releases every thread sharing the gate at once.
 ///
 
-#include "delegate/IThread.h"
-#include "delegate/UnicastDelegate.h"
-#include "port/os/common/StartGate.h"
-#include "port/os/common/ThreadPriority.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/ThreadPriority.h"
 #include <QThread>
 #include <QObject>
 #include <QMutex>

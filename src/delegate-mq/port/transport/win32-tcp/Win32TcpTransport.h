@@ -33,11 +33,11 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/TransportError.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include <windows.h>
 #include <cstdio>
 #include <vector>

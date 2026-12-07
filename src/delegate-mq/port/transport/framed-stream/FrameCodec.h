@@ -24,9 +24,9 @@
 /// next marker. Time is the caller's: a frame cut short by lost bytes is
 /// dropped by calling Reset() when the next byte doesn't come in time.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/DmqHeader.h"
-#include "extras/util/crc16.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/extras/util/crc16.h"
 #include <cstddef>
 #include <cstdint>
 

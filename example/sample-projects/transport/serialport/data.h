@@ -7,7 +7,7 @@
 /// 
 /// serialize class serialized data classes for transport using remote delegates.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <string.h>
 #include <iostream>
 

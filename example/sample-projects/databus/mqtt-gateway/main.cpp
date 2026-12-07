@@ -16,7 +16,7 @@
 //   Runs until Ctrl-C, or for --seconds.
 // See README.md for trying it with mosquitto_sub/mosquitto_pub or MQTT Explorer.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "JsonTopics.h"
 #include "MqttBridge.h"
 #include "BridgeJson.h"

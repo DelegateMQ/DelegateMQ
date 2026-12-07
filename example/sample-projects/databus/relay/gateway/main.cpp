@@ -21,11 +21,11 @@
 // the local IPC transport header is included directly below. Desktop transports
 // are header-only, so this needs no library or build-option change.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #ifdef _WIN32
-#include "port/transport/win32-pipe/Win32PipeTransport.h"
+#include "delegate-mq/port/transport/win32-pipe/Win32PipeTransport.h"
 #else
-#include "port/transport/linux-uds/LinuxUdsTransport.h"
+#include "delegate-mq/port/transport/linux-uds/LinuxUdsTransport.h"
 #endif
 #include "SystemMessages.h"
 #include "SystemIds.h"

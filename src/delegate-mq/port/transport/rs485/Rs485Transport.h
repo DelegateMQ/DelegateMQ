@@ -27,8 +27,8 @@
 /// or use master/slave `ServiceLink` request/reply so both ends do not drive
 /// the differential pair simultaneously).
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
 
 #include <chrono>
 #include <cstddef>

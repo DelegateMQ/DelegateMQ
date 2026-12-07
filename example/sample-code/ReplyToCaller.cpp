@@ -9,7 +9,7 @@
 /// no locking in the callbacks and no C++20 coroutine frames. ReplyScope guards
 /// lifetime and cancels pending replies on destruction.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>

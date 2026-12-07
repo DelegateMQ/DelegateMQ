@@ -12,7 +12,7 @@
 ///   - Verifies STOP_ACK, 0 CRC / DataBus / queue / UART / ISR-order / ISR-context
 ///     errors, 0 post-init heap allocations, and ~1 kHz TIM6 ISR delivery.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "StressProtocol.h"
 
 #include <algorithm>

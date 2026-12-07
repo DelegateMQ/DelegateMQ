@@ -19,7 +19,7 @@
 #include <tx_api.h>
 #include "ThreadXCriticalSection.h"
 #include "ThreadXClock.h"
-#include "port/os/common/CurrentThreadStorage.h"
+#include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
 namespace dmq::os {

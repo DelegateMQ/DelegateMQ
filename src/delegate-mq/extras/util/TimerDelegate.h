@@ -2,8 +2,8 @@
 #define TIMER_DELEGATE_H
 
 #include "Timer.h"
-#include "../../delegate/DelegateAsync.h"
-#include "../../delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
 #include <memory>
 
 namespace dmq::util {

@@ -9,12 +9,12 @@
 ///     -> DataBus ("stress/pong") -> BackpressureShmTransport (SRAM4 + HSEM2)
 ///     -> Cortex-M7
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include "StressProtocol.h"
 #include "Shared.h"
 #include "BackpressureShmTransport.h"
-#include "port/transport/shm-ring/Stm32HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"

@@ -26,7 +26,7 @@
 /// In Debug builds, thread pre-emption may cause lower throughput. In Release builds,
 /// this test verifies the library's ability to handle high-frequency RPC calls 
 /// (>100k/sec) without memory leaks or data corruption.
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <vector>
 #include <thread>

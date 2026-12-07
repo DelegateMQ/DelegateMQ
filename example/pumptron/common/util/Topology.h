@@ -14,7 +14,7 @@
 
 #include "Constants.h"
 #include "Serializers.h"
-#include "extras/databus/NetworkNode.h"   // dmq::databus::Delivery
+#include "delegate-mq/extras/databus/NetworkNode.h"   // dmq::databus::Delivery
 
 namespace pumptron {
 

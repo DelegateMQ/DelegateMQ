@@ -17,12 +17,12 @@
 /// ISO 15765-2 (`FF`/`FC`/`CF`), `LinkNode`, `DataBus`, and `ServiceLink` RPC
 /// round-trips run on a single controller with zero external wiring.
 
-#include "DelegateMQ.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/LinkNode.h"
-#include "extras/databus/ServiceLink.h"
-#include "port/transport/can/CanLoopbackDemux.h"
-#include "port/transport/can/IsoTpTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/ServiceLink.h"
+#include "delegate-mq/port/transport/can/CanLoopbackDemux.h"
+#include "delegate-mq/port/transport/can/IsoTpTransport.h"
 
 #include <atomic>
 #include <chrono>

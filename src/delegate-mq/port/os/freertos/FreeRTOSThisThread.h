@@ -20,7 +20,7 @@
 #include "FreeRTOSMutex.h"
 #include "FreeRTOSCriticalSection.h"
 #include "FreeRTOSClock.h"
-#include "port/os/common/CurrentThreadStorage.h"
+#include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
 namespace dmq::os {

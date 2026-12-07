@@ -16,14 +16,14 @@
 /// every frame still traverses the real CAN peripheral, bit-timing engine,
 /// hardware RX FIFO, and ISR.
 
-#include "../../../delegate/DelegateOpt.h"
-#include "../../../extras/util/SpscRing.h"
-#include "../common/ITransport.h"
-#include "../common/TransportError.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/SpscRing.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #include "CanFrame.h"
 
 #if defined(DMQ_HAS_SEMAPHORE)
-#include "../../../delegate/Semaphore.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #endif
 
 #include <chrono>

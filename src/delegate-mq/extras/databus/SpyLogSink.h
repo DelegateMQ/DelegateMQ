@@ -32,8 +32,8 @@
 ///   counted (GetSkipped()).
 /// - Not from an interrupt (it dispatches to a thread).
 
-#include "delegate/DelegateOpt.h"
-#include "extras/databus/SpyReporter.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
 
 #include <atomic>
 #include <chrono>

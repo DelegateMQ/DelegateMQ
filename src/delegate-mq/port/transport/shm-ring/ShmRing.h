@@ -30,8 +30,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include "delegate/AtomicTraits.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/AtomicTraits.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 
 namespace dmq::transport {
 

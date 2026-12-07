@@ -6,18 +6,18 @@
 #ifndef NETWORK_MGR_H
 #define NETWORK_MGR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "RemoteIds.h"
 #include "AlarmMsg.h"
 #include "DataMsg.h"
 #include "CommandMsg.h"
 #include "ActuatorMsg.h"
-#include "extras/util/ReliableTransport.h"
-#include "extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
 #if defined(DMQ_TRANSPORT_WIN32_UDP)
-#include "port/transport/win32-udp/Win32UdpTransport.h"
+#include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
 #elif defined(DMQ_TRANSPORT_LINUX_UDP)
-#include "port/transport/linux-udp/LinuxUdpTransport.h"
+#include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
 #endif
 #include <optional>
 

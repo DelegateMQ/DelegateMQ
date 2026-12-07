@@ -1,6 +1,6 @@
 #include "System.h"
 #include "NodeBridge.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include "util/Topology.h"
 #include "messages/HeartbeatMsg.h"
 #include "CoreDumpFile.h"

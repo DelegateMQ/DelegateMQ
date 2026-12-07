@@ -13,12 +13,12 @@
 ///     -> DataBus ("stress/pong_out") -> BackpressureUdpTransport (lwIP UDP)
 ///     -> Host
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include "StressProtocol.h"
 #include "Shared.h"
 #include "BackpressureShmTransport.h"
-#include "port/transport/shm-ring/Stm32HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "system.h"
 #include "board.h"
 #include "net.h"

@@ -1,7 +1,7 @@
 #ifndef SYSTEM_IDS_H
 #define SYSTEM_IDS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 // Topology:  sensor <--- UDP ---> gateway <--- local IPC ---> monitor
 //   local IPC = Win32 named pipe (Windows) or Unix domain socket (Linux),

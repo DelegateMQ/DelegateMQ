@@ -12,7 +12,7 @@
 
 #include "SensorMessages.h"
 #include "SensorTopics.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdio>
 
 namespace sensornode {

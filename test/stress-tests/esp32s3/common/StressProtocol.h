@@ -6,7 +6,7 @@
 ///        Windows/Linux <-> ESP32-S3 Core 0 (Wi-Fi) <-> Core 1 (SMP + ISR)
 ///        comms & concurrency stress test.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdint>
 #include <cstring>
 

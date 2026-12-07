@@ -4,8 +4,9 @@ Description:
     Source checks for the library rules in CLAUDE.md (details: skill dmq-library) that a compiler doesn't
     enforce: no iostreams or heap containers in code that can run on an MCU,
     no atomic read-modify-write, BAD_ALLOC() instead of throw, logging through
-    DMQ_LOG_*, FreeRTOS headers through FreeRTOSHeaders.h, and the self-guarding
-    layout of library .cpp files.
+    DMQ_LOG_*, FreeRTOS headers through FreeRTOSHeaders.h, library includes
+    with the delegate-mq/ prefix, and the self-guarding layout of library .cpp
+    files.
 
     Scans src/delegate-mq (library code only: example/, test/, tools/ and
     interop/ are application code). Comments and string literals are ignored.
@@ -114,6 +115,12 @@ RULES = [
          "under freertos/) (skill dmq-rtos-port, 'FreeRTOS port portability')",
          lambda rel: rel.startswith("port/os/freertos/") and rel != "port/os/freertos/FreeRTOSHeaders.h",
          raw=True),
+    Rule("include-prefix",
+         r"#\s*include\s*[<\"](\.\.?/|(delegate|extras|port)/|DelegateMQ\.h[>\"])",
+         'include another library header as "delegate-mq/<path>" (include root src/), not '
+         '"../", "./" or a path from src/delegate-mq; a bare name is only for a header in the '
+         "same folder (skill dmq-library, 'Includes')",
+         lambda rel: True, raw=True),
 ]
 
 
@@ -203,10 +210,10 @@ def check_cpp_layout(rel, text, unity_text, findings):
     first = next((i for i, l in enumerate(code) if l.strip()), None)
     always_compiled = rel == "extras/util/Timer.cpp"
     if not always_compiled:
-        if first is None or not re.match(r'#\s*include\s+"delegate/DelegateSelect.h"', code[first].strip()) \
+        if first is None or not re.match(r'#\s*include\s+"delegate-mq/delegate/DelegateSelect.h"', code[first].strip()) \
                 and "DelegateSelect.h" not in text.split("\n")[first]:
             findings.append((rel, (first or 0) + 1, "cpp-guard",
-                             'a library .cpp starts with #include "delegate/DelegateSelect.h", then '
+                             'a library .cpp starts with #include "delegate-mq/delegate/DelegateSelect.h", then '
                              "#if <the condition Port.cmake uses> around the whole file"))
         elif not any(re.match(r"\s*#\s*if\b", l) for l in code[first + 1:first + 6]):
             findings.append((rel, first + 2, "cpp-guard",

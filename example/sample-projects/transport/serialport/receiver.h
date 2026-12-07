@@ -7,7 +7,7 @@
 /// 
 /// @brief Serial port with remote delegates examples. 
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "data.h"
 #include <atomic>

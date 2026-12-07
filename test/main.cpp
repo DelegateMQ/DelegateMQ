@@ -28,7 +28,7 @@
 /// See README.md for Library Overview.
 /// See DETAILS.md for Porting Guides and Design Documentation.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "SafeTimer.h"
 #include "AsyncCallback.h"

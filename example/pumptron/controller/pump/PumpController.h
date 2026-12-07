@@ -1,7 +1,7 @@
 #ifndef PUMPTRON_PUMP_CONTROLLER_H
 #define PUMPTRON_PUMP_CONTROLLER_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "board/IBoard.h"
 #include "pump/PumpModel.h"
 #include "messages/PumpCommandMsg.h"

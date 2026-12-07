@@ -24,18 +24,18 @@
 /// or manually wire a `Participant` — either way, see `docs/DATABUS.md` for
 /// the full guide and `extras/databus/README.md` for a quickstart.
 
-#include "delegate/Signal.h"
-#include "delegate/DelegateRemote.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/IThread.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include "Participant.h"
 #include "DataBusQos.h"
 #include "SpyPacket.h"
-#include "extras/util/Fault.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #if !defined(DMQ_THREAD_NONE)
-    #include "extras/util/LatestDelegate.h"
+    #include "delegate-mq/extras/util/LatestDelegate.h"
 #endif
 
 #include <string>

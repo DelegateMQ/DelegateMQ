@@ -17,7 +17,7 @@ This tutorial guides you through the evolution of a system using DelegateMQ. We 
 Imagine a `Motor` class. In a traditional system, you call its methods directly. With DelegateMQ, we wrap these calls in a **Delegate**.
 
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 class Motor {
 public:
@@ -130,7 +130,7 @@ OnData -= dmq::MakeDelegate(&logger, &Logger::Log, logThread);
 Timers are essential for heartbeats, watchdogs, and periodic sensor polling. DelegateMQ provides a thread-safe `dmq::util::Timer`.
 
 ```cpp
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 
 int main() {
     dmq::os::Thread logThread("LogThread");

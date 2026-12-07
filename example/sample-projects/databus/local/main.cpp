@@ -26,7 +26,7 @@
 //   1. Build with -DDMQ_DATABUS_TOOLS=ON (default on Windows/Linux).
 //   2. Start dmq-spy before running this app.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "Topics.h"
 #ifdef DMQ_DATABUS_TOOLS
 #include "SpyBridge.h"

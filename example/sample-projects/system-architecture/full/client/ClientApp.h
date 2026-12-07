@@ -1,7 +1,7 @@
 #ifndef CLIENT_APP_H
 #define CLIENT_APP_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "Actuator.h"
 #include "Sensor.h"

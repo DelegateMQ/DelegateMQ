@@ -3,7 +3,7 @@
 //
 // Simulates moving shapes and publishes their positions via Multicast.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #include <iostream>

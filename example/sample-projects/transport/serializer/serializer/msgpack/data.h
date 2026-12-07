@@ -8,7 +8,7 @@
 /// @brief Data classes sent by remote delegate, serialized with MessagePack
 /// (msgpack-c, C++ API).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <msgpack.hpp>
 #include <string>
 #include <vector>

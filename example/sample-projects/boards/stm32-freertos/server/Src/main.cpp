@@ -9,11 +9,11 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <stdio.h>
 
 // Include the Transport Header to define the Global Instance + Callback
-#include "../../src/delegate-mq/port/transport/stm32-uart/Stm32UartTransport.h"
+#include "delegate-mq/port/transport/stm32-uart/Stm32UartTransport.h"
 
 // ============================================================================
 // TEST SELECTION (uncomment ONE, or define one when building: the CMake build's

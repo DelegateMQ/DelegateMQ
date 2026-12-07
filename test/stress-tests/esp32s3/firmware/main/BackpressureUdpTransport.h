@@ -7,7 +7,7 @@
 ///        (e.g. ENOBUFS/ENOMEM under full-speed bursts), counting each retry
 ///        so the host AIMD window can also observe Core 0 backpressure.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 

@@ -8,7 +8,7 @@
 /// Signal, ScopedConnection, Thread, and Timer usage -- to show that the
 /// application code is identical across RTOS ports; only DMQ_THREAD changes.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "tx_api.h"
 #include <cstdio>
 #include <cstdlib>

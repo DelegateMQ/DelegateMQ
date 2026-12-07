@@ -46,18 +46,18 @@
 /// One transport per reporter, used only by the reporter: Send() runs on the
 /// reporter's thread.
 
-#include "delegate/DelegateOpt.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/NodePackets.h"
-#include "extras/util/Timer.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/util/RetryMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/NodePackets.h"
+#include "delegate-mq/extras/util/Timer.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
 #if defined(DMQ_DATABUS_TOOLS)
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #endif
-#include "port/transport/common/ITransport.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 #include <array>
 #include <atomic>

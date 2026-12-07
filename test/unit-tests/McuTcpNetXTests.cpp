@@ -16,9 +16,9 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
-#include "delegate/DelegateOpt.h"
-#include "extras/util/Fault.h"
-#include "port/transport/netx-tcp/NetXTcpTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/transport/netx-tcp/NetXTcpTransport.h"
 
 #include <atomic>
 #include <chrono>

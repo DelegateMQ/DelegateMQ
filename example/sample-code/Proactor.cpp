@@ -2,7 +2,7 @@
 /// @brief Implement the proactor design pattern using delegates.
 
 #include "Proactor.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <filesystem>
 #include <fstream>

@@ -13,7 +13,7 @@
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/canvas.hpp>
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #include <iostream>
@@ -24,11 +24,11 @@
 #include <map>
 #include <atomic>
 
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 #ifdef DMQ_DATABUS_TOOLS
 #include "NodeBridge.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #endif
 
 using namespace ftxui;

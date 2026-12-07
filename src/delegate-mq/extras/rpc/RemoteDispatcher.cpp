@@ -1,11 +1,11 @@
 // Needs a real thread port (DMQ_HAS_THREADING) and compiles to nothing on bare
 // metal, so every DelegateMQ source file can be added to a build (see
 // src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_HAS_THREADING)
 
 #include "RemoteDispatcher.h"
-#include "extras/util/TimerDelegate.h"
+#include "delegate-mq/extras/util/TimerDelegate.h"
 
 namespace dmq::rpc {
 

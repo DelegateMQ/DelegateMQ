@@ -8,7 +8,7 @@
 /// (FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2, NuttX, POSIX). A failed check
 /// faults through DMQ_ASSERT_TRUE.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>

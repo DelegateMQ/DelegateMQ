@@ -1,9 +1,9 @@
 #ifndef LINUX_MULTICAST_TRANSPORT_H
 #define LINUX_MULTICAST_TRANSPORT_H
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 
 #include <chrono>
 #include <cstring>

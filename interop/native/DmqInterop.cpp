@@ -23,15 +23,15 @@
 #include <string>
 
 // DelegateMQ core includes
-#include "delegate/IDispatcher.h"  // For DelegateRemoteId and ACK_REMOTE_ID
-#include "delegate/Signal.h"
+#include "delegate-mq/delegate/IDispatcher.h"  // For DelegateRemoteId and ACK_REMOTE_ID
+#include "delegate-mq/delegate/Signal.h"
 
 // Port and Extra includes
-#include "port/transport/common/DmqHeader.h"
-#include "extras/util/NetworkConnect.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/ReliableTransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
 
 #include "DmqInterop.h"
 
@@ -45,17 +45,17 @@
 // socket back to the single remote peer. ZeroMQ's PUB/SUB sockets already fan out to
 // multiple subscribers without OS-level port sharing, so both channels share one type.
 #if defined(DMQ_TRANSPORT_ZEROMQ)
-    #include "port/transport/zeromq/ZeroMqTransport.h"
+    #include "delegate-mq/port/transport/zeromq/ZeroMqTransport.h"
     using SendTransportType = dmq::transport::ZeroMqTransport;
     using RecvTransportType = dmq::transport::ZeroMqTransport;
 #elif defined(DMQ_TRANSPORT_WIN32_UDP)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
-    #include "port/transport/win32-udp/MulticastTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/MulticastTransport.h"
     using SendTransportType = dmq::transport::Win32UdpTransport;
     using RecvTransportType = dmq::transport::MulticastTransport;
 #elif defined(DMQ_TRANSPORT_LINUX_UDP)
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
-    #include "port/transport/linux-udp/MulticastTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
     using SendTransportType = dmq::transport::LinuxUdpTransport;
     using RecvTransportType = dmq::transport::MulticastTransport;
 #else

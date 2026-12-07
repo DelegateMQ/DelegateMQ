@@ -25,8 +25,8 @@
 /// filesystem-like namespace -- two dmq::os::Thread instances must never
 /// collide on the same name. Destroy() closes and unlinks it.
 
-#include "port/os/common/ThreadMsg.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <mqueue.h>
 #include <fcntl.h>
 #include <time.h>

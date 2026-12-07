@@ -91,8 +91,8 @@
 ///   heap otherwise). This fits request/response rates well; for high-rate
 ///   telemetry/streaming, prefer `LatestDelegate` or a persistent `DelegateAsync`.
 
-#include "../../delegate/DelegateAsync.h"
-#include "../../delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
 #include <array>
 #include <chrono>
 #include <cstdint>

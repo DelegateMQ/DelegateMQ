@@ -2,7 +2,7 @@
 /// @brief Implement a dedicated worker thread using AsyncInvoke.
 
 #include "AsyncWorker.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <atomic>
 #include <chrono>

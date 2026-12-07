@@ -1,16 +1,16 @@
 // Compiles to nothing unless DMQ_THREAD_STDLIB is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_STDLIB)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "StdlibThread.h"
 #include <cstdio>
 #include <stdexcept>
-#include "port/os/common/ThreadHooks.h"
-#include "port/os/common/CoreAffinity.h"
-#include "port/os/common/DesktopPriority.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/DesktopPriority.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <new>
 
 #ifdef _WIN32

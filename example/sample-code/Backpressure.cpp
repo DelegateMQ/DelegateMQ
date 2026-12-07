@@ -14,7 +14,7 @@
 /// producer's thread for each one. Choose the policy per queue, on purpose.
 
 #include "Backpressure.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>

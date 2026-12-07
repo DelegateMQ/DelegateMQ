@@ -48,7 +48,7 @@ These classes provide transport-layer reliability (ACKs and Retries) over unreli
 Include these headers when you need specific functionality beyond basic delegates. For example, if you need to schedule a periodic callback:
 
 ```cpp
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 
 dmq::util::Timer myTimer;
 // Use a delegate to receive timer callbacks; store the connection or it disconnects immediately
@@ -62,7 +62,7 @@ dmq::util::Timer::ProcessTimers();
 Or to invoke a function on a specific thread with a 5-second timeout:
 
 ```cpp
-#include "extras/util/AsyncInvoke.h"
+#include "delegate-mq/extras/util/AsyncInvoke.h"
 
 // Fires and waits up to 5s for completion on workerThread
 dmq::util::AsyncInvoke(myWorkerFunc, workerThread, 5s, 123, "hello");

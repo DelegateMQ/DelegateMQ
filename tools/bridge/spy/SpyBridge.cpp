@@ -3,7 +3,7 @@
 // Desktop front end of dmq::databus::SpyReporter.
 
 #include "SpyBridge.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include <iostream>
 
 namespace {

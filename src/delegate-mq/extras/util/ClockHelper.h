@@ -1,7 +1,7 @@
 #ifndef CLOCK_HELPER_H
 #define CLOCK_HELPER_H
 
-#include "../../delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <chrono>
 
 namespace dmq::util {

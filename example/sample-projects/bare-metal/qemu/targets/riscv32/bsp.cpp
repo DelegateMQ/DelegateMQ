@@ -4,7 +4,7 @@
 /// unlike ARM's NVIC, saves nothing automatically on trap entry.
 
 #include "bsp.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cerrno>
 #include <cstdint>
 

@@ -16,7 +16,7 @@
 /// after a newer command doesn't undo it.
 
 #include "MessageBase.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 #include <cstdint>
 
 using sensornode::MessageBase;

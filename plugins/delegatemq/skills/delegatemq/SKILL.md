@@ -30,6 +30,7 @@ These hold in every application. The guide explains each one.
 - **ISRs reach threads only through `dmq::util::IsrDelegate::Post()`**, never an async delegate, `Signal` or DataBus call. Bulk data from an ISR goes through `dmq::util::SpscRing`.
 - **Choose each queue's `FullPolicy`.** The default `FAULT` halts when the queue is full; use `DROP` (with `SetDroppedHandler()`) or `TIMEOUT` for fast or untrusted sources.
 - **DataBus:** one C++ type per topic (a mismatch faults); `Subscribe` with a two-argument `MakeDelegate` plus `&m_thread`, and a handler taking `const T&`. Handle `TIMEOUT` (still retrying) and `OnDeliveryFailed` (gave up) differently.
+- **Includes:** `#include "delegate-mq/DelegateMQ.h"`, and `"delegate-mq/<path>"` for any other library header (a transport, `extras/...`), with the folder holding `delegate-mq/` (`src`) on the include path. DelegateMQ before 3.2.0 used `"DelegateMQ.h"` with `src/delegate-mq` on the path: match the version in the project.
 - **Same options everywhere:** every file that includes DelegateMQ uses the same `DMQ_*` options and RTTI setting.
 - **MCU firmware:** `printf`/`snprintf`, not `std::cout` (one use links ~160–200 KB of iostreams). Set `DMQ_ALLOCATOR` and `DMQ_ASSERTS` and build optimized.
 

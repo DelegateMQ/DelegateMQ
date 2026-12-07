@@ -1,5 +1,5 @@
-#include "DelegateMQ.h"
-#include "extras/dispatcher/RemoteChannel.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/dispatcher/RemoteChannel.h"
 #include "UnitTestCommon.h"
 #include <iostream>
 #include <sstream>

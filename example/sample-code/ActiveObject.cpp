@@ -4,7 +4,7 @@
 /// for more examples.
 
 #include "ActiveObject.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 
 using namespace dmq;

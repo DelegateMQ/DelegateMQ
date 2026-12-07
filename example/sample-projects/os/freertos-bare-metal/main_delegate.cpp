@@ -2,7 +2,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h" 
+#include "delegate-mq/DelegateMQ.h" 
 #include "../../../../test/portable/StartGatePortableTest.h"
 #include "../../../../test/portable/StackPortableTest.h"
 #include "../../../../test/portable/ClockPortableTest.h"

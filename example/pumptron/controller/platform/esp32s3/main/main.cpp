@@ -29,13 +29,13 @@
  * printf() is ESP-IDF's (UART console, 115200).
  */
 
-#include "DelegateMQ.h"
-#include "extras/databus/NetworkNode.h"
-#include "extras/databus/SpyReporter.h"
-#include "extras/databus/SpyLogSink.h"
-#include "extras/util/LogSinks.h"
-#include "extras/databus/NodeReporter.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/Stringifiers.h"

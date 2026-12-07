@@ -11,7 +11,7 @@
 /// the sender wraps it in a ReliableTransport (see sender.h) that resends a
 /// message until the receiver acknowledges it.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 /// The transport class: dmq::transport::LinuxUdpTransport or Win32UdpTransport
 using SampleTransport = dmq::transport::UdpTransport;

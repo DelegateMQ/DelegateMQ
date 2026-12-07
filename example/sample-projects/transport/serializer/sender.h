@@ -5,13 +5,13 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "transport.h"
 #include "data.h"
 #if SAMPLE_ACKS
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
 #include <atomic>
 #endif
 

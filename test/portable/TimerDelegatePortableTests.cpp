@@ -12,7 +12,7 @@
 /// simulation.
 
 #include "PortableTests.h"
-#include "extras/util/TimerDelegate.h"
+#include "delegate-mq/extras/util/TimerDelegate.h"
 #include <iostream>
 #include <atomic>
 #include <chrono>

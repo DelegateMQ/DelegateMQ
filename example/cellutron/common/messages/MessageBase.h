@@ -1,7 +1,7 @@
 #ifndef MESSAGE_BASE_H
 #define MESSAGE_BASE_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 
 namespace cellutron {

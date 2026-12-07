@@ -1,7 +1,7 @@
 #ifndef _SAFETY_SYSTEM_H
 #define _SAFETY_SYSTEM_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "util/Heartbeat.h"
 #include "util/MessageGuard.h"
 #include "util/NetworkTypes.h"

@@ -1,7 +1,7 @@
 #ifndef _GUI_SYSTEM_H
 #define _GUI_SYSTEM_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "util/Heartbeat.h"
 #include "util/NetworkTypes.h"
 #include <atomic>

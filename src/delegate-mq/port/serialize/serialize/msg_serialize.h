@@ -43,7 +43,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
-#include "delegate/DelegateOpt.h"   // DMQ_ASSERT_TRUE, dmq::SERIALIZE_* limits
+#include "delegate-mq/delegate/DelegateOpt.h"   // DMQ_ASSERT_TRUE, dmq::SERIALIZE_* limits
 #include <limits>
 #include <type_traits>
 #if defined(DMQ_NO_RTTI)

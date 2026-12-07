@@ -1,4 +1,4 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <atomic>
 #include <thread>

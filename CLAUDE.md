@@ -19,6 +19,7 @@ The detailed rules are in skills (`.claude/skills/`). Load the matching one befo
 Breaking these fails an MCU build or faults on hardware. Details and exceptions are in `dmq-library` and `dmq-rtos-port`.
 
 - No heap in library internals: no `std::vector`, `std::deque`, `std::unordered_*`, `new`/`delete`. Use `std::array`, `xmap`, `xlist`, `xstring`, `xmake_shared`, and `dmq::Mutex`/`LockGuard`/`Clock`/`IThread` instead of `std::mutex`/`lock_guard`/`chrono` clocks/`thread`. Desktop-only transports and OS ports are exempt.
+- Include library headers as `"delegate-mq/<path>"` (include root `src/`); a bare name only for the same folder, never `../`.
 - Types that `DelegateOpt.h` provides (allocator containers, `dmq::Mutex`/`Clock`, `ByteWriter`/`ByteReader`) are included only through `DelegateOpt.h`, never through their own headers. `dmq::Semaphore` comes from `delegate/Semaphore.h`.
 - Every library `.cpp` self-guards (`DelegateSelect.h`, then `#if` on the `Port.cmake` condition) and is listed in `src/DelegateMQ.cpp` and `Port.cmake`.
 - A capacity, count or timeout an application might tune is a `DMQ_*` macro, never a bare literal.

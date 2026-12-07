@@ -69,8 +69,8 @@
 ///   (e.g. from the SysTick handler with Timer::ProcessTimers()): it would
 ///   call the targets in interrupt context again.
 
-#include "../../delegate/DelegateOpt.h"
-#include "../../delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
 #include <array>
 #include <cstddef>
 #include <new>

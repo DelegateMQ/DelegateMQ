@@ -28,11 +28,11 @@
 ///
 /// Exits 0 and prints "TCP-MCU HOST: ALL TESTS PASSED" when every test passes.
 
-#include "DelegateMQ.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/LinkNode.h"
-#include "extras/databus/ServiceLink.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/ServiceLink.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include "TcpMcuProtocol.h"
 
 #ifdef _WIN32

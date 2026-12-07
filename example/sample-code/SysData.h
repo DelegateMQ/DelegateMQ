@@ -1,7 +1,7 @@
 #ifndef _SYS_DATA_H
 #define _SYS_DATA_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <mutex>
 #include "SysDataTypes.h"
 

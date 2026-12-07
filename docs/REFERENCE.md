@@ -6,7 +6,7 @@ One-page map of everything in DelegateMQ: what each type does, where it lives, a
 - For build setup and CMake / `DelegateMQConfig.h` options, see [BUILD.md](BUILD.md).
 - For application rules (ownership, threads, shutdown order), see [APP-GUIDE.md](APP-GUIDE.md).
 
-Include `"DelegateMQ.h"` to get everything enabled by your build options. Headers marked **explicit include** below are included directly on demand (so they don't pull in unused code or dependencies).
+Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build options. Header paths below are under `delegate-mq/` (include `"delegate-mq/extras/util/Timer.h"`, with `src` on the include path). Headers marked **explicit include** below are included directly on demand (so they don't pull in unused code or dependencies).
 
 ---
 

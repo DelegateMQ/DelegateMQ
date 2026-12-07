@@ -7,7 +7,7 @@
 #ifndef CORTEX_M_SYSTICK_H
 #define CORTEX_M_SYSTICK_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdint>
 
 #define SYST_CSR  (*(volatile uint32_t*)0xE000E010)

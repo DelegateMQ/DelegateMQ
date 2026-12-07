@@ -7,7 +7,7 @@
 /// 
 /// @brief MQTT with remote delegates examples. 
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "../common/data.h"
 

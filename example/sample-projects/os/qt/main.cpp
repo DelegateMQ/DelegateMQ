@@ -12,7 +12,7 @@
 /// main() creates a QCoreApplication, as a Qt program would, but never calls
 /// exec(): the Qt port needs no event loop on the thread that dispatches.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <QCoreApplication>
 #include <cstdio>
 #include <cstdlib>

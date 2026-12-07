@@ -24,7 +24,7 @@
 /// top of the Zephyr scheduler -- there is no truly OS-agnostic way to boot
 /// a CMSIS-RTOS2 application outside of some concrete RTOS.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "cmsis_os2.h"
 #include <zephyr/kernel.h>      // K_THREAD_STACK_DEFINE(): Test 12's application stack
 #include <cstdio>

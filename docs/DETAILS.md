@@ -649,7 +649,7 @@ Per-delegate remote error handling is captured by registering a callback with `D
 Library and application code log through one handler, on every port (`extras/util/Log.h`), so portable code needs no `printf()`, `ESP_LOGI()` or `printk()` of its own:
 
 ```cpp
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 
 dmq::SetLogHandler(&dmq::log::StdioSink);        // or EspLogSink, ZephyrSink, NuttXSink, your own
 DMQ_LOG_INF("Pump", "speed %d rpm", rpm);         // printf-style; also DMQ_LOG_ERR, _WRN, _DBG

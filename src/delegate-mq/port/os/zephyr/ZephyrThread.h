@@ -27,14 +27,14 @@
 ///   holds the thread ready but processing no messages, at any priority, until
 ///   `StartGate::Open()` releases every thread sharing the gate at once.
 
-#include "delegate/IThread.h"
-#include "delegate/UnicastDelegate.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/StartGate.h"
-#include "port/os/common/StackWatermark.h"
-#include "port/os/common/ThreadPriority.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/StackWatermark.h"
+#include "delegate-mq/port/os/common/ThreadPriority.h"
 #include "ZephyrDelegateQueue.h"
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 #include <zephyr/kernel.h>
 #include <memory>
 #include <atomic>

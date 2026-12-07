@@ -16,7 +16,7 @@
 ///          + TIM6 1 kHz HW Timer IRQ -> IsrDelegate + SpscRing<uint32_t, 64>
 ///            -> IsrDrainTask -> IsrWorker
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #include <array>
 #include <cstdint>

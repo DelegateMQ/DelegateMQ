@@ -38,8 +38,8 @@
 #include "soc/spi_periph.h"
 #include "esp_err.h"
 
-#include "port/transport/esp32-uart/Esp32UartTransport.h"
-#include "port/transport/usb-cdc/Esp32UsbSerialJtagTransport.h"
+#include "delegate-mq/port/transport/esp32-uart/Esp32UartTransport.h"
+#include "delegate-mq/port/transport/usb-cdc/Esp32UsbSerialJtagTransport.h"
 
 static constexpr gpio_num_t RS485_DE_GPIO  = GPIO_NUM_6;
 static constexpr gpio_num_t SPI_LOOP_GPIO  = GPIO_NUM_14;

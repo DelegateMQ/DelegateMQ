@@ -15,9 +15,9 @@
 ///     - Pushes seq into lock-free dmq::util::SpscRing<uint32_t, 64> -> Core 1 IsrDrainTask
 ///     - Verifies strict monotonicity, true ISR entry, and Core 1 affinity under full load.
 
-#include "DelegateMQ.h"
-#include "extras/util/IsrDelegate.h"
-#include "extras/util/SpscRing.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/IsrDelegate.h"
+#include "delegate-mq/extras/util/SpscRing.h"
 #include "StressProtocol.h"
 #include "Wifi.h"
 #include "BackpressureUdpTransport.h"

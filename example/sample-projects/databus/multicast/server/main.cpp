@@ -4,7 +4,7 @@
 // This sample demonstrates a distributed publisher using dmq::DataBus
 // over UDP Multicast for one-to-many "Best Effort" distribution.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #include <iostream>

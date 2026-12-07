@@ -1,7 +1,7 @@
 #ifndef _UI_H
 #define _UI_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/RunStatusMsg.h"
 #include "messages/ActuatorStatusMsg.h"
 #include "messages/HeartbeatMsg.h"

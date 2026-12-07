@@ -21,8 +21,8 @@
 /// Both helpers take a copy of the handler when the loop starts, so they can run
 /// after the owning Thread object has been destroyed (a thread that exits itself).
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
 
 namespace dmq::os {
 

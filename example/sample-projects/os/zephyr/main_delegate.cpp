@@ -11,7 +11,7 @@
 /// entry shim: Zephyr calls this file's main() directly on its own
 /// automatically-created main thread once the kernel is up.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <zephyr/kernel.h>
 #include <cstdio>
 #include <cstdlib>

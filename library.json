@@ -38,7 +38,7 @@
     "raspberrypi",
     "native"
   ],
-  "headers": "DelegateMQ.h",
+  "headers": "delegate-mq/DelegateMQ.h",
   "export": {
     "include": [
       "src",
@@ -57,7 +57,7 @@
   },
   "build": {
     "srcDir": "src/delegate-mq",
-    "includeDir": "src/delegate-mq",
+    "includeDir": "src",
     "extraScript": "src/delegate-mq/port/os/common/libstdcxx/pio_atomic_shared_ptr.py",
     "flags": [
       "-std=gnu++17",

@@ -15,7 +15,7 @@
 ///
 /// @see https://github.com/DelegateMQ/DelegateMQ
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <string>
 #include <thread>

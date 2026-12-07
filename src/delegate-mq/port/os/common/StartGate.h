@@ -45,8 +45,8 @@
 /// Supported where `DMQ_HAS_START_GATE` is defined (delegate/DelegateSelect.h):
 /// every thread port (not bare metal, which has no threads).
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/Semaphore.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #include <atomic>
 #include <cstdint>
 #include <optional>

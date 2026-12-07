@@ -6,7 +6,7 @@
 /// Remote ID values must match the DATA_MSG_ID / CMD_MSG_ID constants in
 /// the Python and C# client code.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 namespace SystemTopic {
     // Topic names used on the local DataBus

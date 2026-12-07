@@ -3,7 +3,7 @@
 
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
-#include "port/os/common/SysTickInterpolation.h"
+#include "delegate-mq/port/os/common/SysTickInterpolation.h"
 #include <chrono>
 #include <cstdint>
 

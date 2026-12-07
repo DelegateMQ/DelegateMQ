@@ -30,7 +30,7 @@
 #include "Hal.h"
 #include "SensorMessages.h"
 #include "SensorTopics.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #include <array>
 #include <atomic>

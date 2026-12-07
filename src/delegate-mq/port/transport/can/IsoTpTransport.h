@@ -30,18 +30,18 @@
 ///   `Send()` stops reading while the queue is full; a message that still finds
 ///   it full is dropped and reported (`CAN_ERR_RX_QUEUE_FULL`, `GetRxQueueDropCount()`).
 
-#include "../../../delegate/DelegateOpt.h"
-#include "../../../delegate/UnicastDelegate.h"
-#include "../../../extras/util/Error.h"
-#include "../common/ITransport.h"
-#include "../common/ITransportMonitor.h"
-#include "../common/TransportAck.h"
-#include "../common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/extras/util/Error.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "CanError.h"
 #include "CanFrame.h"
 
 #if defined(DMQ_HAS_SEMAPHORE)
-#include "../../../delegate/Semaphore.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #include <optional>
 #endif
 

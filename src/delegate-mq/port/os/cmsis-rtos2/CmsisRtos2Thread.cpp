@@ -1,14 +1,14 @@
 // Compiles to nothing unless DMQ_THREAD_CMSIS_RTOS2 is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_CMSIS_RTOS2)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "CmsisRtos2Thread.h"
 #include "CmsisRtos2Ticks.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/ThreadHooks.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <cstdio>
 #include <stdexcept>
 #include <new>

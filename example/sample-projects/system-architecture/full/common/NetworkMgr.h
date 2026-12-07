@@ -6,13 +6,13 @@
 #ifndef NETWORK_MGR_H
 #define NETWORK_MGR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "RemoteIds.h"
 #include "AlarmMsg.h"
 #include "DataMsg.h"
 #include "CommandMsg.h"
 #include "ActuatorMsg.h"
-#include "port/transport/zeromq/ZeroMqTransport.h"
+#include "delegate-mq/port/transport/zeromq/ZeroMqTransport.h"
 #include <optional>
 
 /// @brief NetworkMgr sends and receives data using a DelegateMQ transport implemented

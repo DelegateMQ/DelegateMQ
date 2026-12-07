@@ -9,7 +9,7 @@ idf_component_register(
         "${DMQ_ROOT}/src/DelegateMQ.cpp"
     INCLUDE_DIRS
         "${CAN_LOOPBACK_DIR}"
-        "${DMQ_ROOT}/src/delegate-mq"
+        "${DMQ_ROOT}/src"
     REQUIRES
         driver
         esp_driver_gpio

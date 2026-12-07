@@ -1,19 +1,19 @@
 // Compiles to nothing unless DMQ_THREAD_WIN32 is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_WIN32) && !defined(_WIN32)
 #error "DMQ_THREAD_WIN32 is Windows-only. Select another DMQ_THREAD_* port for this target."
 #endif
 #if defined(DMQ_THREAD_WIN32)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "Win32Thread.h"
 #include <cstdio>
 #include <stdexcept>
-#include "port/os/common/ThreadHooks.h"
-#include "port/os/common/CoreAffinity.h"
-#include "port/os/common/DesktopPriority.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/DesktopPriority.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <new>
 
 namespace dmq::os {

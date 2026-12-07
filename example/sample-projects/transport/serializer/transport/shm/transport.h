@@ -19,11 +19,11 @@
 /// receive thread would keep the default timeout and sleep until the peer's
 /// event or semaphore wakes it; see transport/shm-ring.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #if defined(_WIN32)
-#include "port/transport/win32-shm/Win32ShmTransport.h"
+#include "delegate-mq/port/transport/win32-shm/Win32ShmTransport.h"
 #else
-#include "port/transport/linux-shm/LinuxShmTransport.h"
+#include "delegate-mq/port/transport/linux-shm/LinuxShmTransport.h"
 #endif
 
 /// 16 slots of 1 KB each way: room for the most verbose serializer's message

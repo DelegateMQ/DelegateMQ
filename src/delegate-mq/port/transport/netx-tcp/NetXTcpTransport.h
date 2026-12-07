@@ -53,12 +53,12 @@
 ///   with `NX_ENABLE_TCP_KEEPALIVE`, which applies NetX's own timing
 ///   (`NX_TCP_KEEPALIVE_INITIAL`, `_RETRY`, `_RETRIES`) to every TCP socket.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/TransportError.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #include "nx_api.h"
 
 #if (DMQ_TCP_KEEPALIVE_IDLE_S > 0) && !defined(NX_ENABLE_TCP_KEEPALIVE)

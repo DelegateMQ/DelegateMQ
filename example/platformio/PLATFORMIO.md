@@ -131,7 +131,7 @@ build_flags   = -std=gnu++17 -DDMQ_THREAD_FREERTOS
 ```
 
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <STM32FreeRTOS.h>
 
 static void AppTask(void*)

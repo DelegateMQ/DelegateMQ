@@ -20,8 +20,8 @@
 ///     verifies, XOR-transforms (`^ 0xA5`), and re-checksums; the host verifies every
 ///     returned byte and checks that both M7 and M4 stamped the packet.
 
-#include "DelegateMQ.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include "StressProtocol.h"
 
 #include <atomic>

@@ -23,9 +23,9 @@
 /// This class is typically used internally by `DelegateRemote` to finalize a remote 
 /// procedure call before transmission.
 
-#include "delegate/IDispatcher.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransport.h"
+#include "delegate-mq/delegate/IDispatcher.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
 #include <atomic>
 
 namespace dmq {

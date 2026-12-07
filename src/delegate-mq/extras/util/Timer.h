@@ -1,8 +1,8 @@
 #ifndef DMQ_TIMER_H
 #define DMQ_TIMER_H
 
-#include "../../delegate/DelegateOpt.h"
-#include "../../delegate/Signal.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Signal.h"
 #include <atomic>
 #include <list>
 #include <new>

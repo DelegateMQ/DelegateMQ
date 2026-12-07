@@ -5,11 +5,11 @@
 #include "alarms/Alarms.h"
 #include "RemoteConfig.h"
 #include "Constants.h"
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #include "SpyBridge.h"
-#include "extras/databus/SpyLogSink.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include "NodeBridge.h"
 #include <cstdio>
 

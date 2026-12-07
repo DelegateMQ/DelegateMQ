@@ -5,8 +5,8 @@
 /// @brief SRAM4 shared region (0x38000000, non-cacheable on M7) between
 ///        Cortex-M7 and Cortex-M4 for the H755 comms stress test.
 
-#include "DelegateMQ.h"
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include <atomic>
 #include <cstdint>
 

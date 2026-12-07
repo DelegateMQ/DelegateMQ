@@ -14,10 +14,10 @@
 #include <ftxui/component/screen_interactive.hpp>
 
 #include "UdpSocket.h"
-#include "extras/databus/NodePackets.h"
+#include "delegate-mq/extras/databus/NodePackets.h"
 #include "DmqFrame.h"
-#include "port/serialize/serialize/msg_serialize.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 #include <iostream>
 #include <vector>

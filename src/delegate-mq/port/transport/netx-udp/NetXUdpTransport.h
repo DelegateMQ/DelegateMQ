@@ -22,11 +22,11 @@
 /// 3.  **Reliability**: Integrated with `TransportMonitor` for ACKs/Retries.
 /// 4.  **Robustness**: Validates packet allocation and append results to prevent corruption.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include "nx_api.h"
 
 #include <atomic>

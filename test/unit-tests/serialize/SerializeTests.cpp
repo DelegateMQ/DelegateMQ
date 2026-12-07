@@ -9,10 +9,10 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
-#include "port/serialize/serialize/msg_serialize.h"
-#include "port/serialize/serialize/DmqSerializer.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/serialize/serialize/DmqSerializer.h"
 
 #include <cstring>
 #include <cstdint>

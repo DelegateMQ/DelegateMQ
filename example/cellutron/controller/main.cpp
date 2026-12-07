@@ -10,10 +10,10 @@
  * 4. Publishing system status and hardware feedback to the DataBus.
  */
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "util/Logger.h"
 #include "system/System.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include <cstdio>
 #ifndef _WIN32
 #include <unistd.h>

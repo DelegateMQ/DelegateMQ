@@ -30,7 +30,6 @@ set(DMQ_ALLOCATOR "ON")
 
 # Include DelegateMQ setup
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../../src/delegate-mq/DelegateMQ.cmake")
-get_filename_component(DMQ_SRC_DIR "${DMQ_INCLUDE_DIR}" DIRECTORY)
 
 # State machines: active-fsm, fetched by scripts/01_fetch_repos.py into
 # ${DMQ_DEPS_DIR}/active-fsm. Only its state-machine/ folder is used. Point
@@ -148,7 +147,7 @@ target_include_directories(cellutron_controller PRIVATE
     ${CELLUTRON_COMMON_DIR}/messages
     ${ACTIVE_FSM_DIR}/state-machine
     ${DMQ_INCLUDE_DIR}
-    ${DMQ_SRC_DIR}
+    ${DMQ_ROOT_DIR}      # active-fsm still includes the pre-3.2.0 form ("DelegateMQ.h")
     ${SPDLOG_INCLUDE_DIR}
     ${TOOLS_BRIDGE_DIR}/spy
     ${TOOLS_BRIDGE_DIR}/node

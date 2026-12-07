@@ -8,7 +8,7 @@
 /// then a burst of as many calls as the M4's ring holds, sent back to back.
 
 #include "amp.h"
-#include "port/transport/shm-ring/Stm32HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "bsp.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"

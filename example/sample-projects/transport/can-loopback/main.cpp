@@ -27,7 +27,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
-#include "port/transport/can/Stm32FdcanBus.h"
+#include "delegate-mq/port/transport/can/Stm32FdcanBus.h"
 
 extern "C" {
 FDCAN_HandleTypeDef hfdcan1;
@@ -200,7 +200,7 @@ int main()
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
-#include "port/transport/can/Stm32BxcanBus.h"
+#include "delegate-mq/port/transport/can/Stm32BxcanBus.h"
 #include <new>
 
 extern "C" {
@@ -458,7 +458,7 @@ int main()
 #include "driver/gpio.h"
 #include "driver/twai.h"
 #include "esp_err.h"
-#include "port/transport/can/Esp32TwaiBus.h"
+#include "delegate-mq/port/transport/can/Esp32TwaiBus.h"
 
 static void DmqTimerTick(TimerHandle_t)
 {
@@ -510,7 +510,7 @@ extern "C" void app_main(void)
 #include <thread>
 
 #if defined(__linux__)
-#include "port/transport/can/SocketCanBus.h"
+#include "delegate-mq/port/transport/can/SocketCanBus.h"
 #endif
 
 namespace {

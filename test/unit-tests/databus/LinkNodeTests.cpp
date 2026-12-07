@@ -1,4 +1,4 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -12,8 +12,8 @@
 
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
 
-#include "extras/databus/LinkNode.h"
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 
 using namespace dmq;
 using namespace dmq::databus;

@@ -38,7 +38,7 @@ add_executable(${DELEGATE_APP} ${SOURCES} ${DMQ_LIB_SOURCES})
 
 # Precompiled header
 target_precompile_headers(${DELEGATE_APP} PRIVATE
-    "${DMQ_INCLUDE_DIR}/DelegateMQ.h"
+    "${DMQ_ROOT_DIR}/DelegateMQ.h"
 )
 
 # Link libraries

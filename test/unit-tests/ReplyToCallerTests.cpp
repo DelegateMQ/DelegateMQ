@@ -1,7 +1,7 @@
 /// @file ReplyToCallerTests.cpp
 /// @brief Unit tests for dmq::util::ReplyToCaller, ReplyScope, and AsyncRequest.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>

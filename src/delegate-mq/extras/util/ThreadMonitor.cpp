@@ -3,11 +3,11 @@
 // embedded DataBus builds -- see DelegateSelect.h). Otherwise this file
 // compiles to nothing, so it can stay in a build that adds every DelegateMQ
 // source file (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
 
 #include "ThreadMonitor.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #include <array>
 #include <chrono>

@@ -1,9 +1,9 @@
 #ifndef DMQ_TRANSPORT_MONITOR_H
 #define DMQ_TRANSPORT_MONITOR_H
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/Signal.h"
-#include "../../port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include <cstdint>
 #include <array>
 #include <chrono>

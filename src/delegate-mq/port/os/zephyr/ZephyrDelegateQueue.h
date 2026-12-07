@@ -28,7 +28,7 @@
 /// -- it only knows how to move ThreadMsg* pointers through the two queues.
 
 #include <zephyr/kernel.h>
-#include "port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
 #include <memory>
 #include <cstring>
 

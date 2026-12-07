@@ -26,9 +26,9 @@
 #include "timers.h"
 #include "semphr.h"
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
-#include "extras/util/SpscRing.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/SpscRing.h"
 #include "StressProtocol.h"
 
 #include <atomic>

@@ -6,7 +6,7 @@
 /// https://github.com/endurodave/Async-SQLite
 
 #include "AsyncMethodInvocation.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <thread>
 #include <future>

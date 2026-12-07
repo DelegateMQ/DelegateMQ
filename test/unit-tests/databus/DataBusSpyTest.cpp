@@ -1,7 +1,7 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #if defined(DMQ_DATABUS)
-#include "extras/databus/SpyReporter.h"
-#include "extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
 #endif
 #include <condition_variable>
 #include <mutex>

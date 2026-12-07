@@ -1,8 +1,8 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
-#include "extras/util/ReliableTransport.h"
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
 #include <chrono>
 #include <thread>
 

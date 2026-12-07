@@ -13,7 +13,7 @@
 /// UDP/IP code, not the host's network stack. lwIP's options are in
 /// lwipopts.h, next to this file; lwip_init.h starts lwIP.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "lwip_init.h"
 
 /// dmq::transport::UdpTransport from ArmLwipUdpTransport.h

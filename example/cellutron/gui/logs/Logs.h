@@ -1,7 +1,7 @@
 #ifndef _LOGS_H
 #define _LOGS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <string>
 #include <fstream>
 

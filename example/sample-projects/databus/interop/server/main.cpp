@@ -17,15 +17,15 @@
 ///             port 8001 and is ACKed back to the sending client.
 /// Serializer: MessagePack
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 #if defined(_WIN32)
-#include "port/transport/win32-udp/MulticastTransport.h"
+#include "delegate-mq/port/transport/win32-udp/MulticastTransport.h"
 #else
-#include "port/transport/linux-udp/MulticastTransport.h"
+#include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
 #endif
 
 #include <iostream>

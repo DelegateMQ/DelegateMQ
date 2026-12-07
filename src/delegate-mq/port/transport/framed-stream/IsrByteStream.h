@@ -24,11 +24,11 @@
 ///
 /// Needs lock-free 32-bit atomics (any 32-bit MCU).
 
-#include "delegate/AtomicTraits.h"
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/TransportError.h"
+#include "delegate-mq/delegate/AtomicTraits.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #if defined(DMQ_HAS_SEMAPHORE)
-#include "delegate/Semaphore.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #endif
 #include <atomic>
 #include <chrono>

@@ -12,7 +12,7 @@
 /// - Run under AddressSanitizer, the exits also cover the Worker being deleted
 ///   by its own thread before ExitThread() returns.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>

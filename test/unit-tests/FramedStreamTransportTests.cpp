@@ -14,15 +14,15 @@
 ///
 /// @see https://github.com/DelegateMQ/DelegateMQ
 
-#include "DelegateMQ.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/framed-stream/IsrByteStream.h"
-#include "port/transport/rs485/Rs485Transport.h"
-#include "port/transport/spi/SpiTransport.h"
-#include "port/transport/usb-cdc/Stm32UsbCdcTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
+#include "delegate-mq/port/transport/rs485/Rs485Transport.h"
+#include "delegate-mq/port/transport/spi/SpiTransport.h"
+#include "delegate-mq/port/transport/usb-cdc/Stm32UsbCdcTransport.h"
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
-#include "extras/databus/DataBus.h"
-#include "extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
 #endif
 #include "UnitTestCommon.h"
 

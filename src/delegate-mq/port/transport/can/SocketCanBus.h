@@ -33,8 +33,8 @@
 #endif
 
 #include "CanFrame.h"
-#include "../common/ITransport.h"
-#include "../common/TransportError.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 
 #include <linux/can.h>
 #include <linux/can/raw.h>

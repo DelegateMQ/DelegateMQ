@@ -1,7 +1,7 @@
 #ifndef DMQ_ALLOCATOR_H
 #define DMQ_ALLOCATOR_H
 
-#include "../../delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdint>
 #include <cstddef>
 #include <stddef.h>

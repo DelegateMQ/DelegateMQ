@@ -32,21 +32,21 @@ jobs:
     - name: Strict warning check (src/delegate-mq)
       run: |
         cat << 'EOF' > /tmp/dmq_strict_check.cpp
-        #include "DelegateMQ.h"
-        #include "extras/util/LogSinks.h"
-        #include "extras/databus/SpyReporter.h"
-        #include "extras/databus/NodeReporter.h"
-        #include "extras/databus/SpyLogSink.h"
-        #include "extras/databus/ServiceLink.h"
-        #include "extras/util/NetworkConnect.h"
-        #include "port/transport/framed-stream/FramedStreamTransport.h"
-        #include "port/transport/framed-stream/IsrByteStream.h"
-        #include "port/transport/shm-ring/ShmRingTransport.h"
-        #include "port/transport/linux-udp/LinuxUdpTransport.h"
-        #include "port/transport/linux-udp/MulticastTransport.h"
-        #include "port/transport/linux-tcp/LinuxTcpTransport.h"
-        #include "port/transport/linux-uds/LinuxUdsTransport.h"
-        #include "port/transport/linux-shm/LinuxShmTransport.h"
+        #include "delegate-mq/DelegateMQ.h"
+        #include "delegate-mq/extras/util/LogSinks.h"
+        #include "delegate-mq/extras/databus/SpyReporter.h"
+        #include "delegate-mq/extras/databus/NodeReporter.h"
+        #include "delegate-mq/extras/databus/SpyLogSink.h"
+        #include "delegate-mq/extras/databus/ServiceLink.h"
+        #include "delegate-mq/extras/util/NetworkConnect.h"
+        #include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+        #include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
+        #include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
+        #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
+        #include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
+        #include "delegate-mq/port/transport/linux-tcp/LinuxTcpTransport.h"
+        #include "delegate-mq/port/transport/linux-uds/LinuxUdsTransport.h"
+        #include "delegate-mq/port/transport/linux-shm/LinuxShmTransport.h"
         void dmq_strict_touch() {
             dmq::Init();
             dmq::log::InitStdioSink();
@@ -60,7 +60,7 @@ jobs:
         STRICT_FLAGS=(
           -std=c++17 -DDMQ_DATABUS -DDMQ_DATABUS_TOOLS -DDMQ_ALLOCATOR
           -DDMQ_TRANSPORT_NONE -DDMQ_SERIALIZE_SERIALIZE
-          -I src/delegate-mq -c
+          -I src -c
           -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion
           -Wshadow -Wundef -Wformat=2 -Werror
         )

@@ -7,7 +7,7 @@
 ///
 /// @brief ZeroMQ transport (PUB/SUB sockets over TCP).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 using SampleTransport = dmq::transport::ZeroMqTransport;
 

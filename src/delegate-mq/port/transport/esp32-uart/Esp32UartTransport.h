@@ -22,8 +22,8 @@
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
 
 #include <atomic>
 #include <chrono>

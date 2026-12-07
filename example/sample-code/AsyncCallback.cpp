@@ -2,7 +2,7 @@
 /// @brief Examples of receiving asynchronous callbacks on a specific thread.
 /// Demonstrates RAII ScopedConnection lifetime management with Signal.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <memory>
 #include <string>

@@ -30,7 +30,7 @@
 /// Wiring in the application (CM7 uses `HSEM1_IRQHandler`, CM4 uses
 /// `HSEM2_IRQHandler`):
 /// @code
-/// #include "port/transport/shm-ring/Stm32HsemSignal.h"
+/// #include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 ///
 /// static dmq::transport::Stm32HsemSignal s_signal(HSEM_LISTEN_ID, HSEM_PEER_ID);
 ///
@@ -54,7 +54,7 @@
     #error "Stm32HsemSignal: STM32H7 HAL header not found; define DMQ_STM32_HAL_HEADER"
 #endif
 
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>

@@ -1,7 +1,7 @@
 #ifndef _SYS_DATA_NO_LOCK_H
 #define _SYS_DATA_NO_LOCK_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SysDataTypes.h"
 
 /// @brief SysDataNoLock stores common data accessible by any system thread,

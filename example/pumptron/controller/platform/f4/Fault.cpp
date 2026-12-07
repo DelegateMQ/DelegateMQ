@@ -18,7 +18,7 @@
  * platform/f4/CMakeLists.txt (the library's documented override mechanism).
  */
 
-#include "extras/util/Fault.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include "CoreDump.h"
 
 namespace dmq::util {

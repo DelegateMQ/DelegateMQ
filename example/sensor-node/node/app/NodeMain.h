@@ -8,7 +8,7 @@
 
 #include "Hal.h"
 #include "SensorNode.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #include <atomic>
 

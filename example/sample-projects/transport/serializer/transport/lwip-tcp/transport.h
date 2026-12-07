@@ -13,7 +13,7 @@
 /// network stack. lwIP's options are in ../lwip/lwipopts.h (TCP on with
 /// SAMPLE_LWIP_TCP); ../lwip/lwip_init.h starts lwIP.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "lwip_init.h"
 
 /// dmq::transport::TcpTransport from ArmLwipTcpTransport.h

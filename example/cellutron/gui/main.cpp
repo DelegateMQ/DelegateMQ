@@ -12,8 +12,8 @@
 
 #include "system/System.h"
 #include "ui/UI.h"
-#include "extras/util/NetworkConnect.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 
 using namespace cellutron;

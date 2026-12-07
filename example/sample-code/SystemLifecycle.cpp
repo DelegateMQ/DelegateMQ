@@ -15,7 +15,7 @@
 /// them, for work that is pointless once shutting down (a log backlog).
 
 #include "SystemLifecycle.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>

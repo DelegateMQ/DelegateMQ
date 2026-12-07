@@ -25,7 +25,7 @@
  * packets on the application thread, preventing network thread starvation.
  */
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"

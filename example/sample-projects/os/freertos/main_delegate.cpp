@@ -12,7 +12,7 @@
 /// dmq::os::FreeRTOSCriticalSection's task-context path (see
 /// port/os/freertos/FreeRTOSCriticalSection.h) on every tick.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdio>
 #include <cstdlib>
 #include <functional>

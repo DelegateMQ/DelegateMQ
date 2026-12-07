@@ -5,7 +5,7 @@
 // thread, an URGENT message that runs ahead of queued NORMAL ones, and a
 // blocking async-wait call that returns a value from the worker thread.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdarg>
 #include <cstdio>
 

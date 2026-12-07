@@ -1,16 +1,16 @@
 // Compiles to nothing unless DMQ_THREAD_QT is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_QT)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "QtThread.h"
 #include <QCoreApplication>
 #include <stdexcept>
-#include "extras/util/Fault.h"
-#include "port/os/common/CoreAffinity.h"
-#include "port/os/common/DesktopPriority.h"
-#include "port/os/common/ThreadMsg.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/DesktopPriority.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
 #include <new>
 #include <QDebug>
 #include <limits>

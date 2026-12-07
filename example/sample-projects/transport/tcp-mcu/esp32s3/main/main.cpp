@@ -17,10 +17,10 @@
 /// Prints "TCPMCU READY ip=<address>" once both servers listen, then a
 /// statistics line every 5 s.
 
-#include "DelegateMQ.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/LinkNode.h"
-#include "extras/databus/ServiceLink.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/ServiceLink.h"
 #include "TcpMcuProtocol.h"
 #include "Wifi.h"
 

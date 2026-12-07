@@ -52,7 +52,7 @@ jobs:
           -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
           -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
-          -I src/delegate-mq \
+          -I src \
           -isystem example/sample-projects/boards/stm32-freertos/server/Inc \
           -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include \
           -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable \
@@ -75,7 +75,7 @@ jobs:
           src/delegate-mq/port/os/freertos/FreeRTOSThread.cpp
           -mthumb -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_MAX_TIMER_EXPIRED=8
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit
-          -I src/delegate-mq
+          -I src
           -I example/sample-projects/boards/stm32-freertos/server/Inc
           -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include
           -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable
@@ -147,7 +147,7 @@ jobs:
           -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
           -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
-          -I src/delegate-mq \
+          -I src \
           -isystem /tmp/threadx/common/inc \
           -isystem /tmp/threadx/ports/cortex_m4/gnu/inc \
           -o /tmp/threadx_thread.o
@@ -209,7 +209,7 @@ jobs:
           -D__PROGRAM_START=1 \
           -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
           -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
-          -I src/delegate-mq \
+          -I src \
           -isystem /tmp/cmsis/RTOS2/Include \
           -isystem /tmp/cmsis/Core/Include \
           -o /tmp/cmsis_thread.o
@@ -241,9 +241,9 @@ jobs:
     - name: Compile bare-metal Cortex-M0 components and check for banned symbols
       run: |
         cat << 'EOF' > /tmp/m0_check.cpp
-        #include "DelegateMQ.h"
-        #include "port/transport/framed-stream/FramedStreamTransport.h"
-        #include "port/transport/shm-ring/ShmRingTransport.h"
+        #include "delegate-mq/DelegateMQ.h"
+        #include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+        #include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 
         struct DummyStream : public dmq::transport::IByteStream {
             bool Write(const uint8_t*, size_t) override { return true; }
@@ -284,7 +284,7 @@ jobs:
           -DDMQ_TRANSPORT_NONE -DDMQ_SERIALIZE_SERIALIZE -DDMQ_ALLOCATOR
           -c -Os --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit
           -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi
-          -I src/delegate-mq
+          -I src
         )
         arm-none-eabi-g++ /tmp/m0_check.cpp "${M0_FLAGS[@]}" -o /tmp/m0_check.o
         arm-none-eabi-g++ src/delegate-mq/extras/allocator/Allocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_alloc.o

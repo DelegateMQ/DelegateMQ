@@ -40,11 +40,11 @@
 /// 3. **Reliability**: Fully integrated with `TransportMonitor` for ACKs/Retries.
 /// 4. **Endianness**: Uses `htons`/`ntohs` for standard network byte order compatibility.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>

@@ -44,7 +44,7 @@ Diagnostic tools and Terminal User Interface (TUI) dashboards for the DelegateMQ
 In your application initialization, register the threads you want to monitor:
 
 ```cpp
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 
 // ... create your threads ...
 dmq::util::ThreadMonitor::Register(&mySystemThread);
@@ -160,7 +160,7 @@ int main() {
 A board with a network uses the library's `SpyReporter` directly, with its port's UDP transport (no `tools/` code, no iostreams). It reports as its own node, with its own clock:
 
 ```cpp
-#include "extras/databus/SpyReporter.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
 
 static dmq::transport::UdpTransport spyTransport;     // the port's UDP transport
 static dmq::databus::SpyReporter spy;
@@ -358,7 +358,7 @@ NodeBridge::Watch(retryMonitor);       // dmq::util::RetryMonitor
 A board with a network uses the library's `NodeReporter` directly, with its port's UDP transport. Send to the multicast group: `dmq-monitor` and `dmq-thread` share port 9998, and a unicast packet reaches only one of them.
 
 ```cpp
-#include "extras/databus/NodeReporter.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
 
 static dmq::transport::UdpTransport transport;    // the port's UDP transport
 static dmq::databus::NodeReporter reporter;

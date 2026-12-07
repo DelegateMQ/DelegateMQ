@@ -23,11 +23,11 @@
 /// * **Return Value Handling:** Safely retrieves the return value from the target 
 ///   function across thread boundaries.
 
-#include "delegate/DelegateRemote.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/IThread.h"
-#include "delegate/DelegateOpt.h"
-#include "extras/dispatcher/RemoteChannel.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/dispatcher/RemoteChannel.h"
 #include <functional>
 #include <type_traits>
 #include <utility>

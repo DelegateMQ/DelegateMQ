@@ -20,8 +20,8 @@
 ///   first. Single-core schedulers only: on more than one core both may run
 ///   at once.
 
-#include "DelegateMQ.h"
-#include "port/os/common/ThreadPriority.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/os/common/ThreadPriority.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -239,8 +239,7 @@ inline void NativeRejected()
     DMQ_ASSERT_TRUE(WaitForRan(1));
     t.ExitThread();
     dmq::ThisThread::sleep_for(std::chrono::milliseconds(5));
-    printf("PriorityPortableTest: native priority out of range refused, priority unchanged
-");
+    printf("PriorityPortableTest: native priority out of range refused, priority unchanged\n");
 #endif
 }
 

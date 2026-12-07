@@ -9,9 +9,9 @@
 /// - Multi-client SERVER cap & clean disconnect handling
 /// - Close() interrupting a blocked Receive() promptly
 
-#include "delegate/DelegateOpt.h"
-#include "extras/util/Fault.h"
-#include "port/transport/zephyr-tcp/ZephyrTcpTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/transport/zephyr-tcp/ZephyrTcpTransport.h"
 
 #include <atomic>
 #include <chrono>

@@ -32,8 +32,8 @@ The RTOS and bare-metal samples run on a desktop (POSIX/Win32 simulators, `nativ
 ## Setup
 
 - **CMake:** set `DMQ_*` options, add DelegateMQ with `FetchContent` or `add_subdirectory`, then `target_link_libraries(app PRIVATE DelegateMQ::DelegateMQ)`.
-- **Without CMake:** add `src/delegate-mq` to the include path, copy `delegate/DelegateMQConfig_Template.h` to your project as `DelegateMQConfig.h`, select ports there, and compile `src/DelegateMQ.cpp`.
-- Include `"DelegateMQ.h"`.
+- **Without CMake:** add `src` to the include path, copy `delegate/DelegateMQConfig_Template.h` to your project as `DelegateMQConfig.h`, select ports there, and compile `src/DelegateMQ.cpp`.
+- Include `"delegate-mq/DelegateMQ.h"`. Every library header is included with the `delegate-mq/` prefix (`"delegate-mq/port/transport/shm-ring/ShmRingTransport.h"`), from the include root `src`.
 - Pick one OS port (`DMQ_THREAD_*`), and a serializer and transport only if you go remote. Third-party ports need `DMQ_DEPS_DIR`.
 - Use the same options in every file. Keep them in `DelegateMQConfig.h` or project-wide `-D` flags.
 - RTTI is optional (`-fno-rtti` defines `DMQ_NO_RTTI`), but every file that includes DelegateMQ must use the same setting: the two builds lay out classes differently. Without RTTI, a delegate made from a `std::function` object equals only its own copies; keep it to remove it.

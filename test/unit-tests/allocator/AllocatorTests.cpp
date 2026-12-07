@@ -1,13 +1,13 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #ifdef DMQ_ALLOCATOR
 
 #include "UnitTestCommon.h"
-#include "extras/allocator/Allocator.h"
-#include "extras/allocator/xallocator.h"
-#include "extras/allocator/stl_allocator.h"
-#include "extras/allocator/xmake_shared.h"
-#include "extras/allocator/xnew.h"
+#include "delegate-mq/extras/allocator/Allocator.h"
+#include "delegate-mq/extras/allocator/xallocator.h"
+#include "delegate-mq/extras/allocator/stl_allocator.h"
+#include "delegate-mq/extras/allocator/xmake_shared.h"
+#include "delegate-mq/extras/allocator/xnew.h"
 #include <vector>
 #include <map>
 #include <list>

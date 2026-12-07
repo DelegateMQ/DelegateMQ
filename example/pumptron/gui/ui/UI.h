@@ -1,7 +1,7 @@
 #ifndef PUMPTRON_UI_H
 #define PUMPTRON_UI_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/PumpStatusMsg.h"
 #include "messages/TelemetryMsg.h"
 #include "messages/AlarmMsg.h"

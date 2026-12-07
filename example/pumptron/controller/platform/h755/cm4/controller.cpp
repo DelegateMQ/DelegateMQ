@@ -17,17 +17,17 @@
  * that the M7 prints, each line marked [M4], and a fault is recorded there too.
  */
 
-#include "DelegateMQ.h"
-#include "extras/databus/LinkNode.h"
-#include "extras/util/LogSinks.h"
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/Topology.h"
 #include "H755Board.h"
 #include "Shared.h"
-#include "port/transport/shm-ring/Stm32HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"

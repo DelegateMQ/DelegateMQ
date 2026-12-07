@@ -1,7 +1,7 @@
 #ifndef _RPM_SENSOR_H
 #define _RPM_SENSOR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/CentrifugeSpeedMsg.h"
 #include "util/Constants.h"
 #include <atomic>

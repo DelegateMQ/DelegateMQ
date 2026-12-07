@@ -9,7 +9,7 @@
 /// built-in serialize class (no third-party library). Each class derives
 /// from serialize::I and writes/reads its members (data.cpp).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <string>
 #include <vector>
 #include <iostream>

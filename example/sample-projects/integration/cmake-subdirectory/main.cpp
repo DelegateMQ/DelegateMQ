@@ -8,7 +8,7 @@
 /// built works: sync, async and async-wait delegates, a signal, a timer.
 /// Prints ALL TESTS PASSED and returns 0, or returns 1 on the first failure.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>

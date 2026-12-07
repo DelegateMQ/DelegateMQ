@@ -1,7 +1,7 @@
 #ifndef REMOTE_CONFIG_H
 #define REMOTE_CONFIG_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/CentrifugeSpeedMsg.h"
 #include "messages/CentrifugeStatusMsg.h"
 #include "messages/RunStatusMsg.h"

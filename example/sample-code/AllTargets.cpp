@@ -3,7 +3,7 @@
 /// and invoked. 
 
 #include "AllTargets.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <future>
 #include <chrono>

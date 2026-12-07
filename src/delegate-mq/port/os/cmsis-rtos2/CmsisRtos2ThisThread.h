@@ -21,7 +21,7 @@
 #include "CmsisRtos2CriticalSection.h"
 #include "CmsisRtos2Ticks.h"
 #include "CmsisRtos2Clock.h"
-#include "port/os/common/CurrentThreadStorage.h"
+#include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
 namespace dmq::os {

@@ -14,7 +14,7 @@
 // - Publishes a SetpointMsg every 3 seconds, alternating values. The sensor's
 //   readings then drift toward the new setpoint (full round trip).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #include "ShmLink.h"

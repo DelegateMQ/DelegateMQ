@@ -7,7 +7,7 @@
 /// and Signal with RAII ScopedConnection — no RTOS or threading required.
 /// See README.md for project setup instructions.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 // C linkage version (called from C files and by the C++ overload below)
 extern "C" DMQ_NORETURN void FaultHandler(const char* file, unsigned short line)

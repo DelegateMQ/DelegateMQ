@@ -8,7 +8,7 @@
 /// @brief Data classes sent by remote delegate, serialized as JSON with
 /// RapidJSON. Each argument class writes and reads itself with Write()/Read().
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "rapidjson/prettywriter.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"

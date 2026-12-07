@@ -1,10 +1,10 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "UnitTestCommon.h"
-#include "extras/rpc/RemoteDispatcher.h"
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/rpc/RemoteDispatcher.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>

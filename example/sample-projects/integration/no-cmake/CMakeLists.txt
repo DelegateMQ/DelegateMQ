@@ -4,7 +4,7 @@
 # DelegateMQ.cmake and passes no DMQ_* options:
 #
 #   - DelegateMQ is one source file, src/DelegateMQ.cpp.
-#   - src/delegate-mq is on the include path.
+#   - src is on the include path (sources include "delegate-mq/DelegateMQ.h").
 #   - Options come from config/DelegateMQConfig.h, found automatically
 #     because config/ is on the include path.
 #
@@ -19,7 +19,7 @@ set(DMQ_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../../../src")
 
 add_executable(${DELEGATE_APP} main.cpp "${DMQ_SRC}/DelegateMQ.cpp")
 target_compile_features(${DELEGATE_APP} PRIVATE cxx_std_17)   # C++17 or newer
-target_include_directories(${DELEGATE_APP} PRIVATE "${DMQ_SRC}/delegate-mq" config)
+target_include_directories(${DELEGATE_APP} PRIVATE "${DMQ_SRC}" config)
 
 # The default thread port (stdlib) uses std::thread.
 find_package(Threads REQUIRED)

@@ -34,9 +34,9 @@
 /// or `2` (`USBD_FAIL` — aborts immediately). Coalesces each frame into one
 /// USB transfer via `BeginWrite()` / `EndWrite()` for minimal USB packet count.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
-#include "port/transport/framed-stream/IsrByteStream.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
 
 #include <chrono>
 #include <cstddef>

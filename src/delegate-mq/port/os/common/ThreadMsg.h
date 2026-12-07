@@ -14,7 +14,7 @@
 /// signal/slot queued-connection mechanism instead of a ThreadMsg wrapper --
 /// kept as a single shared file here instead of one copy per port directory.
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <memory>
 
 namespace dmq::os {

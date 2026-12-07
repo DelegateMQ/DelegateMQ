@@ -19,7 +19,7 @@
 #include <zephyr/kernel.h>
 #include "ZephyrCriticalSection.h"
 #include "ZephyrClock.h"
-#include "port/os/common/CurrentThreadStorage.h"
+#include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
 namespace dmq::os {

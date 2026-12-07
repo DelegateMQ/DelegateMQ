@@ -1,7 +1,7 @@
 #ifndef ALARM_MSG_H
 #define ALARM_MSG_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 class AlarmMsg : public serialize::I
 {

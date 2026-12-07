@@ -5,7 +5,7 @@
 /// into startup.c's vector table as TIMER0_IRQHandler.
 
 #include "bsp.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdint>
 #include <cstdlib>
 

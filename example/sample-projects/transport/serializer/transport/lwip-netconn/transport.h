@@ -11,7 +11,7 @@
 /// As the lwip build (same lwIP setup: transport/lwip/lwipopts.h and
 /// lwip_init.h), but through lwIP's netconn API instead of its socket API.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "lwip_init.h"
 
 /// dmq::transport::NetconnUdpTransport from ArmLwipNetconnUdpTransport.h

@@ -15,7 +15,7 @@ idf_component_register(
         "${DMQ_ROOT}/test/portable/TimerDelegatePortableTests.cpp"
     INCLUDE_DIRS
         "."
-        "${DMQ_ROOT}/src/delegate-mq"
+        "${DMQ_ROOT}/src"
         "${DMQ_ROOT}/test/portable"
         "${ESP_TESTS_DIR}"
     REQUIRES

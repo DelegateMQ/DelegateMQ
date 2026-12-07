@@ -10,7 +10,7 @@
 ///   - STM32H755 Cortex-M7 (ARMv7E-M, Ethernet/lwIP gateway)
 ///   - STM32H755 Cortex-M4 (ARMv7E-M, shared-memory worker)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdint>
 #include <cstring>
 

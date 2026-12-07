@@ -29,7 +29,7 @@
 ///   on it.
 /// - A failed check faults through DMQ_ASSERT_TRUE.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 namespace PortableTests {
 

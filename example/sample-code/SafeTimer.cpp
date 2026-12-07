@@ -5,7 +5,7 @@
 
 #include "SafeTimer.h"
 #include <iostream>
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 using namespace dmq;
 using namespace dmq::os;

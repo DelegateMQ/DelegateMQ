@@ -15,7 +15,7 @@
 /// With SAMPLE_NETX_TCP (CMake -DNETX_TCP=ON) it is NetXTcpTransport instead:
 /// the Receiver is a TCP server, the Sender connects to it.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 /// The NetX IP instance and packet pool (main_delegate.cpp)
 extern NX_IP g_netxIp;

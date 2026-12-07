@@ -6,7 +6,7 @@
 /// owns its thread and exits it in Stop(), after the producers are done.
 
 #include "ProducerConsumer.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <thread>
 

@@ -1,7 +1,7 @@
 #ifndef ITRANSPORT_MONITOR_H
 #define ITRANSPORT_MONITOR_H
 
-#include "delegate/IDispatcher.h"   // dmq::DelegateRemoteId
+#include "delegate-mq/delegate/IDispatcher.h"   // dmq::DelegateRemoteId
 #include <cstdint>
 
 namespace dmq::transport {

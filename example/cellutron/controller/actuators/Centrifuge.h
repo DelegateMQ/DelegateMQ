@@ -1,9 +1,9 @@
 #ifndef _CENTRIFUGE_H
 #define _CENTRIFUGE_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "StateMachine.h"   // active-fsm
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 
 namespace cellutron {
 namespace actuators {

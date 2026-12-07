@@ -27,9 +27,9 @@
 #include "task.h"
 #include "timers.h"
 
-#include "DelegateMQ.h"
-#include "extras/databus/LinkNode.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/Topology.h"

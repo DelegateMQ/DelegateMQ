@@ -1,4 +1,4 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -7,14 +7,14 @@
 
 #if defined(DMQ_DATABUS)
 
-#include "extras/databus/NetworkNode.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 #if defined(_WIN32) || defined(_WIN64)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
     using NetworkNodeTestTransport = dmq::transport::Win32UdpTransport;
 #elif defined(__linux__)
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
     using NetworkNodeTestTransport = dmq::transport::LinuxUdpTransport;
 #else
     #error "NetworkNodeTests.cpp: no UDP transport available for this platform."

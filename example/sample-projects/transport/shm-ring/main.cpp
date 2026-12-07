@@ -19,12 +19,12 @@
 ///
 /// Exits with status 1 if side A got no telemetry, or a reply didn't match.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #if defined(_WIN32)
-#include "port/transport/win32-shm/Win32ShmTransport.h"
+#include "delegate-mq/port/transport/win32-shm/Win32ShmTransport.h"
 #else
-#include "port/transport/linux-shm/LinuxShmTransport.h"
+#include "delegate-mq/port/transport/linux-shm/LinuxShmTransport.h"
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>

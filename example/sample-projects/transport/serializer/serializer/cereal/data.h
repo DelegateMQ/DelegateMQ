@@ -7,7 +7,7 @@
 ///
 /// @brief Data classes sent by remote delegate, serialized with Cereal.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cereal/types/vector.hpp>
 #include <cereal/types/string.hpp>
 #include <cereal/archives/binary.hpp>

@@ -9,8 +9,8 @@
 /// remote ID below, then the serialized packet.
 
 #include <cstdint>
-#include "delegate/DelegateOpt.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 namespace dmq {
 

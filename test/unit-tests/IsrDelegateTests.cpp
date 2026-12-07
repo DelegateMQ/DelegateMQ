@@ -4,7 +4,7 @@
 /// interrupts by the QEMU samples (bare-metal/qemu, os/freertos-bare-metal,
 /// os/freertos-esp32).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include <atomic>
 #include <chrono>

@@ -20,10 +20,10 @@
 ///   1 ms intervals).
 
 #include "tusb.h"
-#include "delegate/DelegateOpt.h"
-#include "port/transport/framed-stream/FramedStreamTransport.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
 #if defined(DMQ_HAS_SEMAPHORE)
-#include "delegate/Semaphore.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #include <optional>
 #endif
 

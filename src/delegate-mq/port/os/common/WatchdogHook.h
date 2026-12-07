@@ -24,8 +24,8 @@
 /// Included by DelegateMQ.h after the selected thread port, which defines
 /// dmq::os::Thread. Not available on bare metal (DMQ_THREAD_NONE: no threads).
 
-#include "delegate/DelegateOpt.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <atomic>
 
 namespace dmq::os {

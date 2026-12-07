@@ -5,7 +5,7 @@
 // David Lafreniere
 
 #include "xallocator.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <memory>    // For std::allocator and std::allocator_traits
 #include <utility>   // For std::forward
 

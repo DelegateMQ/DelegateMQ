@@ -17,6 +17,10 @@ The full rules behind the one-line list in `CLAUDE.md`, for code under `src/dele
 - `xmake_shared` instead of `std::make_shared` where allocator control matters.
 - Never introduce `std::vector`, `std::deque`, `std::unordered_map`, `std::unordered_set`, or `new`/`delete` in library internals without explicit justification.
 
+## Includes
+
+Every include of another library header names the library folder: `#include "delegate-mq/delegate/DelegateOpt.h"`, from the include root `src/` (CMake's `DMQ_INCLUDE_DIR`, PlatformIO's `includeDir`). A bare name (`"DelegateOpt.h"`) is only for a header in the same folder. Never `"../"`, `"./"`, or a path from `src/delegate-mq` (`"extras/util/Timer.h"`): the generic folder names would collide with an application's own `port/` or `extras/` headers, and a relative path breaks when a file moves. `check_rules.py` (`include-prefix`) enforces it. The same form goes in docs, samples and tests.
+
 ## Conditional Includes — Use `DelegateOpt.h`
 
 Don't `#include` allocator or platform headers directly in library files. `DelegateOpt.h` gates everything behind build options: `DMQ_ALLOCATOR` (`xmap`, `xlist`, `xstring`, `dmq::stl_allocator`, `xnew`, `xmake_shared`), `DMQ_THREAD_*` (OS/mutex/clock), `DMQ_ASSERTS`, `DMQ_STRICT`, `DMQ_FORCE_OPTIMIZE_DEBUG`.
@@ -31,7 +35,7 @@ New allocator-gated type (e.g. `xunordered_map`): header under `extras/allocator
 
 Builds without CMake (including PlatformIO, which compiles every `.cpp` under `src/delegate-mq`) compile either `src/DelegateMQ.cpp` or every `.cpp`, so each library `.cpp` must compile to nothing unless selected:
 
-1. First line of code: `#include "delegate/DelegateSelect.h"`, then `#if <condition>` around the whole file, closed with `#endif // <condition>`, using the same condition `Port.cmake` uses (e.g. `defined(DMQ_THREAD_FREERTOS)`). No `#error` for "not selected". Files compiled on every port (currently only `extras/util/Timer.cpp`) need no guard.
+1. First line of code: `#include "delegate-mq/delegate/DelegateSelect.h"`, then `#if <condition>` around the whole file, closed with `#endif // <condition>`, using the same condition `Port.cmake` uses (e.g. `defined(DMQ_THREAD_FREERTOS)`). No `#error` for "not selected". Files compiled on every port (currently only `extras/util/Timer.cpp`) need no guard.
 2. Add the file to `src/DelegateMQ.cpp`.
 3. Keep `Port.cmake`'s source list in step.
 

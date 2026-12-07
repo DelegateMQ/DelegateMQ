@@ -8,7 +8,7 @@
 /// side B of the desktop sample transport/shm-ring.
 
 #include "amp.h"
-#include "port/transport/shm-ring/Stm32HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"

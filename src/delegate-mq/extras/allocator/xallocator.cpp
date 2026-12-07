@@ -1,11 +1,11 @@
 // Compiles to nothing unless DMQ_ALLOCATOR is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_ALLOCATOR)
 
 #include "Allocator.h"
 #include "xallocator.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdio>
 #include <cstring>
 #include <mutex>

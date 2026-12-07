@@ -6,8 +6,8 @@
 #ifndef SPY_BRIDGE_H
 #define SPY_BRIDGE_H
 
-#include "DelegateMQ.h"
-#include "extras/databus/SpyReporter.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
 #include "../../net/UdpSocketTransport.h"
 #include <string>
 #include <memory>

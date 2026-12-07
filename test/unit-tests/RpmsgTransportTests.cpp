@@ -1,7 +1,7 @@
 // Unit tests for OpenAmpRpmsgTransport (mock OpenAMP endpoint, all platforms)
 // and LinuxRpmsgTransport (socketpair fd on Linux).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 // Provide a minimal in-memory OpenAMP endpoint mock so OpenAmpRpmsgTransport
 // is exercised on desktop (Windows & Linux) without requiring libmetal/OpenAMP.
@@ -52,10 +52,10 @@ static inline int rpmsg_send(struct rpmsg_endpoint* ept, const void* data, int l
     return len;
 }
 
-#include "port/transport/openamp-rpmsg/OpenAmpRpmsgTransport.h"
+#include "delegate-mq/port/transport/openamp-rpmsg/OpenAmpRpmsgTransport.h"
 
 #if defined(__linux__)
-#include "port/transport/linux-rpmsg/LinuxRpmsgTransport.h"
+#include "delegate-mq/port/transport/linux-rpmsg/LinuxRpmsgTransport.h"
 #include <sys/socket.h>
 #endif
 

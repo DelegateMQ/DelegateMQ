@@ -12,13 +12,13 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 
 #if defined(_WIN32)
-#include "port/transport/win32-shm/Win32ShmTransport.h"
+#include "delegate-mq/port/transport/win32-shm/Win32ShmTransport.h"
 #elif defined(__linux__)
-#include "port/transport/linux-shm/LinuxShmTransport.h"
+#include "delegate-mq/port/transport/linux-shm/LinuxShmTransport.h"
 #endif
 
 #include <atomic>
