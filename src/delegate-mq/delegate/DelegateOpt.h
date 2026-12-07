@@ -545,6 +545,10 @@ namespace dmq
     /// Override via DMQ_SEQ_HISTORY_EXPIRY_MS in delegatemqconfig.h.
     inline constexpr Duration SEQ_HISTORY_EXPIRY = std::chrono::milliseconds(DMQ_SEQ_HISTORY_EXPIRY_MS);
 
+    /// @brief Duplicate-detection history depth per remote Participant.
+    /// Override via DMQ_SEQ_HISTORY_SIZE in delegatemqconfig.h.
+    inline constexpr size_t SEQ_HISTORY_SIZE = DMQ_SEQ_HISTORY_SIZE;
+
     /// @brief Default node ID sent in every DmqHeader (0 = unset).
     /// Override via DMQ_NODE_ID in delegatemqconfig.h.
     static_assert(DMQ_NODE_ID >= 0 && DMQ_NODE_ID <= 255, "DMQ_NODE_ID must be 0-255");

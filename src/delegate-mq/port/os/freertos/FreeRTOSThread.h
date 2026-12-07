@@ -167,7 +167,9 @@ public:
     /// Set the FreeRTOS Task Priority.
     /// Can be called before or after CreateThread().
     /// @param priority FreeRTOS priority level (0 to configMAX_PRIORITIES-1)
-    void SetThreadPriority(int priority);
+    /// @return false if priority is out of range (FreeRTOS would clamp it to
+    /// configMAX_PRIORITIES-1); nothing is changed then.
+    bool SetThreadPriority(int priority);
 
     /// Optional: Provide a static buffer for the task stack to avoid Heap usage.
     /// The task's control block is then in this object (xTaskCreateStatic()).

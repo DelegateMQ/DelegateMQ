@@ -134,6 +134,11 @@
 // #define DMQ_XALLOC_POOL_64     8
 // #define DMQ_XALLOC_POOL_128    4
 
+/// DMQ_ALLOCATOR without static pools: max number of distinct block sizes
+/// (one bucket per power-of-two size). Most applications use 8-12; raise it
+/// only if xallocator faults at runtime.
+#define DMQ_XALLOCATOR_MAX_ALLOCATORS   15
+
 /// Max number of threads that can be registered with the watchdog.
 #define DMQ_MAX_WATCHDOG_THREADS        16
 
@@ -222,6 +227,11 @@
 
 /// Default per-message ACK timeout (seconds) for TransportMonitor.
 #define DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC 2
+
+/// Max unacknowledged messages a TransportMonitor tracks at once. Past it,
+/// a new message isn't tracked: Add() fails,
+/// OnCapExceeded fires and the error hook gets CAP_EXCEEDED.
+#define DMQ_TRANSPORT_MONITOR_MAX_PENDING 100
 
 /// Largest serialized message (payload bytes) a remote delegate can send; a
 /// larger one fails with ERR_MESSAGE_TOO_LARGE before anything is allocated.

@@ -143,10 +143,14 @@ struct LwipSocketApi
         int idle = dmq::TCP_KEEPALIVE_IDLE_S;
         int intvl = dmq::TCP_KEEPALIVE_INTERVAL_S;
         int cnt = dmq::TCP_KEEPALIVE_COUNT;
-        (void)lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
-        (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-        (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-        (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+        // Asked for with DMQ_TCP_KEEPALIVE_IDLE_S: a connection without it can't
+        // detect a dead peer, so a refusal is logged (the connection still works)
+        const bool ok = lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) == 0
+            && lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) == 0
+            && lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl)) == 0
+            && lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt)) == 0;
+        if (!ok)
+            DMQ_LOG_WRN("ArmLwipTcpTransport", "TCP keepalive not set on socket %d", fd);
 #else
         (void)fd;
 #endif

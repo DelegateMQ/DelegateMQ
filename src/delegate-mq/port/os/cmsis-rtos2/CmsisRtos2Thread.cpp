@@ -264,14 +264,20 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
+bool CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
 {
     m_priority = priority;
 
     // If the thread is already running, update it live
     if (m_thread != NULL) {
-        osThreadSetPriority(m_thread, m_priority);
+        const osStatus_t status = osThreadSetPriority(m_thread, m_priority);
+        if (status != osOK) {
+            DMQ_LOG_WRN("CmsisRtos2Thread", "%s: priority %d rejected (osStatus %d)",
+                THREAD_NAME.c_str(), static_cast<int>(m_priority), static_cast<int>(status));
+            return false;
+        }
     }
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -285,8 +291,7 @@ bool CmsisRtos2Thread::SetPriority(ThreadPriority band, int step)
         { osPriorityLow, osPriorityLow4, osPriorityBelowNormal, osPriorityNormal,
           osPriorityAboveNormal, osPriorityHigh, osPriorityRealtime },
         osPriorityLow, osPriorityRealtime7 };
-    SetThreadPriority(static_cast<osPriority_t>(detail::PriorityToNative(BANDS, band, step)));
-    return true;
+    return SetThreadPriority(static_cast<osPriority_t>(detail::PriorityToNative(BANDS, band, step)));
 }
 
 //----------------------------------------------------------------------------

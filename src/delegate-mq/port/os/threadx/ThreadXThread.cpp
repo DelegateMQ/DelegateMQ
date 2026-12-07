@@ -234,15 +234,21 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void ThreadXThread::SetThreadPriority(UINT priority)
+bool ThreadXThread::SetThreadPriority(UINT priority)
 {
     m_priority = priority;
 
     // If the thread is already running, update it live
     if (m_thread.tx_thread_id != 0) {
         UINT oldPriority;
-        tx_thread_priority_change(&m_thread, m_priority, &oldPriority);
+        const UINT status = tx_thread_priority_change(&m_thread, m_priority, &oldPriority);
+        if (status != TX_SUCCESS) {
+            DMQ_LOG_WRN("ThreadXThread", "%s: priority %u rejected (status %u)",
+                THREAD_NAME.c_str(), static_cast<unsigned>(m_priority), static_cast<unsigned>(status));
+            return false;
+        }
     }
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -253,8 +259,7 @@ bool ThreadXThread::SetPriority(ThreadPriority band, int step)
     // 0 is most urgent: IDLE at TX_MAX_PRIORITIES - 1, TIME_CRITICAL at 0
     const int least = static_cast<int>(TX_MAX_PRIORITIES) - 1;
     const auto bands = detail::SpreadPriorityBands(least, least / 2, 0);
-    SetThreadPriority(static_cast<UINT>(detail::PriorityToNative(bands, band, step)));
-    return true;
+    return SetThreadPriority(static_cast<UINT>(detail::PriorityToNative(bands, band, step)));
 }
 
 //----------------------------------------------------------------------------

@@ -123,7 +123,9 @@ public:
 
     /// Set the Zephyr Priority.
     /// Can be called before or after CreateThread().
-    void SetThreadPriority(int priority);
+    /// @return true (k_thread_priority_set() has no failure result); bool
+    /// for the same signature as the other ports.
+    bool SetThreadPriority(int priority);
 
     dmq::xstring GetThreadName() { return THREAD_NAME; }
 

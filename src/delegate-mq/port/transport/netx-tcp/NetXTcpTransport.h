@@ -698,6 +698,7 @@ private:
 
         bool report = false;
         bool server = false;
+        UINT relistenStatus = NX_SUCCESS;
         tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
         if (m_socketCreated) {
             report = m_connected && !m_closing.load(std::memory_order_acquire);
@@ -717,7 +718,10 @@ private:
                     m_spareListening = false;
                     m_spareInProgress = false;
                 } else if (m_listening) {
-                    (void)nx_tcp_server_socket_relisten(m_ip, m_port, m_active);
+                    // NX_CONNECTION_PENDING: a peer is already waiting, fine
+                    relistenStatus = nx_tcp_server_socket_relisten(m_ip, m_port, m_active);
+                    if (relistenStatus == NX_CONNECTION_PENDING)
+                        relistenStatus = NX_SUCCESS;
                 }
             }
         }
@@ -726,6 +730,13 @@ private:
         // Logged with m_mutex released (a log sink may lock or dispatch)
         if (report) {
             DMQ_LOG_WRN("NetXTcpTransport", "peer disconnected%s", server ? ", listening again" : "");
+        }
+        if (relistenStatus != NX_SUCCESS) {
+            // The server accepts no new peer until Create() runs again
+            DMQ_LOG_ERR("NetXTcpTransport", "relisten failed (status 0x%x): not accepting connections",
+                        static_cast<unsigned>(relistenStatus));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED,
+                             static_cast<int>(relistenStatus), 0, 0, "NetXTcpTransport");
         }
         return server ? RECEIVE_NO_DATA : -2;
     }

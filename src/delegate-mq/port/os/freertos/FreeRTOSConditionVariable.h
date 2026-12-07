@@ -29,7 +29,7 @@ namespace dmq::os {
 #endif
             
             // Without static allocation: the FreeRTOS heap ran out
-            configASSERT(m_sem != NULL);
+            DMQ_ASSERT_TRUE(m_sem != NULL);
         }
 
         ~FreeRTOSConditionVariable() 
@@ -79,7 +79,7 @@ namespace dmq::os {
 
                 // Wait indefinitely
                 BaseType_t ret = xSemaphoreTake(m_sem, portMAX_DELAY);
-                configASSERT(ret == pdTRUE);
+                DMQ_ASSERT_TRUE(ret == pdTRUE);
 
                 if (!lock.owns_lock())
                     lock.lock();

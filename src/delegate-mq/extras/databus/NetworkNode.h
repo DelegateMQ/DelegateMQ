@@ -57,6 +57,7 @@
 #include "extras/util/Timer.h"
 #include "extras/util/TimerDelegate.h"
 #include "extras/util/Fault.h"
+#include "port/transport/common/TransportError.h"
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -627,35 +628,16 @@ public:
                         node.retryMonitor.Init(node.rawTransport, node.transportMonitor);
                         node.reliableTransport.Init(node.rawTransport, node.retryMonitor);
 
-                        dmq::xstring peerName(truncName);
+                        node.hooks.owner = this;
+                        node.hooks.name = truncName;
                         node.capConn = node.transportMonitor.OnCapExceeded.Connect(
-                            dmq::MakeDelegate([this, peerName](size_t n) {
-                                DMQ_LOG_WRN("NetworkNode", "[%s] cap exceeded (%lu unacked messages)",
-                                       peerName.c_str(), static_cast<unsigned long>(n));
-                                this->OnPeerCapExceeded(peerName, n);
-                            }));
+                            dmq::MakeDelegate(&node.hooks, &PeerHooks::CapExceeded));
                         node.pendingConn = node.transportMonitor.OnPendingExceeded.Connect(
-                            dmq::MakeDelegate([this, peerName](size_t n) {
-                                DMQ_LOG_WRN("NetworkNode", "[%s] pending exceeded (%lu entries remain)",
-                                       peerName.c_str(), static_cast<unsigned long>(n));
-                                this->OnPeerPendingExceeded(peerName, n);
-                            }));
+                            dmq::MakeDelegate(&node.hooks, &PeerHooks::PendingExceeded));
                         node.deliveryFailedConn = node.retryMonitor.OnDeliveryFailed.Connect(
-                            dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq) {
-                                DMQ_LOG_ERR("NetworkNode", "[%s] delivery failed id=%u seq=%u (retries exhausted)",
-                                       peerName.c_str(), id, seq);
-                                this->OnDeliveryFailed(peerName, id, seq);
-                            }));
+                            dmq::MakeDelegate(&node.hooks, &PeerHooks::DeliveryFailed));
                         node.sendStatusConn = node.transportMonitor.OnSendStatus.Connect(
-                            dmq::MakeDelegate([this, peerName](dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
-                                // Only TIMEOUT is print-worthy here -- SUCCESS fires on every
-                                // acked RELIABLE message and would flood the log under normal load.
-                                if (status == TransportMonitor::Status::TIMEOUT) {
-                                    DMQ_LOG_WRN("NetworkNode", "[%s] send TIMEOUT id=%u seq=%u (retry pending)",
-                                           peerName.c_str(), id, seq);
-                                }
-                                this->OnPeerSendStatus(peerName, id, seq, status);
-                            }));
+                            dmq::MakeDelegate(&node.hooks, &PeerHooks::SendStatus));
 
                         node.reliableParticipant   = dmq::xmake_shared<Participant>(node.reliableTransport);
                         node.unreliableParticipant = dmq::xmake_shared<Participant>(node.rawTransport);
@@ -681,6 +663,7 @@ public:
                         node.up = false;
                         node.heard = false;
                         node.hbFailing = false;
+                        node.ackRecvFailing = false;
                         node.active = true;
                         m_peerCount++;
 
@@ -937,6 +920,8 @@ private:
         size_t eventCount = 0;
         std::array<HeartbeatFailEvent, MaxPeers> hbFails{};
         size_t hbFailCount = 0;
+        std::array<HeartbeatFailEvent, MaxPeers> ackFails{};   // name + Receive() rc
+        size_t ackFailCount = 0;
         uint32_t hbTimeoutMs = 0;
         {   // m_mutex held: ACK drain, heartbeats, peer states, monitors
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -954,7 +939,19 @@ private:
             for (int k = 0; k < MAX_WORK; ++k) {
                 dmq::transport::DmqHeader ackHeader;
                 dmq::ByteReader ackStream;
-                if (peer.rawTransport.Receive(ackStream, ackHeader) != 0) break;
+                const int rc = peer.rawTransport.Receive(ackStream, ackHeader);
+                if (rc < 0) {
+                    // A socket error, not an idle timeout: reported once when it
+                    // starts (after m_mutex). ACKs from this peer are lost meanwhile.
+                    if (!peer.ackRecvFailing && !peer.removing) {
+                        std::memcpy(ackFails[ackFailCount].name, peer.name, sizeof(peer.name));
+                        ackFails[ackFailCount++].rc = rc;
+                    }
+                    peer.ackRecvFailing = true;
+                    break;
+                }
+                peer.ackRecvFailing = false;
+                if (rc != 0) break;   // RECEIVE_NO_DATA
                 // Only this peer ACKs to this socket: it is alive
                 peer.heard = true;
                 peer.lastAckMs = nowMs;
@@ -1007,6 +1004,12 @@ private:
         // Logged and emitted with m_mutex released (handlers may call this node)
         for (size_t i = 0; i < hbFailCount; ++i)
             detail::ReportHeartbeatFailed("NetworkNode", hbFails[i].name, hbFails[i].rc);
+        for (size_t i = 0; i < ackFailCount; ++i) {
+            DMQ_LOG_ERR("NetworkNode", "[%s] ACK socket receive failed (%d): ACKs from this peer are lost",
+                        ackFails[i].name, ackFails[i].rc);
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, dmq::transport::TRANSPORT_ERR_RECV_FAILED,
+                             ackFails[i].rc, 0, 0, "NetworkNode");
+        }
         for (size_t i = 0; i < eventCount; ++i) {
             if (events[i].up)
                 DMQ_LOG_INF("NetworkNode", "[%s] peer up", events[i].name);
@@ -1026,11 +1029,46 @@ private:
     //   retryMonitor    refs rawTransport  + transportMonitor
     //   reliableTransport refs rawTransport + retryMonitor
     // -----------------------------------------------------------------------
+    /// A peer's handlers for its TransportMonitor/RetryMonitor signals: they log
+    /// and re-raise them on this node's per-peer signals with the peer's name.
+    /// Bound with MakeDelegate(&hooks, &PeerHooks::...), so connecting them
+    /// allocates no std::function closure. Lives in its RemoteNode (never relocates).
+    struct PeerHooks {
+        NetworkNode* owner = nullptr;
+        dmq::xstring name;      // set in AddPeer() before the handlers connect
+
+        void CapExceeded(size_t n) {
+            DMQ_LOG_WRN("NetworkNode", "[%s] cap exceeded (%lu unacked messages)",
+                   name.c_str(), static_cast<unsigned long>(n));
+            owner->OnPeerCapExceeded(name, n);
+        }
+        void PendingExceeded(size_t n) {
+            DMQ_LOG_WRN("NetworkNode", "[%s] pending exceeded (%lu entries remain)",
+                   name.c_str(), static_cast<unsigned long>(n));
+            owner->OnPeerPendingExceeded(name, n);
+        }
+        void DeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq) {
+            DMQ_LOG_ERR("NetworkNode", "[%s] delivery failed id=%u seq=%u (retries exhausted)",
+                   name.c_str(), id, seq);
+            owner->OnDeliveryFailed(name, id, seq);
+        }
+        void SendStatus(dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
+            // Only TIMEOUT is print-worthy here -- SUCCESS fires on every
+            // acked RELIABLE message and would flood the log under normal load.
+            if (status == TransportMonitor::Status::TIMEOUT) {
+                DMQ_LOG_WRN("NetworkNode", "[%s] send TIMEOUT id=%u seq=%u (retry pending)",
+                       name.c_str(), id, seq);
+            }
+            owner->OnPeerSendStatus(name, id, seq, status);
+        }
+    };
+
     struct RemoteNode {
         Transport         rawTransport;
         TransportMonitor  transportMonitor;
         RetryMonitor      retryMonitor;        // Init(rawTransport, transportMonitor)
         ReliableTransport reliableTransport;   // Init(rawTransport, retryMonitor)
+        PeerHooks         hooks;               // handlers behind the four connections below
         dmq::ScopedConnection capConn;
         dmq::ScopedConnection pendingConn;
         dmq::ScopedConnection deliveryFailedConn;
@@ -1045,6 +1083,7 @@ private:
         bool heard = false;                 // an ACK arrived since AddPeer()
         uint32_t lastAckMs = 0;             // detail::LinkNowMs() of the last ACK
         bool hbFailing = false;             // the last heartbeat send failed (reported once)
+        bool ackRecvFailing = false;        // the ACK socket's Receive() is failing (reported once)
         char name[48] = {};
     };
 

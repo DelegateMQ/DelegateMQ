@@ -23,7 +23,7 @@ Don't `#include` allocator or platform headers directly in library files. `Deleg
 
 New allocator-gated type (e.g. `xunordered_map`): header under `extras/allocator/`, include it in `DelegateOpt.h`'s `#ifdef DMQ_ALLOCATOR` block, add a `std::*` fallback alias in the `#else` block, reference it in library code with no direct include.
 
-**Types `DelegateOpt.h` provides reach library code only through it**: the allocator containers, the port types (`dmq::Mutex`, `dmq::Semaphore`, `dmq::Clock`, ...) and the byte buffers (`dmq::ByteWriter`, `dmq::ByteReader`). A library header includes `DelegateOpt.h`, never the type's own header (a recurring mistake; it breaks when that header depends on something `DelegateOpt.h` defines first, e.g. `ByteWriter` stores an `xstring`). A new such type gets its own header, included from `DelegateOpt.h` after its dependencies, and doesn't include `DelegateOpt.h` back.
+**Types `DelegateOpt.h` provides reach library code only through it**: the allocator containers, the port types (`dmq::Mutex`, `dmq::Clock`, ...) and the byte buffers (`dmq::ByteWriter`, `dmq::ByteReader`). Exception: `dmq::Semaphore` comes from `delegate/Semaphore.h`, which includes `DelegateOpt.h` itself and defines the generic class when the port has no native one (`DMQ_HAS_NATIVE_SEMAPHORE`); include it under `#if defined(DMQ_HAS_SEMAPHORE)`. A library header includes `DelegateOpt.h`, never the type's own header (a recurring mistake; it breaks when that header depends on something `DelegateOpt.h` defines first, e.g. `ByteWriter` stores an `xstring`). A new such type gets its own header, included from `DelegateOpt.h` after its dependencies, and doesn't include `DelegateOpt.h` back.
 
 `DelegateOpt.h` selects; it doesn't implement: conditional includes, `using` aliases, `inline constexpr` constants and adapters of a few lines. Anything larger goes in its own header under `port/` (`port/os/<os>/`, shared: `port/os/common/`) or `extras/`, and `DelegateOpt.h` includes it and adds the alias (e.g. `dmq::os::FreeRTOSMutex` → `dmq::Mutex`).
 
@@ -66,7 +66,8 @@ Rules:
 - Soft operational errors (serialization failure, dispatch timeout): `dmq::DelegateError` + `SetErrorHandler`.
 - **Report-then-fault**: when a hard fault has an existing soft-error channel nearby (`SetErrorHandler`/`SubscribeError`/a `Signal`), report through it immediately before the fault. Reference: `DataBus.h`'s `ERR_TYPE_MISMATCH` sites and `InternalAddParticipant`'s `ERR_CAPACITY_EXCEEDED`. Don't invent a channel just for this.
 - In `extern "C"` functions use `DMQ_ASSERT`/`DMQ_ASSERT_TRUE`, not `BAD_ALLOC()`: MSVC `/EHc` assumes they never throw (warning C4297 in `xallocator.cpp`).
-- No `try`/`catch` in library internals. Exception: OS thread dispatch loops catch generic exceptions, `std::bad_alloc`, `std::invalid_argument` and `std::runtime_error`.
+- No `try`/`catch` in library internals. Exceptions: OS thread dispatch loops catch generic exceptions, `std::bad_alloc`, `std::invalid_argument` and `std::runtime_error`; and code inside `#if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)` (the `#else` of the usual `#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)`) may catch to turn a failure into `BAD_ALLOC()`, an error code or a cleanup before rethrow (`Delegate.h`, `MulticastDelegate.h`, `DelegateRemote.h`, `xnew.h`, `DataBus.h`). Nothing of it compiles with `DMQ_ASSERTS`.
+- OS port primitives (`port/os/<os>/*Mutex.h`, `*Semaphore.h`, `*ConditionVariable.h`) check creation with `DMQ_ASSERT_TRUE`, never `assert` (gone under `NDEBUG`) or the RTOS's own `configASSERT`/`__ASSERT` (often defined empty): a failed create otherwise leaves a null handle that a later `lock()` skips. `DelegateOpt.h` includes these headers before it defines `BAD_ALLOC()`, so they can't use it; it includes `Fault.h` ahead of them for `DMQ_ASSERT_TRUE`.
 
 ## `XALLOCATOR` Macro
 
@@ -97,6 +98,11 @@ The remote path carries bytes in `dmq::ByteWriter` (serializers write, transport
 - DataBus errors: `DataBus::SubscribeError` (global), `Participant::SubscribeError` (per node). `InternalReportError` stays private.
 - Status that isn't `DelegateError`-shaped (delivery/backpressure health) gets its own `dmq::Signal<Sig>` member (`TransportMonitor::OnCapExceeded`/`OnPendingExceeded`, `RetryMonitor::OnDeliveryFailed`, `NetworkNode::OnDeliveryFailed`/`OnPeerCapExceeded`/`OnPeerPendingExceeded`). For low-level single-owner types (a per-thread hook) prefer a `Delegate`/`UnicastDelegate` member (`SetXHandler`): cheaper in flash.
 - **A default that can stall a thread or drop a message must say so.** Silent behavior that looks like a bug cost the most time when building applications (a 2 s socket timeout stalling a polling thread, duplicates dropped without a trace, a `char*` copied as one character). In order: make the misuse impossible (`static_assert`, a type that can't express it), make it loud (error code, counter plus a `Signal` such as `Participant::OnDuplicateDropped`, a fault), then document it (`@note` at the API, then "Pitfalls" in `docs/APP-GUIDE.md` and `llms.txt`). Never drop a message, skip a call or truncate data without a report.
+- **Every failure the library detects reaches the application.** Not only lost messages: a failed OS call (create, priority, queue post), a failed driver or network-stack call, a full routing table, a setting that didn't take. Pick the channel by what the caller can do about it:
+  - The caller can react at once: return it (`bool`, an error code, `std::optional`), and don't return success when the call failed (`SetPriority()` returning `true` after `pthread_setschedparam()` failed is the bug this rule exists for).
+  - It happens later or on another thread: `dmq::ReportError(source, code, ...)` (`extras/util/Error.h`, reaches `dmq::SetErrorHandler`), plus a `DMQ_LOG_*` line, rate-limited if it can repeat.
+  - The object can't work at all (a mutex that didn't create): fault (`DMQ_ASSERT_TRUE`).
+- **Ignoring a result is a decision, written down.** `(void)call()` or a bare call whose result is dropped needs one of: failure is impossible or harmless here (unlock of a mutex this thread holds, giving a binary semaphore that's already given, a warm-up call), or it is reported elsewhere (a rejected `DispatchDelegate()` is reported by the thread's dropped handler). Say which in a comment on that line unless it's one of the obvious cases just listed. A best-effort socket option the transport works without (`TCP_NODELAY`) may be logged once instead of reported.
 - Retry status (`TransportMonitor::OnSendStatus`, `Status::TIMEOUT`, may repeat while retrying) and final failure (`RetryMonitor::OnDeliveryFailed`, once) stay separate signals.
 
 ## Encapsulation
@@ -113,10 +119,12 @@ Keep implementation details (`GetRemoteId`, `GetTopicName`, internal helpers) `p
 
 ## Lambdas in Library Internals
 
-Library internals and middleware glue avoid capturing lambdas: `MakeDelegate()` stores a lambda in a `std::function`, and a capture past its small-buffer size is a hidden heap allocation.
-- Bind a private member function with `dmq::MakeDelegate(this, &Class::Method)` (fixed size, never allocates).
-- Real closure state goes in a `detail` helper class owned by a `shared_ptr`; capture only that `shared_ptr` if a lambda is needed at all.
+Library internals and middleware glue avoid capturing lambdas: `MakeDelegate()` stores a lambda in a `std::function`, and a capture past its small-buffer size is a hidden heap allocation outside the fixed-block allocator. The buffer is small and compiler-specific: libstdc++ stores only trivially copyable callables of at most 16 bytes (8 on 32-bit ARM) inline, so a captured `shared_ptr`, `xstring`, or object pointer plus member-function pointer always allocates.
+- Bind a member function with `dmq::MakeDelegate(this, &Class::Method)` (fixed size, never allocates).
+- Real closure state goes in a helper struct with member functions as the handlers. Bind them with `MakeDelegate(sp, &Helper::F)` when a `shared_ptr` owns it (references: `RemoteDispatcher::InvokeWaitState`/`InvokeWaitCall`), or `MakeDelegate(&member, &Helper::F)` when it lives in an object that never relocates (`NetworkNode::PeerHooks`). Don't capture the `shared_ptr` in a lambda: it isn't trivially copyable, so the `std::function` allocates anyway.
 - Long-lived connections use `DelegateMemberSp` (weak pointer) over a lambda capturing `this`.
+- Lambdas called on the spot (`std::apply`, a predicate, a template parameter like `PacedDispatch::TryFire(F&&)`) are fine: nothing stores them.
+- Accepted exception: `RemoteChannel::Bind(object, func)` wraps the member function in a lambda because its `DelegateFunctionRemote` only holds a `std::function`. One allocation at bind time, never per call. Don't copy this pattern onto a per-message or per-call path.
 
 ## Template Instantiation Cost
 

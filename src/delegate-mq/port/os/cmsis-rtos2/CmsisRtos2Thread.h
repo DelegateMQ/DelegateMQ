@@ -134,7 +134,9 @@ public:
 
     /// Set the thread priority.
     /// Can be called before or after CreateThread().
-    void SetThreadPriority(osPriority_t priority);
+    /// @return false if the running thread's priority couldn't be changed
+    /// (the OS rejected it). Before CreateThread() it is stored and returns true.
+    bool SetThreadPriority(osPriority_t priority);
 
     /// Get current priority
     osPriority_t GetThreadPriority();

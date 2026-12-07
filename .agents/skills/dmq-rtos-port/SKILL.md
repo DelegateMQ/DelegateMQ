@@ -55,6 +55,10 @@ The FreeRTOS port builds against many packagings (vendor SDKs, ESP-IDF, STM32dui
 - Never assume an optional kernel feature is on. Guard it with its config macro (e.g. `xTaskCreateStatic()` only `#if (configSUPPORT_STATIC_ALLOCATION == 1)`; STM32duino leaves it 0), and fault with `DMQ_ASSERT` where an API needs it.
 - Every allocating call (`xTaskCreate()`, `xQueueCreate()`, `xSemaphoreCreate*()`, `pvPortMalloc()`) only `#if (configSUPPORT_DYNAMIC_ALLOCATION == 1)`. With static allocation, kernel objects live inside their DelegateMQ objects (`...Static()`). `os/freertos-bare-metal`'s `arm-m3-static` target (no `heap_x.c`) fails on any unguarded one.
 
+## Creating OS primitives
+
+A mutex, semaphore or condition variable constructor checks the create call with `DMQ_ASSERT_TRUE` (`ThreadXMutex.h` is the reference). Not `assert` (compiled out under `NDEBUG`), not `configASSERT`/`__ASSERT` (empty unless the application's RTOS config defines them): a failed create (FreeRTOS heap exhausted, CMSIS `osMutexNew()` NULL, a `pthread_mutex_init()` error) would leave a null handle that `lock()` then silently skips, so the "mutex" protects nothing. The same goes for a `portMAX_DELAY` take that returns failure. `BAD_ALLOC()` isn't defined yet when `DelegateOpt.h` includes these headers.
+
 ## NuttX notes
 
 The NuttX port is verified via `example/sample-projects/os/nuttx` (`sim` board, `CONFIG_LIBCXX`): Thread/Mutex/Semaphore/DelegateQueue/Clock/CriticalSection all exercised. See that sample's README for the toolchain (libstdc++/RTTI) and the two NuttX/mkdeps build quirks it works around.

@@ -11,13 +11,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <cstring> // for memset
-#include <cassert>
 #include <new>
-
-// Define DMQ_ASSERT_TRUE if not already defined
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) assert(x)
-#endif
 
 namespace dmq::os {
 
@@ -53,12 +47,12 @@ NuttXThread::NuttXThread(const char* threadName, size_t maxQueueSize, FullPolicy
 {
     m_priority = dmq::NUTTX_THREAD_PRIORITY; // Default SCHED_FIFO priority (typically 1-255), DMQ_NUTTX_THREAD_PRIORITY
 
-    sem_init(&m_exitSem, 0, 0);
-    sem_init(&m_goSem, 0, 0);
-    sem_init(&m_startSem, 0, 0);
+    DMQ_ASSERT_TRUE(sem_init(&m_exitSem, 0, 0) == 0);
+    DMQ_ASSERT_TRUE(sem_init(&m_goSem, 0, 0) == 0);
+    DMQ_ASSERT_TRUE(sem_init(&m_startSem, 0, 0) == 0);
 
 #if defined(DMQ_DATABUS_TOOLS)
-    pthread_mutex_init(&m_statMutex, nullptr);
+    DMQ_ASSERT_TRUE(pthread_mutex_init(&m_statMutex, nullptr) == 0);
 #endif
 }
 
@@ -115,14 +109,17 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // 2. Create the pthread
         pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, STACK_SIZE);
+        DMQ_ASSERT_TRUE(pthread_attr_init(&attr) == 0);
+        // EINVAL: STACK_SIZE below PTHREAD_STACK_MIN (the thread would get
+        // the default stack instead of the one asked for)
+        DMQ_ASSERT_TRUE(pthread_attr_setstacksize(&attr, STACK_SIZE) == 0);
 
         struct sched_param sp;
         sp.sched_priority = m_priority;
-        pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
-        pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
-        pthread_attr_setschedparam(&attr, &sp);
+        DMQ_ASSERT_TRUE(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+        DMQ_ASSERT_TRUE(pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0);
+        // EINVAL: m_priority outside SCHED_FIFO's range
+        DMQ_ASSERT_TRUE(pthread_attr_setschedparam(&attr, &sp) == 0);
 
         // The cores set by SetCoreAffinity()
 #if defined(CONFIG_SMP)
@@ -276,14 +273,20 @@ void NuttXThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void NuttXThread::SetThreadPriority(int priority)
+bool NuttXThread::SetThreadPriority(int priority)
 {
     m_priority = priority;
     if (m_created.load()) {
         struct sched_param sp;
         sp.sched_priority = m_priority;
-        pthread_setschedparam(m_thread, SCHED_FIFO, &sp);
+        const int err = pthread_setschedparam(m_thread, SCHED_FIFO, &sp);
+        if (err != 0) {
+            DMQ_LOG_WRN("NuttXThread", "%s: priority %d rejected (error %d)",
+                THREAD_NAME.c_str(), m_priority, err);
+            return false;
+        }
     }
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -299,8 +302,7 @@ bool NuttXThread::SetPriority(ThreadPriority band, int step)
 #else
     const int normal = (least + most) / 2;
 #endif
-    SetThreadPriority(detail::PriorityToNative(detail::SpreadPriorityBands(least, normal, most), band, step));
-    return true;
+    return SetThreadPriority(detail::PriorityToNative(detail::SpreadPriorityBands(least, normal, most), band, step));
 }
 
 //----------------------------------------------------------------------------

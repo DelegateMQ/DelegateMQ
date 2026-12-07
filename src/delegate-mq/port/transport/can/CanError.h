@@ -16,7 +16,7 @@ namespace dmq::transport {
 enum CanError : int
 {
     CAN_ERR_CLOSED       = -1,   ///< Not open (never created/attached, or closed)
-    CAN_ERR_SEND_FAILED  = -2,   ///< Send(): underlying ICanBus::SendFrame() failed
+    CAN_ERR_SEND_FAILED  = -2,   ///< Send(): underlying ICanBus::SendFrame() failed; Receive(): a Flow Control frame couldn't be sent
     CAN_ERR_TOO_LARGE    = -3,   ///< Send(): payload exceeds MaxPayload
     CAN_ERR_BUFFER       = -4,   ///< Send(): ByteWriter is in a failed state
     CAN_ERR_BAD_FRAME    = -5,   ///< Receive(): malformed PCI, invalid DmqHeader, or length mismatch

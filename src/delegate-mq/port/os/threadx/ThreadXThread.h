@@ -142,7 +142,9 @@ public:
 
     /// Set the ThreadX Priority (0 = Highest). 
     /// Can be called before or after CreateThread().
-    void SetThreadPriority(UINT priority);
+    /// @return false if the running thread's priority couldn't be changed
+    /// (the OS rejected it). Before CreateThread() it is stored and returns true.
+    bool SetThreadPriority(UINT priority);
 
     /// Get current priority
     UINT GetThreadPriority();

@@ -13,11 +13,6 @@
 #include <new>
 #include <cstring> // for memset
 
-// Define DMQ_ASSERT_TRUE if not already defined
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) __ASSERT(x, "DelegateMQ Assertion Failed")
-#endif
-
 namespace dmq::os {
 
 using namespace dmq::util;
@@ -315,12 +310,13 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void ZephyrThread::SetThreadPriority(int priority)
+bool ZephyrThread::SetThreadPriority(int priority)
 {
     m_priority = priority;
     if (m_stackMemory) {
         k_thread_priority_set(&m_thread, m_priority);
     }
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -337,8 +333,7 @@ bool ZephyrThread::SetPriority(ThreadPriority band, int step)
     const int top = least >= 0 ? K_PRIO_PREEMPT(0) : K_HIGHEST_APPLICATION_THREAD_PRIO;
     auto bands = detail::SpreadPriorityBands(least, (least + top) / 2, top);
     bands.most = K_HIGHEST_APPLICATION_THREAD_PRIO;
-    SetThreadPriority(detail::PriorityToNative(bands, band, step));
-    return true;
+    return SetThreadPriority(detail::PriorityToNative(bands, band, step));
 }
 
 //----------------------------------------------------------------------------

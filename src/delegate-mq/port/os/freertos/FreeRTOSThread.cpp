@@ -12,10 +12,6 @@
 #include <limits>
 #include <stdexcept>
 
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) configASSERT(x)
-#endif
-
 namespace dmq::os {
 
 using namespace dmq;
@@ -455,19 +451,24 @@ void FreeRTOSThread::Sleep(dmq::Duration timeout) {
     dmq::ThisThread::sleep_for(timeout);
 }
 
-void FreeRTOSThread::SetThreadPriority(int priority) {
+bool FreeRTOSThread::SetThreadPriority(int priority) {
+    if (priority < 0 || priority >= static_cast<int>(configMAX_PRIORITIES)) {
+        DMQ_LOG_WRN("FreeRTOSThread", "%s: priority %d out of range 0-%d",
+            THREAD_NAME.c_str(), priority, static_cast<int>(configMAX_PRIORITIES) - 1);
+        return false;
+    }
     m_priority = priority;
     if (m_thread) {
         vTaskPrioritySet(m_thread, static_cast<UBaseType_t>(m_priority));
     }
+    return true;
 }
 
 bool FreeRTOSThread::SetPriority(ThreadPriority band, int step) {
     // IDLE at the idle task's level, TIME_CRITICAL at configMAX_PRIORITIES - 1
     const int most = static_cast<int>(configMAX_PRIORITIES) - 1;
     const auto bands = detail::SpreadPriorityBands(static_cast<int>(tskIDLE_PRIORITY), most / 2, most);
-    SetThreadPriority(detail::PriorityToNative(bands, band, step));
-    return true;
+    return SetThreadPriority(detail::PriorityToNative(bands, band, step));
 }
 
 //----------------------------------------------------------------------------

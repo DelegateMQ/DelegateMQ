@@ -804,6 +804,7 @@ private:
                 for (size_t k = 0; k < keepCount; ++k) {
                     bool genChanged = false;
                     if (keep[k].transport != nullptr)
+                        // Still no slot: that peer stays without a route, as before; its requests fail with NO_ROUTE (reported)
                         (void)AddRouteLocked(keep[k].node, *keep[k].transport, /*faultWhenFull=*/false, genChanged);
                 }
                 // Waits for any active Send() on a removed route to finish, and

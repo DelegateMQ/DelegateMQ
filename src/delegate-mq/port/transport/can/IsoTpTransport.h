@@ -588,7 +588,8 @@ private:
         return rc;
     }
 
-    void SendFlowControl(ICanBus* bus, const IsoTpConfig& cfg, bool useFd, uint8_t fs)
+    /// @return false if the bus rejected the Flow Control frame.
+    bool SendFlowControl(ICanBus* bus, const IsoTpConfig& cfg, bool useFd, uint8_t fs)
     {
         CanFrame fc{};
         InitTxFrame(fc, cfg, useFd);
@@ -596,7 +597,7 @@ private:
         fc.data[1] = cfg.blockSize;
         fc.data[2] = cfg.stMin;
         FinalizeFrameLen(fc, 3u, cfg, useFd);
-        (void)TransmitFrame(bus, fc);
+        return TransmitFrame(bus, fc) == 0;
     }
 
     void PrepareForFlowControl()
@@ -925,8 +926,14 @@ private:
         }
 
         if (sendFc) {
-            SendFlowControl(bus, cfg, useFd, fcStatus);
+            const bool fcSent = SendFlowControl(bus, cfg, useFd, fcStatus);
             if (fcStatus == FC_OVFLW) {
+                return false;
+            }
+            if (!fcSent) {
+                // The sender waits for this FC and will time out (N_Bs); report
+                // the cause here rather than only the later CF timeout.
+                outErr = CAN_ERR_SEND_FAILED;
                 return false;
             }
         }

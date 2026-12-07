@@ -498,7 +498,7 @@ private:
     }
 
     struct SeqHistory {
-        static constexpr size_t SIZE = DMQ_SEQ_HISTORY_SIZE;
+        static constexpr size_t SIZE = dmq::SEQ_HISTORY_SIZE;
         std::array<uint16_t, SIZE> buffer{};
         std::array<dmq::TimePoint, SIZE> received{};
         std::array<bool, SIZE> valid{};

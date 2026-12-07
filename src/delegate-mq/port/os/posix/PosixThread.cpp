@@ -50,19 +50,19 @@ PosixThread::PosixThread(const char* threadName, size_t maxQueueSize, FullPolicy
     , m_dispatchTimeout(dispatchTimeout)
     , m_exit(false)
 {
-    pthread_mutex_init(&m_startMutex, nullptr);
-    pthread_cond_init(&m_startCv, nullptr);
-    pthread_mutex_init(&m_mutex, nullptr);
+    DMQ_ASSERT_TRUE(pthread_mutex_init(&m_startMutex, nullptr) == 0);
+    DMQ_ASSERT_TRUE(pthread_cond_init(&m_startCv, nullptr) == 0);
+    DMQ_ASSERT_TRUE(pthread_mutex_init(&m_mutex, nullptr) == 0);
 
     // Both condition variables use CLOCK_MONOTONIC (not the default CLOCK_REALTIME)
     // so pthread_cond_timedwait() deadlines are immune to wall-clock jumps (NTP
     // steps, manual clock changes) -- consistent with dmq::Clock (std::chrono::
     // steady_clock) being what dmq::Duration/dmq::TimePoint are measured against.
     pthread_condattr_t attr;
-    pthread_condattr_init(&attr);
-    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&m_cvNotEmpty, &attr);
-    pthread_cond_init(&m_cvNotFull, &attr);
+    DMQ_ASSERT_TRUE(pthread_condattr_init(&attr) == 0);
+    DMQ_ASSERT_TRUE(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+    DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvNotEmpty, &attr) == 0);
+    DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvNotFull, &attr) == 0);
     pthread_condattr_destroy(&attr);
 }
 

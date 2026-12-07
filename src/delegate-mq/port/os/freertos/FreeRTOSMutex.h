@@ -22,7 +22,7 @@ namespace dmq::os {
 #else
             m_handle = xSemaphoreCreateMutex();
 #endif
-            configASSERT(m_handle);
+            DMQ_ASSERT_TRUE(m_handle);
         }
 
         ~FreeRTOSMutex() {
@@ -34,7 +34,7 @@ namespace dmq::os {
         void lock() {
             if (m_handle) {
                 BaseType_t ret = xSemaphoreTake(m_handle, portMAX_DELAY);
-                configASSERT(ret == pdTRUE);
+                DMQ_ASSERT_TRUE(ret == pdTRUE);
             }
         }
 
@@ -75,7 +75,7 @@ namespace dmq::os {
 #else
             m_handle = xSemaphoreCreateRecursiveMutex();
 #endif
-            configASSERT(m_handle);
+            DMQ_ASSERT_TRUE(m_handle);
         }
 
         ~FreeRTOSRecursiveMutex() {
@@ -87,7 +87,7 @@ namespace dmq::os {
         void lock() {
             if (m_handle) {
                 BaseType_t ret = xSemaphoreTakeRecursive(m_handle, portMAX_DELAY);
-                configASSERT(ret == pdTRUE);
+                DMQ_ASSERT_TRUE(ret == pdTRUE);
             }
         }
 

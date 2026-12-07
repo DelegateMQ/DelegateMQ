@@ -325,8 +325,14 @@ private:
     /// outcome (ACK, final TIMEOUT, or delivery failure) can arrive first — e.g.
     /// on a loopback transport, or an immediate send failure inside the send.
     /// Outcomes that arrive before the seq is recorded are buffered in `early`
-    /// and reconciled by the send lambda, so a fast one is never lost.
+    /// and reconciled by SetSeq(), so a fast one is never lost.
+    ///
+    /// The status callbacks are member functions bound through a shared_ptr
+    /// (DelegateMemberSp), not capturing lambdas, so registering them per call
+    /// doesn't heap-allocate a std::function.
     struct InvokeWaitState {
+        dmq::DelegateRemoteId remoteId = 0; ///< The call's remote id; set before use, never changed
+        bool retrying = false;      ///< A RetryMonitor is attached: TIMEOUT isn't final
         bool complete = false;      ///< Final outcome received for expectedSeq
         bool success = false;       ///< Final outcome was an ACK
         bool seqSet = false;        ///< expectedSeq is valid
@@ -348,6 +354,46 @@ private:
             success = acked;
             return true;
         }
+
+        /// @brief TransportMonitor::OnSendStatus handler. With a RetryMonitor
+        /// attached, a TIMEOUT only means a retry follows; the message is final
+        /// on SUCCESS or on the RetryMonitor's delivery failure. Without one,
+        /// the first TIMEOUT is final.
+        void HandleSendStatus(dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
+            if (id != remoteId)
+                return;
+            const bool acked = (status == TransportMonitor::Status::SUCCESS);
+            if (!acked && retrying)
+                return;
+            if (Report(seq, acked))
+                sem.Signal();
+        }
+
+        /// @brief RemoteDispatcher::OnDeliveryFailed handler (retries exhausted).
+        void HandleDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq) {
+            if (id == remoteId && Report(seq, false))
+                sem.Signal();
+        }
+
+        /// @brief Record the seq the send was given, on the network thread, and
+        /// reconcile an outcome that arrived before it was known.
+        void SetSeq(uint16_t seq) {
+            bool notify = false;
+            {
+                dmq::LockGuard<dmq::Mutex> lock(mtx);
+                expectedSeq = seq;
+                seqSet = true;
+                auto it = early.find(expectedSeq);
+                if (it != early.end()) {
+                    complete = true;
+                    success = it->second;
+                    notify = true;
+                }
+                early.clear();
+            }
+            if (notify)
+                sem.Signal();
+        }
         dmq::Mutex mtx;              // Generic Mutex
         dmq::Semaphore sem;          // Portable wake signal (DMQ_HAS_SEMAPHORE is
                                      // available everywhere this file is included --
@@ -355,6 +401,20 @@ private:
                                      // guard -- unlike dmq::ConditionVariable, which
                                      // has no port on Zephyr/CMSIS-RTOS2/NuttX)
         XALLOCATOR
+    };
+
+    /// @brief InvokeWaitState plus the send itself, which runs on the network
+    /// thread as an async-wait member delegate (no std::function closure).
+    /// Only Send() depends on Target and Args; the rest stays non-templated.
+    template <class Target, class... Args>
+    struct InvokeWaitCall : InvokeWaitState {
+        Target* target = nullptr;   ///< The caller's sender; outlives the call (WAIT_INFINITE dispatch)
+
+        bool Send(Args... args) {
+            (*target)(std::forward<Args>(args)...);
+            SetSeq(target->GetLastSeqNum());
+            return (target->GetError() == dmq::DelegateError::SUCCESS);
+        }
     };
 
     /// @brief Shared implementation for both RemoteInvokeWait() overloads.
@@ -372,79 +432,38 @@ private:
             return (target.GetError() == dmq::DelegateError::SUCCESS);
         }
 
-        // 1. [Caller Thread] Create shared synchronization state.
-        auto state = dmq::xmake_shared<InvokeWaitState>();
-        dmq::DelegateRemoteId remoteId = target.GetRemoteId();
+        // 1. [Caller Thread] Create the shared call state: synchronization,
+        // the status handlers and the send.
+        auto call = dmq::xmake_shared<InvokeWaitCall<Target, Args...>>();
+        call->remoteId = target.GetRemoteId();
+        call->retrying = (m_retryMonitor != nullptr);
+        call->target = &target;
+        std::shared_ptr<InvokeWaitState> state = call;
 
-        // 2. [Caller Thread] Define the callbacks that report the final outcome.
-        // With a RetryMonitor attached, a TIMEOUT only means a retry follows; the
-        // message is final on SUCCESS or on the RetryMonitor's delivery failure.
-        // Without one, the first TIMEOUT is final.
-        const bool retrying = (m_retryMonitor != nullptr);
-        std::function<void(dmq::DelegateRemoteId, uint16_t, TransportMonitor::Status)> statusCbFunc =
-            [state, remoteId, retrying](dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
-                if (id != remoteId)
-                    return;
-                const bool acked = (status == TransportMonitor::Status::SUCCESS);
-                if (!acked && retrying)
-                    return;
-                if (state->Report(seq, acked))
-                    state->sem.Signal();
-            };
-        std::function<void(dmq::DelegateRemoteId, uint16_t)> failedCbFunc =
-            [state, remoteId](dmq::DelegateRemoteId id, uint16_t seq) {
-                if (id == remoteId && state->Report(seq, false))
-                    state->sem.Signal();
-            };
-
-        // 3. [Caller Thread] Register the callbacks.
-        dmq::ScopedConnection conn = m_transportMonitor.OnSendStatus.Connect(dmq::MakeDelegate(statusCbFunc));
+        // 2. [Caller Thread] Register the handlers that report the final outcome.
+        dmq::ScopedConnection conn = m_transportMonitor.OnSendStatus.Connect(
+            dmq::MakeDelegate(state, &InvokeWaitState::HandleSendStatus));
         dmq::ScopedConnection failedConn;
-        if (retrying)
-            failedConn = OnDeliveryFailed.Connect(dmq::MakeDelegate(failedCbFunc));
+        if (state->retrying)
+            failedConn = OnDeliveryFailed.Connect(dmq::MakeDelegate(state, &InvokeWaitState::HandleDeliveryFailed));
 
-        // 4. [Caller Thread] Define the "Send" logic lambda.
-        auto* targetPtr = &target;
-        std::function<bool(Args...)> asyncCallFunc = [targetPtr, state](auto&&... fwdArgs) -> bool {
-            (*targetPtr)(std::forward<decltype(fwdArgs)>(fwdArgs)...);
-            bool notify = false;
-            {
-                dmq::LockGuard<dmq::Mutex> lock(state->mtx);
-                state->expectedSeq = targetPtr->GetLastSeqNum();
-                state->seqSet = true;
-
-                // Reconcile an outcome that arrived before the seq was known
-                auto it = state->early.find(state->expectedSeq);
-                if (it != state->early.end()) {
-                    state->complete = true;
-                    state->success = it->second;
-                    notify = true;
-                }
-
-                state->early.clear();
-            }
-            if (notify)
-                state->sem.Signal();
-            return (targetPtr->GetError() == dmq::DelegateError::SUCCESS);
-        };
-
-        // 5. [Caller Thread] Dispatch the lambda to the Network Thread queue.
-        // Must block until asyncCallFunc actually runs (or throws) on the network
-        // thread rather than timing out on the *queueing* wait: asyncCallFunc
-        // captures a raw pointer to the caller's `target`. If this wait timed out
+        // 3-5. [Caller Thread] Dispatch the send to the Network Thread queue.
+        // Must block until Send() actually runs (or throws) on the network
+        // thread rather than timing out on the *queueing* wait: Send() uses
+        // a raw pointer to the caller's `target`. If this wait timed out
         // while the message was still queued (a short SEND_TIMEOUT was previously
         // used here), a caller seeing "failed" could free `target` while the
-        // still-queued closure later runs against a dangling pointer. Every other
+        // still-queued send later runs against a dangling pointer. Every other
         // marshal-to-network-thread call site in this file (Start, RegisterEndpoint,
         // Stop) uses WAIT_INFINITE for the same reason.
-        auto retVal = dmq::MakeDelegate(std::move(asyncCallFunc), m_thread, dmq::WAIT_INFINITE)
+        auto retVal = dmq::MakeDelegate(call, &InvokeWaitCall<Target, Args...>::Send, m_thread, dmq::WAIT_INFINITE)
             .AsyncInvoke(std::forward<Args>(args)...);
 
         if (retVal.has_value() && retVal.value() == true)
         {
-            // 6. [Caller Thread] BLOCK until the status callback (or the send
-            // lambda's reconciliation) completes the wait, or timeout. Whichever
-            // lambda sets state->complete/state->success calls state->sem.Signal()
+            // 6. [Caller Thread] BLOCK until a status handler (or SetSeq()'s
+            // reconciliation) completes the wait, or timeout. Whichever
+            // one sets state->complete/state->success calls state->sem.Signal()
             // exactly once, outside the lock; Signal()-before-Wait() is safe since
             // dmq::Semaphore retains its signaled state (see delegate/Semaphore.h).
             // If Wait() times out, state->success is still correctly read below --

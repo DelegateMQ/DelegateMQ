@@ -123,7 +123,9 @@ public:
 
     /// Set the pthread scheduling priority (SCHED_FIFO). Can be called
     /// before or after CreateThread().
-    void SetThreadPriority(int priority);
+    /// @return false if the running thread's priority couldn't be changed
+    /// (the OS rejected it). Before CreateThread() it is stored and returns true.
+    bool SetThreadPriority(int priority);
 
     dmq::xstring GetThreadName() { return THREAD_NAME; }
 

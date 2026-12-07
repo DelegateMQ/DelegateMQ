@@ -19,12 +19,12 @@ The detailed rules are in skills (`.claude/skills/`). Load the matching one befo
 Breaking these fails an MCU build or faults on hardware. Details and exceptions are in `dmq-library` and `dmq-rtos-port`.
 
 - No heap in library internals: no `std::vector`, `std::deque`, `std::unordered_*`, `new`/`delete`. Use `std::array`, `xmap`, `xlist`, `xstring`, `xmake_shared`, and `dmq::Mutex`/`LockGuard`/`Clock`/`IThread` instead of `std::mutex`/`lock_guard`/`chrono` clocks/`thread`. Desktop-only transports and OS ports are exempt.
-- Types that `DelegateOpt.h` provides (allocator containers, `dmq::Mutex`/`Semaphore`/`Clock`, `ByteWriter`/`ByteReader`) are included only through `DelegateOpt.h`, never through their own headers.
+- Types that `DelegateOpt.h` provides (allocator containers, `dmq::Mutex`/`Clock`, `ByteWriter`/`ByteReader`) are included only through `DelegateOpt.h`, never through their own headers. `dmq::Semaphore` comes from `delegate/Semaphore.h`.
 - Every library `.cpp` self-guards (`DelegateSelect.h`, then `#if` on the `Port.cmake` condition) and is listed in `src/DelegateMQ.cpp` and `Port.cmake`.
 - A capacity, count or timeout an application might tune is a `DMQ_*` macro, never a bare literal.
 - No iostreams in code that can run on an MCU. Log through `DMQ_LOG_*`, never inside a `CriticalSection` or under a lock the log handler could take.
-- Allocation failure: `BAD_ALLOC()`. Invariant or capacity violation: `DMQ_ASSERT`/`DMQ_ASSERT_TRUE`. Soft error: `dmq::DelegateError`. No `try`/`catch` outside the OS dispatch loops.
-- Never drop a message, skip a call or truncate data without a report. A full fixed-size container faults by default.
+- Allocation failure: `BAD_ALLOC()`. Invariant or capacity violation: `DMQ_ASSERT`/`DMQ_ASSERT_TRUE`. Soft error: `dmq::DelegateError`. No `try`/`catch` outside the OS dispatch loops, except in the exceptions-enabled branch (`__cpp_exceptions` and no `DMQ_ASSERTS`).
+- Every failure the library detects reaches the application: a return value, `dmq::ReportError`/`DelegateError`, a `Signal` or counter, or a fault. Never drop a message, skip a call, truncate data or ignore a failed OS/driver/stack call without a report. A full fixed-size container faults by default.
 - No capturing lambdas in library internals: bind with `dmq::MakeDelegate(this, &Class::Method)`.
 - No 64-bit `std::atomic` in embedded ports, and no atomic read-modify-write in code built for every port. `dmq::CriticalSection` is only for tiny, bounded ISR-safe sites, never a general-purpose lock. No function-local guarded statics on an ISR path (use `detail::ImmortalLock`).
 - A `Thread` never frees its own stack or control block while running on it.

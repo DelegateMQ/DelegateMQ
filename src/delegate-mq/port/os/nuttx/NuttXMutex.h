@@ -20,7 +20,9 @@ namespace dmq::os {
     class NuttXMutex {
     public:
         NuttXMutex() {
-            pthread_mutex_init(&m_mutex, nullptr);
+            const int err = pthread_mutex_init(&m_mutex, nullptr);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         ~NuttXMutex() {
@@ -56,8 +58,10 @@ namespace dmq::os {
             pthread_mutexattr_t attr;
             pthread_mutexattr_init(&attr);
             pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-            pthread_mutex_init(&m_mutex, &attr);
+            const int err = pthread_mutex_init(&m_mutex, &attr);
             pthread_mutexattr_destroy(&attr);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         ~NuttXRecursiveMutex() {

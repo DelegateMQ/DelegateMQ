@@ -7,6 +7,17 @@ Versions correspond to git tags. Changes are from the perspective of library use
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **A failed OS mutex or condition-variable create now faults instead of leaving an unlocked mutex.** `FreeRTOSMutex`, `FreeRTOSRecursiveMutex` and `FreeRTOSConditionVariable` checked their create call with `configASSERT`, which many `FreeRTOSConfig.h` files leave empty; `CmsisRtos2Mutex`/`CmsisRtos2RecursiveMutex` used `assert`, gone under `NDEBUG`; `NuttXMutex`/`NuttXRecursiveMutex` didn't check `pthread_mutex_init()`. On a failure (the FreeRTOS heap exhausted, for example) the handle stayed null and `lock()` silently did nothing. They now call `DMQ_ASSERT_TRUE`, like the ThreadX, Zephyr and NuttX semaphores, so the failure reaches the fault handler at construction. With `configSUPPORT_STATIC_ALLOCATION` the FreeRTOS objects take no heap and can't fail this way.
+
+- **Failures that were dropped silently are now reported.** `SetPriority()` and the native `SetThreadPriority()` returned `true` (or nothing) on CMSIS-RTOS2, ThreadX and NuttX even when the kernel rejected the change; they now return `false` and log it, and FreeRTOS rejects a number outside `0`..`configMAX_PRIORITIES-1` instead of letting the kernel clamp it. `SetThreadPriority()` returns `bool` on every RTOS port (it was `void`; existing calls compile unchanged). `IsoTpTransport` reports a Flow Control frame it couldn't send as `CAN_ERR_SEND_FAILED` on the receive side, instead of only the timeout that follows. `NetworkNode` reports a failing ACK socket (`TRANSPORT_ERR_RECV_FAILED`, once per failure episode); ACKs from that peer were lost without a trace. `NetXTcpTransport` reports a server that couldn't relisten after a disconnect (`TRANSPORT_ERR_ACCEPT_FAILED`), which left it accepting nothing. `ArmLwipTcpTransport` and `ZephyrTcpTransport` log a TCP keepalive the stack refused when `DMQ_TCP_KEEPALIVE_IDLE_S` asks for it. The NuttX and POSIX threads fault (`DMQ_ASSERT_TRUE`) when a pthread attribute, mutex, condition variable or semaphore can't be set up, instead of running with a default stack size or priority.
+
+### Changed
+- **`RemoteDispatcher::RemoteInvokeWait()` and `NetworkNode::AddPeer()` no longer heap-allocate `std::function` closures.** Each blocking remote call built three `std::function`s whose captures were too large for the inline buffer, so every call allocated outside the fixed-block allocator; the status handlers and the send are now member functions of the call's shared state. `AddPeer()`'s four per-peer signal handlers likewise moved from capturing lambdas to a per-peer handler object. Behavior is unchanged.
+- **`DelegateMQConfig_Template.h` lists `DMQ_TRANSPORT_MONITOR_MAX_PENDING` and `DMQ_XALLOCATOR_MAX_ALLOCATORS`**, which were configurable but missing from the template. New `dmq::SEQ_HISTORY_SIZE` constant for `DMQ_SEQ_HISTORY_SIZE`.
+
 ## [3.2.0] - 2026-12-02
 
 ### Added

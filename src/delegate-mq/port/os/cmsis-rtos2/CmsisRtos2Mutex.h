@@ -2,7 +2,6 @@
 #define CMSIS_RTOS2_MUTEX_H
 
 #include "cmsis_os2.h"
-#include <cassert>
 
 namespace dmq::os {
 
@@ -16,7 +15,7 @@ namespace dmq::os {
             osMutexAttr_t attr = {};
             attr.attr_bits = 0; 
             m_id = osMutexNew(&attr);
-            assert(m_id != NULL);
+            DMQ_ASSERT_TRUE(m_id != NULL);
         }
 
         ~CmsisRtos2Mutex() {
@@ -55,7 +54,7 @@ namespace dmq::os {
             osMutexAttr_t attr = {};
             attr.attr_bits = osMutexRecursive; 
             m_id = osMutexNew(&attr);
-            assert(m_id != NULL);
+            DMQ_ASSERT_TRUE(m_id != NULL);
         }
 
         ~CmsisRtos2RecursiveMutex() {
