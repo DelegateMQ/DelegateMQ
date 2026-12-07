@@ -133,6 +133,7 @@ pio run -e esp32dev -t upload -t monitor
 - **CMake:** `FetchContent` or `add_subdirectory()`, then `target_link_libraries(app PRIVATE DelegateMQ::DelegateMQ)`. Options such as `DMQ_THREAD` are set in CMake. See [With CMake](docs/BUILD.md#with-cmake).
 - **Without CMake (Keil, IAR, STM32CubeIDE, Makefiles):** add `src/delegate-mq` to the include path, put your options in a `DelegateMQConfig.h`, and compile either `src/DelegateMQ.cpp` or every `.cpp` in `src/delegate-mq`. See [Without CMake](docs/BUILD.md#without-cmake).
 - **PlatformIO:** add `lib_deps = endurodave/DelegateMQ@^3.2.0`, enable C++17, and put `DelegateMQConfig.h` in `include/`. See [PlatformIO](example/platformio/PLATFORMIO.md).
+- **Claude Code:** `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ` installs a skill that points Claude at the [Application Guide](docs/APP-GUIDE.md) and applies its rules when it writes code that uses DelegateMQ.
 
 # Overview
 
@@ -498,6 +499,9 @@ Yes, through a shared native core with C# and Python wrappers. See [Cross-Langua
 
 **Is DelegateMQ tested?**  
 Yes: unit and stress tests with sanitizers in CI on every push, RTOS simulators and QEMU targets with real hardware interrupts, and real boards. See [Platform Support](#platform-support) for how each platform is verified.
+
+**Can I use it with an AI coding agent?**  
+Yes. The [Application Guide](docs/APP-GUIDE.md) is written for developers and coding agents alike. Claude Code users can install the `delegatemq` plugin (see [Adding DelegateMQ to Your Project](#adding-delegatemq-to-your-project)). To change the library itself, agents follow [CLAUDE.md](CLAUDE.md) (other agents start from [AGENTS.md](AGENTS.md)) and its skills in `.claude/skills/`, which Claude Code loads automatically in a clone.
 
 **Can I use it in a commercial product?**  
 Yes. DelegateMQ is MIT licensed: use, modify and ship it, closed source included, keeping the license notice.
