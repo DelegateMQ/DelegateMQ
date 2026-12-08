@@ -229,7 +229,11 @@ void TestLinkHeartbeat()
     DMQ_ASSERT_TRUE(b.Start("A", Link::RecvMode::INTERNAL_THREAD, std::nullopt,
                             std::chrono::milliseconds(5), std::chrono::milliseconds(20)));
 
-    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp() && b.IsLinkUp(); }, std::chrono::milliseconds(2000)));
+    // IsLinkUp() changes before OnLinkStateChanged runs (on the node's thread):
+    // wait for the counters too, not only the state
+    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp() && b.IsLinkUp()
+                                         && wa.ups.load() >= 1 && wb.ups.load() >= 1; },
+                            std::chrono::milliseconds(2000)));
     DMQ_ASSERT_TRUE(wa.ups.load() == 1 && wb.ups.load() == 1);
 
     // Silent wire: both ends down after about the 200 ms timeout
@@ -238,11 +242,15 @@ void TestLinkHeartbeat()
     DMQ_ASSERT_TRUE(WaitFor([&] { return !a.IsLinkUp() && !b.IsLinkUp(); }, std::chrono::milliseconds(2000)));
     const auto took = std::chrono::steady_clock::now() - t0;
     DMQ_ASSERT_TRUE(took >= std::chrono::milliseconds(150));
+    DMQ_ASSERT_TRUE(WaitFor([&] { return wa.downs.load() >= 1 && wb.downs.load() >= 1; },
+                            std::chrono::milliseconds(2000)));
     DMQ_ASSERT_TRUE(wa.downs.load() == 1 && wb.downs.load() == 1);
 
     // Back: up again on both ends
     wire.cut.store(false);
-    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp() && b.IsLinkUp(); }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp() && b.IsLinkUp()
+                                         && wa.ups.load() >= 2 && wb.ups.load() >= 2; },
+                            std::chrono::milliseconds(2000)));
     DMQ_ASSERT_TRUE(wa.ups.load() == 2 && wb.ups.load() == 2);
 
     DMQ_ASSERT_TRUE(busErrors.load() == 0);   // heartbeats consumed by LinkNode
@@ -303,7 +311,7 @@ void TestLinkReconnect()
     DMQ_ASSERT_TRUE(WaitFor([&] { return !a.IsLinkUp(); }, std::chrono::milliseconds(1000)));
 
     // Back after attempt 3, roughly 2 x 50 ms later
-    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp(); }, std::chrono::milliseconds(3000)));
+    DMQ_ASSERT_TRUE(WaitFor([&] { return a.IsLinkUp() && wa.ups.load() >= 2; }, std::chrono::milliseconds(3000)));
     DMQ_ASSERT_TRUE(a.GetTransport().createCalls.load() == 3);
     DMQ_ASSERT_TRUE(wa.downs.load() == 1 && wa.ups.load() == 2);
 

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -804,22 +805,25 @@ static void TestLinkNodeOverCan()
         DataBus::ResetForTesting();
 
         MockCanNetwork net(useFd ? CanFrame::FD_MAX_LEN : CanFrame::CLASSIC_MAX_LEN);
-        CanLink linkA("CanA");
-        CanLink linkB("CanB");
+        // On the heap: a stack object's std::mutex is never destroyed for TSan, so a
+        // later test's mutexes at the same stack addresses inherit its lock order
+        // (a false lock-order-inversion report)
+        auto linkA = std::make_unique<CanLink>("CanA");
+        auto linkB = std::make_unique<CanLink>("CanB");
 
-        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(net.busA, MakeCfg(0x210u, 0x211u, useFd)) == 0);
-        DMQ_ASSERT_TRUE(linkB.GetTransport().Create(net.busB, MakeCfg(0x211u, 0x210u, useFd)) == 0);
-        linkA.GetTransport().SetRecvTimeout(10ms);
-        linkB.GetTransport().SetRecvTimeout(10ms);
+        DMQ_ASSERT_TRUE(linkA->GetTransport().Create(net.busA, MakeCfg(0x210u, 0x211u, useFd)) == 0);
+        DMQ_ASSERT_TRUE(linkB->GetTransport().Create(net.busB, MakeCfg(0x211u, 0x210u, useFd)) == 0);
+        linkA->GetTransport().SetRecvTimeout(10ms);
+        linkB->GetTransport().SetRecvTimeout(10ms);
 
         // Topic A -> B (RELIABLE)
-        linkA.Send<CanTelemetry>("can/tel", 101u, serTel, Reliability::RELIABLE);
-        linkB.Receive<CanTelemetry>("can/tel_rx", 101u, serTel);
+        linkA->Send<CanTelemetry>("can/tel", 101u, serTel, Reliability::RELIABLE);
+        linkB->Receive<CanTelemetry>("can/tel_rx", 101u, serTel);
 
         // ServiceLink RPC A -> B
-        linkA.Services().AddService<int, int>(201u, serInt, serInt);
-        linkB.Services().AddService<int, int>(201u, serInt, serInt);
-        linkB.Services().Serve<int, int>(201u, dmq::MakeDelegate(
+        linkA->Services().AddService<int, int>(201u, serInt, serInt);
+        linkB->Services().AddService<int, int>(201u, serInt, serInt);
+        linkB->Services().Serve<int, int>(201u, dmq::MakeDelegate(
             [](const int& req) -> RequestResult<int> { return req * 10; }));
 
         std::atomic<uint32_t> lastSeq{ 0 };
@@ -829,8 +833,8 @@ static void TestLinkNodeOverCan()
             ++rxCount;
         });
 
-        DMQ_ASSERT_TRUE(linkA.Start("PeerB", RecvMode::INTERNAL_THREAD));
-        DMQ_ASSERT_TRUE(linkB.Start("PeerA", RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(linkA->Start("PeerB", RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(linkB->Start("PeerA", RecvMode::INTERNAL_THREAD));
 
         // Publish 5 telemetry messages
         for (uint32_t i = 1; i <= 5; ++i) {
@@ -849,26 +853,26 @@ static void TestLinkNodeOverCan()
         DMQ_ASSERT_TRUE(lastSeq.load() == 5u);
 
         // Blocking ServiceLink RPC over CAN
-        auto reply = linkA.Services().Request<int, int>(201u, 7, 1000ms);
+        auto reply = linkA->Services().Request<int, int>(201u, 7, 1000ms);
         DMQ_ASSERT_TRUE(static_cast<bool>(reply));
         DMQ_ASSERT_TRUE(*reply.value == 70);
 
         // Stop -> reopen transport -> Restart -> verify traffic resumes
-        linkA.Stop();
-        linkB.Stop();
-        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(net.busA, MakeCfg(0x210u, 0x211u, useFd)) == 0);
-        DMQ_ASSERT_TRUE(linkB.GetTransport().Create(net.busB, MakeCfg(0x211u, 0x210u, useFd)) == 0);
-        linkA.GetTransport().SetRecvTimeout(10ms);
-        linkB.GetTransport().SetRecvTimeout(10ms);
-        DMQ_ASSERT_TRUE(linkA.Start("PeerB", RecvMode::INTERNAL_THREAD));
-        DMQ_ASSERT_TRUE(linkB.Start("PeerA", RecvMode::INTERNAL_THREAD));
+        linkA->Stop();
+        linkB->Stop();
+        DMQ_ASSERT_TRUE(linkA->GetTransport().Create(net.busA, MakeCfg(0x210u, 0x211u, useFd)) == 0);
+        DMQ_ASSERT_TRUE(linkB->GetTransport().Create(net.busB, MakeCfg(0x211u, 0x210u, useFd)) == 0);
+        linkA->GetTransport().SetRecvTimeout(10ms);
+        linkB->GetTransport().SetRecvTimeout(10ms);
+        DMQ_ASSERT_TRUE(linkA->Start("PeerB", RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(linkB->Start("PeerA", RecvMode::INTERNAL_THREAD));
 
-        auto reply2 = linkA.Services().Request<int, int>(201u, 9, 1000ms);
+        auto reply2 = linkA->Services().Request<int, int>(201u, 9, 1000ms);
         DMQ_ASSERT_TRUE(static_cast<bool>(reply2));
         DMQ_ASSERT_TRUE(*reply2.value == 90);
 
-        linkA.Stop();
-        linkB.Stop();
+        linkA->Stop();
+        linkB->Stop();
         DataBus::ResetForTesting();
     }
 }
