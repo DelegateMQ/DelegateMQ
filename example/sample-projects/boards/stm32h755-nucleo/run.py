@@ -68,7 +68,8 @@ def list_probes(cli):
     probes = []
     for block in re.split(r"ST-Link Probe \d+ :", out)[1:]:
         sn = re.search(r"ST-LINK SN\s*:\s*(\S+)", block)
-        board = re.search(r"Board Name\s*:\s*(.*)", block)
+        # [ \t], not \s: an empty name (the Discovery's ST-LINK/V2) must not take the next line
+        board = re.search(r"Board Name[ \t]*:[ \t]*([^\r\n]*)", block)
         if sn:
             name = board.group(1).strip() if board else ""
             probes.append((sn.group(1), "" if name in ("--", "N/A") else name))

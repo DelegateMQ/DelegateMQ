@@ -349,6 +349,12 @@ namespace dmq
     inline constexpr std::chrono::milliseconds TIMER_STALL_TIMEOUT{DMQ_TIMER_STALL_TIMEOUT};
     static_assert(DMQ_TIMER_STALL_TIMEOUT >= 0, "DMQ_TIMER_STALL_TIMEOUT must not be negative");
 
+    /// @brief How long RemoteDispatcher::Stop() waits for sends already queued on
+    /// its network thread before closing the transports anyway.
+    /// Override via DMQ_STOP_FLUSH_TIMEOUT in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds STOP_FLUSH_TIMEOUT{DMQ_STOP_FLUSH_TIMEOUT};
+    static_assert(DMQ_STOP_FLUSH_TIMEOUT >= 0, "DMQ_STOP_FLUSH_TIMEOUT must not be negative");
+
     // --- RESOURCE LIMITS & SBO CONFIGURATION ---
 
     /// @brief Max timers processed in one tick without heap allocation.

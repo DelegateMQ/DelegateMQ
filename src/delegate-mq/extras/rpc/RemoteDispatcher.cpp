@@ -95,7 +95,22 @@ void RemoteDispatcher::Stop()
         // 1. Signal exit flag FIRST so RecvThread knows it should terminate
         m_recvThreadExit = true;
 
-        // 2. Close transports to unblock any pending Receive() calls.
+        // 2. Let sends already queued on the network thread go out before the
+        // transports close: an application that sends and then calls Stop()
+        // (a final STOP command) otherwise has that send fail on a closed
+        // transport and reported as a delivery failure. Waits for the sends
+        // only, not for their ACKs, and at most STOP_FLUSH_TIMEOUT: a network
+        // thread stuck in a send must not hang shutdown. On timeout the no-op
+        // is abandoned, not run later, and the sends still queued fail on the
+        // closed transport, each reported by its own delivery-failure path.
+        const bool flushed = dmq::MakeDelegate(this, &RemoteDispatcher::FlushQueued, m_thread,
+                                               dmq::STOP_FLUSH_TIMEOUT).AsyncInvoke().has_value();
+        if (!flushed) {
+            DMQ_LOG_WRN("RemoteDispatcher", "Stop(): queued sends not done after %ld ms; closing anyway",
+                        static_cast<long>(dmq::STOP_FLUSH_TIMEOUT.count()));
+        }
+
+        // 3. Close transports to unblock any pending Receive() calls.
         // This is necessary because some transports (like sockets) are blocking
         // and won't return until a message arrives or the resource is closed.
         // ITransport has no Close() of its own -- the owning class supplies a
@@ -104,10 +119,10 @@ void RemoteDispatcher::Stop()
         if (m_closeHandler)
             m_closeHandler();
 
-        // 3. Exit/Join the receive thread.
+        // 4. Exit/Join the receive thread.
         m_recvThread.ExitThread();
 
-        // 4. Marshal the rest of the cleanup to the Network Thread.
+        // 5. Marshal the rest of the cleanup to the Network Thread.
         return dmq::MakeDelegate(this, &RemoteDispatcher::Stop, m_thread, dmq::WAIT_INFINITE)();
     }
     m_timeoutTimer.Stop();

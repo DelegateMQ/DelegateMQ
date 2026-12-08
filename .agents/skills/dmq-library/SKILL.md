@@ -127,6 +127,12 @@ Keep implementation details (`GetRemoteId`, `GetTopicName`, internal helpers) `p
 - Attach handlers once at channel creation, never `SetErrorHandler` per send.
 - One pass per publish; no redundant per-participant locking.
 
+## Blocking Waits (`WAIT_INFINITE`)
+
+A blocking call into another thread with `dmq::WAIT_INFINITE` (1000 hours) hangs the caller for good if that thread is stuck, exited or deadlocked on the caller. Library code uses it only where a timeout would be unsafe, and says why in a comment at the call: the target uses a pointer the caller frees after returning (`RemoteDispatcher::RemoteInvokeWait()`), or the caller relies on the work being finished when it returns (`RemoteDispatcher::Start()`, `RegisterEndpoint()`, the cleanup step of `Stop()`, the queue drain in `NetworkNode::RemovePeer()`).
+
+Anything else uses a bounded timeout, as a `DMQ_*` constant, and handles the timeout: log or report it, then carry on (a shutdown step that times out still shuts down). Reference: the flush in `RemoteDispatcher::Stop()` (`DMQ_STOP_FLUSH_TIMEOUT`). A timed-out call is abandoned, never run later, so it may bind raw `this` and must not depend on running. Don't add a new `WAIT_INFINITE` without that comment.
+
 ## Lambdas in Library Internals
 
 Library internals and middleware glue avoid capturing lambdas: `MakeDelegate()` stores a lambda in a `std::function`, and a capture past its small-buffer size is a hidden heap allocation outside the fixed-block allocator. The buffer is small and compiler-specific: libstdc++ stores only trivially copyable callables of at most 16 bytes (8 on 32-bit ARM) inline, so a captured `shared_ptr`, `xstring`, or object pointer plus member-function pointer always allocates.

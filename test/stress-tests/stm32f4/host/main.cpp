@@ -449,6 +449,7 @@ int main(int argc, char* argv[])
         rxStop.store(true);
         rxThread.join();
         serialSendThread.ExitThread();
+        participant->SetStopping(true);   // the close below ends Receive(): not a fault
         serial.Close();
         return 1;
     }
@@ -681,6 +682,7 @@ int main(int argc, char* argv[])
     // Clean shutdown
     DataBus::ResetForTesting();
     serialSendThread.ExitThread();
+    participant->SetStopping(true);   // the close below ends Receive(): not a fault
     serial.Close();
 
     if (!failures.empty()) {

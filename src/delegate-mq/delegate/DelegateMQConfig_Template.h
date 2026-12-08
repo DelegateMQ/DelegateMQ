@@ -41,6 +41,12 @@
 /// Timer::ProcessTimers(), or its caller is blocked. 0 turns the check off.
 #define DMQ_TIMER_STALL_TIMEOUT         2000
 
+/// How long (milliseconds) RemoteDispatcher::Stop() waits for sends already
+/// queued on its network thread before it closes the transports anyway. A send
+/// still queued after that fails on the closed transport and is reported as a
+/// delivery failure.
+#define DMQ_STOP_FLUSH_TIMEOUT          2000
+
 /// Max timers processed in one tick without heap allocation.
 #define DMQ_MAX_TIMER_EXPIRED           16
 

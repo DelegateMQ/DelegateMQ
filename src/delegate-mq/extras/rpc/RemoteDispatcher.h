@@ -188,7 +188,16 @@ public:
     /// that all internal threads are joined before returning to prevent
     /// resource leaks.
     ///
-    /// @note This call blocks until the shutdown sequence is complete.
+    /// Sends already queued on the network thread (async calls marshaled to
+    /// GetThread(), such as a final STOP command) are sent before the
+    /// transports close, waiting at most dmq::STOP_FLUSH_TIMEOUT
+    /// (DMQ_STOP_FLUSH_TIMEOUT, 2 s); a send still queued after that fails on
+    /// the closed transport and is reported. Their ACKs are not awaited: a reliable message whose
+    /// ACK hasn't arrived by then is neither retried nor reported. Use a
+    /// RemoteInvokeWait() call first when the peer must confirm it.
+    ///
+    /// @note This call blocks until the shutdown sequence is complete,
+    /// including any sends queued ahead of it.
     void Stop();
 
     /// @brief Registers a remote endpoint with the network engine.
@@ -482,6 +491,9 @@ private:
     }
 
     void RecvThread();
+    /// Does nothing: Stop() calls it on the network thread and waits, so the
+    /// sends queued ahead of it go out before the transports close.
+    void FlushQueued() {}
     void Incoming(dmq::transport::DmqHeader& header, std::shared_ptr<dmq::ByteWriter> arg_data);
     void Timeout();
     void InternalErrorHandler(dmq::DelegateRemoteId id, dmq::DelegateError error, dmq::DelegateErrorAux aux);

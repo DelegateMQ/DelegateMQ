@@ -140,6 +140,8 @@ The samples bind async delegates with a raw `this` (`MakeDelegate(this, &X::F, m
 ## Known Constraints and Gotchas
 
 - `NetworkNode` and `LinkNode` run on `Timer` ticks: with nothing calling `Timer::ProcessTimers()` they receive, ACK and retry nothing. They report `TIMER/NOT_DRIVEN` (and log an error) after `DMQ_TIMER_STALL_TIMEOUT` (2 s). The check is the node thread's idle handler: `LinkNode::Start()` replaces one set on `GetSendThread()`.
+- `dmq::WAIT_INFINITE` waits 1000 hours: a blocking call to a stuck or exited thread hangs the caller with no error. Prefer a timeout sized to the work and handle the failure (`AsyncInvoke()` returns an empty `std::optional`; a timed-out call is abandoned, not run later).
+- `RemoteDispatcher::Stop()` sends what is already queued on its network thread (up to `DMQ_STOP_FLUSH_TIMEOUT`, 2 s) but doesn't wait for ACKs: when the peer must confirm a final message, send it with `RemoteInvokeWait()` before `Stop()`.
 - `DelegateAsync` (fire-and-forget) does not return the target function's return value. Use `DelegateAsyncWait` for blocking with return, or `Signal` for broadcast callbacks.
 - Out-parameters (pointer or reference arguments modified by the handler) are not reflected back to the caller for non-blocking async; deep-copying is one-way. Use blocking async if out-parameters are needed.
 - C-style array arguments decay to pointers per the C standard; pass `std::vector` or a struct instead.

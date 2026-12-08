@@ -554,6 +554,7 @@ int main(int argc, char** argv)
                   << cfg.boardIp << "), firewall for UDP " << cfg.hostPort
                   << ", and board console.\n";
         rxRunning = false;
+        subParticipant->SetStopping(true);   // the close below ends Receive(): not a fault
         udpSub.Close();
         if (rxThread.joinable()) rxThread.join();
         udpSendThread.ExitThread();
@@ -688,6 +689,7 @@ int main(int argc, char** argv)
     }
 
     rxRunning = false;
+    subParticipant->SetStopping(true);   // the close below ends Receive(): not a fault
     udpSub.Close();
     if (rxThread.joinable()) rxThread.join();
     udpSendThread.ExitThread();

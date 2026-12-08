@@ -50,15 +50,25 @@ public:
 
     void Stop()
     {
-        CommandMsg command;
-        command.action = CommandMsg::Action::STOP;
-        NetworkMgr::Instance().SendCommandMsg(command);
-
+        // 1. No new timer callbacks
         m_pollTimer.Stop();
         m_pollTimerConn.Disconnect();
-
         m_actuatorTimer.Stop();
         m_actuatorTimerConn.Disconnect();
+
+        // 2. Let a callback already running on m_thread finish: ActuatorUpdate()
+        // sends twice with a 250 ms pause, and a send after NetworkMgr::Stop()
+        // fails on the closed port. Bounded wait: on timeout, carry on.
+        if (!MakeDelegate(this, &ClientApp::Flush, m_thread, std::chrono::seconds(2)).AsyncInvoke())
+            std::cout << "ClientApp::Stop(): ClientAppThread still busy after 2 s" << std::endl;
+        m_actuatorTimer.Stop();     // ActuatorUpdate() restarts it at its end
+
+        // 3. Tell the board to stop, and wait for its ACK before the caller
+        // stops the network
+        CommandMsg command;
+        command.action = CommandMsg::Action::STOP;
+        if (!NetworkMgr::Instance().SendCommandMsgWait(command))
+            std::cout << "ClientApp::Stop(): STOP command not acknowledged" << std::endl;
     }
 
 private:
@@ -80,6 +90,9 @@ private:
     {
         m_thread.ExitThread();
     }
+
+    // Does nothing: Stop() waits for it so the callback queued ahead of it finishes
+    void Flush() {}
 
     void PollData()
     {
