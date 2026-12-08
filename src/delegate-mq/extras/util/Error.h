@@ -136,7 +136,11 @@ enum class ThreadError : int
 enum class TimerError : int
 {
     FELL_BEHIND = 1,        ///< Periodic timer missed whole periods
-    BATCH_CAP   = 2         ///< Timer::ProcessTimers() hit MAX_TIMER_EXPIRED batch cap
+    BATCH_CAP   = 2,        ///< Timer::ProcessTimers() hit MAX_TIMER_EXPIRED batch cap
+    NOT_DRIVEN  = 3         ///< A node's timer tick stopped arriving for DMQ_TIMER_STALL_TIMEOUT:
+                            ///< nothing calls Timer::ProcessTimers(), or its caller is blocked.
+                            ///< aux = milliseconds since the last tick (or since Start()), name =
+                            ///< the node. Once per stall; reported again only after ticks resume.
 };
 
 /// @brief Error codes for `ErrorSource::REPORTER`.

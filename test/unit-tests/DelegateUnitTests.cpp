@@ -1322,6 +1322,7 @@ extern void McuTcpNetXTests();
 extern void LogTests();
 extern void ErrorTests();
 extern void OneShotTimerTests();
+extern void TickSupervisorTests();
 extern void SpscRingTests();
 #ifdef DMQ_ALLOCATOR
 extern void AllocatorTests();
@@ -1363,6 +1364,7 @@ void RunDelegateUnitTests()
 		LogTests();
 		ErrorTests();
 		OneShotTimerTests();
+		TickSupervisorTests();
 		SpscRingTests();
 #ifdef DMQ_ALLOCATOR
 		AllocatorTests();

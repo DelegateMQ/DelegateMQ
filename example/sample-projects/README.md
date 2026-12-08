@@ -100,6 +100,7 @@ See [databus/README.md](./databus/README.md).
 | :--- | :--- | :--- | :--- |
 | **[patterns/state-machine](./patterns/state-machine/README.md)** | An automatic door controller as an active-object state machine ([active-fsm](https://github.com/DelegateMQ/active-fsm), fetched into `external/`): events from any thread, timer-driven transitions, a transition signal observed on another thread, and four threads sending events at once. Windows or Linux. | `std::thread` | Any C++17 compiler |
 | **[patterns/async-sqlite](./patterns/async-sqlite/README.md)** | A sensor data logger with SQLite on its own thread ([Async-SQLite](https://github.com/DelegateMQ/Async-SQLite), fetched into `external/`): concurrent writers with no lock or `SQLITE_BUSY` retries, a transaction sent to the SQLite thread as one function, a future query, a call with a timeout, and a signal delivered to a display thread. Windows or Linux. | `std::thread` | Any C++17 compiler |
+| **[patterns/code-size](./patterns/code-size/README.md)** | The same application written with DelegateMQ and by hand, both passing one test with lost frames injected, and counted: async calls to a worker thread, then three commands over UDP with ACKs, retries, duplicate filtering and a delivery-failure report. 185 lines against 441. Windows or Linux. | `std::thread` | Any C++17 compiler |
 
 ## External libraries
 

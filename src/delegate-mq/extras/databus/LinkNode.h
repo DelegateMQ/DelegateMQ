@@ -279,6 +279,11 @@ public:
     ///       Services() registrations are preserved and re-applied automatically.
     ///       If Start() fails, partial registrations are unwound and the underlying
     ///       transport is closed.
+    /// @note The link needs dmq::util::Timer::ProcessTimers(): retries, timeouts
+    ///       and (INTERNAL_THREAD) receive polling run on Timer ticks. When the
+    ///       monitor tick stops arriving for DMQ_TIMER_STALL_TIMEOUT, the link
+    ///       reports TIMER/NOT_DRIVEN (see TickSupervisor.h). That check is the
+    ///       send thread's idle handler: Start() replaces one set on GetSendThread().
     bool Start(const char* peerName,
                RecvMode mode,
                std::optional<dmq::Duration> watchdog = std::nullopt,
@@ -349,6 +354,12 @@ public:
                 ApplyOutgoing(m_outTopics[i]);
 
             m_sendThread.SetDroppedHandler(dmq::MakeDelegate(this, &LinkNode::HandleSendDropped));
+            // Report a monitor tick that stops arriving (no Timer::ProcessTimers())
+            const dmq::Duration stallLimit = dmq::util::TickSupervisor::LimitFor(monitorPeriod);
+            m_tickSupervisor.Arm(stallLimit, m_peerName.c_str());
+            if (m_tickSupervisor.Enabled())
+                m_sendThread.SetIdleHandler(dmq::MakeDelegate(&m_tickSupervisor, &dmq::util::TickSupervisor::Check),
+                                            dmq::util::TickSupervisor::CheckInterval(stallLimit));
             if (!m_sendThread.CreateThread(watchdog)) {
                 CleanupStartFailure(false);
                 startFailed = true;
@@ -644,6 +655,7 @@ private:
 
     void ProcessMonitor()
     {
+        m_tickSupervisor.Tick();
         if (m_stopping.load(std::memory_order_acquire))
             return;
         m_monitor.Process();
@@ -809,6 +821,7 @@ private:
     bool                    m_ownRecvThread = false;
     dmq::util::Timer        m_recvTimer;
     dmq::util::Timer        m_monitorTimer;
+    dmq::util::TickSupervisor m_tickSupervisor;   // on m_sendThread only
     dmq::ScopedConnection   m_recvConn;
     dmq::ScopedConnection   m_monitorConn;
     dmq::ScopedConnection   m_rxErrorConn;

@@ -2,7 +2,7 @@
 
 Rules for modifying the `delegate-mq` library itself: code under `src/delegate-mq/`.
 
-**Scope: these rules are for the library, not for application code that uses it.** Code in `example/`, `test/`, `interop/` samples, `tools/` or a user's own project is application code. It may use `std::vector`, `std::string`, `std::mutex`, lambdas, exceptions and the heap as its own platform allows, and follows [docs/APP-GUIDE.md](docs/APP-GUIDE.md) instead. If this repository is a submodule or dependency of another project, these rules apply only to edits inside `src/delegate-mq/`.
+**Scope: these rules are for the library, not for application code that uses it.** Code in `example/`, `test/`, `interop/` samples, `tools/` or a user's own project is application code. It may use `std::vector`, `std::string`, `std::mutex`, lambdas, exceptions and the heap as its own platform allows, and follows [docs/APP-GUIDE.md](docs/APP-GUIDE.md) instead. Before calling new application code done, go through that guide's Checklist item by item: the misses it lists (no `Timer::ProcessTimers()` driver, a discarded connection) fail silently, with no error or log. If this repository is a submodule or dependency of another project, these rules apply only to edits inside `src/delegate-mq/`.
 
 ## Skills
 

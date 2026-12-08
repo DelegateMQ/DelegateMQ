@@ -13,6 +13,7 @@
 Write a function call once, then choose where it runs: on the calling thread, on a worker thread, or on another processor over a link such as serial, Ethernet, Wi-Fi, CAN, SPI or shared memory. DelegateMQ does the queuing, argument copying and message packing in between, so callbacks, inter-thread messages and inter-processor communication share one type-safe API.
 
 - **Same call, any thread or CPU.** Move a handler to another thread or processor without touching the calling code.
+- **Less code.** One line per cross-thread or cross-processor call. Measured: the same app hand-coded took 2.4x the lines of code, and the ratio grows with each DelegateMQ feature used, such as heartbeats, multiple peers or error reporting.
 - **Embedded code on the PC.** Build and test most of a design on Windows or Linux, without hardware.
 - **Portable.** Bare metal to desktop, every major RTOS, any transport, any serializer.
 - **Built for MCUs.** Runs heap-free, without exceptions or dependencies. Under 20 KB flash and 1 KB RAM on a Cortex-M0.
@@ -89,7 +90,7 @@ For a one-page map of every class, port, tool, and configuration macro in the li
 
 # Why DelegateMQ
 
-Beyond one API from threads to processors, what DelegateMQ gives you over a callback, signal/slot, or messaging library:
+What DelegateMQ adds over a callback, signal/slot, or messaging library:
 
 | Advantage | Description |
 | --- | --- |

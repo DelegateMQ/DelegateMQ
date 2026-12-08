@@ -26,7 +26,7 @@ These hold in every application. The guide explains each one.
 - **Shutdown order:** stop the emitters (network nodes, timer loop, producers), then `ExitThread()` the worker explicitly, then destroy the object. Never rely on `~Thread()`. Objects created and destroyed at runtime are bound with `std::shared_ptr`, not raw `this`.
 - **Handlers must return.** A handler looping forever blocks `ExitThread()` and hangs shutdown. Loop on a stop flag, or use a `Timer`.
 - **Non-blocking async arguments are copied one way.** Take `std::string`, not `const char*`. Out-parameters need an async-wait call (`WAIT_INFINITE` or a timeout), and a call with a timeout must check `IsSuccess()` (or use `AsyncInvoke()`'s `std::optional`).
-- **Something must call `Timer::ProcessTimers()`**, from a task (on RTOS ports, never an ISR). Connect timers with `MakeTimerDelegate`.
+- **Something must call `Timer::ProcessTimers()`**, from a task (on RTOS ports, never an ISR). `NetworkNode` and `LinkNode` do nothing without it (they report `TIMER/NOT_DRIVEN` after 2 s). Connect timers with `MakeTimerDelegate`.
 - **ISRs reach threads only through `dmq::util::IsrDelegate::Post()`**, never an async delegate, `Signal` or DataBus call. Bulk data from an ISR goes through `dmq::util::SpscRing`.
 - **Choose each queue's `FullPolicy`.** The default `FAULT` halts when the queue is full; use `DROP` (with `SetDroppedHandler()`) or `TIMEOUT` for fast or untrusted sources.
 - **DataBus:** one C++ type per topic (a mismatch faults); `Subscribe` with a two-argument `MakeDelegate` plus `&m_thread`, and a handler taking `const T&`. Handle `TIMEOUT` (still retrying) and `OnDeliveryFailed` (gave up) differently.

@@ -17,6 +17,10 @@
     #define DMQ_THREAD_IDLE_INTERVAL        100     // milliseconds; default for Thread::SetIdleHandler()
 #endif
 
+#ifndef DMQ_TIMER_STALL_TIMEOUT
+    #define DMQ_TIMER_STALL_TIMEOUT         2000    // milliseconds; 0 = off. See TickSupervisor.h
+#endif
+
 #ifndef DMQ_MAX_TIMER_EXPIRED
     #define DMQ_MAX_TIMER_EXPIRED           16
 #endif

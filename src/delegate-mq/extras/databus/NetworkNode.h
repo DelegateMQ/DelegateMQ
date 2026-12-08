@@ -56,6 +56,7 @@
 #include "delegate-mq/extras/util/ReliableTransport.h"
 #include "delegate-mq/extras/util/Timer.h"
 #include "delegate-mq/extras/util/TimerDelegate.h"
+#include "delegate-mq/extras/util/TickSupervisor.h"
 #include "delegate-mq/extras/util/Fault.h"
 #include "delegate-mq/port/transport/common/TransportError.h"
 #include <array>
@@ -358,6 +359,11 @@ public:
     /// @param watchdog    Watchdog timeout for the receive thread (0 = disabled).
     /// @param tickPeriod  Interval between receive-loop polls.
     /// @return true on success.
+    /// @note The node does nothing unless the application calls
+    ///       dmq::util::Timer::ProcessTimers(): the receive loop, ACKs and retries
+    ///       run on a Timer tick. When the tick stops arriving for
+    ///       DMQ_TIMER_STALL_TIMEOUT, the node reports TIMER/NOT_DRIVEN (see
+    ///       TickSupervisor.h).
     bool Start(const char* nodeName,
                uint16_t listenPort,
                dmq::Duration watchdog   = std::chrono::seconds(30),
@@ -417,6 +423,13 @@ public:
 
         if (m_coreMask != 0)
             m_thread->SetCoreAffinity(m_coreMask);
+
+        // Report a receive tick that stops arriving (no Timer::ProcessTimers())
+        const dmq::Duration stallLimit = dmq::util::TickSupervisor::LimitFor(tickPeriod);
+        m_tickSupervisor.Arm(stallLimit, nodeName);
+        if (m_tickSupervisor.Enabled())
+            m_thread->SetIdleHandler(dmq::MakeDelegate(&m_tickSupervisor, &dmq::util::TickSupervisor::Check),
+                                     dmq::util::TickSupervisor::CheckInterval(stallLimit));
 
         std::optional<dmq::Duration> wd = (watchdog.count() > 0)
             ? std::optional<dmq::Duration>{watchdog}
@@ -881,6 +894,8 @@ private:
         // Override via DMQ_NETWORK_NODE_MAX_WORK in delegatemqconfig.h.
         constexpr int MAX_WORK = dmq::NETWORK_NODE_MAX_WORK;
 
+        m_tickSupervisor.Tick();
+
         std::shared_ptr<Participant> recvParticipant;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -1187,6 +1202,7 @@ private:
     // avoid heap allocation while allowing runtime thread naming.
     std::optional<dmq::os::Thread> m_thread;
     dmq::util::Timer                 m_recvTimer;
+    dmq::util::TickSupervisor        m_tickSupervisor;   // on m_thread only
     dmq::ScopedConnection            m_recvConn;
     dmq::Duration                    m_tickPeriod{};
     dmq::TimePoint                   m_lastMonitorCheck{};

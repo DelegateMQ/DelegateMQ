@@ -343,6 +343,12 @@ namespace dmq
     inline constexpr std::chrono::milliseconds THREAD_IDLE_INTERVAL{DMQ_THREAD_IDLE_INTERVAL};
     static_assert(DMQ_THREAD_IDLE_INTERVAL > 0, "DMQ_THREAD_IDLE_INTERVAL must be greater than zero");
 
+    /// @brief How long a NetworkNode's or LinkNode's timer tick may stop arriving
+    /// before the node reports TIMER/NOT_DRIVEN (see TickSupervisor.h). 0 = off.
+    /// Override via DMQ_TIMER_STALL_TIMEOUT in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds TIMER_STALL_TIMEOUT{DMQ_TIMER_STALL_TIMEOUT};
+    static_assert(DMQ_TIMER_STALL_TIMEOUT >= 0, "DMQ_TIMER_STALL_TIMEOUT must not be negative");
+
     // --- RESOURCE LIMITS & SBO CONFIGURATION ---
 
     /// @brief Max timers processed in one tick without heap allocation.

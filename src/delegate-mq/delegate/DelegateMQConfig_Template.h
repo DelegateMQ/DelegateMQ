@@ -36,6 +36,11 @@
 /// between calls while the queue stays empty. See Thread::SetIdleHandler().
 #define DMQ_THREAD_IDLE_INTERVAL        100
 
+/// How long (milliseconds) a NetworkNode's or LinkNode's timer tick may stop
+/// arriving before the node reports TIMER/NOT_DRIVEN: nothing is calling
+/// Timer::ProcessTimers(), or its caller is blocked. 0 turns the check off.
+#define DMQ_TIMER_STALL_TIMEOUT         2000
+
 /// Max timers processed in one tick without heap allocation.
 #define DMQ_MAX_TIMER_EXPIRED           16
 
