@@ -643,7 +643,7 @@ static void Hooks_ExitRunsOnSelfExit()
 static void Hooks_IdleFiresOnlyWhenQuiet()
 {
     Thread idleThread("HookIdleThread");
-    const auto INTERVAL = std::chrono::milliseconds(100);
+    const auto INTERVAL = std::chrono::milliseconds(200);
 
     std::atomic<int> idleCount{ 0 };
     std::atomic<bool> idleOnThread{ true };
@@ -655,7 +655,7 @@ static void Hooks_IdleFiresOnlyWhenQuiet()
     idleThread.CreateThread();
 
     // Quiet: several intervals elapse with no messages
-    std::this_thread::sleep_for(INTERVAL * 5);
+    std::this_thread::sleep_for(INTERVAL * 4);
     int quietCount = idleCount;
     DMQ_ASSERT_TRUE(quietCount >= 2);
     DMQ_ASSERT_TRUE(idleOnThread);
@@ -663,17 +663,19 @@ static void Hooks_IdleFiresOnlyWhenQuiet()
     // Busy: a message well within every interval keeps restarting the countdown,
     // so over 5 intervals the handler runs only as the starvation bound allows
     // (every 2 intervals: 2, at most 3 with timing slack), not every interval.
-    // Wait out any idle call already in progress before sampling the count.
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    MakeDelegate([]() {}, idleThread)();
-    int busyStart = idleCount;
+    // Synchronize on idleThread so any in-flight idle call finishes and the
+    // idle countdown restarts before sampling busyStart.
+    int busyStart = 0;
+    MakeDelegate(std::function<void()>([&]() { busyStart = idleCount; }), idleThread, TEST_TIMEOUT)();
     auto busyEnd = std::chrono::steady_clock::now() + INTERVAL * 5;
     while (std::chrono::steady_clock::now() < busyEnd)
     {
         MakeDelegate([]() {}, idleThread)();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    const int busyCount = idleCount - busyStart;
+    int busyEndCount = 0;
+    MakeDelegate(std::function<void()>([&]() { busyEndCount = idleCount; }), idleThread, TEST_TIMEOUT)();
+    const int busyCount = busyEndCount - busyStart;
     DMQ_ASSERT_TRUE(busyCount >= 1 && busyCount <= 3);
 
     idleThread.ExitThread();
