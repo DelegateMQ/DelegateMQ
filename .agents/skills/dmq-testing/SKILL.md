@@ -27,7 +27,7 @@ cmake -B build                  # once, at the repo root
 cmake --build build --config Debug --target delegate_app
 ```
 
-Then run `build/delegate_app/delegate_app` (Windows, multi-config: `build\delegate_app\Debug\delegate_app.exe`). `docs/BUILD.md` has the options (`DMQ_ALLOCATOR`, `DMQ_ASSERTS`, the heap check).
+Then run `build/delegate_app/delegate_app` (Windows, multi-config: `build\delegate_app\Debug\delegate_app.exe`). `docs/BUILD.md` has the options (`DMQ_ALLOCATOR`, `DMQ_ASSERTS`, the heap check). `DMQ_TEST=<suite>[,...]` runs only those suites and `DMQ_TEST_REPEAT=N` repeats them (`test/main.cpp`); a crash prints the stacks. Investigating a failure: skill `dmq-debugging`.
 
 ## Rule checks (run before committing library changes)
 

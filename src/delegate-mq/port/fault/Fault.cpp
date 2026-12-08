@@ -53,8 +53,25 @@ void InstallCrashHandlers() {
 #endif
 
 #ifdef _WIN32
+// The faulting thread's registers at the exception, set by WindowsExceptionFilter()
+// for PrintAllThreadsStackTraces(): the thread's own context inside the filter
+// can't be unwound back past the exception dispatch to the faulting code.
+static const CONTEXT* s_exceptionContext = nullptr;
+
 LONG WINAPI WindowsExceptionFilter(EXCEPTION_POINTERS* pExceptionPointers) {
-    (void)pExceptionPointers;
+    if (pExceptionPointers) {
+        s_exceptionContext = pExceptionPointers->ContextRecord;
+        const EXCEPTION_RECORD* rec = pExceptionPointers->ExceptionRecord;
+        if (rec) {
+            printf("\nException 0x%08lX at %p", static_cast<unsigned long>(rec->ExceptionCode), rec->ExceptionAddress);
+            if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+                printf(" (%s address %p)", rec->ExceptionInformation[0] == 0 ? "reading" :
+                       rec->ExceptionInformation[0] == 1 ? "writing" : "executing",
+                       reinterpret_cast<void*>(rec->ExceptionInformation[1]));
+            printf("\n");
+            fflush(stdout);
+        }
+    }
     FaultHandler("Windows Unhandled Exception", 0);
 }
 
@@ -70,18 +87,27 @@ void InstallCrashHandlers() {
 #endif
 
 #ifdef _WIN32
-static void PrintStackTraceWindows(HANDLE hThread, const char* threadName) {
+// Walks a thread's stack from `start`: another (suspended) thread's context,
+// the calling thread's (RtlCaptureContext()), or the exception's.
+static void PrintStackTraceWindows(HANDLE hThread, const char* threadName, const CONTEXT* start = nullptr) {
 
     DWORD tid = GetThreadId(hThread);
     printf("\n--- Stack Trace: %s (TID: %lu) ---\n", (threadName ? threadName : "Unknown"), tid);
     fflush(stdout);
 
     CONTEXT context = { 0 };
-    context.ContextFlags = CONTEXT_FULL;
-    if (!GetThreadContext(hThread, &context)) {
-        printf("  Failed to get thread context (Error: %lu)\n", GetLastError());
-        fflush(stdout);
-        return;
+    if (start) {
+        context = *start;   // StackWalk64() updates it
+    } else if (GetThreadId(hThread) == GetCurrentThreadId()) {
+        // GetThreadContext() isn't valid for the calling thread
+        RtlCaptureContext(&context);
+    } else {
+        context.ContextFlags = CONTEXT_FULL;
+        if (!GetThreadContext(hThread, &context)) {
+            printf("  Failed to get thread context (Error: %lu)\n", GetLastError());
+            fflush(stdout);
+            return;
+        }
     }
 
     STACKFRAME64 stackFrame = { 0 };
@@ -162,7 +188,10 @@ static void PrintAllThreadsStackTraces() {
             do {
                 if (te.th32OwnerProcessID == currentProcessId) {
                     if (te.th32ThreadID == currentThreadId) {
-                        PrintStackTraceWindows(GetCurrentThread(), "Fault/Watchdog Thread");
+                        if (s_exceptionContext)
+                            PrintStackTraceWindows(GetCurrentThread(), "Faulting Thread", s_exceptionContext);
+                        else
+                            PrintStackTraceWindows(GetCurrentThread(), "Fault/Watchdog Thread");
                     } else {
                         HANDLE hThread = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
                         if (hThread) {

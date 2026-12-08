@@ -29,7 +29,11 @@
 /// See DETAILS.md for Porting Guides and Design Documentation.
 
 #include "delegate-mq/DelegateMQ.h"
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
+#include <string>
+#include <vector>
 #include "SafeTimer.h"
 #include "AsyncCallback.h"
 #include "ReplyToCaller.h"
@@ -66,8 +70,12 @@ using namespace dmq::serialization;
 using namespace dmq::transport;
 
 extern void RunDelegateUnitTests();
+extern bool RunNamedUnitTest(const std::string& name);
+extern void PrintUnitTestNames();
 #if defined(DMQ_DATABUS)
 extern void RunDataBusTests();
+extern bool RunNamedDataBusTest(const std::string& name);
+extern void PrintDataBusTestNames();
 #endif
 extern void RunStabilityTests();
 void RunSimpleExamples();
@@ -152,6 +160,48 @@ Timer& GetTimer()
     return instance;
 }
 
+// DMQ_TEST=<suite>[,<suite>...] runs only those suites (names: the suite
+// function without "Tests"/"TestMain", e.g. LinkNode, TimerDelegate), and
+// DMQ_TEST_REPEAT=N runs them N times (default 1): an intermittent failure in
+// one suite then shows up in minutes rather than once in several full runs.
+// Returns false if a name is unknown (and lists the names).
+static bool RunSelectedTests(const std::string& list, int repeat)
+{
+    std::vector<std::string> names;
+    size_t start = 0;
+    while (start <= list.size())
+    {
+        const size_t comma = list.find(',', start);
+        const size_t end = (comma == std::string::npos) ? list.size() : comma;
+        if (end > start)
+            names.push_back(list.substr(start, end - start));
+        start = end + 1;
+    }
+
+    for (int i = 1; i <= repeat; ++i)
+    {
+        for (const auto& name : names)
+        {
+            bool found = RunNamedUnitTest(name);
+#if defined(DMQ_DATABUS)
+            if (!found)
+                found = RunNamedDataBusTest(name);
+#endif
+            if (!found)
+            {
+                cout << "DMQ_TEST: no suite named \"" << name << "\". Suites:" << endl;
+                PrintUnitTestNames();
+#if defined(DMQ_DATABUS)
+                PrintDataBusTestNames();
+#endif
+                return false;
+            }
+        }
+        cout << "DMQ_TEST: pass " << i << " of " << repeat << " complete" << endl;
+    }
+    return true;
+}
+
 //------------------------------------------------------------------------------
 // main
 //------------------------------------------------------------------------------
@@ -179,6 +229,10 @@ int main(void)
         return 0;
 #endif
 
+        // A crash (access violation, SIGSEGV, ...) goes to FaultHandler(), which
+        // prints every thread's stack (port/fault/Fault.cpp)
+        dmq::util::InstallCrashHandlers();
+
         StartLogger();
         dmq::SetErrorHandler(&OnDmqError);
 
@@ -201,7 +255,15 @@ int main(void)
         // Start the thread that will run WatchdogCheckAll
         std::thread watchdogThread(WatchdogThread);
 
-        // Run all test code
+        const char* selected = std::getenv("DMQ_TEST");
+        if (selected && *selected)
+        {
+            const char* repeatEnv = std::getenv("DMQ_TEST_REPEAT");
+            const int repeat = repeatEnv ? (std::max)(1, std::atoi(repeatEnv)) : 1;
+            if (!RunSelectedTests(selected, repeat))
+                std::exit(2);
+        }
+        else    // Run all test code, 3 times
         for (int i = 0; i < 3; i++)
         {
 #if defined(DMQ_ALLOC_TRACK)
