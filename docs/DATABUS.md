@@ -48,7 +48,7 @@ dmq::databus::DataBus::Publish("sensor/temperature", msg);
 
 The diagram below shows how the `DataBus` reaches remote nodes. It holds up to `dmq::MAX_PARTICIPANTS` participants. Each `Participant` sends and receives through one `ITransport`, using an `ISerializer` per topic. A `NetworkNode` creates participants for its peers and registers them with `DataBus::AddParticipant()`. Local subscribers are kept per topic in `m_signals`.
 
-![DataBus Architecture](DataBusArchitecture.svg)
+![DataBus Architecture](images/DataBusArchitecture.svg)
 
 ## System Initialization
 

@@ -147,7 +147,7 @@ target_include_directories(cellutron_controller PRIVATE
     ${CELLUTRON_COMMON_DIR}/messages
     ${ACTIVE_FSM_DIR}/state-machine
     ${DMQ_INCLUDE_DIR}
-    ${DMQ_ROOT_DIR}      # active-fsm still includes the pre-3.2.0 form ("DelegateMQ.h")
+    ${DMQ_ROOT_DIR}      # active-fsm still includes the pre-4.0.0 form ("DelegateMQ.h")
     ${SPDLOG_INCLUDE_DIR}
     ${TOOLS_BRIDGE_DIR}/spy
     ${TOOLS_BRIDGE_DIR}/node

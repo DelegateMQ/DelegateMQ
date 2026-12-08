@@ -14,7 +14,7 @@ Description:
 
         docs/BUILD.md#with-cmake  ->  https://github.com/.../blob/vX.Y.Z/docs/BUILD.md#with-cmake
         example/sample-projects/  ->  https://github.com/.../tree/vX.Y.Z/example/sample-projects/
-        docs/LayerDiagram.svg     ->  https://raw.githubusercontent.com/.../vX.Y.Z/docs/LayerDiagram.svg (images)
+        docs/images/LayerDiagram.svg  ->  https://raw.githubusercontent.com/.../vX.Y.Z/docs/images/LayerDiagram.svg (images)
         #platform-support         ->  https://github.com/.../blob/vX.Y.Z/README.md#platform-support
 
     It writes that README.md, runs pio pkg pack in the repository root, puts

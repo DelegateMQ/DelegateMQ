@@ -11,8 +11,10 @@ The detailed rules are in skills (`.claude/skills/`). Load the matching one befo
 - `dmq-library`: any change to or review of code under `src/delegate-mq/`. The full rules behind the list below, with their recipes (a new `DMQ_*` constant, a new self-guarding `.cpp`, a new allocator type) and reference implementations.
 - `dmq-rtos-port`: anything under `port/os/`, `dmq::CriticalSection`, ISR-callable code, `Timer::ProcessTimers()`, Thread exit and stack ownership, FreeRTOS config guards, atomics in embedded code. Holds the per-port ISR verification table.
 - `dmq-testing`: writing tests, running the unit tests or the full suite, the rule-check scripts, a CI failure.
+- `dmq-debugging`: finding the cause of a crash, hang or intermittent failure, or of a running system's misbehavior: looping one suite, crash stacks, sanitizers, the spy/monitor/thread consoles, the MCP server and its MQTT commands, QEMU and boards.
 - `dmq-public-api`: a change users can see (public API, a default, a config macro, an error code, a transport, the interop C API): the docs, samples, wrappers and changelog to update with it.
 - `dmq-tools-bridge`: `tools/bridge/`.
+- `dmq-release`: releasing a version: the version bump, changelog, release PR, tag, GitHub release and PlatformIO publish.
 
 ## Library rules, one line each
 

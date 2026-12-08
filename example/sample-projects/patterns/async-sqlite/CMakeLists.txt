@@ -62,7 +62,7 @@ source_group("DelegateMQ/Extras Files" FILES ${DMQ_EXTRAS_SOURCES})
 
 add_executable(${DELEGATE_APP} ${SOURCES} ${DMQ_LIB_SOURCES})
 
-# Async-SQLite's sources still use the pre-3.2.0 form ("DelegateMQ.h"), so the
+# Async-SQLite's sources still use the pre-4.0.0 form ("DelegateMQ.h"), so the
 # old include root DMQ_ROOT_DIR is added too
 target_include_directories(${DELEGATE_APP} PRIVATE
     .

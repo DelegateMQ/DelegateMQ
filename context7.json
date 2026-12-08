@@ -23,6 +23,7 @@
   ],
   "rules": [
     "Read docs/APP-GUIDE.md before writing application code; check the result against its Checklist.",
+    "Include the library as #include \"delegate-mq/DelegateMQ.h\" (and \"delegate-mq/<path>\" for other headers) with src on the include path. Versions before 4.0.0 used \"DelegateMQ.h\" with src/delegate-mq on the path: match the version in the project.",
     "Store every dmq::ScopedConnection returned by Signal::Connect() and Subscribe*(): discarding it disconnects at once, with no error.",
     "Shut down in order: stop the emitters, ExitThread() the worker explicitly, then destroy the object. Never rely on ~Thread().",
     "Non-blocking async arguments are copied one way: pass std::string, not const char*; out-parameters need an async-wait call.",
