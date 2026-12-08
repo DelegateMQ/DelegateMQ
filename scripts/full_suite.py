@@ -176,6 +176,12 @@ TRANSPORT_WINDOWS_ONLY = {"pipe"}   # Windows named pipe
 TRANSPORT_LINUX_ONLY = {"uds", "lwip", "lwip-netconn", "lwip-tcp"}   # Unix domain socket; lwIP's Unix port
 TRANSPORT_SUCCESS = "Data Message:"
 
+# example/sample-projects/patterns/code-size: four executables (dmq_ and hand_
+# sender/receiver, no delegate_app). Its run.py runs each version as two
+# processes and counts lines; it exits 0 when both versions pass.
+CODE_SIZE_SAMPLE = "patterns/code-size"
+CODE_SIZE_SUCCESS = "Hand-coded / DelegateMQ:"
+
 
 
 # Folders under example/sample-projects that group related samples: each sample

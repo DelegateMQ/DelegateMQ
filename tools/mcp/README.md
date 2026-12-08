@@ -27,9 +27,9 @@ Verified on hardware against the Pumptron controllers (`example/pumptron`): an E
 - **A node's whole DataBus.** A reporter runs on the node itself and sees every message published on its DataBus or received into it, from any thread. On a multi-core chip with one shared program (an ESP32-S3: the pump loop on one core, the network on the other), that includes the traffic between its cores.
 - **Not direct calls.** An async delegate or `Signal` from one thread to another bypasses the DataBus, so it doesn't appear as traffic. Its effect shows in `thread_table`: the target thread's queue depth, dispatch latency and handler time.
 - **A core or MCU without a reporter only through its link.** The Cortex-M4 of a NUCLEO-H755 (a separate program, linked to the M7 over shared memory) or an MCU on a serial link has no network of its own. The agent sees the topics that cross the link, as the linked node (the M7, or the PC application with `SpyBridge`) reports them, and none that stay on the far side. Its threads show only if it forwards its `ThreadMonitor` statistics over the link and the near side passes them on, as Pumptron's M4 does (topic `m4/ThreadStats`).
-- **Health counters since boot.** `NodeReporter` counts from startup, so `diagnose` says how many happened since boot and how many while the server watched; counters that didn't grow are reported as info only.
+- **Health counters since boot.** `NodeReporter` counts from startup, so `diagnose` says how many happened since boot and how many while the server watched; counters that didn't grow are reported as info only. A node that reboots while watched (its counters drop) counts from zero again.
 - **Values as text.** A topic shows its stringified value; without `DataBus::RegisterStringifier()` it shows `"?"`.
-- **Repeated names.** Two boards may use the same node name (both Pumptron controllers are `Controller`); topics are listed per node, and threads are told apart by the sender's IP address.
+- **Repeated names.** Two boards may use the same node name (both Pumptron controllers are `Controller`): nodes and topics are listed as `name@ip`, and threads are told apart by the sender's IP address. `read_topic` takes either form.
 
 ## Install
 

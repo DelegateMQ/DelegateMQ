@@ -825,6 +825,35 @@ def run_transport(project_dir, use_clang, passed, failed, skipped):
                 passed.append(label)
 
 
+def run_code_size(project_dir, passed, failed, skipped):
+    """patterns/code-size: no delegate_app; its run.py runs both versions
+    (each a receiver and a sender process) from the build directory. Passes
+    if run.py exits 0 and printed the line-count ratio."""
+    name = full_suite.CODE_SIZE_SAMPLE
+    build = full_suite.build_dir(project_dir)
+    if not find_executable(build, "dmq_sender"):
+        skipped.append((name, "not built"))
+        return
+    print(f"[RUNNING] {name}", flush=True)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run([sys.executable, os.path.join(project_dir, "run.py"), build],
+                           cwd=project_dir, env=env, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=APP_TIMEOUT * 6)
+        output, code, timed_out = r.stdout + r.stderr, r.returncode, False
+    except subprocess.TimeoutExpired as e:
+        output = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        code, timed_out = -1, True
+    if code == 0 and not timed_out and full_suite.CODE_SIZE_SUCCESS in output:
+        print("   passed")
+        passed.append(name)
+    else:
+        print("   FAILED" + (" (timed out)" if timed_out else f" (exit {code})"))
+        for line in output.strip().splitlines()[-25:]:
+            print(f"   {line}")
+        failed.append(name)
+
+
 def run_serial(project_dir, use_clang, passed, failed, skipped):
     """
     transport/serialport on a virtual null-modem cable: socat links two
@@ -1254,6 +1283,9 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
             continue
         if project_name == full_suite.TRANSPORT_SAMPLE:
             run_transport(project_dir, use_clang, passed, failed, skipped)
+            continue
+        if project_name == full_suite.CODE_SIZE_SAMPLE:
+            run_code_size(project_dir, passed, failed, skipped)
             continue
 
         # --- Determine topology ---

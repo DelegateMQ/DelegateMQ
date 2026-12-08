@@ -38,11 +38,12 @@ public:
             [this](const SetMode& m) { m_ctrl.SetMode(m.name, m.level); }, &m_worker);
         m_calibrateConn = DataBus::Subscribe<Calibrate>(Topic::CALIBRATE,
             [this](const Calibrate& m) { m_ctrl.Calibrate(m.gain, m.offset); }, &m_worker);
-        return m_node.Start("Receiver", listenPort) && m_node.AddPeer("Sender", "127.0.0.1", peerPort);
+        return m_node.Start("Receiver", listenPort, std::chrono::seconds(30), std::chrono::milliseconds(20)) && m_node.AddPeer("Sender", "127.0.0.1", peerPort);
     }
 
 private:
-    // NetworkNode runs on the library's timers: something must drive them
+    // NetworkNode runs on the library's timers: something must drive them.
+    // Start() asks for a 20 ms tick: Windows sleeps ~15.6 ms, too slow for 10 ms
     void TimerLoop()
     {
         while (m_running) {

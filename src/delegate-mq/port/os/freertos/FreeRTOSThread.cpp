@@ -794,6 +794,10 @@ void FreeRTOSThread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // A queue that never empties mustn't starve the idle handler. It may
+            // exit this thread: leave without touching 'this', as after Run()
+            if (!m_exit.load() && idle.RunIfStarved() && selfExit)
+                return;
         }
     }
 

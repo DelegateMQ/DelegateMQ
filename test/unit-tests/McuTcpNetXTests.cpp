@@ -308,6 +308,18 @@ void TestNetXRelistenFailureNoSpin()
         }
         const auto elapsed = std::chrono::steady_clock::now() - start;
         DMQ_ASSERT_TRUE(elapsed >= 120ms);   // 3 x 50 ms, with margin
+
+        // Close() isn't held up by that wait: it wakes a Receive() waiting out
+        // a long timeout within a poll slice, not after the whole timeout
+        server.SetRecvTimeout(5s);
+        std::atomic<int> rxRc{ 0 };
+        std::thread rx([&]() { ByteReader in2; DmqHeader h2; rxRc.store(server.Receive(in2, h2)); });
+        std::this_thread::sleep_for(100ms);
+        const auto closeStart = std::chrono::steady_clock::now();
+        server.Close();
+        rx.join();
+        DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - closeStart < 2s);
+        DMQ_ASSERT_TRUE(rxRc.load() == -1);
     }
     dmq_netx_mock::RelistenFailure() = 0;
 

@@ -16,7 +16,9 @@
 ///   loop return path (ThreadExitGuard).
 /// * The idle handler runs on the worker thread once its queue has been empty for
 ///   the idle interval, then every interval while it stays empty; any processed
-///   message restarts the countdown (ThreadIdleTimer).
+///   message restarts the countdown (ThreadIdleTimer). A queue that never empties
+///   doesn't starve it: after IDLE_STARVED_INTERVALS intervals without a run, it
+///   runs between two messages.
 ///
 /// Both helpers take a copy of the handler when the loop starts, so they can run
 /// after the owning Thread object has been destroyed (a thread that exits itself).
@@ -54,12 +56,19 @@ private:
 /// @brief Tracks when a worker loop's idle handler is next due.
 /// @details Usage per loop iteration: bound the queue wait with WaitTime(); if the
 /// wait ends with the queue empty and IsDue(), call Run(); after processing a
-/// message, call Restart(). All methods are no-ops when no handler is set.
+/// message, call Restart(), then RunIfStarved() unless exit was requested (and
+/// handle a self-exit from it as after Run()). All methods are no-ops when no
+/// handler is set.
 class ThreadIdleTimer
 {
 public:
+    /// A handler that hasn't run for this many intervals, because the queue never
+    /// emptied, runs between two messages (RunIfStarved()).
+    static constexpr int IDLE_STARVED_INTERVALS = 2;
+
     ThreadIdleTimer(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval)
-        : m_handler(handler), m_interval(interval), m_due(dmq::Clock::now() + interval) {}
+        : m_handler(handler), m_interval(interval), m_due(dmq::Clock::now() + interval),
+          m_lastRun(dmq::Clock::now()) {}
 
     /// @return true if an idle handler is set.
     bool Enabled() const { return static_cast<bool>(m_handler); }
@@ -95,13 +104,27 @@ public:
     void Run()
     {
         m_handler();
-        Restart();
+        m_lastRun = dmq::Clock::now();
+        m_due = m_lastRun + m_interval;
+    }
+
+    /// @brief Call after Restart(): run the idle handler if a queue that never
+    /// emptied has kept it from running for IDLE_STARVED_INTERVALS intervals.
+    /// Without this, a thread busy with steady traffic would never run it.
+    /// @return true if the handler ran (the caller checks for a self-exit).
+    bool RunIfStarved()
+    {
+        if (!Enabled() || dmq::Clock::now() - m_lastRun < m_interval * IDLE_STARVED_INTERVALS)
+            return false;
+        Run();
+        return true;
     }
 
 private:
     const dmq::UnicastDelegate<void()> m_handler;
     const dmq::Duration m_interval;
     dmq::TimePoint m_due;
+    dmq::TimePoint m_lastRun;   // last handler run, or the loop's start
 };
 
 } // namespace dmq::os

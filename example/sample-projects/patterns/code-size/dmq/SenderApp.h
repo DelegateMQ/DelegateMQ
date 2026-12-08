@@ -41,7 +41,7 @@ public:
         m_node.Send<Calibrate>(Topic::CALIBRATE, Topic::CALIBRATE_ID, m_calibrateSer, Reliability::RELIABLE);
         m_statusConn = m_node.OnPeerSendStatus.Connect(dmq::MakeDelegate(this, &SenderApp::OnSendStatus));
         m_failedConn = m_node.OnDeliveryFailed.Connect(dmq::MakeDelegate(this, &SenderApp::OnDeliveryFailed));
-        return m_node.Start("Sender", listenPort) && m_node.AddPeer("Receiver", "127.0.0.1", peerPort);
+        return m_node.Start("Sender", listenPort, std::chrono::seconds(30), std::chrono::milliseconds(20)) && m_node.AddPeer("Receiver", "127.0.0.1", peerPort);
     }
 
     void SendCommands()
@@ -65,7 +65,8 @@ public:
     int Failed() const { return m_failed; }
 
 private:
-    // NetworkNode runs on the library's timers: something must drive them
+    // NetworkNode runs on the library's timers: something must drive them.
+    // Start() asks for a 20 ms tick: Windows sleeps ~15.6 ms, too slow for 10 ms
     void TimerLoop()
     {
         while (m_running) {

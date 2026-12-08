@@ -204,14 +204,50 @@ def check_rules(rel, text, findings):
                 findings.append((rel, idx + 1, rule.name, rule.message))
 
 
+BARE_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"/\\]+)"')
+
+
+def check_bare_includes(rel, text, lib_files, findings):
+    """include-prefix, the part a regex can't see: a bare "Name.h" is only for
+    a header in the same folder. Flag one that names a library header in
+    another folder (it resolves only through an extra include path, or to an
+    application's own header of that name). A name that isn't a library file
+    (an RTOS or stack header) is left alone."""
+    _, raw = strip_code(text)
+    orig = text.split("\n")
+    folder = os.path.dirname(rel)
+    for idx, line in enumerate(raw):
+        m = BARE_INCLUDE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        same = (folder + "/" + name) if folder else name
+        if same in lib_files or name not in lib_files.names:
+            continue
+        if allowed(orig, idx, "include-prefix"):
+            continue
+        where = sorted(p for p in lib_files if p.rsplit("/", 1)[-1] == name)
+        findings.append((rel, idx + 1, "include-prefix",
+                         f'"{name}" is not in this folder: include it as "delegate-mq/{where[0]}"'
+                         + (f" (or one of {len(where)} headers of that name)" if len(where) > 1 else "")
+                         + " (skill dmq-library, 'Includes')"))
+
+
+class LibFiles(set):
+    """Library file paths relative to src/delegate-mq, plus their base names."""
+    def __init__(self, paths):
+        super().__init__(paths)
+        self.names = {p.rsplit("/", 1)[-1] for p in paths}
+
+
 def check_cpp_layout(rel, text, unity_text, findings):
     """Skill dmq-library, 'Library .cpp Files -- Self-Guarding'."""
-    code, _ = strip_code(text)
+    code, raw = strip_code(text)
     first = next((i for i, l in enumerate(code) if l.strip()), None)
     always_compiled = rel == "extras/util/Timer.cpp"
     if not always_compiled:
-        if first is None or not re.match(r'#\s*include\s+"delegate-mq/delegate/DelegateSelect.h"', code[first].strip()) \
-                and "DelegateSelect.h" not in text.split("\n")[first]:
+        # raw, not code: code has string contents blanked, include path and all
+        if first is None or not re.match(r'#\s*include\s+"delegate-mq/delegate/DelegateSelect\.h"', raw[first].strip()):
             findings.append((rel, (first or 0) + 1, "cpp-guard",
                              'a library .cpp starts with #include "delegate-mq/delegate/DelegateSelect.h", then '
                              "#if <the condition Port.cmake uses> around the whole file"))
@@ -234,20 +270,23 @@ def main():
     with open(UNITY, encoding="utf-8") as f:
         unity_text = f.read().replace("\\", "/")
 
-    findings = []
-    files = 0
+    sources = []
     for dirpath, _, names in os.walk(LIB):
         for name in sorted(names):
-            if not name.endswith((".h", ".hpp", ".cpp", ".c")):
-                continue
-            path = os.path.join(dirpath, name)
-            rel = os.path.relpath(path, LIB).replace("\\", "/")
-            with open(path, encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            files += 1
-            check_rules(rel, text, findings)
-            if name.endswith(".cpp"):
-                check_cpp_layout(rel, text, unity_text, findings)
+            if name.endswith((".h", ".hpp", ".cpp", ".c")):
+                sources.append(os.path.relpath(os.path.join(dirpath, name), LIB).replace("\\", "/"))
+    lib_files = LibFiles(sources)
+
+    findings = []
+    files = 0
+    for rel in sources:
+        with open(os.path.join(LIB, rel), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        files += 1
+        check_rules(rel, text, findings)
+        check_bare_includes(rel, text, lib_files, findings)
+        if rel.endswith(".cpp"):
+            check_cpp_layout(rel, text, unity_text, findings)
 
     counts = {}
     for rel, _, rule, _ in findings:

@@ -223,8 +223,10 @@ public:
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
-    /// Any message processed restarts the countdown. Use it for background work that
-    /// should yield to messages: polling, housekeeping, entering low power.
+    /// Any message processed restarts the countdown. A queue that never empties
+    /// doesn't starve it: after 2 intervals without a run it runs between two
+    /// messages. Use it for background work that should yield to messages:
+    /// polling, housekeeping, entering low power.
     /// @details Must be called while the thread is not running; calling it on a
     /// running thread faults. The handler and interval are copied when the thread
     /// starts. Not called once ExitThread() has been requested.

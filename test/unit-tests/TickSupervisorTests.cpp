@@ -32,6 +32,8 @@ void OnError(const ErrorEvent& e)
     s_reports++;
 }
 
+void NoOp() {}
+
 void Reset()
 {
     s_reports = 0;
@@ -116,6 +118,14 @@ void TickSupervisorTests()
         }
     }
 
+    // 4b. The check interval is half the limit, never zero: a one-tick limit
+    // (DMQ_TIMER_STALL_TIMEOUT=1 on a millisecond port) would halve to zero,
+    // which SetIdleHandler() faults on
+    {
+        DMQ_ASSERT_TRUE(TickSupervisor::CheckInterval(dmq::Duration(10)) == dmq::Duration(5));
+        DMQ_ASSERT_TRUE(TickSupervisor::CheckInterval(dmq::Duration(1)) == dmq::Duration(1));
+    }
+
     // 5. As the nodes use it: a thread's idle handler runs Check() with no
     // timer involved, so a tick that never comes is still reported
     {
@@ -130,6 +140,33 @@ void TickSupervisorTests()
         std::this_thread::sleep_for(100ms);
         DMQ_ASSERT_TRUE(s_reports.load() == 1);   // once per stall
         t.ExitThread();
+    }
+
+    // 6. Regression: a thread kept busy (a node publishing faster than the idle
+    // interval) restarted the idle countdown on every message, so Check() never
+    // ran and the stall went unreported. The idle handler now runs between
+    // messages once starved for 2 intervals.
+    {
+        Reset();
+        TickSupervisor s;
+        dmq::os::Thread t("TickSupervisorBusy");
+        const dmq::Duration limit = std::chrono::milliseconds(200);
+        s.Arm(limit, "TestNode");
+        t.SetIdleHandler(dmq::MakeDelegate(&s, &TickSupervisor::Check), TickSupervisor::CheckInterval(limit));
+        t.CreateThread();
+        std::atomic<bool> run{ true };
+        std::thread producer([&]() {
+            // A message every few ms (~16 ms on Windows): never 100 ms of quiet
+            while (run.load()) {
+                dmq::MakeDelegate(&NoOp, t)();
+                std::this_thread::sleep_for(2ms);
+            }
+        });
+        const bool reported = WaitReports(1);
+        run = false;
+        producer.join();
+        t.ExitThread();
+        DMQ_ASSERT_TRUE(reported);
     }
 
     SetErrorHandler(saved);

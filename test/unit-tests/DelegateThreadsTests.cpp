@@ -637,8 +637,9 @@ static void Hooks_ExitRunsOnSelfExit()
     std::cout << "Hooks_ExitRunsOnSelfExit() complete!" << std::endl;
 }
 
-// Idle handler fires repeatedly while the queue is empty, and not while a steady
-// stream of messages keeps the thread busy.
+// Idle handler fires every interval while the queue is empty. A steady stream of
+// messages keeps restarting the countdown, but doesn't starve it: it then runs
+// between messages about every 2 intervals (ThreadIdleTimer::RunIfStarved()).
 static void Hooks_IdleFiresOnlyWhenQuiet()
 {
     Thread idleThread("HookIdleThread");
@@ -659,7 +660,9 @@ static void Hooks_IdleFiresOnlyWhenQuiet()
     DMQ_ASSERT_TRUE(quietCount >= 2);
     DMQ_ASSERT_TRUE(idleOnThread);
 
-    // Busy: a message well within every interval keeps restarting the countdown.
+    // Busy: a message well within every interval keeps restarting the countdown,
+    // so over 5 intervals the handler runs only as the starvation bound allows
+    // (every 2 intervals: 2, at most 3 with timing slack), not every interval.
     // Wait out any idle call already in progress before sampling the count.
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     MakeDelegate([]() {}, idleThread)();
@@ -670,10 +673,12 @@ static void Hooks_IdleFiresOnlyWhenQuiet()
         MakeDelegate([]() {}, idleThread)();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    DMQ_ASSERT_TRUE(idleCount == busyStart);
+    const int busyCount = idleCount - busyStart;
+    DMQ_ASSERT_TRUE(busyCount >= 1 && busyCount <= 3);
 
     idleThread.ExitThread();
-    std::cout << "Hooks_IdleFiresOnlyWhenQuiet() complete! (quiet " << quietCount << " calls)" << std::endl;
+    std::cout << "Hooks_IdleFiresOnlyWhenQuiet() complete! (quiet " << quietCount << " calls, busy "
+              << busyCount << ")" << std::endl;
 }
 
 // ThisThread::GetCurrent() returns the worker's own thread from its start, message

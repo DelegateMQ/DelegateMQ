@@ -42,8 +42,14 @@ public:
         return (tickPeriod * 4 > limit) ? tickPeriod * 4 : limit;
     }
 
-    /// @brief How often the idle handler running Check() should run.
-    static dmq::Duration CheckInterval(dmq::Duration limit) { return limit / 2; }
+    /// @brief How often the idle handler running Check() should run: half the
+    /// limit, and never zero (a 1-tick limit would halve to zero, which
+    /// SetIdleHandler() rejects).
+    static dmq::Duration CheckInterval(dmq::Duration limit)
+    {
+        const dmq::Duration half = limit / 2;
+        return (half > dmq::Duration::zero()) ? half : limit;
+    }
 
     /// @brief Start watching. Call before the thread running Tick() and Check() starts.
     /// @param[in] limit - from LimitFor(); zero turns the check off.

@@ -443,6 +443,10 @@ void Win32Thread::Process()
 
         // Any message restarts the idle countdown
         idle.Restart();
+        // A queue that never empties mustn't starve the idle handler (a
+        // self-exit from it ends the loop at while (!selfExit))
+        if (!m_exit.load())
+            (void)idle.RunIfStarved();   // result: only for a self-exit, checked by while()
     }
     t_self_exit = nullptr;
 }

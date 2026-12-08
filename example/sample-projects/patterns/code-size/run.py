@@ -52,19 +52,46 @@ def find_exe(build_dir, name):
     sys.exit(f"{name} not found under {build_dir}: build first (cmake -B build && cmake --build build)")
 
 
+def stop(proc):
+    """Kill proc if it is still running; return its remaining output."""
+    if proc.poll() is None:
+        proc.kill()
+    out, _ = proc.communicate()
+    return out or ""
+
+
 def run_version(build_dir, prefix):
     sender_port, receiver_port = PORTS[prefix]
     env = dict(os.environ, CODE_SIZE_LOSS="1")
     receiver = subprocess.Popen([find_exe(build_dir, prefix + "_receiver"), str(receiver_port), str(sender_port)],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    ready = False
     for line in receiver.stdout:
         print(f"  [{prefix} receiver] {line.rstrip()}")
-        if "receiver ready" in line or line.startswith("FAIL"):
+        if "receiver ready" in line:
+            ready = True
             break
+        if line.startswith("FAIL"):
+            break
+    if not ready:
+        receiver_out = stop(receiver)
+        for line in receiver_out.splitlines():
+            print(f"  [{prefix} receiver] {line}")
+        return False
     sender = subprocess.Popen([find_exe(build_dir, prefix + "_sender"), str(sender_port), str(receiver_port)],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    sender_out, _ = sender.communicate(timeout=60)
-    receiver_out, _ = receiver.communicate(timeout=60)
+    sender_out = receiver_out = None
+    try:
+        sender_out, _ = sender.communicate(timeout=60)
+        receiver_out, _ = receiver.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        # Stop only what hasn't finished: a second communicate() on a process
+        # already read to the end raises ValueError (closed pipe)
+        if sender_out is None:
+            sender_out = stop(sender)
+        if receiver_out is None:
+            receiver_out = stop(receiver)
+        print(f"  [{prefix}] timed out")
     for line in receiver_out.splitlines():
         print(f"  [{prefix} receiver] {line}")
     for line in sender_out.splitlines():

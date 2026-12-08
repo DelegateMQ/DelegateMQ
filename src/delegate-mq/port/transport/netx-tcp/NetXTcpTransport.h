@@ -462,8 +462,17 @@ private:
                 // No socket listens (reported once, by HandleDisconnect()):
                 // accept would fail at once and the caller's receive loop would
                 // spin. Wait out the timeout as if no peer came, until
-                // Close() and Create() set the server up again.
-                tx_thread_sleep(totalWaitTicks > 0 ? totalWaitTicks : 1);
+                // Close() and Create() set the server up again. Sleep in slices
+                // so Close(), which waits for m_recvMutex, isn't held up.
+                ULONG remaining = (totalWaitTicks > 0) ? totalWaitTicks : 1;
+                while (remaining > 0) {
+                    if (m_closing.load(std::memory_order_acquire)) {
+                        return -1;
+                    }
+                    const ULONG step = (remaining > sliceTicks) ? sliceTicks : remaining;
+                    tx_thread_sleep(step);
+                    remaining -= step;
+                }
                 return RECEIVE_NO_DATA;
             }
             ULONG remaining = totalWaitTicks;

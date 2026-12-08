@@ -37,7 +37,7 @@ Port 9000 carries both `SensorMsg` and `AlarmMsg` on the same UDP socket, demult
 |--------|-----------------|------|
 | main (publish loop) | 0 (default `CONFIG_MAIN_THREAD_PRIORITY`) | `Server::Run()` — sleeps between publishes |
 | SrvPoll (Thread)    | 5 (`SetThreadPriority(5)`) | Receives commands — blocks in `zsock_recvfrom` |
-| System work queue   | — | `Timer::ProcessTimers()` every 10ms via `k_timer` |
+| g_timerThread       | `K_HIGHEST_APPLICATION_THREAD_PRIO` | `Timer::ProcessTimers()` every 10ms: a `k_timer` (ISR) gives `g_timerTick`, this thread processes |
 
 Zephyr's priority convention is the opposite of FreeRTOS's (lower number = higher priority, same as ThreadX). SrvPoll's priority (5) is already lower than main's (0) by `ZephyrThread`'s own default — set explicitly here for clarity, mirroring `databus/freertos/server`'s equivalent (opposite-direction) reasoning about why the poll thread must not preempt the publish loop.
 
@@ -121,7 +121,7 @@ databus/zephyr/
     MsgSerializer.h  Serializer<> aliases for all three message types
   server/          Zephyr server (native_sim)
     Server.h         Active-object: publish loop (sensor + alarm) + poll thread
-    main_delegate.cpp  Zephyr entry point, k_timer driving Timer::ProcessTimers()
+    main_delegate.cpp  Zephyr entry point; k_timer signals g_timerThread, which runs Timer::ProcessTimers()
     prj.conf         Kconfig: base DelegateMQ requirements + offloaded-sockets networking
     CMakeLists.txt
   client/          Standard C++ client — Windows or Linux

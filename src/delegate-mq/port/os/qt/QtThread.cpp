@@ -11,6 +11,7 @@
 #include "delegate-mq/port/os/common/CoreAffinity.h"
 #include "delegate-mq/port/os/common/DesktopPriority.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
 #include <new>
 #include <QDebug>
 #include <limits>
@@ -103,8 +104,30 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
         }
     }
 
-    // Any message restarts the idle countdown
-    if (m_idleTimer)
+    // Any message restarts the idle countdown. A queue that never empties
+    // mustn't starve the idle handler: run it between messages once it has
+    // missed ThreadIdleTimer::IDLE_STARVED_INTERVALS intervals.
+    // Not once ExitThread() was requested, by this message (a self-exit) or
+    // another thread: the idle handler doesn't run after that.
+    if (m_idleTimer && !m_exiting.load()) {
+        m_idleTimer->start();
+        if (dmq::Clock::now() - m_idleLastRun >= m_idleInterval * dmq::os::ThreadIdleTimer::IDLE_STARVED_INTERVALS)
+            RunIdle();
+    }
+}
+
+//----------------------------------------------------------------------------
+// Worker::RunIdle
+//----------------------------------------------------------------------------
+void Worker::RunIdle()
+{
+    // Also the idle timer's slot: a timeout already pending when ExitThread()
+    // was requested must not run the handler either
+    if (m_exiting.load())
+        return;
+    m_idleHandler();
+    m_idleLastRun = dmq::Clock::now();
+    if (!m_exiting.load())      // the handler may have exited this thread
         m_idleTimer->start();
 }
 
@@ -114,15 +137,14 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
 void Worker::StartIdleTimer(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval)
 {
     m_idleHandler = handler;
+    m_idleInterval = interval;
+    m_idleLastRun = dmq::Clock::now();
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(interval).count();
 
     m_idleTimer = new QTimer(this);
     m_idleTimer->setSingleShot(true);
     m_idleTimer->setInterval(ToTimerInterval(ms));
-    connect(m_idleTimer, &QTimer::timeout, this, [this]() {
-        m_idleHandler();
-        m_idleTimer->start();
-    });
+    connect(m_idleTimer, &QTimer::timeout, this, &Worker::RunIdle);
     m_idleTimer->start();
 }
 
@@ -414,6 +436,7 @@ void QtThread::ExitThread(ExitPolicy policy)
 
         // A self-exit always discards: the event loop keeps running after this
         // object may be destroyed.
+        m_worker->SetExiting();
         m_worker->SetDiscard(policy == ExitPolicy::DISCARD || selfExit);
 
         // A thread held at its start gate isn't waiting on its queue: wake it so it

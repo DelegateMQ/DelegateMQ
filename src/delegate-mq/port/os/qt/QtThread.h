@@ -76,6 +76,10 @@ public:
     /// ExitThread() from any thread before it queues the event loop's quit.
     void SetDiscard(bool discard) { m_discard.store(discard); }
 
+    /// ExitThread() was requested: the idle handler no longer runs. Set by
+    /// ExitThread() from any thread, before it queues the event loop's quit.
+    void SetExiting() { m_exiting.store(true); }
+
 public slots:
     void OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg);
 
@@ -87,8 +91,11 @@ private:
 
     // Idle handler copy and its single-shot timer, restarted by every message.
     // Created on the worker's thread by StartIdleTimer(); null if no idle handler.
+    void RunIdle();
     dmq::UnicastDelegate<void()> m_idleHandler;
     QTimer* m_idleTimer = nullptr;
+    dmq::Duration m_idleInterval{};
+    dmq::TimePoint m_idleLastRun{};   // last idle handler run, or StartIdleTimer()
 
     // Watchdog heartbeat: refreshes the alive timestamp while the event loop is
     // idle. Created by StartHeartbeat(); null if the thread has no watchdog.
@@ -98,6 +105,7 @@ private:
     std::optional<dmq::CurrentThreadScope> m_currentScope;
 
     std::atomic<bool> m_discard{ false };
+    std::atomic<bool> m_exiting{ false };
 };
 
 class QtThread : public QObject, public dmq::IThread
@@ -242,8 +250,10 @@ public:
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
-    /// Any message processed restarts the countdown. Use it for background work that
-    /// should yield to messages: polling, housekeeping, entering low power.
+    /// Any message processed restarts the countdown. A queue that never empties
+    /// doesn't starve it: after 2 intervals without a run it runs between two
+    /// messages. Use it for background work that should yield to messages:
+    /// polling, housekeeping, entering low power.
     /// @details Must be called while the thread is not running; calling it on a
     /// running thread faults. The handler and interval are copied when the thread
     /// starts. Not called once ExitThread() has been requested.

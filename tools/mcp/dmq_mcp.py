@@ -57,6 +57,10 @@ LOG_RING = 1000              # recent log lines (topics "log/<level>/<tag>")
 LOG_LEVELS = {"ERR": 1, "WRN": 2, "INF": 3, "DBG": 4}
 
 
+# NodeHealth counters, totals since the node booted
+HEALTH_COUNTERS = ("databus_errors", "send_timeouts", "delivery_failures", "cap_exceeded", "pending_exceeded")
+
+
 class Store:
     """Everything received so far, updated by the listener threads."""
 
@@ -66,7 +70,7 @@ class Store:
         self.datagrams = 0
         self.decode_errors = 0
         self.last_decode_error = ""
-        self.topics: dict[tuple, dict] = {}   # key: (topic, node): nodes can publish the same topic
+        self.topics: dict[tuple, dict] = {}   # key: (topic, name@ip): nodes can publish the same topic
         self.traffic: collections.deque = collections.deque(maxlen=TRAFFIC_RING)
         self.logs: collections.deque = collections.deque(maxlen=LOG_RING)
         self.nodes: dict[str, dict] = {}      # key: node name + ip
@@ -86,8 +90,14 @@ class Store:
                 n = self._node(packet.node, packet.ip, now, src)
                 n["health"] = asdict(packet)
                 # Counters are totals since the node booted; keep the first ones
-                # seen so diagnose() can tell old problems from new ones
-                n.setdefault("_health_at_start", asdict(packet))
+                # seen so diagnose() can tell old problems from new ones. A counter
+                # below its baseline means the node rebooted: everything since
+                # then happened while watched, so the baseline becomes zero.
+                base = n.get("_health_at_start")
+                if base is None:
+                    n["_health_at_start"] = asdict(packet)
+                elif any(n["health"][k] < base[k] for k in HEALTH_COUNTERS):
+                    n["_health_at_start"] = dict(base, **{k: 0 for k in HEALTH_COUNTERS})
             elif isinstance(packet, wire.ThreadStats):
                 row = asdict(packet)
                 row["last_seen"] = now
@@ -96,8 +106,9 @@ class Store:
 
     def _add_spy(self, p: wire.SpyPacket, now: float, src: str) -> None:
         self.seq += 1
+        # name@ip, as nodes are keyed: two boards may share a node name
         msg = {"seq": self.seq, "time": now, "topic": p.topic, "value": p.value,
-               "timestamp_us": p.timestamp_us, "node": p.node or src}
+               "timestamp_us": p.timestamp_us, "node": f"{p.node}@{src}" if p.node else src}
         self.traffic.append(msg)
         if p.topic.startswith("log/"):
             parts = p.topic.split("/", 2)
@@ -328,10 +339,12 @@ def list_topics(prefix: str = "") -> list[dict]:
 @mcp.tool(annotations=READ_ONLY)
 def read_topic(topic: str, history: int = 10, node: str = "") -> dict:
     """The latest values of one DataBus topic, newest last (at most 50), from
-    every node that publishes it or only from `node`. Values are the
+    every node that publishes it or only from `node` (a node name, or
+    name@ip for one board when several share the name). Values are the
     application's stringified form ("?" if it registered no stringifier)."""
     with STORE.lock:
-        found = [(n, t) for (name, n), t in STORE.topics.items() if name == topic and (not node or n == node)]
+        found = [(n, t) for (name, n), t in STORE.topics.items()
+                 if name == topic and (not node or n == node or n.split("@")[0] == node)]
         if not found:
             return {"topic": topic, "error": "not seen" + (f" from node '{node}'" if node else ""),
                     "known_topics": sorted({name for name, _ in STORE.topics})[:50]}
