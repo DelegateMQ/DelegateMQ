@@ -4,8 +4,13 @@
 .claude/skills/ is the master copy. Edit skills there, then run this script.
 
   python scripts/sync_agent_skills.py           # .claude/skills -> .agents/skills
-  python scripts/sync_agent_skills.py --user    # also ~/.claude/skills -> ~/.gemini/antigravity-cli/skills
+  python scripts/sync_agent_skills.py --user    # also ~/.claude/skills -> ~/.gemini/config/skills
   python scripts/sync_agent_skills.py --check   # exit 1 if .agents/skills is out of date
+
+Paths from https://antigravity.google/docs/skills/: .agents/skills/ is the
+workspace default (.agent/skills/ is only kept for backward compatibility),
+and ~/.gemini/config/skills/ is the global folder shared by the Antigravity
+app, IDE and CLI (~/.gemini/antigravity-cli/skills/ is read by the CLI only).
 
 For the project pair, .agents/skills/ is an exact mirror: a skill folder
 there with no source (a skill renamed or deleted) is removed, and --check
@@ -22,7 +27,7 @@ REPO = Path(__file__).resolve().parent.parent
 HOME = Path.home()
 
 PROJECT = (REPO / ".claude" / "skills", REPO / ".agents" / "skills")
-USER = (HOME / ".claude" / "skills", HOME / ".gemini" / "antigravity-cli" / "skills")
+USER = (HOME / ".claude" / "skills", HOME / ".gemini" / "config" / "skills")
 
 
 def skills(src: Path):
