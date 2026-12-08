@@ -662,6 +662,107 @@ static void Timer_CallbackWaitsForOtherThreadToDestroyTimer()
     std::cout << "Timer_CallbackWaitsForOtherThreadToDestroyTimer() complete!" << std::endl;
 }
 
+// Waits up to 2 s for flag. Returns its value.
+static bool WaitFlag(const std::atomic<bool>& flag, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000))
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!flag.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return flag.load();
+}
+
+static void Timer_DestroyWaitsForRunningCallback()
+{
+    // ~Timer() must not return while the timer's callback is running on the
+    // ProcessTimers() thread: the owner destroys what the callback uses next
+    // (LinkNode's send thread; a crash in LinkNodeTests before this was fixed).
+    struct State {
+        std::atomic<bool> entered{ false };
+        std::atomic<bool> finished{ false };
+    };
+    auto state = std::make_shared<State>();
+    auto timer = std::make_unique<Timer>();
+    dmq::ScopedConnection conn = timer->OnExpired.Connect(dmq::MakeDelegate([state]() {
+        state->entered.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        state->finished.store(true);
+    }));
+    timer->Start(std::chrono::milliseconds(1), /*once=*/true);
+
+    DMQ_ASSERT_TRUE(WaitFlag(state->entered));     // the runner's ProcessTimers() thread
+    conn.Disconnect();
+    timer.reset();
+    DMQ_ASSERT_TRUE(state->finished.load());
+    std::cout << "Timer_DestroyWaitsForRunningCallback() complete!" << std::endl;
+}
+
+static void Timer_DestroyCancelsPendingCallback()
+{
+    // Two timers expire in the same ProcessTimers() pass. While the first one's
+    // callback runs, the other is destroyed: its callback, already copied by
+    // that pass, must not run. Whichever runs first blocks; the other is the victim.
+    struct State {
+        std::atomic<int> first{ -1 };
+        std::atomic<bool> release{ false };
+        std::atomic<int> victimCalls{ 0 };
+    };
+    auto state = std::make_shared<State>();
+    std::unique_ptr<Timer> timers[2] = { std::make_unique<Timer>(), std::make_unique<Timer>() };
+    dmq::ScopedConnection conns[2];
+    for (int id = 0; id < 2; ++id) {
+        conns[id] = timers[id]->OnExpired.Connect(dmq::MakeDelegate(std::function<void()>([state, id]() {
+            int expected = -1;
+            if (state->first.compare_exchange_strong(expected, id)) {
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (!state->release.load() && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else {
+                state->victimCalls.fetch_add(1);
+            }
+        })));
+    }
+    timers[0]->Start(std::chrono::milliseconds(1), /*once=*/true);
+    timers[1]->Start(std::chrono::milliseconds(1), /*once=*/true);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (state->first.load() < 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const int first = state->first.load();
+    DMQ_ASSERT_TRUE(first >= 0);
+
+    const int victim = 1 - first;
+    conns[victim].Disconnect();
+    timers[victim].reset();        // must not wait: its callback hasn't started
+    state->release.store(true);
+
+    conns[first].Disconnect();
+    timers[first].reset();         // waits for the blocking callback to return
+    DMQ_ASSERT_TRUE(state->victimCalls.load() == 0);
+    std::cout << "Timer_DestroyCancelsPendingCallback() complete!" << std::endl;
+}
+
+static void Timer_DestroyedFromOwnCallback()
+{
+    // A callback may destroy its own timer: ~Timer() must not wait for itself.
+    struct State {
+        std::unique_ptr<Timer> timer = std::make_unique<Timer>();
+        dmq::ScopedConnection conn;
+        std::atomic<bool> destroyed{ false };
+    };
+    auto state = std::make_shared<State>();
+    state->conn = state->timer->OnExpired.Connect(dmq::MakeDelegate([state]() {
+        if (state->destroyed.load())
+            return;
+        state->timer.reset();
+        state->destroyed.store(true);
+    }));
+    state->timer->Start(std::chrono::milliseconds(1), /*once=*/true);
+
+    DMQ_ASSERT_TRUE(WaitFlag(state->destroyed));
+    state->conn.Disconnect();      // the callback holds `state`: break the cycle
+    std::cout << "Timer_DestroyedFromOwnCallback() complete!" << std::endl;
+}
+
 static void Timer_FallenBehind_DoesNotFireBackToBack()
 {
     // A periodic timer that misses several periods must skip them and expire one
@@ -805,6 +906,9 @@ void TimerDelegateTests()
     Timer_ProcessTimers_DrainsMultiplePasses();
     Timer_DestroyedDuringProcessTimers();
     Timer_CallbackWaitsForOtherThreadToDestroyTimer();
+    Timer_DestroyWaitsForRunningCallback();
+    Timer_DestroyCancelsPendingCallback();
+    Timer_DestroyedFromOwnCallback();
     Timer_FallenBehind_DoesNotFireBackToBack();
     Timer_GetNextExpiry_BoundedByEarliestTimer();
     Timer_ScheduleChangedHandler_CalledByStart();

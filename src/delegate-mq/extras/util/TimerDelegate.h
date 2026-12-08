@@ -112,7 +112,10 @@ struct TimerTarget {
 ///   - A tick the target thread has already started runs to completion.
 ///   - Signal::operator() invokes a snapshot of its connections, so a Disconnect()
 ///     on another thread while Timer::ProcessTimers() is emitting OnExpired can
-///     still queue one tick after Disconnect() returns.
+///     still queue one tick after Disconnect() returns. Destroying the Timer
+///     itself closes that window: ~Timer() returns only once no tick of it is
+///     being queued, so a class that owns the Thread and the Timer is safe if
+///     the Thread is declared first (destroyed after the Timer).
 /// So disconnecting alone doesn't make it safe to destroy a raw-pointer target.
 /// Before freeing the target, stop the timer, disconnect, and let the target
 /// thread finish what's queued (e.g. ExitThread(), which drains the queue), as

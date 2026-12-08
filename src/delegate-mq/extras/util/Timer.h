@@ -105,7 +105,14 @@ public:
     /// Constructor
     Timer(void);
 
-    /// Destructor
+    /// Destructor. When it returns, no OnExpired callback of this timer is running
+    /// or will run: a ProcessTimers() call that has copied the subscribers but not
+    /// called them yet skips them, and one calling them on another thread is waited
+    /// for. So a class can own a Thread and a Timer that dispatches to it (declare
+    /// the Thread first, so the Timer is destroyed before it).
+    /// @note Waits for this timer's own callback only. Don't destroy a timer from
+    /// a thread its synchronous callback waits on: that deadlocks. Destroying it
+    /// from its own callback is fine (it doesn't wait for itself).
     ~Timer(void);
 
     /// Starts a timer for callbacks on the specified timeout interval.
@@ -136,6 +143,7 @@ public:
     {
         (void)GetLock();
         (void)GetProcessLock();
+        (void)GetInvokeLock();
     }
 
     /// Time until the earliest running timer expires, for a driver that sleeps until
@@ -161,6 +169,13 @@ private:
     /// Called to check for expired timers and callback registered clients.
     /// @param[out] fellBehind set if a periodic timer missed whole periods
     bool CheckExpired(bool& fellBehind);
+
+    /// Cancels this timer's copied, not yet finished callbacks in a ProcessTimers()
+    /// pass. Caller holds GetProcessLock().
+    void CancelPending();
+
+    /// Removes this timer from the timer list. Caller holds GetProcessLock().
+    void Unlink();
 
     /// Get list head using the "Immortal" Pattern
     static Timer*& GetTimersHead()
@@ -189,8 +204,18 @@ private:
     /// subscribers are copied, and by ~Timer() before it unlinks itself, so a
     /// timer can't be destroyed in between. Copying the subscribers takes the
     /// signal's OS mutexes and can allocate, so it can't happen under GetLock().
-    /// Lock order: this, then GetLock(). Not held while callbacks run.
+    /// Also guards m_slot and m_invoking. Lock order: GetInvokeLock(), this,
+    /// GetLock(). Not held while callbacks run.
     static dmq::RecursiveMutex& GetProcessLock()
+    {
+        static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+        return s_lock.Get();
+    }
+
+    /// Held by ProcessTimers() while one timer's callbacks run. ~Timer() takes it
+    /// only when its own callbacks are running, to wait for them; recursive, so
+    /// a callback destroying its own timer passes straight through.
+    static dmq::RecursiveMutex& GetInvokeLock()
     {
         static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
         return s_lock.Get();
@@ -201,6 +226,11 @@ private:
     std::atomic<bool> m_enabled{false};
     bool m_once = false;
     Timer* m_next = nullptr;
+    // This timer's entry in a ProcessTimers() pass that copied its subscribers and
+    // hasn't finished calling them, or nullptr; m_invoking once they are running.
+    // Both under GetProcessLock().
+    Timer** m_slot = nullptr;
+    bool m_invoking = false;
     static std::atomic<bool> m_timerStopped;
     static std::atomic<void (*)()> m_scheduleChanged;
 };

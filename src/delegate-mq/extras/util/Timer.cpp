@@ -25,9 +25,60 @@ Timer::Timer()
 //------------------------------------------------------------------------------
 Timer::~Timer()
 {
-    // Wait out a ProcessTimers() that found this timer expired and hasn't
-    // copied its subscribers yet (see GetProcessLock()).
-    const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+    // A ProcessTimers() pass that copied this timer's subscribers must not call
+    // them once this returns: they may dispatch to a thread or object destroyed
+    // next (a member Thread of the class that owns this timer). Under the
+    // process lock: a call that hasn't started is cancelled; one that is running
+    // on another thread is waited out; one running on this thread (the callback
+    // destroying its own timer) is not waited for.
+    for (;;)
+    {
+        {
+            const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+            if (!m_slot || !m_invoking)
+            {
+                CancelPending();
+                Unlink();
+                return;
+            }
+        }
+
+        // Running: take the invoke lock. On another thread this waits until the
+        // callback returns; on the invoking thread (recursive) it doesn't.
+        const dmq::LockGuard<dmq::RecursiveMutex> invokeLock(GetInvokeLock());
+        const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+        if (m_slot && m_invoking)
+        {
+            // Still running while this thread holds the invoke lock: this thread
+            // is the one running it. ProcessTimers() won't touch this timer again.
+            CancelPending();
+            Unlink();
+            return;
+        }
+        // Finished (or a later pass took it again): check again
+    }
+}
+
+//------------------------------------------------------------------------------
+// CancelPending
+//------------------------------------------------------------------------------
+void Timer::CancelPending()
+{
+    // Caller holds GetProcessLock(). ProcessTimers() skips a slot set to nullptr.
+    if (m_slot)
+    {
+        *m_slot = nullptr;
+        m_slot = nullptr;
+    }
+    m_invoking = false;
+}
+
+//------------------------------------------------------------------------------
+// Unlink
+//------------------------------------------------------------------------------
+void Timer::Unlink()
+{
+    // Caller holds GetProcessLock()
     const dmq::LockGuard<dmq::CriticalSection> lock(GetLock());
 
     // Remove 'this' from the intrusive linked list
@@ -163,17 +214,36 @@ void Timer::ProcessTimers()
 
     do {
         std::array<dmq::Signal<void()>::Snapshot, dmq::MAX_TIMER_EXPIRED> snapshots;
+        // expired[i] is the timer whose subscribers are in snapshots[i]. Each
+        // timer points back at its entry (m_slot) until its callbacks have run;
+        // ~Timer() sets the entry to nullptr to cancel them (see ~Timer()).
+        std::array<Timer*, dmq::MAX_TIMER_EXPIRED> expired{};
         count = 0;
         size_t remaining = 0;
         bool fellBehind = false;
 
+        // Clears the back-pointers of entries not yet run if a callback throws,
+        // so no timer is left pointing into this stack frame.
+        struct SlotGuard {
+            std::array<Timer*, dmq::MAX_TIMER_EXPIRED>& entries;
+            ~SlotGuard() {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                for (Timer*& t : entries) {
+                    if (t) {
+                        t->m_slot = nullptr;
+                        t->m_invoking = false;
+                        t = nullptr;
+                    }
+                }
+            }
+        } slotGuard{ expired };
+
         {
             // Held until every timer found expired below has had its subscribers
-            // copied. ~Timer() takes it too, so none of those timers can be
-            // destroyed in between.
+            // copied and its slot set. ~Timer() takes it too, so none of those
+            // timers can be destroyed in between.
             const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
 
-            std::array<Timer*, dmq::MAX_TIMER_EXPIRED> expired;
             {
                 const dmq::LockGuard<dmq::CriticalSection> lock(GetLock());
 
@@ -213,7 +283,10 @@ void Timer::ProcessTimers()
                         break;
                     }
 
-                    if (t->CheckExpired(fellBehind))
+                    // A timer whose callbacks from an earlier expiry haven't finished
+                    // (another thread's ProcessTimers(), or a ProcessTimers() called
+                    // from one of its callbacks) is left for a later pass, untouched.
+                    if (t->m_slot == nullptr && t->CheckExpired(fellBehind))
                         expired[count++] = t;
                     t = t->m_next;
                 }
@@ -223,18 +296,43 @@ void Timer::ProcessTimers()
             // GetSnapshot() takes the signal's OS mutexes and can allocate, neither
             // of which is allowed with interrupts masked.
             for (size_t i = 0; i < count; ++i)
+            {
                 snapshots[i] = expired[i]->OnExpired.GetSnapshot();
+                expired[i]->m_slot = &expired[i];
+                expired[i]->m_invoking = false;
+            }
         }
 
-        // Call the client's expired callback functions outside the lock.
+        // Call the client's expired callback functions outside the process lock.
         // This allows callbacks to perform thread-safe operations (like DataBus::Publish)
-        // without risking a deadlock with the global timer lock.
-        // The Snapshot holds shared_ptrs to the delegates, so even if a Timer
-        // was deleted on another thread after the lock was released, the
-        // callback targets remain valid.
+        // and to wait for another thread that destroys a different timer.
+        // The Snapshot holds shared_ptrs to the delegates, so the callback targets
+        // stay valid; a timer destroyed before its turn is skipped (~Timer()).
         for (size_t i = 0; i < count; ++i)
         {
-            dmq::Signal<void()>::InvokeSnapshot(snapshots[i]);
+            // Held while this timer's callbacks run, so ~Timer() on another thread
+            // can wait for them (and on this thread, being recursive, doesn't).
+            const dmq::LockGuard<dmq::RecursiveMutex> invokeLock(GetInvokeLock());
+            bool run = false;
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                if (expired[i] != nullptr)
+                {
+                    expired[i]->m_invoking = true;
+                    run = true;
+                }
+            }
+            if (run)
+                dmq::Signal<void()>::InvokeSnapshot(snapshots[i]);
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                if (expired[i] != nullptr)
+                {
+                    expired[i]->m_slot = nullptr;
+                    expired[i]->m_invoking = false;
+                    expired[i] = nullptr;
+                }
+            }
             snapshots[i] = {};  // release shared_ptr refs so delegates aren't held between calls
         }
 
