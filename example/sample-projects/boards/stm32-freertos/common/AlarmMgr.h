@@ -1,7 +1,7 @@
 #ifndef ALARM_MGR_H
 #define ALARM_MGR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "NetworkMgr.h"
 #include "AlarmMsg.h"
 #include <string>

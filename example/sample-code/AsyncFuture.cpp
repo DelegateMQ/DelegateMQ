@@ -3,7 +3,7 @@
 /// delegates allows the main thread to continue while the specified target thread completes. 
 
 #include "AsyncFuture.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <future>
 #include <chrono>

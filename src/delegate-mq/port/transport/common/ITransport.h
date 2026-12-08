@@ -2,7 +2,7 @@
 #define ITRANSPORT_H
 
 #include "DmqHeader.h"
-#include "../../../delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 
 namespace dmq::transport {
 

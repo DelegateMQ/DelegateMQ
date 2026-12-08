@@ -1,15 +1,17 @@
 // Compiles to nothing unless DMQ_THREAD_QT is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_QT)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "QtThread.h"
 #include <QCoreApplication>
 #include <stdexcept>
-#include "extras/util/Fault.h"
-#include "port/os/common/CoreAffinity.h"
-#include "port/os/common/DesktopPriority.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/DesktopPriority.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
 #include <new>
 #include <QDebug>
 #include <limits>
@@ -50,8 +52,11 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
 
     // ExitPolicy::DISCARD: skip messages queued ahead of the event loop's quit
     if (m_discard.load()) {
-        if (msg)
+        if (msg) {
             msg->Cancel();
+            if (m_thread)
+                m_thread->m_discardedAtExit.store(m_thread->m_discardedAtExit.load() + 1);
+        }
         return;
     }
 
@@ -99,8 +104,30 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
         }
     }
 
-    // Any message restarts the idle countdown
-    if (m_idleTimer)
+    // Any message restarts the idle countdown. A queue that never empties
+    // mustn't starve the idle handler: run it between messages once it has
+    // missed ThreadIdleTimer::IDLE_STARVED_INTERVALS intervals.
+    // Not once ExitThread() was requested, by this message (a self-exit) or
+    // another thread: the idle handler doesn't run after that.
+    if (m_idleTimer && !m_exiting.load()) {
+        m_idleTimer->start();
+        if (dmq::Clock::now() - m_idleLastRun >= m_idleInterval * dmq::os::ThreadIdleTimer::IDLE_STARVED_INTERVALS)
+            RunIdle();
+    }
+}
+
+//----------------------------------------------------------------------------
+// Worker::RunIdle
+//----------------------------------------------------------------------------
+void Worker::RunIdle()
+{
+    // Also the idle timer's slot: a timeout already pending when ExitThread()
+    // was requested must not run the handler either
+    if (m_exiting.load())
+        return;
+    m_idleHandler();
+    m_idleLastRun = dmq::Clock::now();
+    if (!m_exiting.load())      // the handler may have exited this thread
         m_idleTimer->start();
 }
 
@@ -110,15 +137,14 @@ void Worker::OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg) {
 void Worker::StartIdleTimer(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval)
 {
     m_idleHandler = handler;
+    m_idleInterval = interval;
+    m_idleLastRun = dmq::Clock::now();
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(interval).count();
 
     m_idleTimer = new QTimer(this);
     m_idleTimer->setSingleShot(true);
     m_idleTimer->setInterval(ToTimerInterval(ms));
-    connect(m_idleTimer, &QTimer::timeout, this, [this]() {
-        m_idleHandler();
-        m_idleTimer->start();
-    });
+    connect(m_idleTimer, &QTimer::timeout, this, &Worker::RunIdle);
     m_idleTimer->start();
 }
 
@@ -372,10 +398,8 @@ QtThread*& QtThread::GetWatchdogHead()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& QtThread::GetWatchdogLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 //----------------------------------------------------------------------------
@@ -405,12 +429,14 @@ void QtThread::ExitThread(ExitPolicy policy)
         m_mutex.lock();
         m_exiting.store(true);
         m_mutex.unlock();
+        m_discardedAtExit.store(0);
         const bool selfExit = (QThread::currentThread() == m_thread);
         if (selfExit)
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
 
         // A self-exit always discards: the event loop keeps running after this
         // object may be destroyed.
+        m_worker->SetExiting();
         m_worker->SetDiscard(policy == ExitPolicy::DISCARD || selfExit);
 
         // A thread held at its start gate isn't waiting on its queue: wake it so it
@@ -438,6 +464,8 @@ void QtThread::ExitThread(ExitPolicy policy)
         if (!selfExit) {
             m_thread->wait();
             delete m_thread;
+            // A self-exit discards after this returns: those go uncounted
+            ReportDiscarded(m_discardedAtExit.load(), m_threadName.c_str());
         } else {
             m_thread->deleteLater();
         }
@@ -503,9 +531,10 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             {
                 size_t depth = m_queueSize.load();
                 m_mutex.unlock();
+                dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, m_threadName.c_str());
                 if (m_droppedHandler)
                     m_droppedHandler(depth);
-                return false; // silently discard
+                return false; // reported above
             }
 
             if (m_fullPolicy == FullPolicy::FAULT)
@@ -529,6 +558,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                         size_t depth = m_queueSize.load();
                         m_mutex.unlock();
                         DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", m_threadName.c_str());
+                        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, m_threadName.c_str());
                         if (m_droppedHandler)
                             m_droppedHandler(depth);
                         return false;
@@ -564,6 +594,7 @@ bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         }
         m_mutex.unlock();
     }
+    ReportNotRunning(m_threadName.c_str());
     return false;
 }
 
@@ -601,13 +632,13 @@ QtThread::ThreadStats QtThread::SnapshotStats()
     stats.latency_max_all_ms = 0.0f;
 
     if (m_invokeCountWindow > 0) {
-        stats.invoke_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count() / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
+        stats.invoke_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count()) / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
     } else {
         stats.invoke_avg_ms = 0.0f;
     }
 
-    stats.invoke_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count() / 1000.0f;
-    stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
+    stats.invoke_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count()) / 1000.0f;
+    stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
     stats.stack_size = GetStackSize();

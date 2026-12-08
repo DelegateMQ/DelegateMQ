@@ -28,6 +28,7 @@ set(DMQ_THREAD "DMQ_THREAD_ZEPHYR")
 set(DMQ_SERIALIZE "DMQ_SERIALIZE_NONE")
 set(DMQ_TRANSPORT "DMQ_TRANSPORT_NONE")
 include("${CMAKE_SOURCE_DIR}/../../../../src/delegate-mq/DelegateMQ.cmake")
+dmq_enable_libstdcxx_atomics()
 
 # Organize delegate source files within IDE (Visual Studio)
 source_group("DelegateMQ/Delegate Files" FILES ${DMQ_LIB_SOURCES})

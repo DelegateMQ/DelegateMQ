@@ -279,7 +279,7 @@ Target callable invocation and argument handling based on the delegate type.
 | Blocking Behavior¹ | Yes. | No. | Yes. | No. |
 | Arguments (In) | Stack Access. Passed directly via registers/stack. | Copied. By-value arguments are stored in the message; data behind reference/pointer arguments is copied to the heap. | Stack Reference. References point to caller's stack (safe because caller blocks). | Serialization. Arguments marshaled to a stream and sent via external transport.|
 | Arguments (Out) | Supported. | Not Supported.	| Supported. Target writes directly to caller's stack reference variables. | Not supported. |
-| Return Value | Yes. Immediate. | No. Ignored. | Yes. Returned after target callable completes. | No. Not supported. |
+| Return Value | Yes. Immediate. | No. Ignored. | Yes. Returned after target callable completes. | No on `DelegateRemote`/`RemoteChannel`; for remote request/reply with a typed return value, use DataBus `ServiceLink` (`NetworkNode::Services()` / `LinkNode::Services()`). |
 
 ¹ Yes means caller blocks until the bound target callable completes.
 
@@ -601,7 +601,7 @@ The sender sends the remote delegate. All function argument data is serialized a
 // Dispatcher and serializer instances
 dmq::Dispatcher dispatcher;
 dispatcher.SetTransport(&transport);  // any dmq::transport::ITransport
-dmq::serialization::serializer::Serializer<void(int)> serializer;
+dmq::serialization::Serializer<void(int)> serializer;
 
 // The buffer each call is serialized into
 dmq::ByteWriter buffer;
@@ -623,7 +623,7 @@ The receiver receives the serialized function argument data bytes and invokes th
 void FreeFuncInt(int i) { std::cout << i; }
 
 // Serializer used to deserialize incoming data
-dmq::serialization::serializer::Serializer<void(int)> serializer;
+dmq::serialization::Serializer<void(int)> serializer;
 
 // Receiver delegate and registers serializer
 dmq::DelegateFreeRemote<void(int)> delegateRemote(FreeFuncInt, REMOTE_ID);
@@ -640,14 +640,16 @@ delegateRemote.Invoke(received);
 
 The DelegateMQ library uses dynamic memory to send asynchronous delegate messages to the target thread. By default, out-of-memory failures throw a `std::bad_alloc` exception. Additionally, certain operations may throw `std::invalid_argument` (e.g., invalid thread initialization or zero timeouts) and `std::runtime_error` (e.g., missing error handlers on remote delegates or serialization faults). Optionally, if `DMQ_ASSERTS` is defined, exceptions are not thrown, and the library routes the failure through the `DMQ_ASSERT()` macro. All thread dispatch loops explicitly catch `std::bad_alloc`, `std::invalid_argument`, `std::runtime_error`, and generic exceptions (if enabled) and route them to `DMQ_ASSERT()`, ensuring robust error isolation. See `DelegateOpt.h` for more details.
 
-Remote delegate error handling is captured by registering a callback with  `SetErrorHandler()`. A transport monitor (`dmq::transport::ITransportMonitor`) is optional and provides message timeout callbacks using message sequence numbers and acknowledgments.
+For process-wide observation of recoverable runtime errors across DelegateMQ subsystems (DataBus, Participant, DelegateRemote, RemoteDispatcher, TransportMonitor, RetryMonitor, ServiceLink, OS thread queue drops, Timer overruns, framing/SHM transports, and reporters), register a single global callback with `dmq::SetErrorHandler()` (`extras/util/Error.h`, included via `DelegateOpt.h`). It receives a POD `dmq::ErrorEvent` outside internal locks with zero heap allocation and fires alongside subsystem-local handlers.
+
+Per-delegate remote error handling is captured by registering a callback with `DelegateRemote::SetErrorHandler()`. A transport monitor (`dmq::transport::ITransportMonitor`) is optional and provides message timeout callbacks using message sequence numbers and acknowledgments.
 
 ## Logging
 
 Library and application code log through one handler, on every port (`extras/util/Log.h`), so portable code needs no `printf()`, `ESP_LOGI()` or `printk()` of its own:
 
 ```cpp
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 
 dmq::SetLogHandler(&dmq::log::StdioSink);        // or EspLogSink, ZephyrSink, NuttXSink, your own
 DMQ_LOG_INF("Pump", "speed %d rpm", rpm);         // printf-style; also DMQ_LOG_ERR, _WRN, _DBG
@@ -1079,17 +1081,12 @@ del(sp);
 Array function arguments are adjusted to a pointer per the C standard. In short, any function parameter declared as `T a[]` or `T a[N]` is treated as though it were declared as `T *a`. Since the array size is not known, the library cannot copy the entire array. For instance, the function below:
 
 ```cpp
-void ArrayFunc(char a[]) {}
+void ArrayFunc(int a[]) {}
 ```
 
-Requires a delegate argument `char*` because the `char a[]` was "adjusted" to `char *a`.
+Requires a delegate argument `int*` because `int a[]` is adjusted to `int* a`, so a non-blocking async call would copy only a single `int` (`a[0]`), not the array. (`char*` and `const char*` in non-blocking async calls are rejected at compile time by `static_assert` unless `DMQ_ALLOW_ASYNC_CHAR_PTR` is defined — use `std::string` / `dmq::xstring` instead.)
 
-```cpp
-auto delegateArrayFunc = dmq::MakeDelegate(&ArrayFunc, workerThread1);
-delegateArrayFunc(cArray);
-```
-
-There is no way to asynchronously pass a C-style array by value. Avoid C-style arrays if possible when using asynchronous delegates to avoid confusion and mistakes.
+There is no way to asynchronously pass a C-style array by value. Pass `std::array<T, N>`, `std::vector<T>`, or `std::string` instead when using asynchronous delegates.
 
 # Interfaces
 
@@ -1137,7 +1134,7 @@ Building and executing `delegate_app` (the `test/` project) automatically runs a
 
 ## Stress Tests
 
-Three long-running stress tests are available in `test/stress-tests/`.
+Three long-running desktop stress tests are available in `test/stress-tests/`, plus standalone hardware stress harnesses under `test/stress-tests/esp32s3/`, `test/stress-tests/h755/`, and `test/stress-tests/stm32f4/`.
 
 | File | What it tests |
 | :--- | :--- |

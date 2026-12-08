@@ -76,7 +76,8 @@ def list_probes(cli):
     probes = []
     for block in re.split(r"ST-Link Probe \d+ :", out)[1:]:
         sn = re.search(r"ST-LINK SN\s*:\s*(\S+)", block)
-        board = re.search(r"Board Name\s*:\s*(.*)", block)
+        # [ \t], not \s: an empty name (the Discovery's ST-LINK/V2) must not take the next line
+        board = re.search(r"Board Name[ \t]*:[ \t]*([^\r\n]*)", block)
         if sn:
             probes.append((sn.group(1), board.group(1).strip() if board else ""))
     return probes
@@ -106,7 +107,45 @@ def port_present(port):
     return any(p.device.upper() == port.upper() for p in list_ports.comports())
 
 
+def find_arm_nm():
+    exe = "arm-none-eabi-nm.exe" if os.name == "nt" else "arm-none-eabi-nm"
+    on_path = shutil.which(exe)
+    if on_path:
+        return on_path
+    patterns = [
+        r"C:\ST\STM32CubeIDE*\STM32CubeIDE\plugins\*gnu-tools-for-stm32*\tools\bin",
+        r"C:\Program Files (x86)\Arm GNU Toolchain*\*\bin",
+        os.path.expanduser("~/.platformio/packages/toolchain-gccarmnoneeabi/bin"),
+        "/opt/st/stm32cubeide*/plugins/*gnu-tools-for-stm32*/tools/bin",
+    ]
+    for pattern in patterns:
+        for d in sorted(glob.glob(pattern), reverse=True):
+            candidate = os.path.join(d, exe)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def check_atomic_shared_ptr(elf):
+    """Fail if any C++ TU in the linked ELF used non-atomic _Lock_policy)0."""
+    nm = find_arm_nm()
+    if not nm:
+        print(f"Warning: arm-none-eabi-nm not found; skipping _Lock_policy)0 check on {elf}")
+        return
+    res = subprocess.run([nm, "-C", elf], capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        sys.exit(f"{nm} -C {elf} failed ({res.returncode}): {res.stderr}")
+    bad = [line for line in res.stdout.splitlines() if "_Lock_policy)0" in line]
+    if bad:
+        sample = "\n  ".join(bad[:5])
+        sys.exit(
+            f"ELF {elf} contains {len(bad)} non-atomic std::shared_ptr (_Lock_policy)0) symbols.\n"
+            f"Ensure -D__GTHREADS=1 and DelegateMQ's <sys/single_threaded.h> apply to every C++ file:\n  {sample}"
+        )
+
+
 def flash(cli, sn, elf):
+    check_atomic_shared_ptr(elf)
     print(f"Flashing {elf}", flush=True)
     r = subprocess.run([cli, "-c", "port=SWD", f"sn={sn}", "mode=UR", "-w", elf, "-v", "-hardRst"],
                        capture_output=True, text=True)

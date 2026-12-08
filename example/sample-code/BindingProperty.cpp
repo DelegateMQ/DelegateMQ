@@ -2,7 +2,7 @@
 /// @brief Implement the binding property design pattern using delegates. 
 
 #include "BindingProperty.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <functional>
 #include <string>

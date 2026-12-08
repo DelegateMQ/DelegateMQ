@@ -2,8 +2,8 @@
 // portable sinks (extras/util/LogSinks.h). SpyLogSink is tested in
 // databus/DataBusSpyTest.cpp, next to SpyReporter.
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include <cstring>
 #include <iostream>
 #include <string>

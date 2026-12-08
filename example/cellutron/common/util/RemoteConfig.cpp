@@ -4,15 +4,15 @@
 
 namespace cellutron {
 
-dmq::serialization::serializer::Serializer<void(StartProcessMsg)>    serStart;
-dmq::serialization::serializer::Serializer<void(StopProcessMsg)>     serStop;
-dmq::serialization::serializer::Serializer<void(CentrifugeSpeedMsg)> serSpeed;
-dmq::serialization::serializer::Serializer<void(CentrifugeStatusMsg)> serStatus;
-dmq::serialization::serializer::Serializer<void(RunStatusMsg)>       serRun;
-dmq::serialization::serializer::Serializer<void(FaultMsg)>           serFault;
-dmq::serialization::serializer::Serializer<void(ActuatorStatusMsg)>  serActuator;
-dmq::serialization::serializer::Serializer<void(SensorStatusMsg)>    serSensor;
-dmq::serialization::serializer::Serializer<void(HeartbeatMsg)>       serHeartbeat;
+dmq::serialization::Serializer<void(StartProcessMsg)>    serStart;
+dmq::serialization::Serializer<void(StopProcessMsg)>     serStop;
+dmq::serialization::Serializer<void(CentrifugeSpeedMsg)> serSpeed;
+dmq::serialization::Serializer<void(CentrifugeStatusMsg)> serStatus;
+dmq::serialization::Serializer<void(RunStatusMsg)>       serRun;
+dmq::serialization::Serializer<void(FaultMsg)>           serFault;
+dmq::serialization::Serializer<void(ActuatorStatusMsg)>  serActuator;
+dmq::serialization::Serializer<void(SensorStatusMsg)>    serSensor;
+dmq::serialization::Serializer<void(HeartbeatMsg)>       serHeartbeat;
 
 void RegisterSerializers() {
     dmq::databus::DataBus::RegisterSerializer<StartProcessMsg>(cellutron::topics::CMD_RUN, serStart);

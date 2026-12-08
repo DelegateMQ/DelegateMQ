@@ -1,5 +1,5 @@
-#ifndef _IDISPATCHER_H
-#define _IDISPATCHER_H
+#ifndef DMQ_IDISPATCHER_H
+#define DMQ_IDISPATCHER_H
 
 /// @file
 /// @brief Delegate dispatcher interface class. 

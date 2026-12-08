@@ -149,6 +149,10 @@ SERIAL_SUCCESS = "Data Message:"
 # MQTT broker. The runner starts mosquitto on its own port for the run (so it
 # can't collide with a broker already on 1883) and passes it to both apps.
 MQTT_SAMPLE = "transport/mqtt"
+
+# example/sample-projects/transport/tcp-mcu: host/ (built by 04) drives the
+# ESP32-S3 firmware in esp32s3/ over Wi-Fi; run.py runs it with the board.
+TCP_MCU_SAMPLE = "transport/tcp-mcu"
 MQTT_PORT = 18830
 MQTT_SUCCESS = "Data Message"
 
@@ -164,13 +168,19 @@ TRANSPORT_SAMPLE = "transport/serializer"
 TRANSPORT_COMBOS = [
     ("udp", "builtin"), ("tcp", "builtin"), ("pipe", "builtin"), ("uds", "builtin"),
     ("shm", "builtin"),
-    ("lwip", "builtin"), ("lwip-netconn", "builtin"),
+    ("lwip", "builtin"), ("lwip-netconn", "builtin"), ("lwip-tcp", "builtin"),
     ("zeromq", "builtin"), ("zeromq", "bitsery"), ("zeromq", "cereal"),
     ("zeromq", "msgpack"), ("zeromq", "rapidjson"), ("nng", "bitsery"),
 ]
 TRANSPORT_WINDOWS_ONLY = {"pipe"}   # Windows named pipe
-TRANSPORT_LINUX_ONLY = {"uds", "lwip", "lwip-netconn"}   # Unix domain socket; lwIP's Unix port
+TRANSPORT_LINUX_ONLY = {"uds", "lwip", "lwip-netconn", "lwip-tcp"}   # Unix domain socket; lwIP's Unix port
 TRANSPORT_SUCCESS = "Data Message:"
+
+# example/sample-projects/patterns/code-size: four executables (dmq_ and hand_
+# sender/receiver, no delegate_app). Its run.py runs each version as two
+# processes and counts lines; it exits 0 when both versions pass.
+CODE_SIZE_SAMPLE = "patterns/code-size"
+CODE_SIZE_SUCCESS = "Hand-coded / DelegateMQ:"
 
 
 
@@ -502,6 +512,7 @@ PENDING = {
     "boards/stm32-freertos":         "hardware: built (firmware and PC client); runs when the STM32F4 Discovery and COM3 are connected",
     "boards/esp32s3-devkitc":        "hardware: built with PlatformIO; runs when the ESP32-S3 board is connected",
     "boards/stm32h755-nucleo":       "hardware: built (both cores); runs when a NUCLEO-H755ZI-Q is connected",
+    "transport/tcp-mcu":             "hardware: host built; runs with the ESP32-S3 board on Wi-Fi (run.py)",
 }
 
 # Folders with nothing to build or run at that step: name -> why.

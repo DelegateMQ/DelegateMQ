@@ -16,7 +16,7 @@
 /// compile time -- the same portability the dmq::os::Thread alias already
 /// gives every DMQ_THREAD_* port.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "sender.h"
 #include "receiver.h"
 #include <zephyr/kernel.h>
@@ -26,10 +26,25 @@
 using namespace dmq;
 using namespace dmq::util;
 
+// k_timer expiry runs in ISR context, and Timer::ProcessTimers() takes OS
+// mutexes (a Zephyr k_mutex can't be taken from an ISR), so the handler only
+// signals; TimerThreadEntry() does the processing.
+K_SEM_DEFINE(g_timerTick, 0, 1);
+
 static void SystemTimerHandler(struct k_timer* /*timer*/) {
-    Timer::ProcessTimers();
+    k_sem_give(&g_timerTick);
 }
 K_TIMER_DEFINE(g_systemTimer, SystemTimerHandler, nullptr);
+
+// Highest-priority application thread: processes all delegate-based timers.
+static void TimerThreadEntry(void*, void*, void*) {
+    while (true) {
+        k_sem_take(&g_timerTick, K_FOREVER);
+        Timer::ProcessTimers();
+    }
+}
+K_THREAD_DEFINE(g_timerThread, 8192, TimerThreadEntry, nullptr, nullptr, nullptr,
+                K_HIGHEST_APPLICATION_THREAD_PRIO, 0, 0);
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -39,7 +54,11 @@ int main() {
     k_timer_start(&g_systemTimer, K_MSEC(10), K_MSEC(10));
 
     printf("\n=========================================\n");
+#if defined(SAMPLE_ZEPHYR_TCP)
+    printf("   ZEPHYR TCP REMOTE DELEGATE DEMO        \n");
+#else
     printf("   ZEPHYR UDP REMOTE DELEGATE DEMO        \n");
+#endif
     printf("=========================================\n\n");
 
     const DelegateRemoteId id = 1;
@@ -53,7 +72,11 @@ int main() {
     sender.Start();
     receiver.Start();
 
+#if defined(SAMPLE_ZEPHYR_TCP)
+    printf("Exchanging data over TCP loopback (127.0.0.1:28080) for 3 seconds...\n\n");
+#else
     printf("Exchanging data over UDP loopback (127.0.0.1:8080) for 3 seconds...\n\n");
+#endif
     k_sleep(K_SECONDS(3));
 
     receiver.Stop();

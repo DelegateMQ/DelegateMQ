@@ -1,6 +1,6 @@
 # Board samples
 
-DelegateMQ on real hardware. These need the board and its vendor tools, so `build_all.py` doesn't run them. It builds `stm32-freertos` (firmware and PC client) when the ARM toolchain and STM32Cube FW_F4 package are present.
+DelegateMQ on real hardware. `build_all.py` builds these samples when the required toolchain/SDK is installed (`stm32-freertos` and `stm32h755-nucleo` with ARM GCC + STM32Cube FW packages; `esp32s3-devkitc` with PlatformIO) and flashes/runs connected boards on Windows via each sample's `run.py`.
 
 | Sample | Board | Shows |
 | :--- | :--- | :--- |

@@ -58,11 +58,11 @@
 /// @endcode
 
 #include "DataBus.h"
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 #if defined(DMQ_HAS_THREADING)
-    #include "extras/util/TimerDelegate.h"  // the thread overload; not on bare metal
+    #include "delegate-mq/extras/util/TimerDelegate.h"  // the thread overload; not on bare metal
 #endif
-#include "delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
 #include <string>
 
 namespace dmq::databus {

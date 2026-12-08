@@ -1,7 +1,7 @@
 #ifndef _SYSTEM_H
 #define _SYSTEM_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "util/Heartbeat.h"
 #include "util/MessageGuard.h"
 #include "util/NetworkTypes.h"
@@ -53,10 +53,12 @@ private:
 
     void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error);
     void OnDeliveryFailed(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum);
+    void OnPeerStateChanged(const dmq::xstring& peerName, bool up);
     void OnPeerCapExceeded(const dmq::xstring& peerName, size_t count);
     void OnPeerPendingExceeded(const dmq::xstring& peerName, size_t remaining);
     void OnPeerSendStatus(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum,
                            dmq::util::TransportMonitor::Status status);
+    void OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seqNum, uint8_t nodeId);
 
     dmq::os::Thread m_thread;
 
@@ -75,9 +77,11 @@ private:
     // Error/status reporting connections
     dmq::ScopedConnection m_dataBusErrorConn;
     dmq::ScopedConnection m_deliveryFailedConn;
+    dmq::ScopedConnection m_peerStateConn;
     dmq::ScopedConnection m_capExceededConn;
     dmq::ScopedConnection m_pendingExceededConn;
     dmq::ScopedConnection m_sendStatusConn;
+    dmq::ScopedConnection m_dupDroppedConn;
 
     // Guards for incoming commands
     MessageGuard m_startGuard;

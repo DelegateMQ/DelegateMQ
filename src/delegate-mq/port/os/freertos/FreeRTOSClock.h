@@ -3,7 +3,7 @@
 
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
-#include "port/os/common/SysTickInterpolation.h"
+#include "delegate-mq/port/os/common/SysTickInterpolation.h"
 #include <chrono>
 #include <cstdint>
 
@@ -13,9 +13,7 @@
 
 namespace dmq::os {
     struct FreeRTOSClock {
-        // 1. Define duration traits.
-        // NOTE: This assumes configTICK_RATE_HZ is 1000 (1ms ticks).
-        // If your system uses a different tick rate, change std::milli to std::ratio<1, configTICK_RATE_HZ>.
+        // 1. Define duration traits (milliseconds; now() scales by configTICK_RATE_HZ).
         using rep = int64_t;
         using period = std::milli;
         using duration = std::chrono::duration<rep, period>;
@@ -24,7 +22,14 @@ namespace dmq::os {
 
         // 2. The critical "now()" function
         static time_point now() noexcept {
-            return time_point(duration(static_cast<rep>(NowTicks())));
+            // Convert FreeRTOS ticks (configTICK_RATE_HZ per second) to
+            // milliseconds so non-1000 Hz configs (e.g. ESP-IDF's 100 Hz
+            // default) report accurate wall time.
+            const uint64_t ticks = NowTicks();
+            const uint64_t ms = (configTICK_RATE_HZ == 1000)
+                ? ticks
+                : ((ticks * 1000ULL) / configTICK_RATE_HZ);
+            return time_point(duration(static_cast<rep>(ms)));
         }
 
         /// @brief The kernel tick count, extended to 64 bits (no wrap).

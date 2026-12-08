@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_SEMAPHORE_H
-#define _DELEGATE_SEMAPHORE_H
+#ifndef DMQ_DELEGATE_SEMAPHORE_H
+#define DMQ_DELEGATE_SEMAPHORE_H
 
 /// @file
 /// @brief Delegate library semaphore wrapper class.

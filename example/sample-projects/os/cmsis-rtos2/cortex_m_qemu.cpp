@@ -9,7 +9,7 @@
 /// overflow, k_panic), so a failed run ends at once instead of halting in a
 /// loop until the test runner's timeout.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <zephyr/fatal.h>
 #include <cstdio>
 

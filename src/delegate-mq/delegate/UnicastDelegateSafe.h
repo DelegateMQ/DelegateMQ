@@ -1,5 +1,5 @@
-#ifndef _UNICAST_DELEGATE_SAFE_H
-#define _UNICAST_DELEGATE_SAFE_H
+#ifndef DMQ_UNICAST_DELEGATE_SAFE_H
+#define DMQ_UNICAST_DELEGATE_SAFE_H
 
 /// @file
 /// @brief Delegate container for storing an invoking a single delegate instance.

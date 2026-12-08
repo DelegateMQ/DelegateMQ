@@ -4,7 +4,7 @@
 /// firmware should; under QEMU a failed check must end the run instead, so
 /// these print and exit through semihosting with a non-zero status.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "bsp.h"
 #include <cstdio>
 

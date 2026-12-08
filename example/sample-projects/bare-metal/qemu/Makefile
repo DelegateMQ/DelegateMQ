@@ -19,7 +19,7 @@ CC       := arm-none-eabi-gcc
 CXX      := arm-none-eabi-g++
 
 ARCH     := -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 --specs=nano.specs
-INCLUDES := -I$(DMQ_SRC)/delegate-mq -Iconfig -I.
+INCLUDES := -I$(DMQ_SRC) -Iconfig -I.
 CFLAGS   := $(ARCH) -Wall
 CXXFLAGS := $(ARCH) -Wall -std=gnu++17 $(INCLUDES)
 LDFLAGS  := $(ARCH) -T$(BSP)/flash.ld -Wl,-Map=$(BUILD)/output.map

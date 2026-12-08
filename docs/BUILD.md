@@ -86,7 +86,7 @@ The older approach, which every sample in this repository uses: include `Delegat
 include("${delegatemq_SOURCE_DIR}/src/delegate-mq/DelegateMQ.cmake")
 
 add_executable(my_app main.cpp ${DMQ_PORT_SOURCES})
-target_include_directories(my_app PRIVATE ${DMQ_ROOT_DIR})
+target_include_directories(my_app PRIVATE ${DMQ_INCLUDE_DIR})   # src: #include "delegate-mq/DelegateMQ.h"
 ```
 
 - The `DMQ_*` definitions apply to the whole calling directory (`add_compile_definitions`). Set `DMQ_NO_GLOBAL_DEFINITIONS ON` before the include to avoid that.
@@ -96,7 +96,7 @@ target_include_directories(my_app PRIVATE ${DMQ_ROOT_DIR})
 - `DelegateMQ.cmake` finds its own paths, so it works the same from `FetchContent`, a submodule or a plain clone.
 
 ### Without CMake
-1. **Include path:** add `src/delegate-mq`.
+1. **Include path:** add `src`, the folder that holds `delegate-mq/`. Every include names the library folder: `#include "delegate-mq/DelegateMQ.h"`, `#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"`.
 2. **Options:** copy `src/delegate-mq/delegate/DelegateMQConfig_Template.h` into your project as `DelegateMQConfig.h`, on the include path, and select ports and options there (`#define DMQ_THREAD_FREERTOS`, `#define DMQ_ALLOCATOR`, ...). It's found automatically, so no `-D` flags are needed. Anything left undefined is auto-selected: stdlib threads, the built-in serializer and UDP on Windows/Linux, nothing on bare metal.
 3. **Sources:** add **one** of these, not both:
    - **`src/DelegateMQ.cpp`**, a single file. Best when you list files yourself (Keil, IAR, Makefiles). It sits beside the `delegate-mq` folder, so copy it too if you copy only that folder. Example: `example/sample-projects/bare-metal/qemu/Makefile`.
@@ -114,7 +114,7 @@ Requirements:
 ---
 
 ### PlatformIO
-DelegateMQ is a PlatformIO library: `lib_deps = endurodave/DelegateMQ@^3.1.0`, with C++17 enabled and `DelegateMQConfig.h` in the project's `include/` folder. PlatformIO compiles every `.cpp` in `src/delegate-mq`, so it follows the [Without CMake](#without-cmake) rules.
+DelegateMQ is a PlatformIO library: `lib_deps = endurodave/DelegateMQ@^4.0.0`, with C++17 enabled and `DelegateMQConfig.h` in the project's `include/` folder. PlatformIO compiles every `.cpp` in `src/delegate-mq`, so it follows the [Without CMake](#without-cmake) rules.
 
 See [PLATFORMIO.md](../example/platformio/PLATFORMIO.md) for supported boards, project setup, thread ports (ESP32, STM32 with FreeRTOS, bare metal), the example sketch and troubleshooting.
 

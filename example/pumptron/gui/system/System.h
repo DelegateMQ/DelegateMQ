@@ -1,29 +1,29 @@
 #ifndef PUMPTRON_GUI_SYSTEM_H
 #define PUMPTRON_GUI_SYSTEM_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/CoreDumpMsg.h"
-#include "extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
 #include <atomic>
 #include <optional>
 #include <string>
 
 #if defined(PUMPTRON_HAVE_SERIAL)
-    #include "util/SerialLink.h"
-    #include "port/transport/serial/SerialTransport.h"
+    #include "delegate-mq/extras/databus/LinkNode.h"
+    #include "delegate-mq/port/transport/serial/SerialTransport.h"
 #endif
 
 #if defined(_WIN32)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
 #else
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
 #endif
 
 namespace pumptron {
 
 /// @brief Top-level coordinator for the GUI node.
 ///
-/// Owns whichever link was selected on the command line -- a SerialLink to the
+/// Owns whichever link was selected on the command line -- a LinkNode to the
 /// real STM32F4 board (when built with libserialport, PUMPTRON_HAVE_SERIAL),
 /// or a UDP NetworkNode to the FreeRTOS simulator -- plus
 /// the GUI heartbeat and the Timer::ProcessTimers() pump. Both links are wired
@@ -47,6 +47,8 @@ public:
         std::atomic<uint32_t> deliveryFailed{0};  ///< RELIABLE frames abandoned after all retries
         std::atomic<uint32_t> sendDropped{0};     ///< Frames dropped by a full send queue
         std::atomic<uint32_t> busErrors{0};       ///< DataBus errors + unhandled publishes
+        std::atomic<uint32_t> linkDowns{0};       ///< Times the link went down (SetHeartbeat())
+        std::atomic<bool>     linkUp{false};      ///< The link's heartbeats are ACKed
     };
 
     /// Human-readable error/status events (DataBus errors, delivery failures,
@@ -93,7 +95,7 @@ private:
     using UdpLink = dmq::databus::NetworkNode<dmq::transport::LinuxUdpTransport>;
 #endif
 #if defined(PUMPTRON_HAVE_SERIAL)
-    using SerialLinkT = SerialLink<dmq::transport::SerialTransport>;
+    using SerialLinkT = dmq::databus::LinkNode<dmq::transport::SerialTransport>;
 #endif
 
     System();
@@ -111,12 +113,15 @@ private:
     void OnSendStatus(const dmq::xstring& peer, dmq::DelegateRemoteId id, uint16_t seq,
                       dmq::util::TransportMonitor::Status status);
     void OnDeliveryFailed(const dmq::xstring& peer, dmq::DelegateRemoteId id, uint16_t seq);
+    void OnLinkState(const dmq::xstring& peer, bool up);
     void OnSendDropped(size_t depth);
     void OnCapExceeded(const dmq::xstring& peer, size_t count);
     void OnPendingExceeded(const dmq::xstring& peer, size_t remaining);
+    void OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId);
     void OnBusError(const dmq::xstring& topic, dmq::DelegateError error);
     void OnUnhandled(const dmq::xstring& topic);
     void OnCoreDump(const CoreDumpMsg& msg);
+    static void OnDmqError(const dmq::ErrorEvent& e);
     void Emit(const std::string& text);
 
     dmq::os::Thread m_thread;       ///< Heartbeat publisher
@@ -137,9 +142,11 @@ private:
 
     dmq::ScopedConnection m_sendStatusConn;
     dmq::ScopedConnection m_deliveryFailedConn;
+    dmq::ScopedConnection m_linkStateConn;
     dmq::ScopedConnection m_sendDroppedConn;
     dmq::ScopedConnection m_capExceededConn;
     dmq::ScopedConnection m_pendingExceededConn;
+    dmq::ScopedConnection m_dupDroppedConn;
     dmq::ScopedConnection m_busErrorConn;
     dmq::ScopedConnection m_unhandledConn;
     dmq::ScopedConnection m_coreDumpConn;

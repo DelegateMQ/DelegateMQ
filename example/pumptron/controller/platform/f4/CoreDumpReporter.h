@@ -1,7 +1,7 @@
 #ifndef PUMPTRON_F4_CORE_DUMP_REPORTER_H
 #define PUMPTRON_F4_CORE_DUMP_REPORTER_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "CoreDump.h"
 #include "util/Constants.h"
 #include "messages/CoreDumpMsg.h"

@@ -5,7 +5,7 @@
   * - Uses 'Signal' (No Mutex) to prevent lock contention.
   * - Renamed member variable to fix shadowing error.
   */
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"

@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "../common/data.h"
 
@@ -13,7 +13,7 @@ using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 using namespace dmq::transport;
-using namespace dmq::serialization::rapidjson;
+using namespace dmq::serialization;
 using namespace std;
 
 typedef std::function<void(dmq::DelegateRemoteId, dmq::DelegateError, dmq::DelegateErrorAux)> ErrorCallback;

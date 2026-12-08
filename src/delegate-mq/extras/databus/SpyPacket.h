@@ -1,8 +1,8 @@
 #ifndef DMQ_SPY_PACKET_H
 #define DMQ_SPY_PACKET_H
 
-#include "delegate/DelegateOpt.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 namespace dmq::databus {
 

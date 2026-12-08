@@ -1,0 +1,2 @@
+# Findings that predate scripts/check_rules.py: <file> <rule> <count>.
+# Lower a count when you fix one; never raise it. See check_rules.py.

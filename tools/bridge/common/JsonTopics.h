@@ -37,7 +37,7 @@
 #ifndef JSON_TOPICS_H
 #define JSON_TOPICS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <functional>
 #include <list>

@@ -66,12 +66,12 @@
 /// metal). Not included by DelegateMQ.h (it can sit beside any DMQ_TRANSPORT_*,
 /// and needs lock-free 32-bit atomics, which AVR lacks): include this header.
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/UnicastDelegate.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include "ShmRing.h"
 #include <atomic>
 #include <chrono>
@@ -227,11 +227,11 @@ public:
 
     /// @brief Called, on the receiving thread, when Receive() drops a malformed
     /// slot (SHM_ERR_BAD_SLOT): memory corruption, or a peer that isn't speaking
-    /// this protocol. Set it before receiving starts. Called outside the
-    /// transport's locks, so it may call the transport.
+    /// this protocol. Called outside m_recvMutex/m_sendMutex, so it may call back
+    /// into the transport (must not call SetRecvErrorHandler() from inside the callback).
     void SetRecvErrorHandler(dmq::UnicastDelegate<void(ShmRingError)> handler)
     {
-        const dmq::LockGuard<dmq::Mutex> lock(m_recvMutex);
+        const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
         m_recvErrorHandler = std::move(handler);
     }
 
@@ -253,7 +253,7 @@ public:
 
             const size_t len = os.size();
             if (len > MaxPayload) {
-                m_sendTooLarge.fetch_add(1, std::memory_order_relaxed);
+                m_sendTooLarge.store(m_sendTooLarge.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 return SHM_ERR_TOO_LARGE;
             }
 
@@ -262,7 +262,7 @@ public:
             const uint32_t head = m_tx->head.load(std::memory_order_relaxed);
             const uint32_t tail = m_tx->tail.load(std::memory_order_acquire);
             if (static_cast<uint32_t>(head - tail) >= static_cast<uint32_t>(SlotCount)) {
-                m_sendFull.fetch_add(1, std::memory_order_relaxed);
+                m_sendFull.store(m_sendFull.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 return SHM_ERR_RING_FULL;
             }
 
@@ -322,7 +322,7 @@ public:
             m_rx->tail.store(tail + 1, std::memory_order_release);
 
             if (!valid)
-                m_recvErrors.fetch_add(1, std::memory_order_relaxed);
+                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             else {
                 monitor = m_transportMonitor;
                 ackTransport = m_sendTransport;
@@ -331,7 +331,9 @@ public:
         }
 
         if (badSlot) {
-            // Outside the lock: the handler may call back into the transport
+            // Outside m_recvMutex/m_sendMutex: the handler may call back into the transport
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(SHM_ERR_BAD_SLOT), 0, 0, 0, "ShmRingTransport");
+            const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
             if (m_recvErrorHandler)
                 m_recvErrorHandler(SHM_ERR_BAD_SLOT);
             return SHM_ERR_BAD_SLOT;
@@ -344,7 +346,7 @@ public:
         // TransportMonitor::Remove() fires OnSendStatus, whose subscribers may
         // call back into this transport. A failed ACK (full ring) is counted by
         // Send(); the sender's TransportMonitor then times the message out.
-        AckReceived(header, monitor, ackTransport);
+        AckReceived(header, monitor, ackTransport, "ShmRingTransport");
         return 0;
     }
 
@@ -407,6 +409,7 @@ private:
     // Lock order: m_recvMutex, then m_sendMutex (Receive() sends ACKs)
     mutable dmq::Mutex m_sendMutex;     // Send() callers on this side, and the open state
     dmq::Mutex m_recvMutex;             // Receive(); Create()/Close() take both
+    dmq::Mutex m_handlerMutex;          // SetRecvErrorHandler() / Receive() error callback
 
     uint8_t m_rxBuf[MaxPayload]{};      // the last received payload
 };

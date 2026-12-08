@@ -13,7 +13,7 @@ The samples are grouped by what they show. Each group folder has a README listin
 | [integration/](./integration/README.md) | Bringing DelegateMQ into your own build |
 | [patterns/](./patterns/README.md) | Application designs, such as an active-object state machine and a library on its own thread |
 
-The test scripts (`scripts/build_all.py`) name a sample by its folder, e.g. `os/threadx` or `databus/relay`.
+The test runner (`build_all.py` at the repository root) names a sample by its folder, e.g. `os/threadx` or `databus/relay`.
 
 ## os/
 
@@ -37,6 +37,7 @@ Each sample checks DelegateMQ's delegate types (sync, async, async-wait, multica
 | Sample | Description | Threading (`dmq::IThread`) | Platform / Toolchain |
 | :--- | :--- | :--- | :--- |
 | **[bare-metal/qemu](./bare-metal/qemu/README.md)** | No RTOS: one set of self-checking tests (delegates, signals, a timer fired by a real hardware interrupt) built for several targets, all run on QEMU: Cortex-M4 and Cortex-M0 (ARM GCC, newlib), Cortex-M3 (ATfE clang, picolibc), RV32IMC (xPack RISC-V GCC). | None | ARM GCC, ATfE Clang, xPack RISC-V GCC |
+| **[bare-metal/databus-local](./bare-metal/databus-local/README.md)** | Local DataBus topics in a bare-metal super loop (`DMQ_THREAD_NONE`, `DMQ_DATABUS=ON`), with LVC and rate-limited subscribers, on Cortex-M4 under QEMU. | None | ARM GCC + QEMU |
 | **[bare-metal/keil](./bare-metal/keil/README.md)** | Bare-metal example for ARM Cortex-M4. | None | Keil MDK (ARMCLANG) |
 
 ## boards/
@@ -99,6 +100,7 @@ See [databus/README.md](./databus/README.md).
 | :--- | :--- | :--- | :--- |
 | **[patterns/state-machine](./patterns/state-machine/README.md)** | An automatic door controller as an active-object state machine ([active-fsm](https://github.com/DelegateMQ/active-fsm), fetched into `external/`): events from any thread, timer-driven transitions, a transition signal observed on another thread, and four threads sending events at once. Windows or Linux. | `std::thread` | Any C++17 compiler |
 | **[patterns/async-sqlite](./patterns/async-sqlite/README.md)** | A sensor data logger with SQLite on its own thread ([Async-SQLite](https://github.com/DelegateMQ/Async-SQLite), fetched into `external/`): concurrent writers with no lock or `SQLITE_BUSY` retries, a transaction sent to the SQLite thread as one function, a future query, a call with a timeout, and a signal delivered to a display thread. Windows or Linux. | `std::thread` | Any C++17 compiler |
+| **[patterns/code-size](./patterns/code-size/README.md)** | The same application written with DelegateMQ and by hand, both passing one test with lost frames injected, and counted: async calls to a worker thread, then three commands over UDP with ACKs, retries, duplicate filtering and a delivery-failure report. 185 lines against 441. Windows or Linux. | `std::thread` | Any C++17 compiler |
 
 ## External libraries
 

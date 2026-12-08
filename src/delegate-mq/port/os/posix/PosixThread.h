@@ -1,5 +1,5 @@
-#ifndef _THREAD_POSIX_H
-#define _THREAD_POSIX_H
+#ifndef DMQ_THREAD_POSIX_H
+#define DMQ_THREAD_POSIX_H
 
 /// @file PosixThread.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -30,8 +30,9 @@
 ///   `maxQueueSize == 0` falls back to `dmq::THREAD_DESKTOP_QUEUE_SIZE` rather than disabling
 ///   the cap, since this port backs its queue with a plain `std::deque` and would otherwise
 ///   grow without bound if the destination thread is dead/stuck. TIMEOUT waits up to
-///   `dispatchTimeout` for the consumer before logging and dropping; DROP silently discards
-///   immediately. FAULT (the default) triggers a system fault.
+///   `dispatchTimeout` for the consumer before logging and dropping; DROP discards
+///   immediately. Both report `THREAD/QUEUE_*` to the error hook and call the
+///   dropped handler. FAULT (the default) triggers a system fault.
 /// * **Monotonic Timed Waits:** The condition variables are created with `pthread_condattr_setclock(
 ///   CLOCK_MONOTONIC)` so `pthread_cond_timedwait()` deadlines are immune to `CLOCK_REALTIME`
 ///   jumps (NTP steps, manual clock changes) -- unlike a naive POSIX cv using the default clock.
@@ -46,12 +47,12 @@
 ///   holds the thread ready but processing no messages, at any priority, until
 ///   `StartGate::Open()` releases every thread sharing the gate at once.
 
-#include "delegate/IThread.h"
-#include "delegate/UnicastDelegate.h"
-#include "./extras/util/Timer.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/StartGate.h"
-#include "port/os/common/ThreadPriority.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/extras/util/Timer.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/ThreadPriority.h"
 #include <pthread.h>
 #include <deque>
 #include <atomic>
@@ -79,19 +80,19 @@ public:
     struct ThreadStats {
         dmq::xstring cpu_name;
         dmq::xstring thread_name;
-        size_t queue_depth;           // Current depth
-        size_t queue_depth_max_window;// Max depth since last snapshot
-        size_t queue_depth_max_all;   // All-time max depth
-        size_t queue_size_limit;      // Max allowed
-        float latency_avg_ms;        // Avg wait in window
-        float latency_max_window_ms; // Max wait since last snapshot
-        float latency_max_all_ms;    // All-time max wait
-        float invoke_avg_ms;         // Avg execution in window
-        float invoke_max_window_ms;  // Max execution since last snapshot
-        float invoke_max_all_ms;     // All-time max execution
-        uint64_t dispatch_count;      // Total dispatches (all-time)
-        uint32_t stack_size;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
-        uint32_t stack_free_min;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
+        size_t queue_depth = 0;           // Current depth
+        size_t queue_depth_max_window = 0;// Max depth since last snapshot
+        size_t queue_depth_max_all = 0;   // All-time max depth
+        size_t queue_size_limit = 0;      // Max allowed
+        float latency_avg_ms = 0.0f;        // Avg wait in window
+        float latency_max_window_ms = 0.0f; // Max wait since last snapshot
+        float latency_max_all_ms = 0.0f;    // All-time max wait
+        float invoke_avg_ms = 0.0f;         // Avg execution in window
+        float invoke_max_window_ms = 0.0f;  // Max execution since last snapshot
+        float invoke_max_all_ms = 0.0f;     // All-time max execution
+        uint64_t dispatch_count = 0;      // Total dispatches (all-time)
+        uint32_t stack_size = 0;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
+        uint32_t stack_free_min = 0;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
     };
 #endif
 
@@ -211,8 +212,10 @@ public:
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
-    /// Any message processed restarts the countdown. Use it for background work that
-    /// should yield to messages: polling, housekeeping, entering low power.
+    /// Any message processed restarts the countdown. A queue that never empties
+    /// doesn't starve it: after 2 intervals without a run it runs between two
+    /// messages. Use it for background work that should yield to messages:
+    /// polling, housekeeping, entering low power.
     /// @details Must be called while the thread is not running; calling it on a
     /// running thread faults. The handler and interval are copied when the thread
     /// starts. Not called once ExitThread() has been requested.
@@ -242,6 +245,9 @@ public:
 
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
+
+    /// Eagerly construct internal thread locks (called by dmq::Init()).
+    static void Init() { (void)GetWatchdogLock(); }
 
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Capture and reset windowed statistics.

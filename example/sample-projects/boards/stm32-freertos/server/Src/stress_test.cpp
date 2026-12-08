@@ -39,7 +39,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <vector>
 #include <memory>
 #include <atomic>

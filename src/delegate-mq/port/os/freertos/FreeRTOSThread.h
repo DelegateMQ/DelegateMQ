@@ -1,5 +1,5 @@
-#ifndef _THREAD_FREERTOS_H
-#define _THREAD_FREERTOS_H
+#ifndef DMQ_THREAD_FREERTOS_H
+#define DMQ_THREAD_FREERTOS_H
 
 /// @file FreeRTOSThread.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -39,13 +39,13 @@
 ///   holds the thread ready but processing no messages, at any priority, until
 ///   `StartGate::Open()` releases every thread sharing the gate at once.
 
-#include "delegate/IThread.h"
-#include "delegate/UnicastDelegate.h"
-#include "extras/util/Timer.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/StartGate.h"
-#include "port/os/common/StackWatermark.h"
-#include "port/os/common/ThreadPriority.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/extras/util/Timer.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/StackWatermark.h"
+#include "delegate-mq/port/os/common/ThreadPriority.h"
 #include "FreeRTOSDelegateQueue.h"
 #include "FreeRTOSHeaders.h"
 #include <string>
@@ -75,19 +75,19 @@ public:
     struct ThreadStats {
         dmq::xstring cpu_name;
         dmq::xstring thread_name;
-        size_t queue_depth;           // Current depth
-        size_t queue_depth_max_window;// Max depth since last snapshot
-        size_t queue_depth_max_all;   // All-time max depth
-        size_t queue_size_limit;      // Max allowed
-        float latency_avg_ms;        // Avg wait in window
-        float latency_max_window_ms; // Max wait since last snapshot
-        float latency_max_all_ms;    // All-time max wait
-        float invoke_avg_ms;         // Avg execution in window
-        float invoke_max_window_ms;  // Max execution since last snapshot
-        float invoke_max_all_ms;     // All-time max execution
-        uint64_t dispatch_count;      // Total dispatches (all-time)
-        uint32_t stack_size;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
-        uint32_t stack_free_min;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
+        size_t queue_depth = 0;           // Current depth
+        size_t queue_depth_max_window = 0;// Max depth since last snapshot
+        size_t queue_depth_max_all = 0;   // All-time max depth
+        size_t queue_size_limit = 0;      // Max allowed
+        float latency_avg_ms = 0.0f;        // Avg wait in window
+        float latency_max_window_ms = 0.0f; // Max wait since last snapshot
+        float latency_max_all_ms = 0.0f;    // All-time max wait
+        float invoke_avg_ms = 0.0f;         // Avg execution in window
+        float invoke_max_window_ms = 0.0f;  // Max execution since last snapshot
+        float invoke_max_all_ms = 0.0f;     // All-time max execution
+        uint64_t dispatch_count = 0;      // Total dispatches (all-time)
+        uint32_t stack_size = 0;          // Bytes, or dmq::STACK_UNKNOWN (GetStackSize())
+        uint32_t stack_free_min = 0;      // Least free stack seen, bytes, or dmq::STACK_UNKNOWN
     };
 #endif
 
@@ -167,7 +167,9 @@ public:
     /// Set the FreeRTOS Task Priority.
     /// Can be called before or after CreateThread().
     /// @param priority FreeRTOS priority level (0 to configMAX_PRIORITIES-1)
-    void SetThreadPriority(int priority);
+    /// @return false if priority is out of range (FreeRTOS would clamp it to
+    /// configMAX_PRIORITIES-1); nothing is changed then.
+    bool SetThreadPriority(int priority);
 
     /// Optional: Provide a static buffer for the task stack to avoid Heap usage.
     /// The task's control block is then in this object (xTaskCreateStatic()).
@@ -262,8 +264,10 @@ public:
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
-    /// Any message processed restarts the countdown. Use it for background work that
-    /// should yield to messages: polling, housekeeping, entering low power.
+    /// Any message processed restarts the countdown. A queue that never empties
+    /// doesn't starve it: after 2 intervals without a run it runs between two
+    /// messages. Use it for background work that should yield to messages:
+    /// polling, housekeeping, entering low power.
     /// @details Must be called while the thread is not running; calling it on a
     /// running thread faults. The handler and interval are copied when the thread
     /// starts. Not called once ExitThread() has been requested.
@@ -294,6 +298,9 @@ public:
     /// @brief Check all registered threads for watchdog expiration.
     /// @details Call this from the highest-priority task in the system.
     static void WatchdogCheckAll();
+
+    /// Eagerly construct internal thread locks (called by dmq::Init()).
+    static void Init() { (void)GetWatchdogLock(); }
 
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Capture and reset windowed statistics.
@@ -337,10 +344,8 @@ private:
     /// Get registry lock using the "Immortal" Pattern
     static dmq::RecursiveMutex& GetWatchdogLock()
     {
-        // Static storage, not the heap: constructed on first use, never destroyed
-        alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-        static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-        return *lock;
+        static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+        return s_lock.Get();
     }
 
     const dmq::xstring THREAD_NAME;
@@ -368,6 +373,7 @@ private:
     bool m_startSync = false; // CreateThread() waits for the start handler (scheduler running)
     std::atomic<bool> m_exit = false;
     std::atomic<bool> m_discard = false; // ExitPolicy::DISCARD: cancel queued messages instead of invoking
+    uint32_t m_discardedAtExit = 0;      // Messages Run() canceled under m_discard; written by the thread, reported by ExitThread()
     bool* m_selfExitPtr = nullptr;
 
     // Static allocation support

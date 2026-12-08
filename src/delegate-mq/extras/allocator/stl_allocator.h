@@ -1,11 +1,11 @@
-#ifndef _STL_ALLOCATOR_H
-#define _STL_ALLOCATOR_H
+#ifndef DMQ_STL_ALLOCATOR_H
+#define DMQ_STL_ALLOCATOR_H
 
 // @see https://github.com/endurodave/stl_allocator
 // David Lafreniere
 
 #include "xallocator.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <memory>    // For std::allocator and std::allocator_traits
 #include <utility>   // For std::forward
 

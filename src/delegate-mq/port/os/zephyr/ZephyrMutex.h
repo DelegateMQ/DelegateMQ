@@ -12,13 +12,19 @@ namespace dmq::os {
     class ZephyrMutex {
     public:
         ZephyrMutex() {
-            k_mutex_init(&m_mutex);
+            const int err = k_mutex_init(&m_mutex);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         ~ZephyrMutex() { }
 
         void lock() {
-            k_mutex_lock(&m_mutex, K_FOREVER);
+            // A K_FOREVER lock fails only on misuse (from an ISR): carrying on
+            // would run the section unlocked
+            const int err = k_mutex_lock(&m_mutex, K_FOREVER);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         // REQUIRED for std::unique_lock compatibility

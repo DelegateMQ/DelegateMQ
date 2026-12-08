@@ -35,12 +35,12 @@
 /// ACK clears its entry in the TransportMonitor, if one is set. A link that
 /// uses no TransportMonitor can SetSendTransport(nullptr) to send none.
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/UnicastDelegate.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "FrameCodec.h"
 #include <atomic>
 #include <chrono>
@@ -55,9 +55,19 @@ class IByteStream
 public:
     virtual ~IByteStream() = default;
 
+    /// Optional hook called once before the header/payload/CRC writes of a
+    /// frame (e.g. RS-485 assert DE, SPI assert CS / start frame buffer).
+    virtual void BeginWrite() {}
+
     /// Write all len bytes.
     /// @return true if all were written
     virtual bool Write(const uint8_t* data, size_t len) = 0;
+
+    /// Optional hook called once after the writes of a frame, even if a Write()
+    /// failed (e.g. RS-485 flush TX + de-assert DE, USB-CDC flush, SPI transfer
+    /// + release CS).
+    /// @return true if completion/flush succeeded
+    virtual bool EndWrite() { return true; }
 
     /// Read the bytes that have arrived, up to len, waiting at most timeout
     /// for the first.
@@ -69,7 +79,8 @@ public:
 /// Why Receive() dropped a frame or failed, or Send() failed (SetRecvErrorHandler()).
 enum class StreamError : uint8_t
 {
-    BAD_CRC,        ///< A whole frame whose CRC doesn't match: corrupted on the line
+    // From 1: reported to dmq::ReportError() as the code, where 0 reads as "no error"
+    BAD_CRC = 1,    ///< A whole frame whose CRC doesn't match: corrupted on the line
     BAD_HEADER,     ///< A marker, but an invalid header (another protocol version)
     TOO_LARGE,      ///< A received payload over MaxPayload
     TRUNCATED,      ///< A frame stopped arriving (bytes lost) within the frame timeout
@@ -96,7 +107,8 @@ public:
         if (os.fail())
             return -1;
         if (os.size() > MaxPayload) {
-            m_sendErrors.fetch_add(1);
+            const dmq::LockGuard<dmq::Mutex> lock(m_sendLock);
+            m_sendErrors.store(m_sendErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             return -1;
         }
         const uint16_t size = static_cast<uint16_t>(os.size());
@@ -108,12 +120,17 @@ public:
             const dmq::LockGuard<dmq::Mutex> lock(m_sendLock);
             if (m_stream == nullptr)
                 return -1;
+            m_stream->BeginWrite();
             ok = m_stream->Write(envelope.header, sizeof(envelope.header)) &&
                  (size == 0 || m_stream->Write(reinterpret_cast<const uint8_t*>(os.data()), size)) &&
                  m_stream->Write(envelope.crc, sizeof(envelope.crc));
+            // Always run EndWrite() so half-duplex/framed streams (RS-485 DE, SPI CS) release cleanly.
+            const bool endOk = m_stream->EndWrite();
+            ok = ok && endOk;
+            if (!ok)
+                m_sendErrors.store(m_sendErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
         if (!ok) {
-            m_sendErrors.fetch_add(1);
             ReportError(StreamError::WRITE_FAILED);
             return -1;
         }
@@ -135,6 +152,8 @@ public:
             if (m_stream == nullptr || m_recvTransport != this)
                 return -1;
             result = ReceiveFrame(is, header, error);
+            if (result == -1)
+                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             monitor = m_transportMonitor;
             ackTransport = m_sendTransport;
         }
@@ -144,7 +163,6 @@ public:
         // Send() (which may report an error) can all call back into this
         // transport. `is` views the decoder's buffer, kept until the next Receive().
         if (result == -1) {
-            m_recvErrors.fetch_add(1);
             ReportError(error);
             return -1;
         }
@@ -152,7 +170,7 @@ public:
             return result;   // RECEIVE_NO_DATA
 
         // ACK step (common/TransportAck.h)
-        AckReceived(header, monitor, ackTransport);
+        AckReceived(header, monitor, ackTransport, "FramedStreamTransport");
         return 0;
     }
 
@@ -218,6 +236,8 @@ private:
 
     void ReportError(StreamError error)
     {
+        // Global error hook runs outside m_handlerLock so it cannot invert locks
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(error), 0, 0, 0, "FramedStreamTransport");
         // Called under m_handlerLock, not a copy: copying a delegate may allocate
         const dmq::LockGuard<dmq::Mutex> lock(m_handlerLock);
         if (m_errorHandler)

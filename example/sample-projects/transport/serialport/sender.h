@@ -5,17 +5,17 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
 #include "data.h"
 
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 using namespace dmq::transport;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace std;
 
 /// @brief Sender is an active object with a thread. The thread sends data to the 

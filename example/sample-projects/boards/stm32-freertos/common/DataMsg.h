@@ -3,7 +3,7 @@
 
 #include "Actuator.h"
 #include "Sensor.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <vector>
 
 class DataMsg : public serialize::I

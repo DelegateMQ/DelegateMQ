@@ -14,7 +14,7 @@
 #include <cereal/archives/binary.hpp>
 #include <cereal/types/string.hpp>
 #include <cereal/types/vector.hpp>
-#include "delegate/ISerializer.h"
+#include "delegate-mq/delegate/ISerializer.h"
 #include <istream>
 #include <ostream>
 #include <streambuf>

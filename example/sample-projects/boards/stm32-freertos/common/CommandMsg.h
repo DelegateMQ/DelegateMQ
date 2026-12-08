@@ -1,7 +1,7 @@
 #ifndef COMMAND_MSG_H
 #define COMMAND_MSG_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 class CommandMsg : public serialize::I
 {

@@ -7,17 +7,13 @@
 ///
 /// @brief Data classes sent by remote delegate, serialized with Bitsery.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <bitsery/bitsery.h>
 #include <bitsery/adapter/stream.h>
 #include <bitsery/traits/vector.h>
 #include <bitsery/traits/string.h>
 #include <string>
 #include <vector>
-
-/// The serializer class for a remote delegate signature
-template <class Sig>
-using SampleSerializer = dmq::serialization::bitsery::Serializer<Sig>;
 
 /// 1: the remote delegate takes two arguments, void(Data&, DataAux&)
 #define SAMPLE_AUX 1

@@ -1,7 +1,7 @@
 #ifndef _ACTUATORS_H
 #define _ACTUATORS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "Centrifuge.h"
 #include "Valve.h"
 #include "Pump.h"

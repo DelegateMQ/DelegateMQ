@@ -2,7 +2,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h" 
+#include "delegate-mq/DelegateMQ.h" 
 #include "../../../../test/portable/StartGatePortableTest.h"
 #include "../../../../test/portable/StackPortableTest.h"
 #include "../../../../test/portable/ClockPortableTest.h"
@@ -845,6 +845,8 @@ void RunTestsTask(void* pvParameters) {
 // --------------------------------------------------------------------------
 extern "C" void main_delegate(void)
 {
+    dmq::Init();
+
     xSystemTimer = xTimerCreate("SysTimer", mainTIMER_FREQUENCY_MS, pdTRUE, NULL, TimerCallback);
     xTimerStart(xSystemTimer, 0);
 

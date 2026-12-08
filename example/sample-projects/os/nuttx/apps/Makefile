@@ -24,7 +24,7 @@ endif
 
 DMQ_SRC = $(DELEGATEMQ_ROOT)/src/delegate-mq
 
-CXXFLAGS += -I$(DMQ_SRC)
+CXXFLAGS += -I$(DELEGATEMQ_ROOT)/src
 # NuttXThread.cpp is copied here without its sibling headers (NuttXThread.h,
 # NuttXDelegateQueue.h) -- its quoted #include "NuttXThread.h" only searches
 # the including file's own directory first; these -I entries are the

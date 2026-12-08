@@ -15,7 +15,7 @@
 // map posts the call to the door's thread (BEGIN_TRANSITION_MAP) and returns.
 
 #include "StateMachine.h"
-#include "extras/util/OneShotTimer.h"
+#include "delegate-mq/extras/util/OneShotTimer.h"
 
 class Door : public StateMachine
 {

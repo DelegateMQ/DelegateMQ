@@ -37,7 +37,7 @@
 /// @section Usage
 ///   Uncomment #define STRESS_TEST_DATABUS in test/main.cpp, then build Release.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <vector>
 #include <thread>

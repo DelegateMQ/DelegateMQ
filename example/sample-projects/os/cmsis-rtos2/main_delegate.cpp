@@ -24,7 +24,7 @@
 /// top of the Zephyr scheduler -- there is no truly OS-agnostic way to boot
 /// a CMSIS-RTOS2 application outside of some concrete RTOS.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "cmsis_os2.h"
 #include <zephyr/kernel.h>      // K_THREAD_STACK_DEFINE(): Test 12's application stack
 #include <cstdio>
@@ -466,6 +466,7 @@ int main() {
     // compat layer initializes at SYS_INIT time, before app main() is
     // called), unlike a bare CMSIS-RTOS2 RTX5 target where main() itself
     // must call osKernelInitialize()/osKernelStart() to boot the RTOS.
+    dmq::Init();
 
     // Periodic software timer wakes TimerThreadEntry(), which runs DelegateMQ's
     // Timer::ProcessTimers(). The timer uses the genuine CMSIS-RTOS2 osTimer API

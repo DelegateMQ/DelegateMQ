@@ -23,9 +23,9 @@
 /// This class is typically used internally by `DelegateRemote` to finalize a remote 
 /// procedure call before transmission.
 
-#include "delegate/IDispatcher.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransport.h"
+#include "delegate-mq/delegate/IDispatcher.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
 #include <atomic>
 
 namespace dmq {
@@ -48,7 +48,12 @@ public:
     {
         if (m_transport)
         {
-            uint16_t seq = m_seqNum.fetch_add(1);
+            uint16_t seq;
+            {
+                const dmq::LockGuard<dmq::CriticalSection> lock(
+                    dmq::detail::ImmortalLock<dmq::CriticalSection, Dispatcher>::Get());
+                seq = m_seqNum++;
+            }
             if (outSeqNum) *outSeqNum = seq;
             transport::DmqHeader header(id, seq);
             int err = m_transport->Send(os, header);
@@ -64,7 +69,9 @@ public:
 
 private:
     transport::ITransport* m_transport = nullptr;
-    inline static std::atomic<uint16_t> m_seqNum{0};
+    // Guarded by ImmortalLock<dmq::CriticalSection, Dispatcher> instead of
+    // std::atomic<uint16_t>::fetch_add so Armv6-M (Cortex-M0) needs no libatomic RMW.
+    inline static uint16_t m_seqNum = 0;
 };
 
 } // namespace dmq

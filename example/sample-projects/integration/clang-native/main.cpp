@@ -14,7 +14,7 @@
 ///
 /// Build with Clang on Windows or Linux. See README.md for build instructions.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <atomic>
 #include <thread>

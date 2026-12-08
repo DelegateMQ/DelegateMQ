@@ -1,4 +1,4 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include <iostream>
 #ifdef _WIN32
@@ -1308,17 +1308,87 @@ extern void ReliableTransportTests();
 extern void RemoteDispatcherTests();
 extern void MonotonicGuardTests();
 extern void TimerDelegateTests();
+extern void LatestDelegateTests();
+extern void ReplyToCallerTests();
 extern void IsrDelegateTests();
 extern void ShmRingTransportTests();
 extern void ShmOsTransportTests();
+extern void RpmsgTransportTests();
 extern void FramedStreamTransportTests();
+extern void CanTransportTests();
+extern void McuTcpLwipTests();
+extern void McuTcpZephyrTests();
+extern void McuTcpNetXTests();
 extern void LogTests();
+extern void ErrorTests();
 extern void OneShotTimerTests();
+extern void TickSupervisorTests();
 extern void SpscRingTests();
 #ifdef DMQ_ALLOCATOR
 extern void AllocatorTests();
 #endif
 extern void StoreAsyncArgTests();
+
+// The suites in the order RunDelegateUnitTests() runs them, by name for
+// DMQ_TEST (see test/main.cpp): the name is the function's, without "Tests".
+struct NamedUnitTest { const char* name; void (*run)(); };
+static const NamedUnitTest s_unitTests[] = {
+	{ "Containers", ContainersTests },
+	{ "Delegate", DelegateTests },
+	{ "DelegateAsync", DelegateAsyncTests },
+	{ "DelegateAsyncWait", DelegateAsyncWaitTests },
+	{ "DelegateRemote", DelegateRemoteTests },
+	{ "DelegateThreads", DelegateThreadsTests },
+	{ "RemoteChannel", RemoteChannelTests },
+	{ "Serialize", SerializeTests },
+	{ "RawSerializer", RawSerializerTests },
+	{ "Dispatcher", DispatcherTests },
+	{ "RetryMonitor", RetryMonitorTests },
+	{ "ReliableTransport", ReliableTransportTests },
+	{ "RemoteDispatcher", RemoteDispatcherTests },
+	{ "MonotonicGuard", MonotonicGuardTests },
+	{ "TimerDelegate", TimerDelegateTests },
+	{ "LatestDelegate", LatestDelegateTests },
+	{ "ReplyToCaller", ReplyToCallerTests },
+	{ "IsrDelegate", IsrDelegateTests },
+	{ "ShmRingTransport", ShmRingTransportTests },
+	{ "ShmOsTransport", ShmOsTransportTests },
+	{ "RpmsgTransport", RpmsgTransportTests },
+	{ "FramedStreamTransport", FramedStreamTransportTests },
+	{ "CanTransport", CanTransportTests },
+	{ "McuTcpLwip", McuTcpLwipTests },
+	{ "McuTcpZephyr", McuTcpZephyrTests },
+	{ "McuTcpNetX", McuTcpNetXTests },
+	{ "Log", LogTests },
+	{ "Error", ErrorTests },
+	{ "OneShotTimer", OneShotTimerTests },
+	{ "TickSupervisor", TickSupervisorTests },
+	{ "SpscRing", SpscRingTests },
+#ifdef DMQ_ALLOCATOR
+	{ "Allocator", AllocatorTests },
+#endif
+	{ "StoreAsyncArg", StoreAsyncArgTests },
+};
+
+// Runs the suite with this name. Returns false if there is none.
+bool RunNamedUnitTest(const std::string& name)
+{
+	for (const auto& t : s_unitTests)
+	{
+		if (name == t.name)
+		{
+			t.run();
+			return true;
+		}
+	}
+	return false;
+}
+
+void PrintUnitTestNames()
+{
+	for (const auto& t : s_unitTests)
+		std::cout << "  " << t.name << std::endl;
+}
 
 void RunDelegateUnitTests()
 {
@@ -1326,32 +1396,8 @@ void RunDelegateUnitTests()
 
 	try
 	{
-		ContainersTests();
-		DelegateTests();
-		DelegateAsyncTests();
-		DelegateAsyncWaitTests();
-		DelegateRemoteTests();
-		DelegateThreadsTests();
-		RemoteChannelTests();
-		SerializeTests();
-		RawSerializerTests();
-		DispatcherTests();
-		RetryMonitorTests();
-		ReliableTransportTests();
-		RemoteDispatcherTests();
-		MonotonicGuardTests();
-		TimerDelegateTests();
-		IsrDelegateTests();
-		ShmRingTransportTests();
-		ShmOsTransportTests();
-		FramedStreamTransportTests();
-		LogTests();
-		OneShotTimerTests();
-		SpscRingTests();
-#ifdef DMQ_ALLOCATOR
-		AllocatorTests();
-#endif
-		StoreAsyncArgTests();
+		for (const auto& t : s_unitTests)
+			t.run();
 	}
 	catch (const std::exception& e)
 	{

@@ -8,7 +8,7 @@
 /// cache (a subscriber that joins late gets the newest value at once).
 
 #include "DataBus.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <cstdint>
 #include <iostream>

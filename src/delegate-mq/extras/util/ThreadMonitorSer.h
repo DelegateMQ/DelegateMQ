@@ -2,7 +2,7 @@
 #define THREAD_MONITOR_SER_H
 
 #include "ThreadMonitor.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 #include <cstdio>
 
 namespace dmq::util {

@@ -1,7 +1,7 @@
 #ifndef THREAD_MONITOR_H
 #define THREAD_MONITOR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 // ThreadMonitor publishes per-thread stats gathered by Thread::SnapshotStats(),
 // which only exists when DMQ_DATABUS_TOOLS is enabled (desktop default; off on
@@ -49,13 +49,20 @@ public:
     /// Disable the monitor.
     static void Disable();
 
+    /// Eagerly construct the ThreadMonitor singleton (called by dmq::Init()).
+    static void Init() {
+        (void)GetInstance();
+    }
+
 private:
+    friend class dmq::detail::Immortal<ThreadMonitor>;
+
     ThreadMonitor() = default;
     ~ThreadMonitor();
 
     static ThreadMonitor& GetInstance() {
-        static ThreadMonitor instance;
-        return instance;
+        static dmq::detail::Immortal<ThreadMonitor> s_instance;
+        return s_instance.Get();
     }
 
     void MonitorLoop();

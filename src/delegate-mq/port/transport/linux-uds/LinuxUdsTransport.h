@@ -28,8 +28,8 @@
 /// 2. **Message boundaries**: one Send() is exactly one Receive().
 ///    Linux Unix datagram sockets are reliable and ordered, so no ACK/retry
 ///    layer is used (same as `Win32PipeTransport`).
-/// 3. **Non-blocking by default**: Receive() returns -1 immediately when no
-///    datagram is waiting, matching `Win32PipeTransport`'s `PIPE_NOWAIT` mode.
+/// 3. **Non-blocking by default**: Receive() returns RECEIVE_NO_DATA immediately
+///    when no datagram is waiting, matching `Win32PipeTransport`'s `PIPE_NOWAIT` mode.
 ///    SetRecvTimeout() makes Receive() block up to the given time instead.
 ///    Receive() does not hold the send lock while waiting, so a concurrent
 ///    Send() on the same instance is never held up by an idle read.
@@ -50,11 +50,10 @@
 ///
 /// @note This class is specific to Linux and uses POSIX socket APIs.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 
-#include <iostream>
 #include <cstring>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -86,6 +85,9 @@ public:
         Close();
     }
 
+    LinuxUdsTransport(const LinuxUdsTransport&) = delete;
+    LinuxUdsTransport& operator=(const LinuxUdsTransport&) = delete;
+
     /// Create the socket and bind it to localPath.
     /// @param[in] type PUB (client end) or SUB (server end). Both are duplex.
     /// @param[in] localPath This endpoint's socket path. Required.
@@ -94,20 +96,23 @@ public:
     /// @return 0 on success, -1 on failure.
     int Create(Type type, const char* localPath, const char* peerPath)
     {
+        // Lock order matches Close() and Receive(): m_recvMutex, then m_mutex.
+        const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        Close();    // a second Create() replaces the socket and unlinks the old path
         m_type = type;
 
         if (localPath == nullptr || (type == Type::PUB && peerPath == nullptr))
         {
-            std::cerr << "LinuxUdsTransport: missing socket path." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "missing socket path");
             return -1;
         }
 
         if (!MakeAddr(localPath, m_localAddr) ||
             (peerPath && !MakeAddr(peerPath, m_peerAddr)))
         {
-            std::cerr << "LinuxUdsTransport: socket path too long (max "
-                      << sizeof(m_localAddr.sun_path) - 1 << " chars)." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "socket path too long (max %lu chars)",
+                        static_cast<unsigned long>(sizeof(m_localAddr.sun_path) - 1));
             return -1;
         }
         m_fixedPeer = (peerPath != nullptr);
@@ -116,7 +121,7 @@ public:
         m_socket = socket(AF_UNIX, SOCK_DGRAM, 0);
         if (m_socket < 0)
         {
-            std::cerr << "Socket creation failed: " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "socket creation failed: %s", strerror(errno));
             return -1;
         }
 
@@ -128,9 +133,9 @@ public:
             m_socket = -1;
             return -1;
         }
-        if (bind(m_socket, (struct sockaddr*)&m_localAddr, sizeof(m_localAddr)) < 0)
+        if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_localAddr), sizeof(m_localAddr)) < 0)
         {
-            std::cerr << "Bind failed (" << m_localAddr.sun_path << "): " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "bind failed (%s): %s", m_localAddr.sun_path, strerror(errno));
             close(m_socket);
             m_socket = -1;
             return -1;
@@ -177,7 +182,7 @@ public:
 
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            std::cerr << "Error: Payload too large for static buffer." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
@@ -198,9 +203,9 @@ public:
         // this send rather than stall the caller. A peer that isn't bound yet
         // fails with ENOENT/ECONNREFUSED.
         ssize_t sent = sendto(m_socket, m_sendBuffer, totalSize, MSG_DONTWAIT,
-            (struct sockaddr*)&m_peerAddr, sizeof(m_peerAddr));
+            reinterpret_cast<struct sockaddr*>(&m_peerAddr), sizeof(m_peerAddr));
 
-        if (sent != (ssize_t)totalSize)
+        if (sent != static_cast<ssize_t>(totalSize))
             return -1;
 
         return 0;
@@ -231,7 +236,7 @@ public:
             if (ready == 0)
                 return RECEIVE_NO_DATA;
             if (ready < 0)
-                return -1;
+                return (errno == EINTR) ? RECEIVE_NO_DATA : -1;
         }
 
         sockaddr_un fromAddr{};
@@ -239,10 +244,10 @@ public:
         // MSG_TRUNC: return the datagram's real length, so an oversized one is
         // detected and dropped instead of being silently cut off.
         ssize_t size = recvfrom(sock, m_buffer, sizeof(m_buffer), MSG_DONTWAIT | MSG_TRUNC,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
-            return (errno == EAGAIN || errno == EWOULDBLOCK) ? RECEIVE_NO_DATA : -1;
+            return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? RECEIVE_NO_DATA : -1;
         if (size < static_cast<ssize_t>(DmqHeader::HEADER_SIZE))
             return -1;  // runt datagram
         if (size > static_cast<ssize_t>(sizeof(m_buffer)))
@@ -257,7 +262,7 @@ public:
         // 2. Write payload to provided stream. One Send() is one datagram, so
         // the header length must match exactly; anything else is malformed.
         uint16_t payloadSize = header.GetLength();
-        if (payloadSize != (size - DmqHeader::HEADER_SIZE))
+        if (payloadSize != (static_cast<size_t>(size) - DmqHeader::HEADER_SIZE))
             return -1;
 
         if (payloadSize > 0) {
@@ -297,17 +302,16 @@ private:
         int probe = socket(AF_UNIX, SOCK_DGRAM, 0);
         if (probe < 0)
         {
-            std::cerr << "Socket creation failed: " << strerror(errno) << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "socket creation failed: %s", strerror(errno));
             return false;
         }
-        int rc = connect(probe, (const struct sockaddr*)&addr, sizeof(addr));
+        int rc = connect(probe, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr));
         int err = errno;
         close(probe);
 
         if (rc == 0)
         {
-            std::cerr << "LinuxUdsTransport: " << addr.sun_path
-                      << " is in use by another process." << std::endl;
+            DMQ_LOG_ERR("LinuxUdsTransport", "%s is in use by another process", addr.sun_path);
             return false;
         }
         if (err == ECONNREFUSED)
@@ -339,7 +343,7 @@ private:
     /// Max datagram size. Linux Unix datagram sockets accept datagrams up to
     /// the socket send buffer size (net.core.wmem_default, typically ~200 KB),
     /// so this static buffer is the practical limit.
-    static const int BUFFER_SIZE = 65536;
+    static constexpr size_t BUFFER_SIZE = 65536;
     char m_buffer[BUFFER_SIZE] = { 0 };
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;      // socket state + send path

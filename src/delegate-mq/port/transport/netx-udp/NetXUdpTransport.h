@@ -22,13 +22,14 @@
 /// 3.  **Reliability**: Integrated with `TransportMonitor` for ACKs/Retries.
 /// 4.  **Robustness**: Validates packet allocation and append results to prevent corruption.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include "nx_api.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -57,8 +58,8 @@ public:
         // Initialize mutexes for socket protection (No Inherit to detect deadlocks easier).
         // m_recvMutex is held by Receive(); m_mutex by Send() and socket setup.
         // Lock order: m_recvMutex, then m_mutex.
-        tx_mutex_create(&m_mutex, (CHAR*)"NetXTransportMutex", TX_NO_INHERIT);
-        tx_mutex_create(&m_recvMutex, (CHAR*)"NetXTransportRecvMutex", TX_NO_INHERIT);
+        tx_mutex_create(&m_mutex, const_cast<CHAR*>("NetXTransportMutex"), TX_NO_INHERIT);
+        tx_mutex_create(&m_recvMutex, const_cast<CHAR*>("NetXTransportRecvMutex"), TX_NO_INHERIT);
         memset(&m_socket, 0, sizeof(m_socket));
     }
 
@@ -68,6 +69,9 @@ public:
         tx_mutex_delete(&m_recvMutex);
         tx_mutex_delete(&m_mutex);
     }
+
+    NetXUdpTransport(const NetXUdpTransport&) = delete;
+    NetXUdpTransport& operator=(const NetXUdpTransport&) = delete;
 
     /// @brief Initialize the UDP socket. PUB sends to addr:port (and drains ACKs);
     /// SUB binds port and receives.
@@ -85,18 +89,23 @@ public:
         m_type = type;
         m_port = port;
 
-        // Parse IP Address
+        // Parse IP Address (required for PUB)
         m_targetIp = 0;
-        if (addr_str) {
-            uint32_t a, b, c, d;
-            if (std::sscanf(addr_str, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                // Construct IP ULONG (Assumes NetX expects Host Byte Order for setup)
-                m_targetIp = (a << 24) | (b << 16) | (c << 8) | d;
+        if (type == Type::PUB) {
+            uint32_t a = 0, b = 0, c = 0, d = 0;
+            if (addr_str == nullptr ||
+                std::sscanf(addr_str, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
+                a > 255u || b > 255u || c > 255u || d > 255u) {
+                tx_mutex_put(&m_mutex);
+                tx_mutex_put(&m_recvMutex);
+                return -1;
             }
+            // Construct IP ULONG (NetX expects Host Byte Order for setup)
+            m_targetIp = (a << 24) | (b << 16) | (c << 8) | d;
         }
 
         // Create the UDP Socket
-        UINT ret = nx_udp_socket_create(m_ip, &m_socket, (CHAR*)"DelegateMQ_Sock", 
+        UINT ret = nx_udp_socket_create(m_ip, &m_socket, const_cast<CHAR*>("DelegateMQ_Sock"), 
                                         NX_IP_NORMAL, NX_FRAGMENT_OKAY, 0x80, 5);
         if (ret != NX_SUCCESS) {
             tx_mutex_put(&m_mutex);
@@ -146,18 +155,18 @@ public:
 
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
         // Convert ms to ThreadX ticks
-        m_recvTimeout = (ULONG)((timeout.count() * TX_TIMER_TICKS_PER_SECOND) / 1000);
-        if (m_recvTimeout == 0 && timeout.count() > 0) m_recvTimeout = 1;
-        tx_mutex_put(&m_mutex);
+        const auto ms = timeout.count();
+        ULONG ticks = (ms <= 0) ? 0 : static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
+        if (ticks == 0 && ms > 0) ticks = 1;
+        m_recvTimeout.store(ticks, std::memory_order_relaxed);
     }
 
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
     {
         tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
 
-        if (os.fail()) {
+        if (os.fail() || m_socket.nx_udp_socket_id == 0) {
             tx_mutex_put(&m_mutex);
             return -1;
         }
@@ -203,7 +212,7 @@ public:
         // Only when there is a payload: an ACK has none, and NetX's checked API
         // rejects a zero-byte append (NX_SIZE_ERROR), which would drop every ACK.
         if (payload.size() > 0 &&
-            nx_packet_data_append(packet_ptr, (VOID*)payload.data(), payload.size(), m_pool, NX_NO_WAIT) != NX_SUCCESS)
+            nx_packet_data_append(packet_ptr, const_cast<VOID*>(static_cast<const VOID*>(payload.data())), static_cast<ULONG>(payload.size()), m_pool, NX_NO_WAIT) != NX_SUCCESS)
             goto cleanup_and_fail;
 
         // 4. Send
@@ -254,7 +263,7 @@ private:
         NX_PACKET* packet_ptr = nullptr;
 
         // Use configured timeout
-        UINT ret = nx_udp_socket_receive(&m_socket, &packet_ptr, m_recvTimeout);
+        UINT ret = nx_udp_socket_receive(&m_socket, &packet_ptr, m_recvTimeout.load(std::memory_order_relaxed));
         if (ret == NX_NO_PACKET) {
             return RECEIVE_NO_DATA;
         }
@@ -290,7 +299,7 @@ private:
 
         // One datagram is one message: the header length must match exactly.
         // Anything else is malformed and must not be delivered or ACKed.
-        if (bytesRead != (ULONG)(DmqHeader::HEADER_SIZE + header.GetLength())) {
+        if (bytesRead != static_cast<ULONG>(DmqHeader::HEADER_SIZE + header.GetLength())) {
             return -1;
         }
 
@@ -304,12 +313,12 @@ private:
         }
 
         // The payload, viewed in place in m_recvBuffer
-        is.assign((const char*)(m_recvBuffer + DmqHeader::HEADER_SIZE), header.GetLength());
+        is.assign(reinterpret_cast<const char*>(m_recvBuffer + DmqHeader::HEADER_SIZE), header.GetLength());
 
         // --- ACK Logic ---
         // ACK step (common/TransportAck.h): clear a received ACK in the monitor,
         // or ACK the message back through the send transport
-        AckReceived(header, m_transportMonitor, m_sendTransport);
+        AckReceived(header, m_transportMonitor, m_sendTransport, "NetXUdpTransport");
 
         return 0;
     }
@@ -329,7 +338,7 @@ private:
 
     Type m_type = Type::PUB;
 
-    ULONG m_recvTimeout = 1; // Default 1 tick
+    std::atomic<ULONG> m_recvTimeout{ 1 }; // Default 1 tick
 
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;

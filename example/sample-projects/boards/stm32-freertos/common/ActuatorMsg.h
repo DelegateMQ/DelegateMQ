@@ -1,7 +1,7 @@
 #ifndef ACTUATOR_MSG_H
 #define ACTUATOR_MSG_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 class ActuatorMsg : public serialize::I
 {

@@ -6,7 +6,7 @@
 /// run under Espressif's QEMU. The tests are in EspTests.cpp, which
 /// boards/esp32s3-devkitc also runs on a real ESP32-S3.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "EspTests.h"
 
 #include "freertos/FreeRTOS.h"

@@ -10,9 +10,9 @@
 #ifndef _PUMP_PROCESS_H
 #define _PUMP_PROCESS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "StateMachine.h"   // active-fsm
-#include "extras/util/OneShotTimer.h"
+#include "delegate-mq/extras/util/OneShotTimer.h"
 
 namespace cellutron {
 namespace process {

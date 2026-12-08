@@ -1,0 +1,38 @@
+name: Library Rules
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+# Source checks for the library rules in CLAUDE.md that no compiler enforces
+# (scripts/check_rules.py): no iostreams or std heap containers in code that
+# can run on an MCU, no atomic read-modify-write, BAD_ALLOC() instead of
+# throw, logging through DMQ_LOG_*, FreeRTOS headers through
+# FreeRTOSHeaders.h, self-guarding library .cpp files. Findings that predate
+# the check are listed in scripts/check_rules_baseline.txt; anything new fails.
+# The object-level counterpart (banned symbols in compiled embedded objects)
+# runs in embedded_ports_compile.yml.
+# Also checks that .agents/skills/ mirrors .claude/skills/
+# (scripts/sync_agent_skills.py).
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    name: check_rules.py
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Check library rules
+      run: python3 scripts/check_rules.py
+
+    - name: Check agent skills mirror
+      run: python3 scripts/sync_agent_skills.py --check

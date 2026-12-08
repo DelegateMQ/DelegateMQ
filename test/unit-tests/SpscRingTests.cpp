@@ -4,7 +4,7 @@
 /// Linux suite). The interrupt-to-main-loop path is tested on real interrupts
 /// by the bare-metal/qemu sample.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include <atomic>
 #include <cstdint>

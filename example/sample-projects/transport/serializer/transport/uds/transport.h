@@ -11,7 +11,7 @@
 /// sockets are reliable and ordered, so no acknowledgments are used (as with
 /// the Windows pipe). Either end may start first.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 using SampleTransport = dmq::transport::LinuxUdsTransport;
 

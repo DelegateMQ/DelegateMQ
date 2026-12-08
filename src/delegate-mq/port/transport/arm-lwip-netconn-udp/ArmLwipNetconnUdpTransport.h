@@ -16,11 +16,11 @@
 /// - lwIP must be compiled with `LWIP_NETCONN=1`
 /// - FreeRTOS must be running (Netconn relies on OS primitives)
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 
 
 // lwIP Netconn Includes
@@ -51,6 +51,9 @@ public:
         Close();
     }
 
+    NetconnUdpTransport(const NetconnUdpTransport&) = delete;
+    NetconnUdpTransport& operator=(const NetconnUdpTransport&) = delete;
+
     /// Initialize the Netconn UDP connection
     /// @param type PUB or SUB
     /// @param addr Target IP string (e.g. "192.168.1.50") for PUB; Ignored for SUB.
@@ -80,7 +83,7 @@ public:
         if (type == Type::PUB)
         {
             // Parse string IP to LwIP ip_addr_t
-            if (ipaddr_aton(addr, &m_remoteIp) == 0)
+            if (addr == nullptr || ipaddr_aton(addr, &m_remoteIp) == 0)
             {
                 Close(); // Prevent memory leak on invalid IP
                 return -1; 
@@ -120,7 +123,8 @@ public:
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_conn)
         {
-            netconn_set_recvtimeout(m_conn, static_cast<int>(timeout.count()));
+            const auto ms = (timeout.count() < 0) ? 0 : static_cast<int>(timeout.count());
+            netconn_set_recvtimeout(m_conn, ms);
         }
     }
 
@@ -238,7 +242,7 @@ public:
         // Handle Reliability Logic
         // ACK step (common/TransportAck.h): clear a received ACK in the monitor,
         // or ACK the message back through the send transport
-        AckReceived(header, m_transportMonitor, m_sendTransport);
+        AckReceived(header, m_transportMonitor, m_sendTransport, "ArmLwipNetconnUdpTransport");
 
         return 0;
     }

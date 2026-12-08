@@ -16,11 +16,11 @@
 /// - lwIP must be compiled with `LWIP_SOCKET=1`
 /// - lwIP must be compiled with `LWIP_SO_RCVTIMEO=1` (for non-blocking timeouts)
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 
 // lwIP Includes
 #include "lwip/sockets.h"
@@ -57,6 +57,9 @@ public:
         Close();
     }
 
+    UdpTransport(const UdpTransport&) = delete;
+    UdpTransport& operator=(const UdpTransport&) = delete;
+
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
     /// @note Receive() blocks up to the receive timeout when nothing arrives:
@@ -85,7 +88,7 @@ public:
         if (type == Type::PUB)
         {
             // Note: inet_aton in lwIP returns 1 on success
-            if (inet_aton(addr, &m_addr.sin_addr) == 0)
+            if (addr == nullptr || inet_aton(addr, &m_addr.sin_addr) == 0)
             {
                 Close(); 
                 return -1;
@@ -104,7 +107,7 @@ public:
         {
             m_addr.sin_addr.s_addr = INADDR_ANY;
 
-            if (lwip_bind(m_socket, (struct sockaddr*)&m_addr, sizeof(m_addr)) < 0)
+            if (lwip_bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
             {
                 Close();
                 return -1;
@@ -185,9 +188,9 @@ public:
         size_t totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
         ssize_t sent = lwip_sendto(m_socket, m_sendBuffer, totalSize, 0,
-            (struct sockaddr*)&m_addr, sizeof(m_addr));
+            reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
         
-        if (sent != (ssize_t)totalSize) return -1;
+        if (sent != static_cast<ssize_t>(totalSize)) return -1;
 
         return 0;
     }
@@ -207,7 +210,7 @@ public:
         
         // lwip_recvfrom
         ssize_t size = lwip_recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
         {
@@ -251,7 +254,7 @@ public:
 
         // ACK step (common/TransportAck.h): clear a received ACK in the monitor,
         // or ACK the message back through the send transport
-        AckReceived(header, m_transportMonitor, m_sendTransport);
+        AckReceived(header, m_transportMonitor, m_sendTransport, "ArmLwipUdpTransport");
 
         return 0;
     }
@@ -282,9 +285,11 @@ private:
 
     static struct timeval ToTimeval(std::chrono::milliseconds ms)
     {
-        struct timeval tv;
-        tv.tv_sec = static_cast<long>(ms.count() / 1000);
-        tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        struct timeval tv{};
+        if (ms.count() > 0) {
+            tv.tv_sec = static_cast<long>(ms.count() / 1000);
+            tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        }
         return tv;
     }
 

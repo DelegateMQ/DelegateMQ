@@ -3,17 +3,23 @@
 // embedded DataBus builds -- see DelegateSelect.h). Otherwise this file
 // compiles to nothing, so it can stay in a build that adds every DelegateMQ
 // source file (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
 
 #include "ThreadMonitor.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #include <array>
 #include <chrono>
 
 namespace dmq::util {
 // ... rest of namespace dmq::util content ...
+
+namespace detail {
+void InitThreadMonitor() {
+    ThreadMonitor::Init();
+}
+} // namespace detail
 
 ThreadMonitor::~ThreadMonitor() {
     Disable();
@@ -47,7 +53,7 @@ void ThreadMonitor::Deregister(dmq::os::Thread* thread) {
 
 void ThreadMonitor::Enable(const dmq::xstring& topic) {
     auto& instance = GetInstance();
-    if (instance.m_enabled.exchange(true)) return;
+    if (dmq::detail::LockedExchange<ThreadMonitor>(instance.m_enabled, true)) return;
 
     instance.m_topic = topic;
 
@@ -60,7 +66,7 @@ void ThreadMonitor::Enable(const dmq::xstring& topic) {
 
 void ThreadMonitor::Disable() {
     auto& instance = GetInstance();
-    if (!instance.m_enabled.exchange(false)) return;
+    if (!dmq::detail::LockedExchange<ThreadMonitor>(instance.m_enabled, false)) return;
 
     // ExitThread() must not be called while holding m_mutex: MonitorLoop
     // acquires m_mutex after Sleep() to check m_enabled before re-arming,

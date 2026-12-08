@@ -14,7 +14,7 @@
 ///   and a periodic loop with a body that takes time doesn't drift: 10 periods
 ///   take 10 periods, not 10 x (period + body).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>

@@ -12,13 +12,13 @@ This example demonstrates a distributed system using `dmq::databus::DataBus` ove
 
 - **Client (Subscriber)**:
   - Initializes a `MulticastTransport` in `SUB` mode and joins the group.
-  - Registers a `RemoteHandler` to bridge network data to the **local** DataBus.
+  - Registers `DataMsg` as an incoming topic via `DataBus::AddIncomingTopic<DataMsg>()` to bridge network data to the **local** DataBus.
   - Application components subscribe to topic names and receive data as if it were local.
 
 ## How to Run
 
 1. **Configure and Build**:
-   Run CMake in both `client` and `server` folders (`scripts/build_all.py` builds the samples into `out/` instead):
+   Run CMake in both `client` and `server` folders (`build_all.py` at the repository root builds the samples into `out/` instead):
    ```bash
    cmake -B build .
    cmake --build build --config Release

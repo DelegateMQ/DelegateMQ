@@ -28,8 +28,12 @@
 /// See README.md for Library Overview.
 /// See DETAILS.md for Porting Guides and Design Documentation.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
+#include <string>
+#include <vector>
 #include "SafeTimer.h"
 #include "AsyncCallback.h"
 #include "ReplyToCaller.h"
@@ -62,12 +66,16 @@
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace dmq::transport;
 
 extern void RunDelegateUnitTests();
+extern bool RunNamedUnitTest(const std::string& name);
+extern void PrintUnitTestNames();
 #if defined(DMQ_DATABUS)
 extern void RunDataBusTests();
+extern bool RunNamedDataBusTest(const std::string& name);
+extern void PrintDataBusTestNames();
 #endif
 extern void RunStabilityTests();
 void RunSimpleExamples();
@@ -81,6 +89,27 @@ using namespace Main;
 
 std::atomic<bool> processTimerExit = false;
 std::atomic<bool> watchdogExit = false;
+static std::atomic<uint32_t> g_dmqErrorCount{ 0 };
+
+// Global recoverable error hook (extras/util/Error.h). Unit tests intentionally
+// inject faults to exercise error paths, so events are counted and logged at
+// warning level; TimerError::FELL_BEHIND is rate-limited for desktop OS ticks.
+static void OnDmqError(const dmq::ErrorEvent& e)
+{
+    g_dmqErrorCount.fetch_add(1, std::memory_order_relaxed);
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND))
+    {
+        static std::atomic<uint32_t> s_timerBehind{ 0 };
+        const uint32_t n = s_timerBehind.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n > 1 && (n % 100u) != 0u)
+            return;
+    }
+    DMQ_LOG_WRN("App", "DmqErr: %s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
+}
 
 void ProcessTimers()
 {
@@ -131,6 +160,48 @@ Timer& GetTimer()
     return instance;
 }
 
+// DMQ_TEST=<suite>[,<suite>...] runs only those suites (names: the suite
+// function without "Tests"/"TestMain", e.g. LinkNode, TimerDelegate), and
+// DMQ_TEST_REPEAT=N runs them N times (default 1): an intermittent failure in
+// one suite then shows up in minutes rather than once in several full runs.
+// Returns false if a name is unknown (and lists the names).
+static bool RunSelectedTests(const std::string& list, int repeat)
+{
+    std::vector<std::string> names;
+    size_t start = 0;
+    while (start <= list.size())
+    {
+        const size_t comma = list.find(',', start);
+        const size_t end = (comma == std::string::npos) ? list.size() : comma;
+        if (end > start)
+            names.push_back(list.substr(start, end - start));
+        start = end + 1;
+    }
+
+    for (int i = 1; i <= repeat; ++i)
+    {
+        for (const auto& name : names)
+        {
+            bool found = RunNamedUnitTest(name);
+#if defined(DMQ_DATABUS)
+            if (!found)
+                found = RunNamedDataBusTest(name);
+#endif
+            if (!found)
+            {
+                cout << "DMQ_TEST: no suite named \"" << name << "\". Suites:" << endl;
+                PrintUnitTestNames();
+#if defined(DMQ_DATABUS)
+                PrintDataBusTestNames();
+#endif
+                return false;
+            }
+        }
+        cout << "DMQ_TEST: pass " << i << " of " << repeat << " complete" << endl;
+    }
+    return true;
+}
+
 //------------------------------------------------------------------------------
 // main
 //------------------------------------------------------------------------------
@@ -158,7 +229,12 @@ int main(void)
         return 0;
 #endif
 
+        // A crash (access violation, SIGSEGV, ...) goes to FaultHandler(), which
+        // prints every thread's stack (port/fault/Fault.cpp)
+        dmq::util::InstallCrashHandlers();
+
         StartLogger();
+        dmq::SetErrorHandler(&OnDmqError);
 
         // Watchdog disabled in debug — slow builds cause false trips
 #ifdef NDEBUG
@@ -179,7 +255,15 @@ int main(void)
         // Start the thread that will run WatchdogCheckAll
         std::thread watchdogThread(WatchdogThread);
 
-        // Run all test code
+        const char* selected = std::getenv("DMQ_TEST");
+        if (selected && *selected)
+        {
+            const char* repeatEnv = std::getenv("DMQ_TEST_REPEAT");
+            const int repeat = repeatEnv ? (std::max)(1, std::atoi(repeatEnv)) : 1;
+            if (!RunSelectedTests(selected, repeat))
+                std::exit(2);
+        }
+        else    // Run all test code, 3 times
         for (int i = 0; i < 3; i++)
         {
 #if defined(DMQ_ALLOC_TRACK)
@@ -216,6 +300,9 @@ int main(void)
 
         workerThread1.ExitThread();
 
+        dmq::SetErrorHandler(nullptr);
+        cout << "Global error handler observed " << g_dmqErrorCount.load()
+             << " recoverable error events (skipped: " << dmq::GetErrorSkippedCount() << ")." << endl;
         cout << "Success!" << endl;
         return 0;
     }
@@ -290,7 +377,7 @@ void RunSimpleExamples()
 
     // 5. Remote Invocation — RemoteChannel owns transport wiring (dispatcher, stream, serializer)
     MockTransport transport;
-    dmq::serialization::serializer::Serializer<void(std::string)> serializer;
+    dmq::serialization::Serializer<void(std::string)> serializer;
     dmq::RemoteChannel<void(std::string)> channel(transport, serializer);
     channel.Bind(std::function<void(std::string)>(&MsgOut), dmq::DelegateRemoteId(1));
     channel("Invoke MsgOut remote!");
@@ -360,7 +447,7 @@ private:
 
 void RunRemoteChannelExamples()
 {
-    dmq::serialization::serializer::Serializer<void(std::string)> serializer;
+    dmq::serialization::Serializer<void(std::string)> serializer;
     LoopbackTransport transport;
 
     MsgReceiver receiver(transport, serializer);

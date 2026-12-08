@@ -23,7 +23,7 @@
 /// prints: on FreeRTOS, dmq::Mutex is a kernel mutex the scheduler can see.
 /// Lines that bypass the sink (a plain printf()) aren't covered.
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdio>
 #include <new>
 
@@ -39,17 +39,30 @@
 
 namespace dmq::log {
 
-/// @brief printf() one line: "[INF] Pump: speed 1200 rpm". A dmq::Mutex keeps
-/// lines whole across threads (not for use in an interrupt).
-inline void StdioSink(dmq::LogLevel level, const char* tag, const char* msg)
+namespace detail {
+inline dmq::Mutex& StdioSinkLock()
 {
     // Constructed on first use, not at static initialization (on FreeRTOS a
     // dmq::Mutex allocates from the kernel's heap, set up later by the app),
     // and never destroyed: a static destructor that logs at exit still finds
     // it. Placement new into static storage, no heap.
-    alignas(dmq::Mutex) static char storage[sizeof(dmq::Mutex)];
-    static dmq::Mutex* lock = new (storage) dmq::Mutex();
-    dmq::LockGuard<dmq::Mutex> guard(*lock);
+    static dmq::detail::Immortal<dmq::Mutex> s_lock;
+    return s_lock.Get();
+}
+} // namespace detail
+
+/// @brief Optional: eagerly initialize StdioSink's internal mutex alongside
+/// dmq::Init() (LogSinks.h is opt-in and not included by DelegateMQ.h).
+inline void InitStdioSink()
+{
+    (void)detail::StdioSinkLock();
+}
+
+/// @brief printf() one line: "[INF] Pump: speed 1200 rpm". A dmq::Mutex keeps
+/// lines whole across threads (not for use in an interrupt).
+inline void StdioSink(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    dmq::LockGuard<dmq::Mutex> guard(detail::StdioSinkLock());
     printf("[%s] %s: %s\n", dmq::LogLevelName(level), tag ? tag : "", msg ? msg : "");
     fflush(stdout);
 }

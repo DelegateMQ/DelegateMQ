@@ -6,7 +6,7 @@
  * targets, with two substitutions made here and nowhere else:
  *   - H755Board (die temperature, user button, LEDs) instead of
  *     SimBoard/F4Board/Esp32Board
- *   - SerialLink over shared memory (ShmRingTransport in SRAM4, a hardware
+ *   - LinkNode over shared memory (ShmRingTransport in SRAM4, a hardware
  *     semaphore interrupt as the doorbell) to the Cortex-M7, instead of RS-232
  *     or UDP. The M7 is the gateway: it relays this link to the GUI over
  *     Ethernet (cm7/main.cpp), so to the GUI it is the controller.
@@ -17,17 +17,17 @@
  * that the M7 prints, each line marked [M4], and a fault is recorded there too.
  */
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
-#include "util/SerialLink.h"
 #include "util/Topology.h"
 #include "H755Board.h"
 #include "Shared.h"
-#include "HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -37,7 +37,7 @@
 #include <cstring>
 
 using namespace pumptron;
-using ControllerLink = SerialLink<h755::ShmTransport>;
+using ControllerLink = dmq::databus::LinkNode<h755::ShmTransport>;
 
 namespace {
 
@@ -45,15 +45,17 @@ constexpr uint32_t STARTUP_STACK_WORDS = 1024;
 constexpr uint32_t LINK_RX_STACK_WORDS = 1536;
 constexpr uint32_t ATTACH_POLL_MS = 10;
 
-HsemSignal s_signal(h755::HSEM_DOORBELL_M4, h755::HSEM_DOORBELL_M7);
+dmq::transport::Stm32HsemSignal s_signal(h755::HSEM_DOORBELL_M4, h755::HSEM_DOORBELL_M7);
 ControllerLink* s_link = nullptr;
 
 void LinkRxTask(void*)
 {
     // Each Poll() sleeps on the doorbell until the M7 sends (up to the
     // transport's receive timeout)
-    for (;;)
-        s_link->Poll(1);
+    for (;;) {
+        if (s_link->Poll(1) < 0)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 void StartupTask(void*)
@@ -178,6 +180,10 @@ extern "C" [[noreturn]] void M4RecordFault(const char* file, unsigned line)
     __DSB();
     BlinkFault();
 }
+
+// HSEM doorbell interrupt forwarding (CM4 uses HSEM2_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_signal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM2_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
 
 // DelegateMQ's fault entry points (DMQ_CUSTOM_FAULT_HANDLER)
 namespace dmq::util {

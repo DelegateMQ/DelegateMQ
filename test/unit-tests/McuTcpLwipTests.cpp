@@ -1,0 +1,538 @@
+/// @file McuTcpLwipTests.cpp
+/// @brief Zero-hardware unit tests for ArmLwipTcpTransport using an in-memory
+/// lwIP socket simulator (mocks/lwip/lwip/sockets.h).
+///
+/// Covers:
+/// - ITransport & LinkNode transport API compatibility
+/// - SERVER <-> CLIENT bidirectional framing & zero-payload ACKs
+/// - Fragmented 1-byte reads and 3-byte short writes
+/// - Multi-client SERVER up to MAX_CLIENTS (4), rejecting client #5, fair round-robin
+/// - Targeted ACK back only to the sending client (not broadcast)
+/// - Oversized payload rejection, invalid IP rejection, disconnect (-2) cleanup
+/// - Close() interrupting a blocked Receive() promptly
+
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/transport/arm-lwip-tcp/ArmLwipTcpTransport.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+using namespace dmq;
+using namespace dmq::transport;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct CountingMonitor : public ITransportMonitor {
+    std::atomic<int> removedCount{ 0 };
+    std::atomic<uint16_t> lastSeq{ 0 };
+    bool Add(uint16_t, DelegateRemoteId) override { return true; }
+    void Remove(uint16_t seqNum) override {
+        lastSeq.store(seqNum, std::memory_order_relaxed);
+        removedCount.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+// Verify LinkNode API contract without pulling host Winsock/BSD headers
+template <typename T, typename = void>
+struct HasLinkNodeApi : std::false_type {};
+template <typename T>
+struct HasLinkNodeApi<T, std::void_t<
+    decltype(std::declval<T&>().SetTransportMonitor(static_cast<ITransportMonitor*>(nullptr))),
+    decltype(std::declval<T&>().Close())>> : std::true_type {};
+
+static_assert(std::is_base_of<ITransport, ArmLwipTcpTransport>::value,
+              "ArmLwipTcpTransport must derive from ITransport");
+static_assert(HasLinkNodeApi<ArmLwipTcpTransport>::value,
+              "ArmLwipTcpTransport must satisfy LinkNode transport API");
+
+void TestBasicRoundTripAndAck()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    ArmLwipTcpTransport server;
+    ArmLwipTcpTransport client;
+    CountingMonitor clientMon;
+    client.SetTransportMonitor(&clientMon);
+
+    // Invalid IP for CLIENT must fail
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "999.1.2.3", 5000) == -1);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, nullptr, 5000) == -1);
+
+    // SERVER accepts nullptr / "" as INADDR_ANY
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5000) == 0);
+    server.SetRecvTimeout(50ms);
+
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5000) == 0);
+    client.SetRecvTimeout(50ms);
+    DMQ_ASSERT_TRUE(client.IsConnected());
+    DMQ_ASSERT_TRUE(client.GetClientCount() == 1u);
+
+    // Oversized payload must be rejected before touching the socket
+    {
+        ByteWriter big;
+        std::vector<char> junk(ArmLwipTcpTransport::BUFFER_SIZE, 'X');
+        big.write(junk.data(), junk.size());
+        DmqHeader h(1, 1);
+        DMQ_ASSERT_TRUE(client.Send(big, h) == -1);
+    }
+
+    // Client -> Server message
+    ByteWriter out;
+    const char msg[] = "Hello lwIP TCP!";
+    out.write(msg, sizeof(msg));
+    DmqHeader sendHdr(42, 7);
+    DMQ_ASSERT_TRUE(client.Send(out, sendHdr) == 0);
+
+    // Server accepts client and receives message (may need one Receive() to accept,
+    // or accept + receive in the same Receive() call)
+    ByteReader in;
+    DmqHeader recvHdr;
+    int rc = server.Receive(in, recvHdr);
+    if (rc == ITransport::RECEIVE_NO_DATA) {
+        rc = server.Receive(in, recvHdr);
+    }
+    DMQ_ASSERT_TRUE(rc == 0);
+    DMQ_ASSERT_TRUE(server.IsConnected());
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+    DMQ_ASSERT_TRUE(recvHdr.GetId() == 42);
+    DMQ_ASSERT_TRUE(recvHdr.GetSeqNum() == 7);
+    DMQ_ASSERT_TRUE(in.size() == sizeof(msg));
+    DMQ_ASSERT_TRUE(std::memcmp(in.data(), msg, sizeof(msg)) == 0);
+
+    // Server auto-sent ACK back to client; client receives ACK and notifies monitor
+    ByteReader ackIn;
+    DmqHeader ackHdr;
+    DMQ_ASSERT_TRUE(client.Receive(ackIn, ackHdr) == 0);
+    DMQ_ASSERT_TRUE(ackHdr.GetId() == dmq::ACK_REMOTE_ID);
+    DMQ_ASSERT_TRUE(ackHdr.GetSeqNum() == 7);
+    DMQ_ASSERT_TRUE(ackIn.size() == 0);
+    DMQ_ASSERT_TRUE(clientMon.removedCount.load() == 1);
+    DMQ_ASSERT_TRUE(clientMon.lastSeq.load() == 7);
+
+    // Idle receive returns RECEIVE_NO_DATA
+    DMQ_ASSERT_TRUE(client.Receive(ackIn, ackHdr) == ITransport::RECEIVE_NO_DATA);
+
+    client.Close();
+    server.Close();
+}
+
+void TestFragmentedReadsAndShortWrites()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+    // Force 3-byte short writes and 1-byte fragmented reads!
+    dmq_tcp_sim::Simulator::Instance().SetChunkLimits(3, 1);
+
+    ArmLwipTcpTransport server;
+    ArmLwipTcpTransport client;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5001) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5001) == 0);
+    server.SetRecvTimeout(50ms);
+    client.SetRecvTimeout(50ms);
+
+    // Send 200-byte pattern across 1-byte reads / 3-byte writes
+    std::vector<char> payload(200);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>((i * 37u) & 0xFFu);
+    }
+
+    ByteWriter out;
+    out.write(payload.data(), payload.size());
+    DmqHeader sendHdr(99, 123);
+    DMQ_ASSERT_TRUE(client.Send(out, sendHdr) == 0);
+
+    ByteReader in;
+    DmqHeader recvHdr;
+    int rc = server.Receive(in, recvHdr);
+    if (rc == ITransport::RECEIVE_NO_DATA) {
+        rc = server.Receive(in, recvHdr);
+    }
+    DMQ_ASSERT_TRUE(rc == 0);
+    DMQ_ASSERT_TRUE(recvHdr.GetId() == 99);
+    DMQ_ASSERT_TRUE(recvHdr.GetSeqNum() == 123);
+    DMQ_ASSERT_TRUE(in.size() == payload.size());
+    DMQ_ASSERT_TRUE(std::memcmp(in.data(), payload.data(), payload.size()) == 0);
+
+    // Server -> Client reply also fragmented
+    ByteWriter replyOut;
+    const char reply[] = "fragmented-reply-ok";
+    replyOut.write(reply, sizeof(reply));
+    DmqHeader repHdr(100, 124);
+    DMQ_ASSERT_TRUE(server.Send(replyOut, repHdr) == 0);
+
+    // Client drains ACK for seq 123, then gets reply
+    ByteReader r1;
+    DmqHeader h1;
+    DMQ_ASSERT_TRUE(client.Receive(r1, h1) == 0);
+    DMQ_ASSERT_TRUE(h1.GetId() == dmq::ACK_REMOTE_ID);
+
+    ByteReader r2;
+    DmqHeader h2;
+    DMQ_ASSERT_TRUE(client.Receive(r2, h2) == 0);
+    DMQ_ASSERT_TRUE(h2.GetId() == 100);
+    DMQ_ASSERT_TRUE(r2.size() == sizeof(reply));
+    DMQ_ASSERT_TRUE(std::memcmp(r2.data(), reply, sizeof(reply)) == 0);
+
+    client.Close();
+    server.Close();
+}
+
+void TestMultiClientCapAndDisconnect()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5002) == 0);
+    server.SetRecvTimeout(20ms);
+
+    // Connect MAX_CLIENTS clients
+    constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
+    ArmLwipTcpTransport clients[N];
+    for (size_t i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5002) == 0);
+        clients[i].SetRecvTimeout(20ms);
+        ByteReader dummy;
+        DmqHeader h;
+        (void)server.Receive(dummy, h); // accepts one queued client
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == N);
+
+    // Client #(N+1) exceeds MAX_CLIENTS: server accepts & immediately closes it
+    ArmLwipTcpTransport extra;
+    DMQ_ASSERT_TRUE(extra.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5002) == 0);
+    extra.SetRecvTimeout(20ms);
+    {
+        ByteReader dummy;
+        DmqHeader h;
+        (void)server.Receive(dummy, h);
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == N);
+    {
+        ByteReader dummy;
+        DmqHeader h;
+        DMQ_ASSERT_TRUE(extra.Receive(dummy, h) == -2); // server dropped excess client
+        DMQ_ASSERT_TRUE(!extra.IsConnected());
+    }
+
+    // Client 0 sends; ACK must go ONLY to client 0 (not broadcast to client 1!)
+    ByteWriter w;
+    const char tag[] = "from-c0";
+    w.write(tag, sizeof(tag));
+    DMQ_ASSERT_TRUE(clients[0].Send(w, DmqHeader(10, 55)) == 0);
+
+    ByteReader srvIn;
+    DmqHeader srvHdr;
+    DMQ_ASSERT_TRUE(server.Receive(srvIn, srvHdr) == 0);
+    DMQ_ASSERT_TRUE(srvHdr.GetId() == 10);
+
+    ByteReader c0In, c1In;
+    DmqHeader c0Hdr, c1Hdr;
+    DMQ_ASSERT_TRUE(clients[0].Receive(c0In, c0Hdr) == 0);
+    DMQ_ASSERT_TRUE(c0Hdr.GetId() == dmq::ACK_REMOTE_ID && c0Hdr.GetSeqNum() == 55);
+    if (N > 1) {
+        DMQ_ASSERT_TRUE(clients[1].Receive(c1In, c1Hdr) == ITransport::RECEIVE_NO_DATA);
+    }
+
+    // Disconnect client 0; server detects EOF and drops slot
+    clients[0].Close();
+    {
+        ByteReader dummy;
+        DmqHeader h;
+        (void)server.Receive(dummy, h);
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == N - 1);
+
+    for (size_t i = 1; i < N; ++i) clients[i].Close();
+    extra.Close();
+    server.Close();
+}
+
+void TestCloseUnblocksReceive()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    ArmLwipTcpTransport server;
+    ArmLwipTcpTransport client;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5003) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5003) == 0);
+    client.SetRecvTimeout(2000ms); // long timeout
+
+    std::atomic<int> rc{ 99 };
+    std::thread rx([&]() {
+        ByteReader in;
+        DmqHeader h;
+        rc.store(client.Receive(in, h));
+    });
+
+    std::this_thread::sleep_for(25ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    client.Close();
+    rx.join();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    DMQ_ASSERT_TRUE(rc.load() == -1);
+    DMQ_ASSERT_TRUE(elapsed < 500); // woke via poll slice, well below 2000 ms
+
+    server.Close();
+}
+
+// A raw mock socket connected to the server, so a test can write a partial frame
+int ConnectRawSocket(uint16_t port)
+{
+    int fd = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    inet_aton("127.0.0.1", &sa.sin_addr);
+    DMQ_ASSERT_TRUE(lwip_connect(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0);
+    return fd;
+}
+
+// Regression (found on an ESP32-S3 over Wi-Fi): a frame that pauses part way
+// for longer than the receive timeout, but within DMQ_TCP_FRAME_TIMEOUT_MS,
+// must still arrive. The transport used to drop the connection after one
+// receive timeout (100 ms by default) mid-frame.
+void TestMidFrameStallWithinFrameTimeout()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5004) == 0);
+    server.SetRecvTimeout(20ms);
+    const int fd = ConnectRawSocket(5004);
+
+    char frame[DmqHeader::HEADER_SIZE + 100];
+    DmqHeader h(77, 5);
+    h.SetLength(100);
+    h.Encode(frame);
+    for (size_t i = 0; i < 100; ++i) frame[DmqHeader::HEADER_SIZE + i] = static_cast<char>(i * 3);
+
+    std::thread writer([&]() {
+        (void)lwip_send(fd, frame, DmqHeader::HEADER_SIZE + 40, 0);
+        std::this_thread::sleep_for(150ms);   // > receive timeout, < frame timeout
+        (void)lwip_send(fd, frame + DmqHeader::HEADER_SIZE + 40, 60, 0);
+    });
+
+    ByteReader in;
+    DmqHeader rh;
+    int rc = ITransport::RECEIVE_NO_DATA;
+    const auto end = std::chrono::steady_clock::now() + 2s;
+    while (rc == ITransport::RECEIVE_NO_DATA && std::chrono::steady_clock::now() < end) {
+        rc = server.Receive(in, rh);
+    }
+    writer.join();
+
+    DMQ_ASSERT_TRUE(rc == 0);
+    DMQ_ASSERT_TRUE(rh.GetId() == 77 && rh.GetSeqNum() == 5);
+    DMQ_ASSERT_TRUE(in.size() == 100);
+    DMQ_ASSERT_TRUE(std::memcmp(in.data(), frame + DmqHeader::HEADER_SIZE, 100) == 0);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    (void)lwip_close(fd);
+    server.Close();
+}
+
+// A frame that stops part way for good is dropped after DMQ_TCP_FRAME_TIMEOUT_MS
+// (TCP has no resync point), not before.
+void TestMidFrameStallBeyondFrameTimeoutDrops()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5005) == 0);
+    server.SetRecvTimeout(20ms);
+    const int fd = ConnectRawSocket(5005);
+
+    char frame[DmqHeader::HEADER_SIZE + 100] = {};
+    DmqHeader h(78, 6);
+    h.SetLength(100);
+    h.Encode(frame);
+    (void)lwip_send(fd, frame, DmqHeader::HEADER_SIZE + 40, 0);   // the rest never comes
+
+    ByteReader in;
+    DmqHeader rh;
+    // The first Receive() accepts the client and blocks inside the partial
+    // frame until the frame deadline, then drops it (count back to 0)
+    const auto t0 = std::chrono::steady_clock::now();
+    do {
+        DMQ_ASSERT_TRUE(server.Receive(in, rh) != 0);   // never a frame
+    } while (server.GetClientCount() != 0u &&
+             std::chrono::steady_clock::now() - t0 < dmq::TCP_FRAME_TIMEOUT + 1s);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 0u);
+    DMQ_ASSERT_TRUE(elapsed >= dmq::TCP_FRAME_TIMEOUT - 100ms);   // not dropped early
+    DMQ_ASSERT_TRUE(elapsed < dmq::TCP_FRAME_TIMEOUT + 1s);
+
+    (void)lwip_close(fd);
+    server.Close();
+}
+
+// A peer whose receive buffer is full for a while (it reads again within
+// DMQ_TCP_SEND_TIMEOUT_MS) gets the whole frame: Send() waits for room.
+void TestSendWaitsForSlowPeer()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(64);   // peer buffer: 64 bytes
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5006) == 0);
+    server.SetRecvTimeout(20ms);
+    const int fd = ConnectRawSocket(5006);
+    {
+        ByteReader in;
+        DmqHeader h;
+        (void)server.Receive(in, h);   // accept
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    // The peer reads nothing for 300 ms, then drains
+    std::vector<char> got;
+    std::thread reader([&]() {
+        std::this_thread::sleep_for(300ms);
+        char buf[64];
+        const auto end = std::chrono::steady_clock::now() + 3s;
+        while (got.size() < DmqHeader::HEADER_SIZE + 500 && std::chrono::steady_clock::now() < end) {
+            const ssize_t r = lwip_recv(fd, buf, sizeof(buf), 0);
+            if (r > 0) got.insert(got.end(), buf, buf + r);
+        }
+    });
+
+    std::vector<char> payload(500, 'p');
+    ByteWriter w;
+    w.write(payload.data(), payload.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(60, 1)) == 0);
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    reader.join();
+
+    DMQ_ASSERT_TRUE(waited >= 250ms);                       // it did wait for room
+    DMQ_ASSERT_TRUE(got.size() == DmqHeader::HEADER_SIZE + 500);
+    DMQ_ASSERT_TRUE(std::memcmp(got.data() + DmqHeader::HEADER_SIZE, payload.data(), 500) == 0);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    (void)lwip_close(fd);
+    server.Close();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(0);
+}
+
+// A peer that never reads: Send() gives up after DMQ_TCP_SEND_TIMEOUT_MS
+// (it used to block until TCP itself gave up, minutes on a real stack), and
+// the connection is shut down and then dropped by Receive().
+void TestSendStalledPeerDropped()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(64);
+
+    ArmLwipTcpTransport client;
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5007) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5007) == 0);
+    client.SetRecvTimeout(20ms);
+    // The server never calls Receive(): it never reads what the client sends
+
+    std::vector<char> payload(500, 's');
+    ByteWriter w;
+    w.write(payload.data(), payload.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(client.Send(w, DmqHeader(61, 1)) == -1);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    DMQ_ASSERT_TRUE(elapsed >= dmq::TCP_SEND_TIMEOUT - 100ms);
+    DMQ_ASSERT_TRUE(elapsed < dmq::TCP_SEND_TIMEOUT + 1s);
+
+    // Receive() sees the shut-down connection and drops it
+    ByteReader in;
+    DmqHeader h;
+    DMQ_ASSERT_TRUE(client.Receive(in, h) == -2);
+    DMQ_ASSERT_TRUE(!client.IsConnected());
+
+    client.Close();
+    server.Close();
+    dmq_tcp_sim::Simulator::Instance().SetSendCapacity(0);
+}
+
+// accept() failing (e.g. ENFILE, the stack's descriptor table full) leaves the
+// connection queued and the listen socket readable. The server must back off
+// (retry about every 100 ms) instead of spinning on poll() + accept().
+void TestAcceptFailureBacksOff()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+
+    ArmLwipTcpTransport server;
+    ArmLwipTcpTransport client;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5010) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5010) == 0);
+
+    sim.SetAcceptError(ENFILE);
+    server.SetRecvTimeout(300ms);
+    const int calls0 = sim.GetAcceptCalls();
+    ByteReader in;
+    DmqHeader h;
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    const int calls = sim.GetAcceptCalls() - calls0;
+    DMQ_ASSERT_TRUE(calls >= 1 && calls <= 5);     // ~3 in 300 ms; a busy loop makes thousands
+    DMQ_ASSERT_TRUE(server.GetAcceptFailureCount() == static_cast<uint32_t>(calls));
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 0u);
+
+    // Descriptors free again: the queued connection is accepted
+    sim.SetAcceptError(0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    client.Close();
+    server.Close();
+}
+
+// A stack that refuses SO_RCVTIMEO would leave recv() blocking with no bound:
+// a CLIENT fails Create(), and a SERVER rejects the connection.
+void TestRecvTimeoutRefused()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5011) == 0);
+
+    sim.SetRcvTimeoFails(true);
+    ArmLwipTcpTransport refused;
+    DMQ_ASSERT_TRUE(refused.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5011) == -1);
+    DMQ_ASSERT_TRUE(!refused.IsConnected());
+
+    // The server side: the client connects, then the server's option fails
+    sim.SetRcvTimeoFails(false);
+    ArmLwipTcpTransport client;
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5011) == 0);
+    sim.SetRcvTimeoFails(true);
+    server.SetRecvTimeout(50ms);
+    ByteReader in;
+    DmqHeader h;
+    (void)server.Receive(in, h);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 0u);
+    sim.SetRcvTimeoFails(false);
+
+    client.Close();
+    server.Close();
+}
+
+} // namespace
+
+void McuTcpLwipTests()
+{
+    TestBasicRoundTripAndAck();
+    TestFragmentedReadsAndShortWrites();
+    TestMultiClientCapAndDisconnect();
+    TestCloseUnblocksReceive();
+    TestMidFrameStallWithinFrameTimeout();
+    TestMidFrameStallBeyondFrameTimeoutDrops();
+    TestSendWaitsForSlowPeer();
+    TestSendStalledPeerDropped();
+    TestAcceptFailureBacksOff();
+    TestRecvTimeoutRefused();
+}

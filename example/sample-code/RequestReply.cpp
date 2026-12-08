@@ -18,7 +18,7 @@
 /// sample builds one by hand to show the parts. See docs/DATABUS.md.
 
 #include "RequestReply.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <future>

@@ -18,7 +18,7 @@
 /// 3. A static thread destroyed and its stack and queue reused by another.
 /// 4. None of that calls malloc (counted through -Wl,--wrap=malloc).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <cstdio>
 
@@ -227,6 +227,7 @@ static void RunTests()
 
 static void MainTask(void*)
 {
+    dmq::Init();
     RunTests();
     BspExit(0);
 }

@@ -1,5 +1,5 @@
-#ifndef _PORTABLE_SCOPED_LOCK_H
-#define _PORTABLE_SCOPED_LOCK_H
+#ifndef DMQ_PORTABLE_SCOPED_LOCK_H
+#define DMQ_PORTABLE_SCOPED_LOCK_H
 
 /// @file PortableScopedLock.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -58,4 +58,4 @@ public:
 
 } // namespace dmq::os
 
-#endif // _PORTABLE_SCOPED_LOCK_H
+#endif // DMQ_PORTABLE_SCOPED_LOCK_H

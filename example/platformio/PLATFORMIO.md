@@ -74,7 +74,7 @@ A minimal ESP32 project:
 platform  = espressif32
 board     = esp32dev
 framework = arduino
-lib_deps  = endurodave/DelegateMQ@^3.1.0
+lib_deps  = endurodave/DelegateMQ@^4.0.0
 ; DelegateMQ needs C++17; Arduino cores default to C++11 or C++14
 build_unflags = -std=gnu++11 -std=gnu++14 -std=c++11 -std=c++14
 build_flags   = -std=gnu++17 -DDMQ_THREAD_FREERTOS
@@ -103,7 +103,7 @@ Options and capacities go in a `DelegateMQConfig.h` (copy `src/delegate-mq/deleg
 #endif
 ```
 
-The thread port (`DMQ_THREAD_*`) can go here or in `build_flags`. The example uses `build_flags`, so one `DelegateMQConfig.h` serves every board.
+The thread port (`DMQ_THREAD_*`) can go here or in `build_flags` on most boards, **except** `arm-none-eabi-g++` RTOS builds (e.g. STM32 + FreeRTOS), where `DMQ_THREAD_*` **must** be in `build_flags` so `pio_atomic_shared_ptr.py` detects it and enables atomic `std::shared_ptr` refcounting (`-D__GTHREADS=1` + `<sys/single_threaded.h>`). Putting `DMQ_THREAD_*` in `build_flags` is the recommended pattern so one `DelegateMQConfig.h` serves every board.
 
 ## Thread Ports
 
@@ -124,14 +124,14 @@ The STM32 Arduino core (STM32duino) has no RTOS. Add the STM32duino FreeRTOS lib
 platform  = ststm32
 board     = disco_f407vg
 framework = arduino
-lib_deps  = endurodave/DelegateMQ@^3.1.0
+lib_deps  = endurodave/DelegateMQ@^4.0.0
             stm32duino/STM32duino FreeRTOS@^10.3.2
 build_unflags = -std=gnu++11 -std=gnu++14 -std=c++11 -std=c++14
 build_flags   = -std=gnu++17 -DDMQ_THREAD_FREERTOS
 ```
 
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <STM32FreeRTOS.h>
 
 static void AppTask(void*)
@@ -183,7 +183,7 @@ void loop()
 
 Its `platformio.ini` is the board matrix: `pio run` builds them all, `pio run -e <env>` builds one.
 
-To start your own project from it, copy the folder and change `lib_deps = symlink://../../..` to `lib_deps = endurodave/DelegateMQ@^3.1.0` (the symlink points at this repository so that CI tests every commit).
+To start your own project from it, copy the folder and change `lib_deps = symlink://../../..` to `lib_deps = endurodave/DelegateMQ@^4.0.0` (the symlink points at this repository so that CI tests every commit).
 
 ## Troubleshooting
 

@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_REMOTE_H
-#define _DELEGATE_REMOTE_H
+#ifndef DMQ_DELEGATE_REMOTE_H
+#define DMQ_DELEGATE_REMOTE_H
 
 // DelegateRemote.h
 // @see https://github.com/DelegateMQ/DelegateMQ
@@ -260,6 +260,7 @@ public:
     /// @throws std::runtime_error If no error handler is registered.
     void RaiseError(DelegateError error, DelegateErrorAux auxCode = 0) {
         m_error = error;
+        dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(error), auxCode, m_id);
         if (m_errorHandler) {
             m_errorHandler(m_id, error, auxCode);
         }

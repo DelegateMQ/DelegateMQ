@@ -3,7 +3,7 @@
 /// Includes an async timeout example showing finite-wait delegate invocation.
 
 #include "AsyncAPI.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <future>
 #include <chrono>

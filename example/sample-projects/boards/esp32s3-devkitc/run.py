@@ -7,11 +7,14 @@
     python run.py --no-build      flash and check only
     python run.py --check         exit 0 if the board is connected, 2 if not
 
-The board has two USB-C ports, both needed here:
-- "USB": the ESP32-S3's own USB (Espressif VID 0x303A), used to flash. A
-  CH343 bridge at 921600 baud can fail an upload ("Invalid head of packet").
-- "UART": the USB-to-UART bridge (CH343, CP210x or FTDI), the console at
-  115200, and the bridge's RTS line resets the chip.
+The board has two USB-C ports:
+- "USB": the ESP32-S3's own USB-Serial/JTAG (Espressif VID 0x303A), used to
+  flash (a CH343 bridge at 921600 baud can fail an upload with "Invalid head of
+  packet"), and also usable as the console via ESP-IDF's secondary
+  USB-Serial/JTAG console (CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y).
+- "UART": the USB-to-UART bridge (CH343, CP210x or FTDI), preferred for the
+  console at 115200 when present and openable; if missing or its Windows driver
+  fails to open (e.g. CH343 ERROR_INVALID_FUNCTION), falls back to "USB".
 --usb-port and --uart-port name them by hand.
 
 The firmware runs the DelegateMQ test suite first (os/freertos-esp32's
@@ -92,11 +95,11 @@ def main():
     usb, uart = find_ports()
     usb, uart = args.usb_port or usb, args.uart_port or uart
     if args.check:
-        connected = usb is not None and uart is not None
+        connected = usb is not None
         print(f"ESP32-S3 {'connected' if connected else 'not connected'} (USB {usb}, UART {uart})")
         return 0 if connected else 2
-    if not usb or not uart:
-        sys.exit(f"Board not found (USB port {usb}, UART port {uart}); pass --usb-port/--uart-port")
+    if not usb:
+        sys.exit(f"Board not found (USB port {usb}, UART port {uart}); pass --usb-port")
     pio = find_pio()
     if not pio:
         sys.exit("PlatformIO (pio) not found")
@@ -116,19 +119,57 @@ def main():
         sys.exit("upload failed")
 
     import serial   # pyserial
-    # Open the console with RTS and DTR released (DTR low would hold GPIO0 for
-    # the bootloader), then pulse RTS: it drives EN, a clean reset that prints
-    # the whole startup
-    console = serial.Serial()
-    console.port, console.baudrate, console.timeout = uart, CONSOLE_BAUD, 0.2
-    console.dtr = False
-    console.rts = False
-    console.open()
+
+    def open_console(port, retries=10, delay=0.2):
+        # Open the console with RTS and DTR released (DTR low would hold GPIO0 for
+        # the bootloader); retry briefly if the OS is still releasing the port
+        # right after esptool exits.
+        last_err = None
+        for attempt in range(retries):
+            s = serial.Serial()
+            s.port, s.baudrate, s.timeout = port, CONSOLE_BAUD, 0.2
+            s.dtr = False
+            s.rts = False
+            try:
+                s.open()
+                return s
+            except serial.SerialException as exc:
+                last_err = exc
+                if attempt + 1 < retries:
+                    time.sleep(delay)
+        raise last_err
+
+    # Prefer the UART bridge when available; fall back to the ESP32-S3's own
+    # USB-Serial/JTAG port (which carries the secondary console and supports
+    # RTS reset) if no UART bridge is connected or its driver refuses open
+    # (e.g. wedged WCH CH343 returning ERROR_INVALID_FUNCTION on Windows).
+    console = None
+    console_port = None
+    if args.uart_port:
+        console = open_console(args.uart_port)
+        console_port = args.uart_port
+    else:
+        if uart:
+            try:
+                console = open_console(uart, retries=3, delay=0.2)
+                console_port = uart
+            except serial.SerialException as exc:
+                print(f"UART port {uart} unavailable ({exc}); falling back to {usb}", flush=True)
+        if console is None:
+            console = open_console(usb)
+            console_port = usb
+
+    # Pulse RTS: drives EN / USB_UART_CHIP_RESET for a clean reset that prints
+    # the whole startup. Setting dtr = False after each rts change works around
+    # Windows usbser.sys, which only sends USB SET_CONTROL_LINE_STATE on DTR
+    # updates (harmless no-op on hardware UART bridges).
     console.reset_input_buffer()
     console.rts = True
+    console.dtr = False
     time.sleep(0.1)
     console.rts = False
-    print(f"Console on {uart} at {CONSOLE_BAUD}\n", flush=True)
+    console.dtr = False
+    print(f"Console on {console_port} at {CONSOLE_BAUD}\n", flush=True)
 
     # Until the demo's last startup line (plus a moment for the async
     # subscriber), a failure, or the timeout

@@ -33,8 +33,8 @@
 #ifndef NODE_BRIDGE_H
 #define NODE_BRIDGE_H
 
-#include "DelegateMQ.h"
-#include "extras/databus/NodeReporter.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
 #include "../../net/UdpSocketTransport.h"
 #include <memory>
 #include <string>

@@ -1,7 +1,7 @@
 #ifndef _PROCESS_H
 #define _PROCESS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "CellProcess.h"
 #include "PumpProcess.h"
 #include "actuators/Actuators.h"

@@ -8,7 +8,7 @@
 /// Serialize callable argument data using Bitsery for transport
 /// to a remote. Bitsery provides fast, compact binary serialization.
 
-#include "delegate/ISerializer.h"
+#include "delegate-mq/delegate/ISerializer.h"
 
 #if defined(DMQ_SERIALIZE_BITSERY)
 

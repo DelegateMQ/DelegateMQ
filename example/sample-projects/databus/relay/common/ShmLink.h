@@ -11,12 +11,12 @@
 // The gateway is side A (creates the region), the monitor side B (attaches),
 // so start the gateway first; the monitor retries for up to 10 s.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #if defined(_WIN32)
-#include "port/transport/win32-shm/Win32ShmTransport.h"
+#include "delegate-mq/port/transport/win32-shm/Win32ShmTransport.h"
 using ShmTransport = dmq::transport::Win32ShmTransport<>;
 #else
-#include "port/transport/linux-shm/LinuxShmTransport.h"
+#include "delegate-mq/port/transport/linux-shm/LinuxShmTransport.h"
 using ShmTransport = dmq::transport::LinuxShmTransport<>;
 #endif
 

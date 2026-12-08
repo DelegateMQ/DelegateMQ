@@ -5,11 +5,11 @@
 #include "alarms/Alarms.h"
 #include "RemoteConfig.h"
 #include "Constants.h"
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #include "SpyBridge.h"
-#include "extras/databus/SpyLogSink.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include "NodeBridge.h"
 #include <cstdio>
 
@@ -73,20 +73,27 @@ void System::Tick(uint32_t ms) {
 }
 
 void System::OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error) {
-    printf("GUI: DataBus ERROR - topic=%s error=%d\n", topic.c_str(), static_cast<int>(error));
+    DMQ_LOG_ERR("GUI", "DataBus ERROR - topic=%s error=%d", topic.c_str(), static_cast<int>(error));
+}
+
+void System::OnPeerStateChanged(const dmq::xstring& peerName, bool up) {
+    if (up)
+        DMQ_LOG_INF("GUI", "link to %s up", peerName.c_str());
+    else
+        DMQ_LOG_WRN("GUI", "link to %s DOWN (no heartbeat ACK)", peerName.c_str());
 }
 
 void System::OnDeliveryFailed(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum) {
-    printf("GUI: CRITICAL - delivery to %s failed (id=%u seq=%u, retries exhausted)\n",
-           peerName.c_str(), id, seqNum);
+    DMQ_LOG_ERR("GUI", "delivery to %s failed (id=%u seq=%u, retries exhausted)",
+                peerName.c_str(), id, seqNum);
 }
 
 void System::OnPeerCapExceeded(const dmq::xstring& peerName, size_t count) {
-    printf("GUI: WARNING - unacked-message cap exceeded for %s (%zu messages)\n", peerName.c_str(), count);
+    DMQ_LOG_WRN("GUI", "unacked-message cap exceeded for %s (%zu messages)", peerName.c_str(), count);
 }
 
 void System::OnPeerPendingExceeded(const dmq::xstring& peerName, size_t remaining) {
-    printf("GUI: WARNING - retry backlog not draining fast enough for %s (%zu remaining)\n", peerName.c_str(), remaining);
+    DMQ_LOG_WRN("GUI", "retry backlog not draining fast enough for %s (%zu remaining)", peerName.c_str(), remaining);
 }
 
 void System::OnPeerSendStatus(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum,
@@ -95,9 +102,14 @@ void System::OnPeerSendStatus(const dmq::xstring& peerName, dmq::DelegateRemoteI
     // fires once, only after the retry budget is exhausted. SUCCESS (every acked
     // RELIABLE message) is intentionally not logged here to avoid flooding output.
     if (status == dmq::util::TransportMonitor::Status::TIMEOUT) {
-        printf("GUI: NOTICE - still retrying delivery to %s (id=%u seq=%u)\n",
-               peerName.c_str(), id, seqNum);
+        DMQ_LOG_INF("GUI", "still retrying delivery to %s (id=%u seq=%u)",
+                    peerName.c_str(), id, seqNum);
     }
+}
+
+void System::OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seqNum, uint8_t nodeId) {
+    DMQ_LOG_WRN("GUI", "duplicate dropped (id=%u seq=%u node=%u)",
+                static_cast<unsigned>(id), static_cast<unsigned>(seqNum), static_cast<unsigned>(nodeId));
 }
 
 void System::SetupNetwork() {
@@ -111,12 +123,17 @@ void System::SetupNetwork() {
 
     m_dataBusErrorConn = dmq::databus::DataBus::SubscribeError(dmq::MakeDelegate(this, &System::OnDataBusError));
 
-    m_network.Start("GUI", /*listenPort=*/5010);
+    if (!m_network.Start("GUI", /*listenPort=*/5010))
+        DMQ_LOG_ERR("GUI", "failed to start network on UDP 5010");
 
     m_deliveryFailedConn = m_network.OnDeliveryFailed.Connect(dmq::MakeDelegate(this, &System::OnDeliveryFailed));
+    // Peer up/down from heartbeat ACKs: a peer that crashed, or a lost network
+    m_peerStateConn = m_network.OnPeerStateChanged.Connect(dmq::MakeDelegate(this, &System::OnPeerStateChanged));
+    m_network.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
     m_capExceededConn = m_network.OnPeerCapExceeded.Connect(dmq::MakeDelegate(this, &System::OnPeerCapExceeded));
     m_pendingExceededConn = m_network.OnPeerPendingExceeded.Connect(dmq::MakeDelegate(this, &System::OnPeerPendingExceeded));
     m_sendStatusConn = m_network.OnPeerSendStatus.Connect(dmq::MakeDelegate(this, &System::OnPeerSendStatus));
+    m_dupDroppedConn = m_network.OnDuplicateDropped.Connect(dmq::MakeDelegate(this, &System::OnDuplicateDropped));
 
     // Incoming Topics
     m_network.Receive<RunStatusMsg>      (topics::STATUS_RUN,          RID_RUN_STATUS,       serRun);
@@ -129,8 +146,10 @@ void System::SetupNetwork() {
     m_network.Receive<HeartbeatMsg>      (topics::CONTROLLER_HEARTBEAT, RID_CONTROLLER_HB,   serHeartbeat);
 
     // Remote peers
-    m_network.AddPeer("Controller", "127.0.0.1", /*udpPort=*/5011);
-    m_network.AddPeer("Safety",     "127.0.0.1", /*udpPort=*/5013);
+    if (!m_network.AddPeer("Controller", "127.0.0.1", /*udpPort=*/5011))
+        DMQ_LOG_ERR("GUI", "failed to add Controller peer");
+    if (!m_network.AddPeer("Safety",     "127.0.0.1", /*udpPort=*/5013))
+        DMQ_LOG_ERR("GUI", "failed to add Safety peer");
 
     // Outgoing Topics — commands use RELIABLE (ACK + retry); heartbeat uses UNRELIABLE
     using Rel = dmq::databus::Reliability;

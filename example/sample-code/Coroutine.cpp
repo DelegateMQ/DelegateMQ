@@ -32,7 +32,7 @@
 #if defined(_MSVC_LANG) && _MSVC_LANG >= 202002L || __cplusplus >= 202002L
 
 #include "Coroutine.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <coroutine>
 #include <functional>
 #include <future>

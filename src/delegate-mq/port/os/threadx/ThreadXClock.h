@@ -3,7 +3,7 @@
 
 #include "tx_api.h"
 #include "ThreadXCriticalSection.h"
-#include "port/os/common/SysTickInterpolation.h"
+#include "delegate-mq/port/os/common/SysTickInterpolation.h"
 #include <chrono>
 #include <cstdint>
 
@@ -42,10 +42,13 @@ namespace dmq::os {
 
             ULONG cur = tx_time_get();
 
-            constexpr uint64_t TICK_MODULO = static_cast<uint64_t>(1ULL) << (sizeof(ULONG) * 8);
+            if (sizeof(ULONG) < 8) {
+                constexpr uint32_t SHIFT_AMT = (sizeof(ULONG) < 8) ? (sizeof(ULONG) * 8) : 0;
+                constexpr uint64_t TICK_MODULO = static_cast<uint64_t>(1ULL) << SHIFT_AMT;
 
-            if (cur < last) {
-                high += TICK_MODULO;
+                if (cur < last) {
+                    high += TICK_MODULO;
+                }
             }
 
             last = cur;

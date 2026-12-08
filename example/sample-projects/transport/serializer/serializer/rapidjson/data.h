@@ -8,17 +8,13 @@
 /// @brief Data classes sent by remote delegate, serialized as JSON with
 /// RapidJSON. Each argument class writes and reads itself with Write()/Read().
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "rapidjson/prettywriter.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include <iostream>
 #include <string>
 #include <vector>
-
-/// The serializer class for a remote delegate signature
-template <class Sig>
-using SampleSerializer = dmq::serialization::rapidjson::Serializer<Sig>;
 
 /// 0: the remote delegate takes one argument, void(Data&). The RapidJSON
 /// serializer writes each message as one JSON document, so a signature

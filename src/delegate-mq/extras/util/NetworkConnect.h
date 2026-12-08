@@ -11,7 +11,7 @@
 // its DMQ_NETWORK_CONNECT_DESKTOP_HOST_HEADERS block) so that no library
 // file other than DelegateOpt.h ever #includes a platform header directly.
 // This header only reads the resulting macro.
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 
 #include <string>
 
@@ -68,7 +68,7 @@ public:
         std::string firstIp = "127.0.0.1";
         for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
             char ipStr[INET_ADDRSTRLEN];
-            sockaddr_in* ipv4 = (sockaddr_in*)p->ai_addr;
+            sockaddr_in* ipv4 = reinterpret_cast<sockaddr_in*>(p->ai_addr);
             inet_ntop(AF_INET, &(ipv4->sin_addr), ipStr, INET_ADDRSTRLEN);
             std::string current(ipStr);
             if (current.find("127.") != 0) {
@@ -95,7 +95,7 @@ public:
                 continue;
 
             char ipStr[INET_ADDRSTRLEN];
-            void* addrPtr = &((struct sockaddr_in*)ifa->ifa_addr)->sin_addr;
+            void* addrPtr = &reinterpret_cast<struct sockaddr_in*>(ifa->ifa_addr)->sin_addr;
             inet_ntop(AF_INET, addrPtr, ipStr, INET_ADDRSTRLEN);
             std::string current(ipStr);
             if (current != "0.0.0.0" && current.find("127.") != 0) {

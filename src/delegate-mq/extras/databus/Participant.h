@@ -1,13 +1,13 @@
 #ifndef DMQ_PARTICIPANT_H
 #define DMQ_PARTICIPANT_H
 
-#include "delegate/DelegateRemote.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
-#include "extras/dispatcher/RemoteChannel.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/extras/dispatcher/RemoteChannel.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -51,6 +51,10 @@ public:
     /// are dropped (reported through OnDuplicateDropped). Messages that must get
     /// through a restart carry their own session or sequence field (see
     /// example/sensor-node's MessageBase).
+    /// @note Keep `expiry < 65536 / (per-sender msg/s)` so 16-bit sequence
+    /// numbers from a high-rate sender do not wrap around while still in the
+    /// expiry window (which would cause legitimate messages to be dropped as
+    /// duplicates).
     void SetSeqHistoryExpiry(dmq::Duration expiry) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_seqHistoryExpiry = expiry;
@@ -94,13 +98,20 @@ public:
         return m_errorSignal.Connect(dmq::MakeDelegate(std::move(func)));
     }
 
+    /// @brief Suppress spurious ERR_TRANSPORT_RECEIVE reports while shutting down
+    /// (e.g. when closing the underlying transport to unblock ProcessIncoming()).
+    void SetStopping(bool stopping) noexcept {
+        m_stopping.store(stopping, std::memory_order_release);
+    }
+
     // Process incoming data from the transport.
     // Must not be called concurrently — m_receiveMutex serializes the transport read.
     // Blocks for up to the transport's receive timeout when nothing arrives: for a
     // UDP SUB socket, DMQ_UDP_SUB_RECV_TIMEOUT_MS (2 s by default). A thread that
     // calls this between other work (from a timer, a polling loop) needs a short
     // timeout: call the transport's SetRecvTimeout() (e.g. 1-2 ms) after Create().
-    // @return The result code from ITransport::Receive.
+    // @return The result code from ITransport::Receive (0 on message,
+    //         ITransport::RECEIVE_NO_DATA when idle, < 0 on transport error).
     int ProcessIncoming() {
         dmq::transport::DmqHeader header;
         // Views the transport's receive buffer: valid until its next Receive(),
@@ -115,10 +126,20 @@ public:
             result = m_transport->Receive(inputStream, header);
         }
 
+        if (result < 0) {
+            // Genuine transport fault (bad frame, truncated datagram, socket error).
+            // ITransport::RECEIVE_NO_DATA (> 0) is an idle timeout, not an error.
+            // Suppress during orderly shutdown when closing the transport unblocks Receive().
+            if (!m_stopping.load(std::memory_order_acquire)) {
+                ReportChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, result);
+            }
+            return result;
+        }
+
         if (result == 0) {
             // Validate header marker and protocol version
             if (!header.IsValid()) {
-                OnChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, 0);
+                ReportChannelError(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, 0);
                 return -1; // Protocol error
             }
 
@@ -141,6 +162,8 @@ public:
                     // Filter out duplicate messages (retries)
                     if (m_history[HistoryKey(header.GetNodeId(), id)].is_duplicate(seqNum, dmq::Clock::now(), m_seqHistoryExpiry)) {
                         duplicate = true;
+                        // Serialized under m_mutex: plain load+store avoids libatomic RMW on Cortex-M0
+                        m_duplicatesDropped.store(m_duplicatesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                     } else {
                         channelLifetime = it->second.channel;
                         invoker = it->second.invoker;
@@ -148,10 +171,9 @@ public:
                 }
             }
 
-            // Dropped, not delivered: counted and reported (outside the lock),
+            // Dropped, not delivered: counted above and reported outside the lock,
             // never silently
             if (duplicate) {
-                m_duplicatesDropped.fetch_add(1, std::memory_order_relaxed);
                 OnDuplicateDropped(id, seqNum, header.GetNodeId());
                 return 0;
             }
@@ -160,7 +182,7 @@ public:
             if (invoker) {
                 invoker->Invoke(inputStream);
             } else {
-                OnChannelError(id, dmq::DelegateError::ERR_NO_DISPATCHER, 0);
+                ReportChannelError(id, dmq::DelegateError::ERR_NO_DISPATCHER, 0, seqNum);
             }
         }
         return result;
@@ -190,7 +212,7 @@ public:
         }
 
         if (typeMismatch) {
-            OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
+            ReportChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0, 0, &topic);
             DMQ_ASSERT();
             return true;
         }
@@ -249,7 +271,7 @@ public:
             }
         }
         if (typeMismatch) {
-            OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
+            ReportChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
         }
     }
@@ -280,7 +302,7 @@ public:
             }
         }
         if (typeMismatch) {
-            OnChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
+            ReportChannelError(remoteId, dmq::DelegateError::ERR_TYPE_MISMATCH, 0);
             DMQ_ASSERT();
         }
     }
@@ -341,23 +363,53 @@ private:
         delete static_cast<dmq::RemoteChannel<void(T)>*>(p);
     }
 
+    /// The topic mapped to `id`, or "UnknownRemoteId:<id>". Caller holds m_mutex.
+    dmq::xstring TopicForRemoteIdLocked(dmq::DelegateRemoteId id) const {
+        for (auto& [t, rid] : m_topicToRemoteId) {
+            if (rid == id) return t;
+        }
+        // snprintf, not a stringstream: no iostreams in the library (and
+        // under DMQ_ALLOCATOR, xstring and std::string differ, so
+        // std::to_string concatenation wouldn't compile)
+        char name[32];
+        snprintf(name, sizeof(name), "UnknownRemoteId:%u", static_cast<unsigned>(id));
+        return dmq::xstring(name);
+    }
+
+    /// An error this participant found itself: the global hook
+    /// (dmq::ReportError, every time) and SubscribeError (latched), both with
+    /// the same topic name. `topic` when the caller knows it, else looked up.
+    /// Not a template, so the type-mismatch sites add no code per T.
+    void ReportChannelError(dmq::DelegateRemoteId id, dmq::DelegateError error, int aux,
+                            uint16_t seq = 0, const dmq::xstring* topic = nullptr) {
+        dmq::xstring name;
+        if (topic != nullptr) {
+            name = *topic;
+        } else {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            name = TopicForRemoteIdLocked(id);
+        }
+        dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(error), aux, id, seq, name.c_str());
+        FireErrorSignal(name, error);
+    }
+
+    /// RemoteChannel's error handler (the remote layer reports to the global
+    /// hook itself, so only the signal here).
     void OnChannelError(dmq::DelegateRemoteId id, dmq::DelegateError error, dmq::DelegateErrorAux) {
         if (error == dmq::DelegateError::SUCCESS) return;
-        bool shouldFire = false;
         dmq::xstring topic;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            for (auto& [t, rid] : m_topicToRemoteId) {
-                if (rid == id) { topic = t; break; }
-            }
-            if (topic.empty()) {
-                // snprintf, not a stringstream: no iostreams in the library (and
-                // under DMQ_ALLOCATOR, xstring and std::string differ, so
-                // std::to_string concatenation wouldn't compile)
-                char name[32];
-                snprintf(name, sizeof(name), "UnknownRemoteId:%u", static_cast<unsigned>(id));
-                topic = name;
-            }
+            topic = TopicForRemoteIdLocked(id);
+        }
+        FireErrorSignal(topic, error);
+    }
+
+    /// SubscribeError, latched per topic and error unless continuous errors are on.
+    void FireErrorSignal(const dmq::xstring& topic, dmq::DelegateError error) {
+        bool shouldFire = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             uint16_t bit = uint16_t(1u << static_cast<int>(error));
             auto& bits = m_reportedErrors[topic];
             if (!(bits & bit)) {
@@ -424,6 +476,7 @@ private:
     dmq::IThread* m_sendThread = nullptr;
     dmq::Duration m_seqHistoryExpiry = dmq::SEQ_HISTORY_EXPIRY;
     bool m_continuousErrors = false;
+    std::atomic<bool> m_stopping{ false };
     dmq::RecursiveMutex m_mutex;
     dmq::Mutex m_receiveMutex;
     dmq::xmap<dmq::xstring, dmq::DelegateRemoteId> m_topicToRemoteId;
@@ -445,13 +498,13 @@ private:
     }
 
     struct SeqHistory {
-        static constexpr size_t SIZE = DMQ_SEQ_HISTORY_SIZE;
-        std::array<uint16_t, SIZE> buffer;
-        std::array<dmq::TimePoint, SIZE> received;
-        std::array<bool, SIZE> valid;
+        static constexpr size_t SIZE = dmq::SEQ_HISTORY_SIZE;
+        std::array<uint16_t, SIZE> buffer{};
+        std::array<dmq::TimePoint, SIZE> received{};
+        std::array<bool, SIZE> valid{};
         size_t head = 0;
 
-        SeqHistory() { valid.fill(false); }
+        SeqHistory() = default;
 
         bool is_duplicate(uint16_t seq, dmq::TimePoint now, dmq::Duration expiry) {
             for (size_t i = 0; i < SIZE; ++i) {

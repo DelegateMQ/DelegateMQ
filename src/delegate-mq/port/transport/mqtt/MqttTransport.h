@@ -31,10 +31,10 @@
     #include <arpa/inet.h>
 #endif
 
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/ITransportMonitor.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "MQTTClient.h"
 
 #include <cstring>
@@ -44,10 +44,22 @@
 #include <queue>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
 
 namespace dmq::transport {
 
+/// Received messages MqttTransport drops: `ErrorEvent::code` under
+/// `ErrorSource::TRANSPORT` (aux = total drops so far).
+enum MqttError : int
+{
+    MQTT_ERR_TOO_LARGE      = -3,    ///< A received message exceeds BUFFER_SIZE (4096 bytes); dropped
+    MQTT_ERR_RX_QUEUE_FULL  = -10    ///< 256 messages awaited Receive(); the oldest was dropped
+};
+
 /// @brief MQTT transport example.
+/// @note Received messages wait in a queue of 256 for Receive(). A receiver
+/// that falls further behind loses the oldest; each drop is counted
+/// (GetRxDroppedCount()) and reported (MqttError).
 class MqttTransport : public ITransport
 {
     XALLOCATOR
@@ -70,6 +82,9 @@ public:
         Close();
     }
 
+    MqttTransport(const MqttTransport&) = delete;
+    MqttTransport& operator=(const MqttTransport&) = delete;
+
     /// Connect to the broker.
     /// @param[in] type PUB publishes to topic; SUB subscribes to it.
     /// @param[in] address Broker URI, e.g. "tcp://localhost:1883".
@@ -82,16 +97,24 @@ public:
                const char* topic = DEFAULT_TOPIC, const char* clientId = nullptr)
     {
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        int rc = EXIT_FAILURE;
+        int rc = MQTTCLIENT_FAILURE;
         if (address == nullptr || topic == nullptr || *topic == '\0')
             return MQTTCLIENT_NULL_PARAMETER;
+        if (type != Type::PUB && type != Type::SUB)
+            return MQTTCLIENT_BAD_STRUCTURE;
+
+        // Clean up any existing client before re-opening
+        Close();
 
         m_topic = topic;
         const std::string id = clientId ? std::string(clientId) : MakeClientId(type);
-        printf("MqttTransport: broker %s, topic %s, client %s\n", address, m_topic.c_str(), id.c_str());
+        DMQ_LOG_INF("MqttTransport", "broker %s, topic %s, client %s", address, m_topic.c_str(), id.c_str());
 
         {
             std::lock_guard<std::mutex> q_lock(m_queueMtx);
+            while (!m_rxQueue.empty()) {
+                m_rxQueue.pop();
+            }
             m_stop = false;
         }
 
@@ -201,20 +224,17 @@ public:
         MQTTClient_message pubmsg = MQTTClient_message_initializer;
         MQTTClient_deliveryToken token;
         
-        pubmsg.payload = (void*)m_sendBuffer;
-        pubmsg.payloadlen = (int)totalSize;
+        pubmsg.payload = static_cast<void*>(m_sendBuffer);
+        pubmsg.payloadlen = static_cast<int>(totalSize);
         pubmsg.qos = QOS;
         pubmsg.retained = 0;
 
         int rc;
         if ((rc = MQTTClient_publishMessage(m_client, m_topic.c_str(), &pubmsg, &token)) != MQTTCLIENT_SUCCESS)
         {
-            return EXIT_FAILURE;
+            return -1;
         }
-        else
-        {
-            return EXIT_SUCCESS;
-        }
+        return 0;
     }
 
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
@@ -258,7 +278,7 @@ public:
             // ACK step (common/TransportAck.h). Only with a send transport set
             // (SetSendTransport()): an ACK published on this transport's own topic
             // would never reach a PUB sender, which doesn't subscribe to it
-            AckReceived(header, m_transportMonitor, m_sendTransport);
+            AckReceived(header, m_transportMonitor, m_sendTransport, "MqttTransport");
             return 0;
         }
 
@@ -284,8 +304,12 @@ public:
 
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
+        std::lock_guard<std::mutex> q_lock(m_queueMtx);
         m_recvTimeout = timeout;
     }
+
+    /// @brief Received messages dropped: receive queue full, or too large.
+    uint32_t GetRxDroppedCount() const { return m_rxDropped.load(); }
 
 private:
     /// Random client ID, so two apps (or two runs) never share one by accident.
@@ -301,25 +325,40 @@ private:
 
     static void delivered(void* context, MQTTClient_deliveryToken dt)
     {
-        // printf("Message with token value %d delivery confirmed\n", dt);
+        (void)context;
+        (void)dt;
     }
 
     // Callback running on Paho Thread
     static int msgarrvd(void* context, char* topicName, int topicLen, MQTTClient_message* message)
     {
-        MqttTransport* instance = (MqttTransport*)context;
-        if (instance)
+        (void)topicLen;
+        MqttTransport* instance = static_cast<MqttTransport*>(context);
+        if (instance && message && message->payloadlen > 0 && message->payload != nullptr)
         {
-            // Copy data to vector and push to queue
-            std::vector<char> data;
-            data.resize(message->payloadlen);
-            std::memcpy(data.data(), message->payload, message->payloadlen);
-
+            const size_t len = static_cast<size_t>(message->payloadlen);
+            if (len <= BUFFER_SIZE)
             {
-                std::lock_guard<std::mutex> lock(instance->m_queueMtx);
-                instance->m_rxQueue.push(std::move(data));
+                std::vector<char> data(len);
+                std::memcpy(data.data(), message->payload, len);
+
+                bool dropped = false;
+                {
+                    std::lock_guard<std::mutex> lock(instance->m_queueMtx);
+                    if (instance->m_rxQueue.size() >= MAX_RX_QUEUE) {
+                        instance->m_rxQueue.pop(); // drop oldest when receiver stalls
+                        dropped = true;
+                    }
+                    instance->m_rxQueue.push(std::move(data));
+                }
+                instance->m_queueCv.notify_one();
+                if (dropped)
+                    instance->ReportRxDrop(MQTT_ERR_RX_QUEUE_FULL, "receive queue full, oldest message dropped");
             }
-            instance->m_queueCv.notify_one();
+            else
+            {
+                instance->ReportRxDrop(MQTT_ERR_TOO_LARGE, "message larger than BUFFER_SIZE dropped");
+            }
         }
 
         MQTTClient_freeMessage(&message);
@@ -327,9 +366,22 @@ private:
         return 1;
     }
 
+    /// A received message dropped: counted (GetRxDroppedCount()), reported
+    /// through dmq::ReportError (ErrorSource::TRANSPORT, aux = total drops),
+    /// and logged for the first and every 100th. Outside m_queueMtx.
+    void ReportRxDrop(MqttError err, const char* what)
+    {
+        const uint32_t n = m_rxDropped.load() + 1;   // only the Paho thread writes it
+        m_rxDropped.store(n);
+        if (n == 1 || n % 100 == 0)
+            DMQ_LOG_WRN("MqttTransport", "%s (%u dropped so far)", what, static_cast<unsigned>(n));
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), static_cast<int>(n), 0, 0, "MqttTransport");
+    }
+
     static void connlost(void* context, char* cause)
     {
-        // printf("\nConnection lost\n");
+        (void)context;
+        DMQ_LOG_ERR("MqttTransport", "connection lost: %s", cause ? cause : "unknown");
     }
 
     MQTTClient m_client = nullptr;
@@ -341,13 +393,15 @@ private:
     std::chrono::milliseconds m_recvTimeout = std::chrono::milliseconds(1000);
 
     // Thread-safe Queue for bridging Paho callback to ITransport::Receive
+    static constexpr size_t MAX_RX_QUEUE = 256;
     std::queue<std::vector<char>> m_rxQueue;
     std::vector<char> m_rxMsg;   ///< The message Receive() last returned (the reader views it)
     std::mutex m_queueMtx;
     std::condition_variable m_queueCv;
     bool m_stop = false;
+    std::atomic<uint32_t> m_rxDropped{ 0 };   ///< Received messages dropped (see ReportRxDrop())
 
-    static const int BUFFER_SIZE = 4096;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;
 };

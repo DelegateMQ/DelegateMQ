@@ -1,0 +1,80 @@
+---
+name: dmq-release
+description: "Releasing a new DelegateMQ version, start to finish. Use when cutting a release, bumping the version, tagging, writing GitHub release notes, or publishing to the PlatformIO registry: the version number, every file that carries it, the changelog, checks, the release PR, tag, GitHub release, PlatformIO publish and what to verify afterwards."
+---
+
+# Releasing DelegateMQ
+
+Work on `feature/updates` (the long-lived working branch). Git rules are in the workspace `CLAUDE.md` (`C:\Projects\Software\CLAUDE.md`); load the user-level `pio-publish` skill for the PlatformIO tools. Ask before each outward step (push, PR merge, tag push, GitHub release, `pio pkg publish`): the user may want to do it, or wait.
+
+## 1. Pick the version (semver)
+
+- Read `CHANGELOG.md` `[Unreleased]`. Any entry marked **Breaking**, or anything an existing application has to change to compile or keep working (include paths, a renamed or removed API, a changed default that faults where it didn't) makes it a **major** release. PlatformIO users take `^X.Y.Z`, so a breaking change in a minor release breaks them on their next build.
+- New features without a break: minor. Fixes only: patch.
+- Check the last published version: `git tag --sort=-creatordate | head -3` and `curl -s https://api.registry.platformio.org/v3/packages/endurodave/library/DelegateMQ` (the `version.name` field). A version that is in a changelog heading but has no tag was never released: fold it into this one rather than skipping a number.
+
+## 2. Bump the version everywhere
+
+Replace the old version with the new one in:
+
+| File | What |
+|---|---|
+| `library.json` | `"version"` |
+| `CMakeLists.txt` | `project(DelegateProject VERSION X.Y.Z ...)` |
+| `README.md` | `endurodave/DelegateMQ@^X.Y.Z` |
+| `docs/BUILD.md` | `endurodave/DelegateMQ@^X.Y.Z` |
+| `llms.txt` | `endurodave/DelegateMQ@^X.Y.Z` |
+| `example/platformio/PLATFORMIO.md` | `@^X.Y.Z` (three places) |
+| `example/platformio/async-delegates/platformio.ini` | the `lib_deps` comment |
+
+Then `git grep -n "<old version>" -- . ':!external' ':!CHANGELOG.md'` must find nothing that refers to the library's version (other packages' versions, e.g. Cereal's, stay). Comments that name the version where a breaking change happened ("pre-4.0.0 form") name the release that carries it.
+
+The Claude Code plugin (`plugins/delegatemq/.claude-plugin/plugin.json`) has its own version: bump it (minor for new guidance, patch for wording) if `plugins/` changed since the last tag (`git diff --stat v<last> -- plugins/`) and its version wasn't already bumped for that change. Installed plugins only update when it changes.
+
+## 3. Changelog
+
+- `## [Unreleased]` becomes `## [X.Y.Z] - YYYY-MM-DD` (today). Exactly one section per version: merge any never-released section into it, subsections in the order `Added`, `Changed`, `Fixed`, no blank lines between bullets.
+- A major release: the breaking entries come first under `Changed`, each with an **Upgrading** note.
+- Entries follow `dmq-public-api` (user's point of view, how it was verified).
+
+## 4. Check before the PR
+
+- `python scripts/check_rules.py` and `python scripts/sync_agent_skills.py --check`.
+- PlatformIO, from `example/platformio/async-delegates`: `pio run -e disco_f407vg`, `-e esp32dev`, `-e pico` (`native` needs gcc: CI only). Then `pio pkg pack` in the repo root and list the tarball (`tar --force-local -tzf ...`): `src`, `docs`, `example/platformio`, `LICENSE`, `README.md`, `CHANGELOG.md`, `llms.txt`, `library.json`; no `.pio/`, no `.gitignore`. A new top-level file users need goes into `library.json` `export.include`.
+- The full suite as `dmq-testing` describes, if the release has library changes since the last full run.
+- Merge `origin/master` into `feature/updates` first if it has commits the branch lacks (`git log --oneline HEAD..origin/master`), so CI tests what will be released.
+
+## 5. Release PR
+
+Commit (stage files by name), push `feature/updates`, open a PR into `master` titled `Release vX.Y.Z`. PlatformIO CI and most workflows run only for `master` and PRs into it, so this is the first time they see the branch: wait until every check passes, then `gh pr merge <n> --merge` (merge commit, never squash; don't delete `feature/updates`).
+
+## 6. Tag and GitHub release
+
+```
+git fetch origin && git checkout master && git pull
+git tag -a vX.Y.Z -m ""          # on the merge commit
+git push origin vX.Y.Z
+git checkout feature/updates && git merge --ff-only origin/master && git push
+```
+
+GitHub release, notes in the workspace style: first line `Release vX.Y.Z:`, then `- Topic: details` bullets summarizing the changelog section (breaking changes first, with a link to the changelog for the upgrade steps):
+
+```
+gh release create vX.Y.Z --title vX.Y.Z --notes-file <notes.md> --latest
+```
+
+## 7. PlatformIO registry
+
+After the tag exists (the packed README links point at it):
+
+1. `python scripts/package_readme.py`: packs with a README whose relative links become GitHub URLs pinned to `vX.Y.Z`, and checks none are left.
+2. List the tarball as in step 4.
+3. Build a fresh project with `lib_deps = file://<tarball>` for one board (`disco_f407vg`), in the scratchpad.
+4. `pio pkg publish DelegateMQ-X.Y.Z.tar.gz --type library --no-interactive`.
+5. Confirm with the `curl` above (`pio pkg show` lags).
+
+## 8. After
+
+- Docs site: the `docs.yml` run on `master` succeeded (`gh run list --workflow docs.yml -L 1`); `https://delegatemq.github.io/DelegateMQ/llms-full.txt` is current.
+- Context7, if the repo is registered there: refresh it on context7.com so it re-reads the docs and `context7.json`.
+- New changes go under a new `## [Unreleased]` heading.

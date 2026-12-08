@@ -9,12 +9,13 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include <windows.h>
+#include <chrono>
 #include <cstdio>
-#include <iostream>
+#include <cstring>
 
 namespace dmq::transport {
 
@@ -27,52 +28,66 @@ public:
     MulticastTransport() = default;
     ~MulticastTransport() { Close(); }
 
+    MulticastTransport(const MulticastTransport&) = delete;
+    MulticastTransport& operator=(const MulticastTransport&) = delete;
+
     int Create(Type type, LPCSTR groupAddr, USHORT port, LPCSTR localInterface = "0.0.0.0")
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        Close();    // a second Create() replaces the socket instead of leaking it
+
+        if (groupAddr == nullptr || localInterface == nullptr) return -1;
+
         m_type = type;
         m_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (m_socket == INVALID_SOCKET) return -1;
 
         int reuse = 1;
-        setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+        setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
         int loop = 1;
-        setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop));
+        setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
+
+        m_addr = {};
+        m_addr.sin_family = AF_INET;
+        m_addr.sin_port = htons(port);
 
         if (type == Type::PUB) {
-            m_addr.sin_family = AF_INET;
-            m_addr.sin_port = htons(port);
-            inet_pton(AF_INET, groupAddr, &m_addr.sin_addr);
+            if (inet_pton(AF_INET, groupAddr, &m_addr.sin_addr) != 1) {
+                Close(); return -1;
+            }
 
             // Disable loopback so we don't receive our own packets
             loop = 0;
-            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop));
+            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&loop), sizeof(loop));
 
-            in_addr localAddr;
-            inet_pton(AF_INET, localInterface, &localAddr);
-            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&localAddr, sizeof(localAddr));
+            in_addr localAddr{};
+            if (inet_pton(AF_INET, localInterface, &localAddr) != 1) {
+                Close(); return -1;
+            }
+            setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&localAddr), sizeof(localAddr));
             
-            std::cout << "[Multicast] Created PUB on " << localInterface << ", Group: " << groupAddr << ":" << port << std::endl;
+            DMQ_LOG_INF("Multicast", "created PUB on %s, group %s:%u",
+                        localInterface, groupAddr, static_cast<unsigned>(port));
         }
         else {
-            m_addr.sin_family = AF_INET;
-            m_addr.sin_port = htons(port);
             m_addr.sin_addr.s_addr = INADDR_ANY;
 
-            if (::bind(m_socket, (sockaddr*)&m_addr, sizeof(m_addr)) == SOCKET_ERROR) { Close(); return -1; }
+            if (::bind(m_socket, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr)) == SOCKET_ERROR) { Close(); return -1; }
 
-            ip_mreq mreq;
-            inet_pton(AF_INET, groupAddr, &mreq.imr_multiaddr);
-            inet_pton(AF_INET, localInterface, &mreq.imr_interface);
-            if (setsockopt(m_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq)) == SOCKET_ERROR) {
-                std::cerr << "[Multicast] Join Failed: " << WSAGetLastError() << std::endl;
+            ip_mreq mreq{};
+            if (inet_pton(AF_INET, groupAddr, &mreq.imr_multiaddr) != 1 ||
+                inet_pton(AF_INET, localInterface, &mreq.imr_interface) != 1) {
+                Close(); return -1;
+            }
+            if (setsockopt(m_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == SOCKET_ERROR) {
+                DMQ_LOG_ERR("Multicast", "join failed (%d)", WSAGetLastError());
                 Close(); return -1;
             }
             
-            DWORD timeout = 1000;
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
-            std::cout << "[Multicast] Created SUB on " << localInterface << ", Group: " << groupAddr << ":" << port << std::endl;
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
+            DMQ_LOG_INF("Multicast", "created SUB on %s, group %s:%u",
+                        localInterface, groupAddr, static_cast<unsigned>(port));
         }
         return 0;
     }
@@ -85,42 +100,48 @@ public:
         }
     }
 
+    void SetRecvTimeout(std::chrono::milliseconds timeout) {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        m_recvTimeoutMs = (timeout.count() <= 0) ? 0 : static_cast<DWORD>(timeout.count());
+        if (m_socket != INVALID_SOCKET && m_type == Type::SUB) {
+            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&m_recvTimeoutMs), sizeof(m_recvTimeoutMs));
+        }
+    }
+
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_type != Type::PUB) return -1;
+        if (m_type != Type::PUB || m_socket == INVALID_SOCKET || os.fail()) return -1;
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) return -1;
+        const uint16_t payloadLen = static_cast<uint16_t>(payload.size());
+
         DmqHeader headerCopy = header;
-        headerCopy.SetLength(static_cast<uint16_t>(payload.size()));
-
-        dmq::ByteWriter ss;
-        char headerBuf[DmqHeader::HEADER_SIZE];
-        headerCopy.Encode(headerBuf);
-        ss.write(headerBuf, DmqHeader::HEADER_SIZE);
-        ss.write(payload.data(), payload.size());
-
-        int err = sendto(m_socket, ss.data(), (int)ss.size(), 0, (sockaddr*)&m_addr, sizeof(m_addr));
-        
-        if (err != SOCKET_ERROR) {
-            // std::cout << "[Multicast] Sent " << ss.size() << " bytes" << std::endl;
-            return 0;
+        headerCopy.SetLength(payloadLen);
+        headerCopy.Encode(m_sendBuffer);
+        if (payloadLen > 0) {
+            memcpy(m_sendBuffer + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
         }
-        return -1;
+
+        const int totalSize = static_cast<int>(DmqHeader::HEADER_SIZE + payloadLen);
+        int err = sendto(m_socket, m_sendBuffer, totalSize, 0, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr));
+        return (err != SOCKET_ERROR) ? 0 : -1;
     }
 
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override {
         is.assign(nullptr, 0);   // nothing until a message arrives
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_type != Type::SUB) return -1;
-        int addrLen = sizeof(m_addr);
-        int size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0, (sockaddr*)&m_addr, &addrLen);
+        if (m_type != Type::SUB || m_socket == INVALID_SOCKET) return -1;
+        sockaddr_in fromAddr{};
+        int addrLen = sizeof(fromAddr);
+        int size = recvfrom(m_socket, m_buffer, static_cast<int>(sizeof(m_buffer)), 0,
+                            reinterpret_cast<sockaddr*>(&fromAddr), &addrLen);
         
         if (size == SOCKET_ERROR) {
             const int err = WSAGetLastError();
             // WSAEMSGSIZE (datagram larger than the buffer) stays an error
             return (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK) ? RECEIVE_NO_DATA : -1;
         }
-        if (size < (int)DmqHeader::HEADER_SIZE) return -1;
+        if (size < static_cast<int>(DmqHeader::HEADER_SIZE)) return -1;
 
         header.Decode(m_buffer);
 
@@ -137,8 +158,10 @@ private:
     SOCKET m_socket = INVALID_SOCKET;
     sockaddr_in m_addr{};
     Type m_type = Type::PUB;
-    static const int BUFFER_SIZE = 4096;
+    DWORD m_recvTimeoutMs = 1000;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_buffer[BUFFER_SIZE] = { 0 };
+    char m_sendBuffer[BUFFER_SIZE] = { 0 };
     dmq::RecursiveMutex m_mutex;
 };
 

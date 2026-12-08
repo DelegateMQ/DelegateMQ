@@ -4,6 +4,8 @@ A [Wireshark](https://www.wireshark.org/) Lua plugin that decodes DelegateMQ rem
 
 Without it, DelegateMQ packets show as raw UDP/TCP data. With it, each message shows its header fields, an ACK flag, an optional topic label and the payload, and Wireshark's filters and statistics work on those fields.
 
+![Wireshark decoding live DelegateMQ UDP traffic](wireshark.png)
+
 ```
 DelegateMQ, node=2 ID=103 (cell/status/run) seq=42 len=22
     Marker: 0xaa55
@@ -107,4 +109,3 @@ Example: [`example/cellutron/wireshark/cellutron_topics.lua`](../../example/cell
 - Payloads are shown as bytes, not decoded fields.
 - Topic labels need a hand-written table per project.
 - Only the header-framed network transports are decoded (UDP, TCP).
-- Tested against a mock of the Wireshark Lua API, not yet against a live Wireshark capture.

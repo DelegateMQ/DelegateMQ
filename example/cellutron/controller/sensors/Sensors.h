@@ -1,11 +1,11 @@
 #ifndef _SENSORS_H
 #define _SENSORS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "AirSensor.h"
 #include "PressureSensor.h"
 #include "RpmSensor.h"
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 
 namespace cellutron {
 namespace sensors {

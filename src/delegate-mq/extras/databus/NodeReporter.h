@@ -46,21 +46,22 @@
 /// One transport per reporter, used only by the reporter: Send() runs on the
 /// reporter's thread.
 
-#include "delegate/DelegateOpt.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/NodePackets.h"
-#include "extras/util/Timer.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/util/RetryMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/NodePackets.h"
+#include "delegate-mq/extras/util/Timer.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
 #if defined(DMQ_DATABUS_TOOLS)
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #endif
-#include "port/transport/common/ITransport.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 #include <array>
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -294,7 +295,7 @@ private:
 
     void OnMonitor(const SpyPacket& packet)
     {
-        m_msgCount.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_msgCount, 1u);
         dmq::LockGuard<dmq::Mutex> lock(m_dataMutex);
         if (m_topics.find(packet.topic) == m_topics.end())
             m_topics.insert(packet.topic);
@@ -388,13 +389,17 @@ private:
             Drop();
             return;
         }
-        m_sent.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_sent, 1u);
     }
 
     // --- Any thread ----------------------------------------------------------
 
     void OnQueueFull(size_t /*queueDepth*/) { Drop(); }
-    void Drop() { OnDropped(m_dropped.fetch_add(1) + 1); }
+    void Drop() {
+        const uint32_t total = dmq::detail::LockedAdd<NodeReporter>(m_dropped, 1u);
+        dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::DROPPED), static_cast<int>(total), 0, 0, "NodeReporter");
+        OnDropped(total);
+    }
 
     // What the health packet reports on (NodeHealthPacket::SRC_*)
     void AddSources(uint32_t bits, bool reset = false)
@@ -413,7 +418,7 @@ private:
 
     void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error)
     {
-        m_dataBusErrors.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_dataBusErrors, 1u);
         SetLastEvent("DataBus error %d on %s", static_cast<int>(error), topic.c_str());
     }
 
@@ -442,34 +447,40 @@ private:
 
     void RecordTimeout(const char* peer, dmq::DelegateRemoteId id, uint16_t seq)
     {
-        m_sendTimeouts.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_sendTimeouts, 1u);
         SetLastEvent("ACK timeout,%s%s id=%u seq=%u, retrying", *peer ? " " : "", peer,
                      static_cast<unsigned>(id), static_cast<unsigned>(seq));
     }
     void RecordDeliveryFailure(const char* peer, dmq::DelegateRemoteId id, uint16_t seq)
     {
-        m_deliveryFailures.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_deliveryFailures, 1u);
         SetLastEvent("delivery failed,%s%s id=%u seq=%u, retries exhausted", *peer ? " " : "", peer,
                      static_cast<unsigned>(id), static_cast<unsigned>(seq));
     }
     void RecordCapExceeded(const char* peer, size_t count)
     {
-        m_capExceeded.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_capExceeded, 1u);
         SetLastEvent("send rejected,%s%s %u messages unacknowledged", *peer ? " " : "", peer,
                      static_cast<unsigned>(count));
     }
     void RecordPendingExceeded(const char* peer, size_t remaining)
     {
-        m_pendingExceeded.fetch_add(1);
+        dmq::detail::LockedAdd<NodeReporter>(m_pendingExceeded, 1u);
         SetLastEvent("retry backlog,%s%s %u expired messages waiting", *peer ? " " : "", peer,
                      static_cast<unsigned>(remaining));
     }
 
-    template <typename... Args>
-    void SetLastEvent(const char* format, Args... args)
+#if defined(__GNUC__) || defined(__clang__)
+    void SetLastEvent(const char* format, ...) __attribute__((format(__printf__, 2, 3)))
+#else
+    void SetLastEvent(const char* format, ...)
+#endif
     {
         dmq::LockGuard<dmq::Mutex> lock(m_dataMutex);
-        snprintf(m_lastEvent, sizeof(m_lastEvent), format, args...);
+        va_list args;
+        va_start(args, format);
+        vsnprintf(m_lastEvent, sizeof(m_lastEvent), format, args);
+        va_end(args);
     }
 
     dmq::os::Thread m_thread;

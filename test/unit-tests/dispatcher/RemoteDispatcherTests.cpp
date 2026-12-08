@@ -1,10 +1,10 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "UnitTestCommon.h"
-#include "extras/rpc/RemoteDispatcher.h"
-#include "extras/util/RetryMonitor.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/rpc/RemoteDispatcher.h"
+#include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/util/ReliableTransport.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -53,7 +53,7 @@ public:
             return -1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        return 0; // no data this poll
+        return RECEIVE_NO_DATA; // no data this poll
     }
 
     // Queue one message for the RecvThread's next Receive() to pick up.
@@ -104,9 +104,42 @@ public:
     }
     int Receive(dmq::ByteReader&, DmqHeader&) override {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        return 0;
+        return RECEIVE_NO_DATA;
     }
 };
+
+// Fails every Send() once Close() (the dispatcher's close handler) has run,
+// as a closed socket or serial port does, and counts sends on each side of it.
+class CloseTestTransport : public ITransport {
+public:
+    std::atomic<bool> closed{ false };
+    std::atomic<int> sentOpen{ 0 };
+    std::atomic<int> sentClosed{ 0 };
+
+    int Send(const dmq::ByteWriter&, const DmqHeader&) override {
+        if (closed.load()) {
+            sentClosed++;
+            return -1;
+        }
+        sentOpen++;
+        return 0;
+    }
+    int Receive(dmq::ByteReader& is, DmqHeader&) override {
+        is.assign(nullptr, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return RECEIVE_NO_DATA;
+    }
+    void Close() { closed = true; }
+
+    // An application's async send, marshaled to the dispatcher's thread
+    void SendOne() {
+        dmq::ByteWriter os;
+        (void)Send(os, DmqHeader(1, 1));   // counted above; the test checks which side
+    }
+};
+
+void BusyNetworkThread() { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+void StuckNetworkThread() { std::this_thread::sleep_for(dmq::STOP_FLUSH_TIMEOUT + std::chrono::milliseconds(500)); }
 
 } // namespace
 
@@ -332,11 +365,121 @@ static void RemoteDispatcher_InvokeWaitFor_CallerLimit()
     std::cout << "RemoteDispatcher_InvokeWaitFor_CallerLimit() complete!" << std::endl;
 }
 
+// Unknown remote ID must surface ERR_NO_DISPATCHER through OnError instead of
+// being silently dropped in Incoming().
+static void RemoteDispatcher_UnknownId_FiresOnError()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    std::atomic<int> errorCount{ 0 };
+    dmq::DelegateRemoteId lastId{ 0 };
+    dmq::DelegateError lastError{};
+    auto conn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId id, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            lastId = id;
+            lastError = err;
+            errorCount++;
+        }));
+
+    dispatcher.Start();
+    transport.InjectMessage(999, "abc");
+
+    DMQ_ASSERT_TRUE(WaitFor([&] { return errorCount.load() >= 1; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(lastId == 999);
+    DMQ_ASSERT_TRUE(lastError == dmq::DelegateError::ERR_NO_DISPATCHER);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_UnknownId_FiresOnError() complete!" << std::endl;
+}
+
+// 0-byte payload (void() remote call) must dispatch to its registered endpoint
+// rather than being dropped by a received.size() > 0 check.
+static void RemoteDispatcher_ZeroBytePayload_Dispatches()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId VOID_ID = 88;
+    Serializer<void()> serVoid;
+    std::atomic<int> called{ 0 };
+    RemoteChannel<void()> recvChannel(transport, serVoid);
+    recvChannel.Bind([&called]() { called++; }, VOID_ID);
+    dispatcher.RegisterEndpoint(VOID_ID, recvChannel);
+
+    dispatcher.Start();
+    transport.InjectMessage(VOID_ID, "");
+
+    DMQ_ASSERT_TRUE(WaitFor([&] { return called.load() >= 1; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_ZeroBytePayload_Dispatches() complete!" << std::endl;
+}
+
+// Regression (F4 network demo on hardware): a send queued on the network
+// thread just before Stop() ran after Stop() had closed the transport, failed,
+// and was reported as a delivery failure; the peer never got it. Stop() now
+// lets queued sends go out before it closes the transports.
+static void RemoteDispatcher_Stop_SendsQueuedBeforeClosing()
+{
+    CloseTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+    dispatcher.SetCloseHandler(dmq::MakeDelegate(&transport, &CloseTestTransport::Close));
+    dispatcher.Start();
+
+    // Keep the network thread busy so the send is still queued when Stop() starts
+    dmq::MakeDelegate(&BusyNetworkThread, dispatcher.GetThread())();
+    dmq::MakeDelegate(&transport, &CloseTestTransport::SendOne, dispatcher.GetThread())();
+    dispatcher.Stop();
+
+    DMQ_ASSERT_TRUE(transport.closed.load());
+    DMQ_ASSERT_TRUE(transport.sentOpen.load() == 1);
+    DMQ_ASSERT_TRUE(transport.sentClosed.load() == 0);
+
+    std::cout << "RemoteDispatcher_Stop_SendsQueuedBeforeClosing() complete!" << std::endl;
+}
+
+// The flush is bounded: a network thread busy past DMQ_STOP_FLUSH_TIMEOUT doesn't
+// keep Stop() from closing the transports. The send still queued then fails on
+// the closed transport (reported by its own path), as before the flush existed.
+static void RemoteDispatcher_Stop_FlushTimesOut_ClosesAnyway()
+{
+    CloseTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+    dispatcher.SetCloseHandler(dmq::MakeDelegate(&transport, &CloseTestTransport::Close));
+    dispatcher.Start();
+
+    dmq::MakeDelegate(&StuckNetworkThread, dispatcher.GetThread())();
+    dmq::MakeDelegate(&transport, &CloseTestTransport::SendOne, dispatcher.GetThread())();
+    std::atomic<bool> closedBeforeStuckEnded{ false };
+    std::thread watcher([&]() {
+        // The transport must close while the network thread is still stuck
+        WaitFor([&]() { return transport.closed.load(); }, dmq::STOP_FLUSH_TIMEOUT + std::chrono::milliseconds(400));
+        closedBeforeStuckEnded = transport.closed.load() && transport.sentOpen.load() == 0;
+    });
+    dispatcher.Stop();
+    watcher.join();
+
+    DMQ_ASSERT_TRUE(closedBeforeStuckEnded.load());
+    DMQ_ASSERT_TRUE(transport.sentOpen.load() == 0);
+    DMQ_ASSERT_TRUE(transport.sentClosed.load() == 1);
+
+    std::cout << "RemoteDispatcher_Stop_FlushTimesOut_ClosesAnyway() complete!" << std::endl;
+}
+
 void RemoteDispatcherTests()
 {
+    RemoteDispatcher_Stop_SendsQueuedBeforeClosing();
+    RemoteDispatcher_Stop_FlushTimesOut_ClosesAnyway();
     RemoteDispatcher_AttachStartStop_Lifecycle();
     RemoteDispatcher_RegisterEndpoint_DispatchesIncoming();
     RemoteDispatcher_TransportError_FiresOnError();
+    RemoteDispatcher_UnknownId_FiresOnError();
+    RemoteDispatcher_ZeroBytePayload_Dispatches();
     RemoteDispatcher_AttachRetryMonitor_ForwardsDeliveryFailed();
     RemoteDispatcher_InvokeWait_AckedOnRetry_ReturnsTrue();
     RemoteDispatcher_InvokeWait_RetriesExhausted_ReturnsFalse();

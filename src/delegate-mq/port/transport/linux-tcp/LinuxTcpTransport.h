@@ -26,23 +26,24 @@
 /// 
 /// @note This class is specific to Linux and uses POSIX socket APIs.
 
-#include <iostream>
 #include <cstring>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <errno.h>
 #include <vector>
 #include <algorithm>
 #include <mutex>
 #include <thread>
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 
 namespace dmq::transport {
 
@@ -59,40 +60,58 @@ public:
 
     ~LinuxTcpTransport() { Close(); }
 
+    LinuxTcpTransport(const LinuxTcpTransport&) = delete;
+    LinuxTcpTransport& operator=(const LinuxTcpTransport&) = delete;
+
     /// @brief Create a TCP transport.
     /// @param type SERVER or CLIENT.
-    /// @param addr The IP address string.
+    /// @param addr The IP address string (nullptr allowed for SERVER -> INADDR_ANY).
     /// @param port The TCP port.
     /// @return 0 on success, -1 on failure.
     int Create(Type type, const char* addr, uint16_t port)
     {
         Close();    // a second Create() replaces the sockets instead of leaking them
+
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         m_type = type;
+
+        sockaddr_in srv_addr{};
+        srv_addr.sin_family = AF_INET;
+        srv_addr.sin_port = htons(port);
+        if (addr == nullptr || addr[0] == '\0') {
+            if (type == Type::SERVER) {
+                srv_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            } else {
+                return -1;
+            }
+        } else if (inet_aton(addr, &srv_addr.sin_addr) == 0) {
+            DMQ_LOG_ERR("LinuxTcpTransport", "invalid IP address: %s", addr);
+            return -1;
+        }
+
         m_socket = socket(AF_INET, SOCK_STREAM, 0);
         if (m_socket < 0) return -1;
 
         // Set TCP_NODELAY to disable Nagle's algorithm for low-latency RPC
         int flag = 1;
-        setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(int));
-
-        sockaddr_in srv_addr{};
-        srv_addr.sin_family = AF_INET;
-        srv_addr.sin_port = htons(port);
-        inet_aton(addr, &srv_addr.sin_addr);
+        setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(int));
 
         if (type == Type::SERVER) {
             int opt = 1;
             setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-            if (bind(m_socket, (struct sockaddr*)&srv_addr, sizeof(srv_addr)) < 0) { Close(); return -1; }
+            if (bind(m_socket, reinterpret_cast<struct sockaddr*>(&srv_addr), sizeof(srv_addr)) < 0) { Close(); return -1; }
             if (listen(m_socket, 5) < 0) { Close(); return -1; }
         }
-        else {
-            if (connect(m_socket, (struct sockaddr*)&srv_addr, sizeof(srv_addr)) < 0) { Close(); return -1; }
+        else if (type == Type::CLIENT) {
+            if (connect(m_socket, reinterpret_cast<struct sockaddr*>(&srv_addr), sizeof(srv_addr)) < 0) { Close(); return -1; }
             m_connFd = m_socket;
 
-            struct timeval tv;
-            tv.tv_sec = 2; tv.tv_usec = 0;
-            setsockopt(m_connFd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+            struct timeval tv = ToTimeval(m_recvTimeout);
+            setsockopt(m_connFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        }
+        else {
+            Close();
+            return -1;
         }
 
         return 0;
@@ -101,7 +120,18 @@ public:
     /// @brief Close all sockets and clean up.
     void Close()
     {
-        // m_mutex: Receive() may close the client socket on another thread
+        // Receive() reads without m_mutex (Send() must not wait behind it), so
+        // a descriptor can't be closed while a read is on it: the number could
+        // be reused at once and the read would consume another socket's bytes.
+        // shutdown() first wakes a blocked read, then m_recvMutex waits for
+        // Receive() to leave before the descriptors are closed.
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_connFd >= 0) shutdown(m_connFd, SHUT_RDWR);
+            for (auto s : m_serverClients) shutdown(s, SHUT_RDWR);
+            if (m_socket >= 0) shutdown(m_socket, SHUT_RDWR);
+        }
+        const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
 
         // Close Connected Socket
@@ -115,13 +145,11 @@ public:
         }
 
         // Close all server-accepted clients
-        {
-            for (auto s : m_serverClients) {
-                shutdown(s, SHUT_RDWR);
-                close(s);
-            }
-            m_serverClients.clear();
+        for (auto s : m_serverClients) {
+            shutdown(s, SHUT_RDWR);
+            close(s);
         }
+        m_serverClients.clear();
 
         // Close Listen Socket
         if (m_socket >= 0) 
@@ -136,17 +164,14 @@ public:
     /// @brief Set the receive timeout for all active sockets.
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        m_recvTimeout = timeout;
-        struct timeval tv;
-        tv.tv_sec = timeout.count() / 1000;
-        tv.tv_usec = (timeout.count() % 1000) * 1000;
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        m_recvTimeout = (timeout.count() < 0) ? std::chrono::milliseconds(0) : timeout;
+        struct timeval tv = ToTimeval(m_recvTimeout);
 
         if (m_connFd >= 0)
         {
             setsockopt(m_connFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
-        
-        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         for (auto s : m_serverClients) {
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
@@ -174,31 +199,31 @@ public:
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
         is.assign(nullptr, 0);   // nothing until a message arrives
-        if (m_type == Type::SERVER) {
-            return ReceiveServer(is, header);
-        } else {
-            if (m_connFd < 0) {
-                // The connection was dropped (see below). Wait out one receive
-                // timeout before reporting it again, so a caller polling in a
-                // tight loop (RemoteDispatcher's receive thread) doesn't spin.
-                std::this_thread::sleep_for(m_recvTimeout);
-                return -1;
-            }
-            int result = ReceiveSocket(m_connFd, is, header);
-            if (result == -2) {
-                // Disconnected, or the stream lost framing (bad header, partial
-                // frame). Either way nothing more on it can be trusted. Close it:
-                // a shut-down but still open socket stays readable at EOF, so the
-                // next select() would return at once and the caller would spin.
-                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-                if (m_connFd >= 0) {
-                    shutdown(m_connFd, SHUT_RDWR);
-                    close(m_connFd);
-                    m_connFd = m_socket = -1;
-                }
-            }
-            return result;
+        std::chrono::milliseconds idle{0};
+        {
+            // Held for the whole receive: Close() waits on it before closing
+            // the descriptors this call reads (see Close()).
+            const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            const int rc = ReceiveLocked(is, header, idle);
+            if (idle.count() == 0) return rc;
         }
+        // The connection was dropped. Wait out one receive timeout before
+        // reporting it again, so a caller polling in a tight loop
+        // (RemoteDispatcher's receive thread) doesn't spin. Not under
+        // m_recvMutex, so Close() doesn't wait for the sleep.
+        std::this_thread::sleep_for(idle);
+        return -1;
+    }
+
+    /// @brief True if a CLIENT is connected, or a SERVER has at least one client.
+    /// @note A connection is known lost once Receive() sees it close.
+    bool IsConnected()
+    {
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        if (m_type == Type::CLIENT) {
+            return m_connFd >= 0;
+        }
+        return !m_serverClients.empty();
     }
 
     void SetTransportMonitor(ITransportMonitor* tm) {
@@ -212,14 +237,60 @@ public:
     }
 
 private:
+    /// @brief Receive() body, under m_recvMutex. Sets idle (and returns -1)
+    /// when a CLIENT has no connection, for the caller to sleep unlocked.
+    int ReceiveLocked(dmq::ByteReader& is, DmqHeader& header, std::chrono::milliseconds& idle)
+    {
+        Type type;
+        int connFd = -1;
+        std::chrono::milliseconds timeout{2000};
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            type = m_type;
+            connFd = m_connFd;
+            timeout = m_recvTimeout;
+        }
+
+        if (type == Type::SERVER) {
+            return ReceiveServer(is, header);
+        } else {
+            if (connFd < 0) {
+                idle = (timeout.count() > 0) ? timeout : std::chrono::milliseconds(10);
+                return -1;
+            }
+            int result = ReceiveSocket(connFd, is, header, false);
+            if (result == -2) {
+                // Disconnected, or the stream lost framing (bad header, partial
+                // frame). Either way nothing more on it can be trusted. Close it.
+                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+                if (m_connFd == connFd && m_connFd >= 0) {
+                    shutdown(m_connFd, SHUT_RDWR);
+                    close(m_connFd);
+                    m_connFd = m_socket = -1;
+                }
+            }
+            return result;
+        }
+    }
+
+    static struct timeval ToTimeval(std::chrono::milliseconds timeout)
+    {
+        struct timeval tv{};
+        if (timeout.count() > 0) {
+            tv.tv_sec = static_cast<decltype(tv.tv_sec)>(timeout.count() / 1000);
+            tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeout.count() % 1000) * 1000);
+        }
+        return tv;
+    }
+
     /// @brief Internal helper to send to a specific socket.
     int SendToSocket(int fd, const dmq::ByteWriter& os, const DmqHeader& header) {
-        if (fd < 0) return -1;
+        if (fd < 0 || os.fail()) return -1;
 
         // Get payload data without string copy if possible
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            std::cerr << "Error: Payload too large for static buffer." << std::endl;
+            DMQ_LOG_ERR("LinuxTcpTransport", "payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
@@ -241,68 +312,89 @@ private:
 
     /// @brief Internal helper to handle server-side multiplexing.
     int ReceiveServer(dmq::ByteReader& is, DmqHeader& header) {
-        // 1. Lazy Accept: Check for new client connections
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(m_socket, &fds);
-        struct timeval tv = { 0, 1000 }; // 1ms poll
+        int listenFd = -1;
+        std::chrono::milliseconds timeout{2000};
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            listenFd = m_socket;
+            timeout = m_recvTimeout;
+        }
+        if (listenFd < 0) {
+            return -1;
+        }
 
-        if (select(m_socket + 1, &fds, nullptr, nullptr, &tv) > 0) {
-            int client = accept(m_socket, nullptr, nullptr);
+        // 1. Lazy Accept: Check for new client connections
+        struct pollfd listenPfd{};
+        listenPfd.fd = listenFd;
+        listenPfd.events = POLLIN;
+        if (poll(&listenPfd, 1, 1) > 0 && (listenPfd.revents & POLLIN)) {
+            int client = accept(listenFd, nullptr, nullptr);
             if (client >= 0) {
-                struct timeval t;
-                t.tv_sec = m_recvTimeout.count() / 1000;
-                t.tv_usec = (m_recvTimeout.count() % 1000) * 1000;
+                int flag = 1;
+                setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(int));
+                struct timeval t = ToTimeval(timeout);
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
                 const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-                m_serverClients.push_back(client);
+                if (m_socket >= 0) {
+                    m_serverClients.push_back(client);
+                } else {
+                    close(client);
+                }
             }
         }
 
-        // 2. Poll all connected clients for data
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        int max_fd = -1;
+        // 2. Snapshot connected clients and poll without holding m_mutex
+        // (m_recvMutex, held by Receive(), keeps Close() from closing them)
+        std::vector<struct pollfd> pfds;
         {
             const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
             if (m_serverClients.empty()) return RECEIVE_NO_DATA;
+            pfds.reserve(m_serverClients.size());
             for (auto s : m_serverClients) {
-                FD_SET(s, &readfds);
-                if (s > max_fd) max_fd = s;
+                struct pollfd pfd{};
+                pfd.fd = s;
+                pfd.events = POLLIN;
+                pfds.push_back(pfd);
             }
         }
 
-        tv.tv_usec = 1000; // 1ms poll
-        if (select(max_fd + 1, &readfds, nullptr, nullptr, &tv) > 0) {
-            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-            for (auto it = m_serverClients.begin(); it != m_serverClients.end(); ) {
-                if (FD_ISSET(*it, &readfds)) {
-                    int result = ReceiveSocket(*it, is, header);
+        if (poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 1) > 0) {
+            for (const auto& pfd : pfds) {
+                if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                    int result = (pfd.revents & (POLLERR | POLLNVAL))
+                        ? -2
+                        : ReceiveSocket(pfd.fd, is, header, true);
                     if (result == -2) {
                         // Disconnected, or lost framing (bad header): drop this client.
-                        close(*it);
-                        it = m_serverClients.erase(it);
+                        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+                        auto it = std::find(m_serverClients.begin(), m_serverClients.end(), pfd.fd);
+                        if (it != m_serverClients.end()) {
+                            shutdown(*it, SHUT_RDWR);
+                            close(*it);
+                            m_serverClients.erase(it);
+                        }
                         continue;
                     }
                     return result;
                 }
-                ++it;
             }
         }
         return RECEIVE_NO_DATA;
     }
 
     /// @brief Internal helper to read from a specific socket and parse DMQ protocol.
-    int ReceiveSocket(int fd, dmq::ByteReader& is, DmqHeader& header) {
+    int ReceiveSocket(int fd, dmq::ByteReader& is, DmqHeader& header, bool alreadyPolled) {
         if (fd < 0) return -1;
 
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(fd, &readfds);
-        struct timeval tv = { 0, 1000 };
-        int ready = select(fd + 1, &readfds, nullptr, nullptr, &tv);
-        if (ready == 0) return RECEIVE_NO_DATA;
-        if (ready < 0) return -1;
+        if (!alreadyPolled) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int ready = poll(&pfd, 1, 1);
+            if (ready == 0) return RECEIVE_NO_DATA;
+            if (ready < 0) return (errno == EINTR) ? RECEIVE_NO_DATA : -1;
+            if (pfd.revents & (POLLERR | POLLNVAL)) return -2;
+        }
 
         // 1. Read Header
         char headerBuf[DmqHeader::HEADER_SIZE];
@@ -314,12 +406,21 @@ private:
         // A stream has no resync point: after a bad header (or a payload we
         // can't hold and so can't skip), the next bytes aren't a header either.
         // Report it like a disconnect (-2) so the connection is dropped.
-        if (!header.IsValid()) return -2;
+        if (!header.IsValid()) {
+            DMQ_LOG_WRN("LinuxTcpTransport", "invalid frame header, dropping connection");
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, "LinuxTcpTransport");
+            return -2;
+        }
 
         // 2. Read Payload
         uint16_t payloadSize = header.GetLength();
         if (payloadSize > 0) {
-            if (payloadSize > BUFFER_SIZE) return -2;
+            if (payloadSize > BUFFER_SIZE) {
+                DMQ_LOG_WRN("LinuxTcpTransport", "frame payload %u exceeds the %u-byte buffer, dropping connection",
+                            static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, "LinuxTcpTransport");
+                return -2;
+            }
             if (!ReadExact(fd, m_recvBuffer, payloadSize)) return -2;
             is.assign(m_recvBuffer, payloadSize);
         }
@@ -330,19 +431,26 @@ private:
         if (!HandleAck(header, m_transportMonitor) && m_sendTransport) {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
-            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);  // don't interleave with Send()
-            (void)WriteAll(fd, ackBuf, DmqHeader::HEADER_SIZE);
+            bool sent = false;
+            int err = 0;
+            {
+                const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);  // don't interleave with Send()
+                sent = WriteAll(fd, ackBuf, DmqHeader::HEADER_SIZE);
+                err = errno;
+            }
+            if (!sent)
+                ReportAckFailed(header.GetSeqNum(), err, "LinuxTcpTransport");
         }
         return 0;
     }
 
     /// @brief Write all 'len' bytes; a short write would otherwise leave half a
-    /// frame on the stream.
+    /// frame on the stream. Uses MSG_NOSIGNAL to prevent SIGPIPE process termination.
     bool WriteAll(int fd, const char* buf, size_t len)
     {
         size_t total = 0;
         while (total < len) {
-            ssize_t w = write(fd, buf + total, len - total);
+            ssize_t w = send(fd, buf + total, len - total, MSG_NOSIGNAL);
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) return false;
             total += static_cast<size_t>(w);
@@ -356,8 +464,9 @@ private:
         size_t total = 0;
         while (total < len) {
             ssize_t r = read(fd, buf + total, len - total);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
-            total += r;
+            total += static_cast<size_t>(r);
         }
         return true;
     }
@@ -365,15 +474,17 @@ private:
     int m_socket = -1;
     int m_connFd = -1;
     std::vector<int> m_serverClients;
-    static const int BUFFER_SIZE = 4096;
+    static constexpr size_t BUFFER_SIZE = 4096;
     char m_recvBuffer[BUFFER_SIZE] = { 0 };
     char m_sendBuffer[BUFFER_SIZE] = { 0 };
     std::chrono::milliseconds m_recvTimeout{2000};
     Type m_type = Type::SERVER;
     
-    ITransport* m_sendTransport, * m_recvTransport;
+    ITransport* m_sendTransport = nullptr;
+    ITransport* m_recvTransport = nullptr;
     ITransportMonitor* m_transportMonitor = nullptr;
-    dmq::RecursiveMutex m_mutex;
+    dmq::RecursiveMutex m_mutex;       // sockets, client list, send buffer
+    dmq::RecursiveMutex m_recvMutex;   // held by Receive(); lock order m_recvMutex, then m_mutex
 };
 
 using TcpTransport = LinuxTcpTransport;

@@ -2,7 +2,7 @@
 // file (src/DelegateMQ.cpp) and options from config/DelegateMQConfig.h.
 // Prints "ALL TESTS PASSED" and returns 0 on success.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>

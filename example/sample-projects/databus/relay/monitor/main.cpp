@@ -14,7 +14,7 @@
 // - Publishes a SetpointMsg every 3 seconds, alternating values. The sensor's
 //   readings then drift toward the new setpoint (full round trip).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #include "ShmLink.h"
@@ -42,8 +42,8 @@ struct MonitorState {
     ShmTransport shm;    // or side B of the shared memory, with --shm
     dmq::transport::ITransport* ipc = &pipe;
     std::shared_ptr<Participant> pipeParticipant;
-    dmq::serialization::serializer::Serializer<void(TempMsg)> tempSerializer;
-    dmq::serialization::serializer::Serializer<void(SetpointMsg)> setpointSerializer;
+    dmq::serialization::Serializer<void(TempMsg)> tempSerializer;
+    dmq::serialization::Serializer<void(SetpointMsg)> setpointSerializer;
     dmq::ScopedConnection tempConn;
     dmq::ScopedConnection errorConn;
 };

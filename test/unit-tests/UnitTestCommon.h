@@ -4,7 +4,7 @@
 #include <functional>
 #include <memory>
 #include <cstdint>
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 namespace UnitTestData
 {

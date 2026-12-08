@@ -7,7 +7,7 @@
   * mode printf also goes out on USART6 (main.cpp's __io_putchar), so
   * ../run.py reads the result on the PC's serial port.
   */
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"

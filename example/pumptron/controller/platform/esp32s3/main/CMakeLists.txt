@@ -20,7 +20,7 @@ idf_component_register(
         "."
         "${CONTROLLER_DIR}"
         "${PUMPTRON_DIR}/common"
-        "${DMQ_ROOT}/src/delegate-mq"
+        "${DMQ_ROOT}/src"
     REQUIRES
         esp_wifi
         esp_netif

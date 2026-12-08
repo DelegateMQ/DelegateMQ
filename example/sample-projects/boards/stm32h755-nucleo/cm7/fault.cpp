@@ -3,7 +3,7 @@
 /// the same as the suite's Cortex-M3 target: print the fault and end the run
 /// through BspExit(), which shows it on the LEDs.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "bsp.h"
 #include <cstdio>
 

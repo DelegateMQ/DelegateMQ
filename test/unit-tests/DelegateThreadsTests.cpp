@@ -1,11 +1,11 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include "StartGatePortableTest.h"
 #include "StackPortableTest.h"
 #include "ClockPortableTest.h"
 #include "CountingSemaphorePortableTest.h"
 #include "PriorityPortableTest.h"
-#include "port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
 #include <iostream>
 #include <random>
 #include <chrono>
@@ -637,8 +637,9 @@ static void Hooks_ExitRunsOnSelfExit()
     std::cout << "Hooks_ExitRunsOnSelfExit() complete!" << std::endl;
 }
 
-// Idle handler fires repeatedly while the queue is empty, and not while a steady
-// stream of messages keeps the thread busy.
+// Idle handler fires every interval while the queue is empty. A steady stream of
+// messages keeps restarting the countdown, but doesn't starve it: it then runs
+// between messages about every 2 intervals (ThreadIdleTimer::RunIfStarved()).
 static void Hooks_IdleFiresOnlyWhenQuiet()
 {
     Thread idleThread("HookIdleThread");
@@ -659,12 +660,14 @@ static void Hooks_IdleFiresOnlyWhenQuiet()
     DMQ_ASSERT_TRUE(quietCount >= 2);
     DMQ_ASSERT_TRUE(idleOnThread);
 
-    // Busy: a message well within every interval keeps restarting the countdown.
+    // Busy: a message well within every interval keeps restarting the countdown,
+    // so over 5 intervals the handler runs only as the starvation bound allows
+    // (every 2 intervals: 2, at most 3 with timing slack), not every interval.
     // Synchronize on idleThread so any in-flight idle call finishes and the
     // idle countdown restarts before sampling busyStart.
     int busyStart = 0;
     MakeDelegate(std::function<void()>([&]() { busyStart = idleCount; }), idleThread, TEST_TIMEOUT)();
-    auto busyEnd = std::chrono::steady_clock::now() + INTERVAL * 3;
+    auto busyEnd = std::chrono::steady_clock::now() + INTERVAL * 5;
     while (std::chrono::steady_clock::now() < busyEnd)
     {
         MakeDelegate([]() {}, idleThread)();
@@ -672,10 +675,12 @@ static void Hooks_IdleFiresOnlyWhenQuiet()
     }
     int busyEndCount = 0;
     MakeDelegate(std::function<void()>([&]() { busyEndCount = idleCount; }), idleThread, TEST_TIMEOUT)();
-    DMQ_ASSERT_TRUE(busyEndCount == busyStart);
+    const int busyCount = busyEndCount - busyStart;
+    DMQ_ASSERT_TRUE(busyCount >= 1 && busyCount <= 3);
 
     idleThread.ExitThread();
-    std::cout << "Hooks_IdleFiresOnlyWhenQuiet() complete! (quiet " << quietCount << " calls)" << std::endl;
+    std::cout << "Hooks_IdleFiresOnlyWhenQuiet() complete! (quiet " << quietCount << " calls, busy "
+              << busyCount << ")" << std::endl;
 }
 
 // ThisThread::GetCurrent() returns the worker's own thread from its start, message
@@ -1166,6 +1171,86 @@ static void CoreAffinity_PinnedThreadRunsOnItsCore()
 }
 #endif
 
+static void Immortal_ConcurrentFirstUseRunsConstructorOnce()
+{
+    static std::atomic<int> s_ctorCalls{0};
+    s_ctorCalls.store(0);
+
+    struct SlowInit {
+        int magic = 0;
+        SlowInit() {
+            s_ctorCalls.fetch_add(1);
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(15));
+            magic = 0x5A5A1234;
+        }
+    };
+
+    dmq::detail::Immortal<SlowInit> holder;
+    constexpr int N = 8;
+    std::atomic<bool> go{false};
+    std::array<SlowInit*, N> ptrs{};
+    std::array<int, N> magics{};
+    std::vector<std::thread> threads;
+    threads.reserve(N);
+
+    for (int i = 0; i < N; ++i) {
+        threads.emplace_back([&, i]() {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            SlowInit& obj = holder.Get();
+            ptrs[i] = &obj;
+            magics[i] = obj.magic;
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads)
+        t.join();
+
+    DMQ_ASSERT_TRUE(s_ctorCalls.load() == 1);
+    for (int i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(ptrs[i] == ptrs[0]);
+        DMQ_ASSERT_TRUE(magics[i] == 0x5A5A1234);
+    }
+}
+
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+static void Immortal_ThrowingConstructorResetsState()
+{
+    static int s_attempts = 0;
+    s_attempts = 0;
+
+    struct ThrowOnce {
+        int value = 0;
+        ThrowOnce() {
+            if (++s_attempts == 1)
+                throw std::runtime_error("transient ctor failure");
+            value = 0x12345678;
+        }
+    };
+
+    dmq::detail::Immortal<ThrowOnce> holder;
+    bool threw = false;
+    try {
+        (void)holder.Get();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    DMQ_ASSERT_TRUE(threw);
+    DMQ_ASSERT_TRUE(s_attempts == 1);
+
+    // Second call must not hang: state was reset to NOT_STARTED on unwind
+    ThrowOnce& obj = holder.Get();
+    DMQ_ASSERT_TRUE(s_attempts == 2);
+    DMQ_ASSERT_TRUE(obj.value == 0x12345678);
+    DMQ_ASSERT_TRUE(&holder.Get() == &obj);
+    DMQ_ASSERT_TRUE(s_attempts == 2);
+
+    // Also verify dmq::Init() is idempotent
+    dmq::Init();
+    dmq::Init();
+}
+#endif
+
 void DelegateThreadsTests()
 {
     workerThread1.CreateThread();
@@ -1219,4 +1304,8 @@ void DelegateThreadsTests()
     ClockPortableTest::Run();
     PriorityPortableTest::Run(/*priorityOrder=*/false);   // desktop: several cores
     CountingSemaphorePortableTest::Run();
+    Immortal_ConcurrentFirstUseRunsConstructorOnce();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+    Immortal_ThrowingConstructorResetsState();
+#endif
 }

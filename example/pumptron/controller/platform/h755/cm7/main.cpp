@@ -6,7 +6,7 @@
  * The pump controller runs on the Cortex-M4 (cm4/controller.cpp), the same
  * code as on the other targets. This core is the network side:
  *   - Ethernet and lwIP, its address from DHCP (net.c, ethernetif.c)
- *   - the link to the M4: Pumptron's SerialLink over ShmRingTransport in
+ *   - the link to the M4: LinkNode over ShmRingTransport in
  *     SRAM4, a hardware semaphore interrupt as each core's doorbell. Wired
  *     the way the GUI wires its link (ConfigureGuiLink()).
  *   - the link to the GUI: a UDP NetworkNode, wired the way the controller
@@ -25,22 +25,22 @@
  * Start the GUI with `--udp <this board's address>` (printed at startup).
  */
 
-#include "DelegateMQ.h"
-#include "extras/databus/NetworkNode.h"
-#include "extras/databus/SpyReporter.h"
-#include "extras/databus/SpyLogSink.h"
-#include "extras/databus/NodeReporter.h"
-#include "extras/util/LogSinks.h"
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
-#include "util/SerialLink.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 #include "util/Topology.h"
 #include "util/Stringifiers.h"
 #include "system.h"
 #include "board.h"
 #include "net.h"
 #include "Shared.h"
-#include "HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
@@ -52,7 +52,7 @@
 #endif
 
 using namespace pumptron;
-using ShmLink = SerialLink<h755::ShmTransport>;
+using ShmLink = dmq::databus::LinkNode<h755::ShmTransport>;
 using GuiLink = dmq::databus::NetworkNode<dmq::transport::UdpTransport>;
 
 namespace {
@@ -68,15 +68,17 @@ constexpr int PRIORITY_DIAGNOSTICS = 2;                 // below the links and t
 constexpr uint32_t CONSOLE_STACK_WORDS = 768;
 constexpr uint32_t CONSOLE_POLL_MS = 20;
 
-HsemSignal s_signal(h755::HSEM_DOORBELL_M7, h755::HSEM_DOORBELL_M4);
+dmq::transport::Stm32HsemSignal s_signal(h755::HSEM_DOORBELL_M7, h755::HSEM_DOORBELL_M4);
 ShmLink* s_shmLink = nullptr;
 
 void ShmRxTask(void*)
 {
     // Each Poll() sleeps on the doorbell until the M4 sends (up to the
     // transport's receive timeout)
-    for (;;)
-        s_shmLink->Poll(1);
+    for (;;) {
+        if (s_shmLink->Poll(1) < 0)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 /// The GUI's GetStatus, answered by the controller on the M4. On the
@@ -226,6 +228,13 @@ void SysTimerCallback(TimerHandle_t)
     dmq::util::Timer::ProcessTimers();
 }
 
+/// The GUI link's state (NetworkNode::SetHeartbeat()): Ethernet cable,
+/// GUI process or the PC's network. Runs on the link's thread.
+void OnGuiLinkState(const dmq::xstring& peer, bool up)
+{
+    printf("Gateway: link to %s %s\n", peer.c_str(), up ? "UP" : "DOWN (no heartbeat ACK)");
+}
+
 void StartupTask(void*)
 {
     // The cycle counter: lwIP's random numbers (DHCP) are seeded from it
@@ -270,9 +279,13 @@ void StartupTask(void*)
     ConfigureControllerLink(guiLink, dmq::databus::Delivery::RELAY);
     guiLink.Services().Serve<StatusRequestMsg, PumpStatusMsg>(RID_GET_STATUS,
         dmq::MakeDelegate(&ForwardGetStatus), &serviceThread);
+    guiLink.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
+    static dmq::ScopedConnection guiStateConn =
+        guiLink.OnPeerStateChanged.Connect(dmq::MakeDelegate(&OnGuiLinkState));
     if (!guiLink.Start("Gateway", CONTROLLER_UDP_PORT))
         BoardHalt("can't open the GUI link's UDP port", nullptr, 0);
-    guiLink.AddPeer("GUI", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT);
+    if (!guiLink.AddPeer("GUI", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT))
+        BoardHalt("invalid GUI peer address", PUMPTRON_GUI_ADDRESS, GUI_UDP_PORT);
 
     StartMonitor(guiLink, shmLink, serviceThread, spyThread);
 
@@ -293,6 +306,10 @@ void StartupTask(void*)
 }
 
 } // namespace
+
+// HSEM doorbell interrupt forwarding (CM7 uses HSEM1_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_signal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM1_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
 
 // DelegateMQ's fault entry points (DMQ_CUSTOM_FAULT_HANDLER)
 namespace dmq::util {
@@ -324,6 +341,33 @@ static void SharedPrepare()
     __DSB();    // the clears reach SRAM4 before the HSEM release wakes the M4
 }
 
+static void OnGatewayDmqError(const dmq::ErrorEvent& e)
+{
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+        e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    // With the Ethernet cable out every send fails: telemetry and heartbeats
+    // (REMOTE), dmq-spy and dmq-monitor (REPORTER, aux = their drop count).
+    // The link state reports the outage; print the first and every 100th.
+    static uint32_t s_remoteErrors = 0;   // several threads: a lost count only shifts which line prints
+    if (e.source == dmq::ErrorSource::REMOTE) {
+        if (++s_remoteErrors != 1 && (s_remoteErrors % 100) != 0)
+            return;
+        DMQ_LOG_ERR("DmqErr", "REMOTE code=%d id=%u (%lu so far)", e.code,
+                    static_cast<unsigned>(e.id), static_cast<unsigned long>(s_remoteErrors));
+        return;
+    }
+    if (e.source == dmq::ErrorSource::REPORTER && e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
+}
+
 int main()
 {
     SystemSetup();
@@ -331,6 +375,7 @@ int main()
     SystemReleaseCm4();
     Logger_Init();
     dmq::SetLogHandler(&dmq::log::StdioSink);
+    dmq::SetErrorHandler(&OnGatewayDmqError);
     printf("\nPumptron (NUCLEO-H755ZI-Q): gateway on the Cortex-M7, controller on the Cortex-M4\n");
 
     TimerHandle_t sysTimer = xTimerCreate("SysTimer",

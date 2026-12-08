@@ -1,5 +1,5 @@
-#ifndef _ISERIALIZER_H
-#define _ISERIALIZER_H
+#ifndef DMQ_ISERIALIZER_H
+#define DMQ_ISERIALIZER_H
 
 /// @file ISerializer.h
 /// @brief Interface for custom argument serialization/deserialization.

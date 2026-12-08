@@ -1,5 +1,5 @@
-#ifndef _DMQ_WATCHDOG_HOOK_H
-#define _DMQ_WATCHDOG_HOOK_H
+#ifndef DMQ_WATCHDOG_HOOK_H
+#define DMQ_WATCHDOG_HOOK_H
 
 /// @file WatchdogHook.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -24,8 +24,8 @@
 /// Included by DelegateMQ.h after the selected thread port, which defines
 /// dmq::os::Thread. Not available on bare metal (DMQ_THREAD_NONE: no threads).
 
-#include "delegate/DelegateOpt.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <atomic>
 
 namespace dmq::os {
@@ -97,4 +97,4 @@ private:
 } // namespace detail
 } // namespace dmq::os
 
-#endif // _DMQ_WATCHDOG_HOOK_H
+#endif // DMQ_WATCHDOG_HOOK_H

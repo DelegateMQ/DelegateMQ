@@ -2,7 +2,7 @@
 /// @brief Implement a observer pattern using delegates. 
 
 #include "Observer.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 
 using namespace dmq;

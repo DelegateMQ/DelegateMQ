@@ -43,7 +43,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
-#include "delegate/DelegateOpt.h"   // DMQ_ASSERT_TRUE, dmq::SERIALIZE_* limits
+#include "delegate-mq/delegate/DelegateOpt.h"   // DMQ_ASSERT_TRUE, dmq::SERIALIZE_* limits
 #include <limits>
 #include <type_traits>
 #if defined(DMQ_NO_RTTI)
@@ -212,9 +212,8 @@ public:
     /// @return Returns true if little-endian.
     static bool LE()
     {
-        const static int n = 1;
-        const static bool le = (*reinterpret_cast<const char*>(&n) == 1);
-        return le;
+        const uint16_t n = 1;
+        return (*reinterpret_cast<const uint8_t*>(&n) == 1);
     }
 
     /// Read endian from the byte reader.
@@ -350,7 +349,7 @@ public:
             uint16_t size = 0;
             read(is, size, false);
             s.clear();
-            if (check_stream(is) && check_slength(is, size))
+            if (check_stream(is) && check_slength(is, size, WCHAR_SIZE))
             {
                 s.resize(size);
                 parseStatus(MSG_SERIALIZE_TYPE_ID(s), s.size());
@@ -666,12 +665,9 @@ public:
         // Check if T is a user-defined class
         if constexpr (std::is_class<T>::value)
         {
-            // C-style cast required: T may be const-qualified (e.g. const AlarmMsg)
-            // when called from a const context, and neither static_cast nor
-            // reinterpret_cast can strip const. A C-style cast combines const_cast
-            // with the pointer conversion in one step. The static_assert above
-            // guarantees T derives from I whenever this branch is executed.
-            read(is, (serialize::I*)(&t_));
+            // T may be const-qualified when called from a const context; the
+            // static_assert above guarantees T derives from serialize::I.
+            read(is, static_cast<serialize::I*>(const_cast<std::remove_const_t<T>*>(&t_)));
             return is;
         }
         else
@@ -773,12 +769,9 @@ public:
         // Check if T is a user-defined class
         if constexpr (std::is_class<T>::value)
         {
-            // C-style cast required: T may be const-qualified (e.g. const AlarmMsg)
-            // when called from a const context, and neither static_cast nor
-            // reinterpret_cast can strip const. A C-style cast combines const_cast
-            // with the pointer conversion in one step. The static_assert above
-            // guarantees T derives from I whenever this branch is executed.
-            return write(os, (serialize::I*)(&t_));
+            // T may be const-qualified when called from a const context; the
+            // static_assert above guarantees T derives from serialize::I.
+            return write(os, static_cast<serialize::I*>(const_cast<std::remove_const_t<T>*>(&t_)));
         }
         else
         {
@@ -1717,7 +1710,7 @@ private:
 
     // LIFO stack used to track stop-parse positions for versioned object reads.
     static constexpr size_t MAX_PARSE_STACK_DEPTH = dmq::SERIALIZE_MAX_NESTING;
-    std::array<size_t, MAX_PARSE_STACK_DEPTH> stopParsePosStack;
+    std::array<size_t, MAX_PARSE_STACK_DEPTH> stopParsePosStack{};
     size_t stopParsePosIdx = 0;
 
     ErrorHandler error_handler = nullptr;
@@ -1783,11 +1776,11 @@ private:
         return stream.good();
     }
 
-    // A dmq::ByteReader or dmq::ByteWriter
+    // Write-side string length check (dmq::ByteWriter)
     template <typename Stream>
     bool check_slength(Stream& stream, int stringSize)
     {
-        bool sizeOk = stringSize <= MAX_STRING_SIZE;
+        bool sizeOk = stringSize >= 0 && stringSize <= MAX_STRING_SIZE;
         if (!sizeOk)
         {
             raiseError(ParsingError::STRING_TOO_LONG, __LINE__, __FILE__);
@@ -1798,17 +1791,59 @@ private:
         return sizeOk;
     }
 
-    // A dmq::ByteReader or dmq::ByteWriter
+    // Read-side string length check: also requires enough unread bytes in ByteReader
+    // before s.resize(size) allocates memory on malformed/truncated input.
+    bool check_slength(dmq::ByteReader& is, int stringSize, size_t elemBytes = 1)
+    {
+        bool sizeOk = stringSize >= 0 && stringSize <= MAX_STRING_SIZE;
+        if (!sizeOk)
+        {
+            raiseError(ParsingError::STRING_TOO_LONG, __LINE__, __FILE__);
+            is.setfail();
+            return false;
+        }
+        if (stringSize == 0)
+            return false;
+        if (static_cast<size_t>(stringSize) > is.remaining() / elemBytes)
+        {
+            raiseError(ParsingError::STREAM_ERROR, __LINE__, __FILE__);
+            is.setfail();
+            return false;
+        }
+        return true;
+    }
+
+    // Write-side container size check (dmq::ByteWriter)
     template <typename Stream>
     bool check_container_size(Stream& stream, int containerSize)
     {
-        bool sizeOk = containerSize <= MAX_CONTAINER_SIZE;
+        bool sizeOk = containerSize >= 0 && containerSize <= MAX_CONTAINER_SIZE;
         if (!sizeOk)
         {
             raiseError(ParsingError::CONTAINER_TOO_MANY, __LINE__, __FILE__);
             stream.setfail();
         }
         return sizeOk;
+    }
+
+    // Read-side container size check: every element uses at least 1 byte on the
+    // wire, so reject any claimed size > is.remaining() before reserve() allocates.
+    bool check_container_size(dmq::ByteReader& is, int containerSize)
+    {
+        bool sizeOk = containerSize >= 0 && containerSize <= MAX_CONTAINER_SIZE;
+        if (!sizeOk)
+        {
+            raiseError(ParsingError::CONTAINER_TOO_MANY, __LINE__, __FILE__);
+            is.setfail();
+            return false;
+        }
+        if (static_cast<size_t>(containerSize) > is.remaining())
+        {
+            raiseError(ParsingError::STREAM_ERROR, __LINE__, __FILE__);
+            is.setfail();
+            return false;
+        }
+        return true;
     }
 
     // A dmq::ByteReader or dmq::ByteWriter

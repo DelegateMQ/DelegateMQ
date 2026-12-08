@@ -11,7 +11,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "../common/Msg.h"
 #include "../common/MsgSerializer.h"
 
@@ -86,6 +86,8 @@ public:
     void Stop()
     {
         m_running = false;
+        if (m_subParticipant)
+            m_subParticipant->SetStopping(true);
         m_pollThread.ExitThread();
         m_subTransport.Close();
         m_pubTransport.Close();

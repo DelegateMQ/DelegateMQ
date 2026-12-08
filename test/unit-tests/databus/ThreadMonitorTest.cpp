@@ -6,7 +6,7 @@
 /// Timing checks use lower bounds only (a message held back 100 ms must report
 /// at least 50 ms), so a slow machine or a sanitizer build can't fail them.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <atomic>
 #include <chrono>
@@ -16,8 +16,8 @@
 
 #if defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS) && defined(DMQ_THREAD_STDLIB)
 
-#include "extras/util/ThreadMonitor.h"
-#include "extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
 
 using namespace dmq;
 using namespace dmq::os;

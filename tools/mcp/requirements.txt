@@ -1,0 +1,3 @@
+mcp>=1.10
+# Only for --mqtt-broker (mqtt_state, send_command):
+paho-mqtt>=2.0

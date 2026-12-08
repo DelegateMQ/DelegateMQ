@@ -12,7 +12,9 @@
 /// A single-producer, single-consumer ring: one interrupt (or driver callback)
 /// puts, one thread reads. No locks between them, so PutFromIsr() is safe in an
 /// interrupt. A full ring drops the byte and counts it (GetOverflowCount()):
-/// the frame it belonged to then fails its CRC. Non-zero means
+/// the frame it belonged to then fails its CRC. The next Read() reports the
+/// drops to the error hook (`TRANSPORT/TRANSPORT_ERR_RX_OVERFLOW`, aux = bytes
+/// since the last report, name = SetName()). Non-zero means
 /// DMQ_UART_RX_RING_SIZE is too small for the bursts, or the receiving thread
 /// doesn't keep up.
 ///
@@ -22,9 +24,11 @@
 ///
 /// Needs lock-free 32-bit atomics (any 32-bit MCU).
 
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/AtomicTraits.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/TransportError.h"
 #if defined(DMQ_HAS_SEMAPHORE)
-#include "delegate/Semaphore.h"
+#include "delegate-mq/delegate/Semaphore.h"
 #endif
 #include <atomic>
 #include <chrono>
@@ -38,9 +42,14 @@ template <uint32_t RingSize = static_cast<uint32_t>(dmq::UART_RX_RING_SIZE)>
 class IsrByteStream
 {
     static_assert(RingSize >= 2 && (RingSize & (RingSize - 1)) == 0, "RingSize must be a power of 2");
-    static_assert(std::atomic<uint32_t>::is_always_lock_free, "IsrByteStream needs lock-free 32-bit atomics");
+    static_assert(dmq::detail::ATOMIC_32_LOAD_STORE_LOCK_FREE,
+        "IsrByteStream needs lock-free 32-bit atomic loads and stores");
 
 public:
+    /// @param name what its overflow reports carry (`ErrorEvent::name`),
+    /// normally the owning transport's. Not copied: a string literal.
+    explicit IsrByteStream(const char* name = nullptr) : m_name(name) {}
+
     /// Add one received byte. Interrupt-safe; one producer only.
     void PutFromIsr(uint8_t b)
     {
@@ -63,6 +72,7 @@ public:
     /// @return the number of bytes read, 0 if none arrived in time
     int Read(uint8_t* buf, size_t len, dmq::Duration timeout)
     {
+        ReportOverflows();
         if (len == 0)
             return 0;
         // Clock::now() + Duration::max() would overflow: cap "forever" at 1000
@@ -105,13 +115,38 @@ public:
     /// Bytes dropped because the ring was full.
     uint32_t GetOverflowCount() const { return m_overflows.load(std::memory_order_relaxed); }
 
+    /// The name its overflow reports carry (`ErrorEvent::name`), normally the
+    /// owning transport's. Not copied: a string literal, or one that outlives this.
+    void SetName(const char* name) { m_name = name; }
+
 private:
+    // Reader side: report bytes the interrupt dropped since the last call
+    void ReportOverflows()
+    {
+        const uint32_t overflows = m_overflows.load(std::memory_order_relaxed);
+        if (overflows != m_overflowsReported) {
+            const uint32_t delta = overflows - m_overflowsReported;
+            const bool first = (m_overflowsReported == 0);
+            m_overflowsReported = overflows;
+            // Logged once: the hook gets every report
+            if (first) {
+                DMQ_LOG_WRN(m_name ? m_name : "IsrByteStream",
+                            "receive ring full: %u byte(s) dropped (DMQ_UART_RX_RING_SIZE too small?)",
+                            static_cast<unsigned>(delta));
+            }
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_OVERFLOW,
+                             static_cast<int>(delta), 0, 0, m_name ? m_name : "IsrByteStream");
+        }
+    }
+
     void Push(uint8_t b)
     {
         const uint32_t head = m_head.load(std::memory_order_relaxed);
         const uint32_t tail = m_tail.load(std::memory_order_acquire);
         if (head - tail >= RingSize) {
-            m_overflows.fetch_add(1, std::memory_order_relaxed);
+            // Single producer only: plain load+store avoids atomic RMW (fetch_add)
+            // so Armv6-M (Cortex-M0) and ESP32-S3 PSRAM builds emit no libatomic calls.
+            m_overflows.store(m_overflows.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             return;
         }
         m_ring[head & (RingSize - 1)] = b;
@@ -123,7 +158,7 @@ private:
         const uint32_t tail = m_tail.load(std::memory_order_relaxed);
         const uint32_t head = m_head.load(std::memory_order_acquire);
         size_t n = 0;
-        while (n < len && tail + n != head) {
+        while (n < len && static_cast<uint32_t>(tail + n) != head) {
             buf[n] = m_ring[(tail + n) & (RingSize - 1)];
             ++n;
         }
@@ -142,6 +177,8 @@ private:
     std::atomic<uint32_t> m_head{0};   ///< Written by the producer (free-running)
     std::atomic<uint32_t> m_tail{0};   ///< Written by the reader (free-running)
     std::atomic<uint32_t> m_overflows{0};
+    uint32_t m_overflowsReported = 0;  ///< m_overflows at the last report (reader only)
+    const char* m_name = nullptr;
 #if defined(DMQ_HAS_SEMAPHORE)
     dmq::Semaphore m_dataReady;
 #endif

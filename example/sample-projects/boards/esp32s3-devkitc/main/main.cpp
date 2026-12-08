@@ -28,7 +28,7 @@
 /// Timer::ProcessTimers() runs every 10 ms in the FreeRTOS timer service task.
 /// See README.md for building, flashing and the board's pins.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "EspTests.h"
 
 #include "sdkconfig.h"
@@ -275,6 +275,7 @@ void PrintBoard()
 
 extern "C" void app_main(void)
 {
+    dmq::Init();
     PrintBoard();
 
     TimerHandle_t timer = xTimerCreate("DmqTimers", pdMS_TO_TICKS(10), pdTRUE, nullptr,

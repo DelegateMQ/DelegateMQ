@@ -11,7 +11,7 @@
 /// kernel to boot and no "persistent OS" to keep alive afterward: main()
 /// runs the test sequence and returns normally, like any other Unix process.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdio>
 #include <cstdlib>
 #include <functional>

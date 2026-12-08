@@ -7,8 +7,8 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 // ---------------------------------------------------------------------------
 // Message types

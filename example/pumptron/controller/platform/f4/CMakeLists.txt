@@ -76,6 +76,7 @@ set(DMQ_UTIL       "ON")
 set(FREERTOS_PORT_DIR "GCC/ARM_CM4F")
 set(FREERTOS_HEAP     "heap_4")
 include("${DMQ_REPO_DIR}/src/delegate-mq/DelegateMQ.cmake")
+dmq_enable_libstdcxx_atomics()
 
 # --- STM32Cube HAL + Discovery BSP ---
 file(GLOB HAL_SOURCES "${STM32_REPO}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal*.c")
@@ -163,3 +164,4 @@ add_custom_command(TARGET pumptron_f4 POST_BUILD
     COMMAND ${CMAKE_SIZE} $<TARGET_FILE:pumptron_f4>
     COMMENT "Creating pumptron_f4.hex / .bin"
 )
+dmq_check_atomic_shared_ptr(pumptron_f4)

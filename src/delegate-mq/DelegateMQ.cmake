@@ -2,7 +2,9 @@
 #
 # This module sets the following variables in your project:
 #
-#   DMQ_INCLUDE_DIR - the directory containing DelegateMQ headers.
+#   DMQ_INCLUDE_DIR - the include root: src/, the folder holding delegate-mq/.
+#                     Code includes "delegate-mq/DelegateMQ.h" and the like.
+#   DMQ_ROOT_DIR    - src/delegate-mq itself (sources, CMake modules).
 #   DMQ_LIB_SOURCES - the core DelegateMQ delegate library files.
 #   DMQ_PORT_SOURCES - the predefined supporting source code files 
 #   based on the DMQ build options.
@@ -50,7 +52,12 @@ set(DMQ_COMPILE_DEFINITIONS "")
 set(DMQ_COMPILE_OPTIONS "")
 
 set_and_check(DMQ_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}")
-set_and_check(DMQ_INCLUDE_DIR "${DMQ_ROOT_DIR}")
+# Includes carry the library's folder name ("delegate-mq/delegate/Delegate.h"),
+# so the include root is the folder above it, and the generic folder names
+# under it (delegate/, extras/, port/) can't collide with an app's own headers.
+get_filename_component(_dmq_include_dir "${DMQ_ROOT_DIR}" DIRECTORY)
+set_and_check(DMQ_INCLUDE_DIR "${_dmq_include_dir}")
+set_and_check(DMQ_LIBSTDCXX_SHIM_DIR "${DMQ_ROOT_DIR}/port/os/common/libstdcxx")
 
 # DMQ_DEPS_DIR: third-party repos fetched by 01_fetch_repos.py
 check("${DMQ_ROOT_DIR}/DepsDir.cmake")

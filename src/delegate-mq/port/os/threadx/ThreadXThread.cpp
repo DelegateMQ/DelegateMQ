@@ -1,13 +1,13 @@
 // Compiles to nothing unless DMQ_THREAD_THREADX is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_THREADX)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "ThreadXThread.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/ThreadHooks.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <cstdio>
 #include <stdexcept>
 #include <cstring> // for memset
@@ -58,7 +58,7 @@ ThreadXThread::ThreadXThread(const char* threadName, size_t maxQueueSize, FullPo
     memset(&m_startSem, 0, sizeof(m_startSem));
 
 #if defined(DMQ_DATABUS_TOOLS)
-    tx_mutex_create(&m_statMutex, (CHAR*)"StatMutex", TX_NO_INHERIT);
+    tx_mutex_create(&m_statMutex, const_cast<CHAR*>("StatMutex"), TX_NO_INHERIT);
 #endif
 
     // Default Priority
@@ -126,13 +126,14 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
         m_watchdogTimeout.store(WatchdogMs(watchdogTimeout.value_or(dmq::Duration(0))));
         m_discard.store(false);
+        m_discardedAtExit = 0;
 
         // 0. Create Synchronization Semaphore (Critical for cleanup)
         if (m_exitSem.tx_semaphore_id == 0) {
-            tx_semaphore_create(&m_exitSem, (CHAR*)"ExitSem", 0);
+            tx_semaphore_create(&m_exitSem, const_cast<CHAR*>("ExitSem"), 0);
         }
         if (m_startSem.tx_semaphore_id == 0) {
-            tx_semaphore_create(&m_startSem, (CHAR*)"StartSem", 0);
+            tx_semaphore_create(&m_startSem, const_cast<CHAR*>("StartSem"), 0);
         }
 
         // Called from a thread, CreateThread() waits for the start handler. From
@@ -161,7 +162,7 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             BAD_ALLOC();
 
         UINT ret = tx_thread_create(&m_thread,
-                               (CHAR*)THREAD_NAME.c_str(),
+                               const_cast<CHAR*>(THREAD_NAME.c_str()),
                                &ThreadXThread::Process,
                                0, // Unused: see GetInstanceRegistry()
                                m_stackMemory.get(),
@@ -233,15 +234,22 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void ThreadXThread::SetThreadPriority(UINT priority)
+bool ThreadXThread::SetThreadPriority(UINT priority)
 {
-    m_priority = priority;
-
-    // If the thread is already running, update it live
+    // If the thread is already running, update it live. m_priority changes
+    // only once the kernel accepts the value: GetThreadPriority() and a later
+    // CreateThread() must not see a rejected one.
     if (m_thread.tx_thread_id != 0) {
         UINT oldPriority;
-        tx_thread_priority_change(&m_thread, m_priority, &oldPriority);
+        const UINT status = tx_thread_priority_change(&m_thread, priority, &oldPriority);
+        if (status != TX_SUCCESS) {
+            DMQ_LOG_WRN("ThreadXThread", "%s: priority %u rejected (status %u)",
+                THREAD_NAME.c_str(), static_cast<unsigned>(priority), static_cast<unsigned>(status));
+            return false;
+        }
     }
+    m_priority = priority;
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -252,8 +260,7 @@ bool ThreadXThread::SetPriority(ThreadPriority band, int step)
     // 0 is most urgent: IDLE at TX_MAX_PRIORITIES - 1, TIME_CRITICAL at 0
     const int least = static_cast<int>(TX_MAX_PRIORITIES) - 1;
     const auto bands = detail::SpreadPriorityBands(least, least / 2, 0);
-    SetThreadPriority(static_cast<UINT>(detail::PriorityToNative(bands, band, step)));
-    return true;
+    return SetThreadPriority(static_cast<UINT>(detail::PriorityToNative(bands, band, step)));
 }
 
 //----------------------------------------------------------------------------
@@ -360,7 +367,8 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         tx_thread_terminate(&m_thread);
         tx_thread_delete(&m_thread);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Remove the registry entry before clearing/reusing the control block
@@ -451,7 +459,10 @@ void ThreadXThread::Sleep(dmq::Duration timeout) {
 bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     // Safety check if queue is valid
-    if (!m_queue.IsCreated()) return false;
+    if (!m_queue.IsCreated()) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // Allocate message container
     ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(MSG_DISPATCH_DELEGATE, msg);
@@ -463,9 +474,10 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
     // Compute wait option based on policy.
     ULONG wait_option;
-    if (FULL_POLICY == FullPolicy::TIMEOUT)
-        wait_option = (static_cast<ULONG>(std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count()) * TX_TIMER_TICKS_PER_SECOND) / 1000;
-    else
+    if (FULL_POLICY == FullPolicy::TIMEOUT) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count();
+        wait_option = (ms <= 0) ? TX_NO_WAIT : static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
+    } else
         wait_option = TX_NO_WAIT;  // DROP and FAULT: non-blocking
 
     // URGENT routes to its own lane (drained before NORMAL), preserving
@@ -480,11 +492,15 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         } else { // DROP
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         }
         delete threadMsg; // Failed to enqueue, prevent leak
         return false;
@@ -581,8 +597,8 @@ void ThreadXThread::WatchdogCheckAll()
 //----------------------------------------------------------------------------
 dmq::xmap<TX_THREAD*, ThreadXThread*>& ThreadXThread::GetInstanceRegistry()
 {
-    static dmq::xmap<TX_THREAD*, ThreadXThread*> registry;
-    return registry;
+    static dmq::detail::Immortal<dmq::xmap<TX_THREAD*, ThreadXThread*>> s_registry;
+    return s_registry.Get();
 }
 
 //----------------------------------------------------------------------------
@@ -590,10 +606,8 @@ dmq::xmap<TX_THREAD*, ThreadXThread*>& ThreadXThread::GetInstanceRegistry()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& ThreadXThread::GetInstanceRegistryLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 //----------------------------------------------------------------------------
@@ -610,10 +624,8 @@ ThreadXThread*& ThreadXThread::GetWatchdogHead()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& ThreadXThread::GetWatchdogLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 //----------------------------------------------------------------------------
@@ -677,14 +689,19 @@ void ThreadXThread::Run()
         ULONG waitOption = TX_WAIT_FOREVER;
         if (timeout.count() > 0)
         {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-            waitOption = (static_cast<ULONG>(ms / dmq::WATCHDOG_HEARTBEAT_DIVISOR) * TX_TIMER_TICKS_PER_SECOND) / 1000;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
+            const auto hbMs = ms / dmq::WATCHDOG_HEARTBEAT_DIVISOR;
+            waitOption = (hbMs > 0)
+                ? static_cast<ULONG>((static_cast<uint64_t>(hbMs) * TX_TIMER_TICKS_PER_SECOND) / 1000u)
+                : 0;
             if (waitOption == 0) waitOption = 1;
         }
         if (idle.Enabled())
         {
-            auto ms = std::chrono::ceil<std::chrono::milliseconds>(idle.WaitTime(dmq::Duration(-1))).count();
-            ULONG idleTicks = (static_cast<ULONG>(ms) * TX_TIMER_TICKS_PER_SECOND + 999) / 1000;
+            const auto ms = std::chrono::ceil<std::chrono::milliseconds>(idle.WaitTime(dmq::Duration(-1))).count();
+            ULONG idleTicks = (ms > 0)
+                ? static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND + 999u) / 1000u)
+                : 0;
             if (idleTicks < waitOption) waitOption = idleTicks;
         }
 
@@ -712,6 +729,7 @@ void ThreadXThread::Run()
         {
             // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
             CancelThreadMsg(*msg);
+            m_discardedAtExit = m_discardedAtExit + 1;
         }
         else if (msgId == MSG_DISPATCH_DELEGATE)
         {
@@ -793,6 +811,10 @@ void ThreadXThread::Run()
 
         // Any message restarts the idle countdown
         idle.Restart();
+        // A queue that never empties mustn't starve the idle handler. It may
+        // exit this thread: leave without touching 'this', as after Run()
+        if (!m_exit.load() && idle.RunIfStarved() && selfExit)
+            return;
     }
 
     // Run the exit handler before signalling ExitThread(), so it returns only after it
@@ -821,22 +843,22 @@ ThreadXThread::ThreadStats ThreadXThread::SnapshotStats()
     stats.queue_size_limit = m_queueSize;
     
     if (m_latencyCountWindow > 0) {
-        stats.latency_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count() / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
+        stats.latency_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count()) / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
     } else {
         stats.latency_avg_ms = 0.0f;
     }
 
-    stats.latency_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count() / 1000.0f;
-    stats.latency_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count() / 1000.0f;
+    stats.latency_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count()) / 1000.0f;
+    stats.latency_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count()) / 1000.0f;
 
     if (m_invokeCountWindow > 0) {
-        stats.invoke_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count() / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
+        stats.invoke_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count()) / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
     } else {
         stats.invoke_avg_ms = 0.0f;
     }
 
-    stats.invoke_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count() / 1000.0f;
-    stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
+    stats.invoke_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count()) / 1000.0f;
+    stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
 

@@ -17,7 +17,7 @@ This tutorial guides you through the evolution of a system using DelegateMQ. We 
 Imagine a `Motor` class. In a traditional system, you call its methods directly. With DelegateMQ, we wrap these calls in a **Delegate**.
 
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 class Motor {
 public:
@@ -130,7 +130,7 @@ OnData -= dmq::MakeDelegate(&logger, &Logger::Log, logThread);
 Timers are essential for heartbeats, watchdogs, and periodic sensor polling. DelegateMQ provides a thread-safe `dmq::util::Timer`.
 
 ```cpp
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 
 int main() {
     dmq::os::Thread logThread("LogThread");
@@ -173,7 +173,7 @@ constexpr dmq::DelegateRemoteId MOTOR_SPEED_ID = 100;
 // --- Controller Node (Sender) ---
 // 1. Create a channel using a transport and a serializer, passing the remote ID
 // (e.g., dmq::transport::UdpTransport transport;
-//        dmq::serialization::msgpack::Serializer<void(int)> serializer;)
+//        dmq::serialization::Serializer<void(int)> serializer;)
 dmq::RemoteChannel<void(int)> motorChannel(transport, serializer, MOTOR_SPEED_ID);
 
 // 2. Send the command across the wire
@@ -197,7 +197,7 @@ dispatcher.Start();  // incoming MOTOR_SPEED_ID messages now invoke Motor::SetSp
 ```
 
 ### Catching Errors
-A remote call can fail where a local one can't: the serializer can fail, a frame can arrive corrupt, or the message ID can have no receiver. These errors don't throw. Each is reported as a `dmq::DelegateError` to an error handler, so register one on each side.
+A remote call can fail where a local one can't: the serializer can fail, a frame can arrive corrupt, or the message ID can have no receiver. On builds with C++ exceptions enabled, an unhandled error on a `RemoteChannel` / `DelegateRemote` throws `std::runtime_error` (on `DMQ_ASSERTS` / `-fno-exceptions` builds it is recorded in `GetError()` instead). Registering a per-channel error handler suppresses the throw and reports each failure as a `dmq::DelegateError` (and `dmq::SetErrorHandler()` can also observe all recoverable library errors globally):
 
 ```cpp
 // Sender: catch errors raised while sending on this channel
@@ -248,6 +248,7 @@ auto errConn = dmq::databus::DataBus::SubscribeError(
 - **Keep the connection**: `SubscribeError` is `[[nodiscard]]`. If the `ScopedConnection` is discarded, the subscription ends at once and no errors are reported.
 - **Reported once**: each error is reported once per topic, so a fault inside a fast publish loop doesn't flood the handler. Call `DataBus::EnableContinuousErrors(true)` to report every occurrence.
 - **Per node**: `Participant::SubscribeError` catches errors for a single remote node only.
+- **Process-wide hook**: `dmq::SetErrorHandler(&fn)` (`extras/util/Error.h`) observes recoverable runtime errors across DelegateMQ subsystems (DataBus, RPC, framing/SHM transports, reliability, thread queue drops, timers, and reporters) through one POD `dmq::ErrorEvent`, firing alongside `SubscribeError`.
 - **Hard faults**: a programming error, such as `ERR_TYPE_MISMATCH` or `ERR_CAPACITY_EXCEEDED`, is reported to `SubscribeError` first and then faults (assert or exception), so the handler gets one last diagnostic.
 
 ---

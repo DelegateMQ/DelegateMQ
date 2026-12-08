@@ -8,9 +8,9 @@
  * here differs. See main.cpp for the FreeRTOS version of this same glue.
  */
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "system/System.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include "tx_api.h"
 #include <cstdio>
 
@@ -36,21 +36,27 @@ static UCHAR g_watchdogStack[WATCHDOG_STACK_SIZE];
 // ---------------------------------------------------------------------------
 
 static void OnUnhandledTopic(const dmq::xstring& topic) {
-    printf("CONTROLLER WARNING: Unhandled topic: %s\n", topic.c_str());
+    DMQ_LOG_WRN("Controller", "unhandled topic: %s", topic.c_str());
 }
 
-static void OnTechnicalError(const dmq::xstring& topic, dmq::DelegateError error) {
-    printf("CONTROLLER ERROR: Technical failure on topic: %s, Error: %d\n", topic.c_str(), (int)error);
+static void OnDmqError(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+        e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    DMQ_LOG_ERR("DmqErr", "[Controller] %s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
 }
 
 static void ControllerThreadEntry(ULONG) {
+    dmq::SetErrorHandler(&OnDmqError);
     cellutron::System::GetInstance().Initialize();
 
     // Catch unhandled topics (sent but no subscribers)
     static auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(dmq::MakeDelegate(&OnUnhandledTopic));
-
-    // Catch technical errors (e.g. serialization failures)
-    static auto errorConn = dmq::databus::DataBus::SubscribeError(dmq::MakeDelegate(&OnTechnicalError));
 
     for (;;) {
         cellutron::System::GetInstance().Tick(100);

@@ -30,7 +30,7 @@
 /// superior for embedded systems where the system heap is slow, non-deterministic,
 /// or prone to fragmentation over long uptimes.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <vector>
 #include <thread>

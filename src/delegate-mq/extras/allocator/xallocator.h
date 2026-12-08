@@ -1,5 +1,5 @@
-#ifndef _XALLOCATOR_H
-#define _XALLOCATOR_H
+#ifndef DMQ_XALLOCATOR_H
+#define DMQ_XALLOCATOR_H
 
 #include <cstdint>
 #include <stddef.h>
@@ -9,6 +9,7 @@
 // David Lafreniere
 
 #ifdef __cplusplus
+#include "delegate-mq/delegate/DelegateSelect.h"
 // Define AUTOMATIC_XALLOCATOR_INIT_DESTROY to automatically call xalloc_init() and
 // xalloc_destroy() when using xallocator in C++ projects. On embedded systems that
 // never exit, you can save 1-byte of RAM storage per translation unit by undefining
@@ -30,7 +31,12 @@ public:
 	XallocInitDestroy();
 	~XallocInitDestroy();
 private:
+#if defined(DMQ_THREAD_NONE)
+	// Bare-metal single-threaded static init: plain int32_t avoids libatomic RMW on Cortex-M0
+	static int32_t refCount;
+#else
 	static std::atomic<int32_t> refCount;
+#endif
 };
 } // namespace dmq
 static dmq::XallocInitDestroy xallocInitDestroy;
@@ -148,7 +154,7 @@ void xalloc_print_pool_config();
     //
     //   // GOOD: Allocates fixed-block memory (Uses XALLOCATOR)
     //   std::shared_ptr<MyMsg> msg(new MyMsg());
-    #include "delegate/DelegateOpt.h"
+    #include "delegate-mq/delegate/DelegateOpt.h"
     #define XALLOCATOR \
         public: \
             void* operator new(size_t size) { \
@@ -180,6 +186,12 @@ void xalloc_print_pool_config();
 
 #ifdef __cplusplus 
 }
+
+namespace dmq::detail {
+/// Initialize xallocator pools (if static) and its internal mutex.
+/// Called by dmq::Init(); must run after RTOS kernel init.
+void InitXallocator();
+} // namespace dmq::detail
 #endif
 
 #endif 

@@ -7,16 +7,12 @@
 ///
 /// @brief Data classes sent by remote delegate, serialized with Cereal.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cereal/types/vector.hpp>
 #include <cereal/types/string.hpp>
 #include <cereal/archives/binary.hpp>
 #include <string>
 #include <vector>
-
-/// The serializer class for a remote delegate signature
-template <class Sig>
-using SampleSerializer = dmq::serialization::cereal::Serializer<Sig>;
 
 /// 1: the remote delegate takes two arguments, void(Data&, DataAux&)
 #define SAMPLE_AUX 1

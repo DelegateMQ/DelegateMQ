@@ -45,7 +45,7 @@
 #error "LinuxShmTransport.h is for Linux; on Windows use Win32ShmTransport.h"
 #endif
 
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include <atomic>
 #include <cerrno>
 #include <chrono>

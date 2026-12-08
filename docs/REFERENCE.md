@@ -6,7 +6,7 @@ One-page map of everything in DelegateMQ: what each type does, where it lives, a
 - For build setup and CMake / `DelegateMQConfig.h` options, see [BUILD.md](BUILD.md).
 - For application rules (ownership, threads, shutdown order), see [APP-GUIDE.md](APP-GUIDE.md).
 
-Include `"DelegateMQ.h"` to get everything enabled by your build options. Headers marked **explicit include** below are included directly on demand (so they don't pull in unused code or dependencies).
+Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build options. Header paths below are under `delegate-mq/` (include `"delegate-mq/extras/util/Timer.h"`, with `src` on the include path). Headers marked **explicit include** below are included directly on demand (so they don't pull in unused code or dependencies).
 
 ---
 
@@ -30,12 +30,15 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | :--- | :--- | :--- | :--- |
 | `Thread` / `IThread` | `dmq::os` / `dmq` | Active-object worker thread with priority queues (`Priority::NORMAL`/`URGENT`), optional watchdog, stack high-water mark, idle handler, and custom `IThread` hook | Thread ports (`DMQ_THREAD_*`) |
 | `AsyncInvoke(...)` | `dmq::util` | One-line fire-and-forget or blocking cross-thread invocation without storing a delegate | Thread ports |
+| `ReplyToCaller<void(Args...)>` + `ReplyScope` + `AsyncRequest(...)` | `dmq::util` | Non-blocking C++17 cross-thread request/response with no C++20 coroutines: captures caller `IThread` via `ThisThread::GetCurrent()`, bounces replies back automatically, and cancels pending replies safely via RAII `ReplyScope` | Thread ports (`DelegateMQ.h`) |
 | `ThisThread::GetCurrent()` | `dmq` | Returns the running thread's `IThread*` (for reply-to-caller and `co_await` resume) | Thread ports |
 | `FullPolicy` (`FAULT`, `DROP`, `TIMEOUT`) | `dmq::os` | Queue-full backpressure policy per thread, with `SetDroppedHandler()` | Thread ports |
 | `ExitPolicy` (`DRAIN`, `DISCARD`) | `dmq::os` | Shutdown queue policy passed to `Thread::ExitThread()` | Thread ports |
 | `StartGate` | `dmq::os` | Holds created threads at a barrier until wiring is complete, then `Open()` releases all at once | `DMQ_HAS_START_GATE` (thread ports) |
 | `ThreadPriority` | `dmq::os` | Portable 7-band priority enum (`SetPriority(band, step)`) mapped onto each RTOS | Thread ports |
 | `Timer` + `MakeTimerDelegate(...)` | `dmq::util` | Periodic/one-shot timer driven by `Timer::ProcessTimers()`; `MakeTimerDelegate` caps in-flight ticks to 1 | `Timer` always (incl. bare metal); `MakeTimerDelegate` on thread ports |
+| `LatestDelegate<void(T)>` + `MakeLatestDelegate(...)` | `dmq::util` | Latest-value-only (`KEEP_LAST(1)`) coalescing async delegate: max 1 wake-up in flight, overwrites undelivered values (counted via `GetOverwrittenCount()`), rejects pointer/mutable-ref args at compile time | Thread ports (`DelegateMQ.h`) |
+| `TickSupervisor` | `dmq::util` | Reports a timer tick that stopped arriving (`TIMER/NOT_DRIVEN`, after `DMQ_TIMER_STALL_TIMEOUT`); `NetworkNode` and `LinkNode` run one on their thread's idle handler | Thread ports (**explicit include:** `extras/util/TickSupervisor.h`) |
 | `OneShotTimer` | `dmq::util` | Single-member thread-affine one-shot timer for debounce and timeouts; generation-checked so `Stop()` suppresses queued expiries | Thread ports |
 | `IsrDelegate<Sig>` + `IsrDelegates` | `dmq::util` | Lock-free/critical-section ISR-to-thread (or bare-metal main loop) post queue with drop counting | Always (incl. bare metal) |
 | `SpscRing<T, N>` | `dmq::util` | Lock-free single-producer/single-consumer ring (`Push`/`PushN`/`Pop`/`PopN`, drop counter); plain 32-bit atomics only (Cortex-M0 & RV32 safe) | Always (incl. bare metal) |
@@ -50,14 +53,17 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 | :--- | :--- | :--- | :--- |
 | `RemoteChannel<Sig>` | `dmq` | Aggregates `Dispatcher`, `ISerializer`, and `ByteWriter`/`ByteReader` for one remote call signature | Any `DMQ_TRANSPORT_*` |
 | `RemoteDispatcher` | `dmq::rpc` | Owns a receive thread/loop, routes incoming frames by `DelegateRemoteId`, integrates `RetryMonitor` | Thread ports |
-| `DataBus` + `QoS` | `dmq::databus` | Process-wide typed topic pub/sub (`Publish`/`Subscribe`/`SubscribeError`); QoS: Last Value Cache, Lifespan, Min Separation | `DMQ_DATABUS` (default ON on desktop, opt-in on RTOS/bare metal) |
-| `Participant` | `dmq::databus` | Bridges local `DataBus` topics over any `ITransport` with duplicate detection (`DMQ_SEQ_HISTORY_SIZE`) and `Delivery::LOCAL`/`RELAY` | `DMQ_DATABUS` |
-| `NetworkNode<Transport>` | `dmq::databus` | Complete UDP/network DataBus node with multi-peer management, reliability, health signals, and `Services()` | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/NetworkNode.h`) |
+| `DataBus` + `QoS` | `dmq::databus` | Process-wide typed topic pub/sub (`Publish`/`Subscribe`/`SubscribeLatest`/`SubscribeFilter`/`SubscribeError`/`ForwardParticipantErrors`); QoS: Last Value Cache, Lifespan, Min Separation | `DMQ_DATABUS` (default ON on desktop, opt-in on RTOS/bare metal) |
+| `Participant` | `dmq::databus` | Bridges local `DataBus` topics over any `ITransport` with duplicate detection (`DMQ_SEQ_HISTORY_SIZE`), `Delivery::LOCAL`/`RELAY`, and `SetStopping()` for clean shutdown | `DMQ_DATABUS` |
+| `NetworkNode<Transport>` | `dmq::databus` | Complete UDP/network DataBus node with dynamic peer management (`bool AddPeer()`, `bool RemovePeer()`, `GetPeerCount()`), reliability, health signals (`OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`, `OnDuplicateDropped`), and `Services()` | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/NetworkNode.h`) |
+| `LinkNode<Transport>` | `dmq::databus` | Restartable single-peer full-duplex DataBus node for UART, shared-memory, or RPMsg transports implementing `SetTransportMonitor()` + `Close()` (`RecvMode::INTERNAL_THREAD` or `EXTERNAL_POLL` / `Poll()`, `IsRunning()`, same `Send()`/`Receive()`/`Services()` and health signals as `NetworkNode`, plus `OnSendDropped`) | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/LinkNode.h`) |
 | `ServiceLink` + `RequestResult<T>` | `dmq::databus` | Confirmed request/reply RPC sharing a `Participant` link (`Request` blocking, `RequestAsync` non-blocking, `Serve`, `RequestStatus`) | `DMQ_DATABUS` + thread ports |
 | `DeadlineSubscription<T>` | `dmq::databus` | Detects silent/stalled DataBus publishers via `Timer` | `DMQ_DATABUS` |
 | `ReliableTransport` + `RetryMonitor` + `TransportMonitor` | `dmq::util` | Adds sequence numbers, ACK tracking, timeouts, and bounded retries over unreliable transports (UDP, UART, SHM) | Thread ports |
-| `ShmRingTransport<Slots, MaxPayload>` | `dmq::transport` | Header-only lock-free dual-ring shared-memory `ITransport` for dual-core AMP MCUs (`IShmSignal` doorbell) or IPC (`Win32ShmTransport` / `LinuxShmTransport`) | **Explicit include:** `port/transport/shm-ring/ShmRingTransport.h` |
+| `ShmRingTransport<Slots, MaxPayload>` + `Stm32HsemSignal` | `dmq::transport` | Header-only lock-free dual-ring shared-memory `ITransport` for dual-core AMP MCUs (`IShmSignal` doorbell, incl. hardware-verified `Stm32HsemSignal` for STM32H7) or IPC (`Win32ShmTransport` / `LinuxShmTransport`) | **Explicit include:** `port/transport/shm-ring/ShmRingTransport.h`, `Stm32HsemSignal.h` |
+| `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` | `dmq::transport` | Header-only RPMsg `ITransport` pair for Linux (Cortex-A `/dev/rpmsgX`) <-> MCU (Cortex-M OpenAMP `rpmsg_endpoint`) AMP SoCs *(unit-tested; not yet hardware-validated)* | **Explicit include:** `port/transport/openamp-rpmsg/OpenAmpRpmsgTransport.h`, `port/transport/linux-rpmsg/LinuxRpmsgTransport.h` |
 | `FramedStreamTransport` | `dmq::transport` | Length + CRC-16 framing over any byte stream (base for `SerialTransport` and `Stm32UartTransport`) | **Explicit include:** `port/transport/framed-stream/FramedStreamTransport.h` |
+| `Serializer<Sig>` | `dmq::serialization` | Active serializer alias selected by `DMQ_SERIALIZE_*` (e.g. built-in `serializer::Serializer`, `msgpack::Serializer`, `cereal::Serializer`, `bitsery::Serializer`, `rapidjson::Serializer`) | Any `DMQ_SERIALIZE_*` (except `NONE`) |
 | `raw::Serializer<Sig>` | `dmq::serialization::raw` | Zero-dependency raw byte copy serializer for trivially copyable types when both peers share an ABI | Always (`DelegateMQ.h`) |
 
 ---
@@ -66,6 +72,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 
 | Feature / Macro | What it does | Availability |
 | :--- | :--- | :--- |
+| `dmq::Init()` | Optional, idempotent startup initializer that eagerly constructs all enabled library singletons and internal locks (`xallocator`, `Timer`, `IsrDelegates`, `Thread`, `DataBus`, `ThreadMonitor`) after RTOS kernel init | Always (`DelegateMQ.h`) |
 | `DMQ_ALLOCATOR` (`xallocator`, `XALLOCATOR`, `xmap`, `xlist`, `xstring`, `xmake_shared`) | Fixed-block pool allocator replacing system heap for all library containers and messages; eliminates fragmentation | Opt-in (`-DDMQ_ALLOCATOR=ON`) |
 | `DMQ_XALLOCATOR_STATIC_POOLS` + `DMQ_XALLOC_POOL_*` | Places every allocator pool in static `.bss` (zero heap calls after startup; size pools with `xalloc_print_pool_config()`) | With `DMQ_ALLOCATOR` |
 | `Thread::SetStackMem()` / `SetQueueMem()` | Static task stacks and queues (FreeRTOS / CMSIS-RTOS2; allows `configSUPPORT_DYNAMIC_ALLOCATION = 0`) | FreeRTOS, CMSIS-RTOS2 |
@@ -80,6 +87,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 
 | Component | Header / Binary | What it does |
 | :--- | :--- | :--- |
+| `SetErrorHandler()` / `ReportError()` / `ErrorEvent` | `extras/util/Error.h` (via `DelegateOpt.h`) | Global recoverable error hook with no subsystem dependencies (`ErrorSource`, `ErrorSourceName()`, `GetErrorHandler()`, `GetErrorSkippedCount()`, `ReliabilityError`, `ThreadError`, `TimerError`, `ReporterError`); fires unlatched outside locks alongside local signals |
 | `DMQ_LOG_ERR/WRN/INF/DBG` + `SetLogHandler()` | `extras/util/Log.h` (via `DelegateOpt.h`) | Portable zero-iostream logging compiled out above `DMQ_LOG_LEVEL` |
 | `StdioSink`, `EspLogSink`, `ZephyrSink`, `NuttXSink` | **Explicit:** `extras/util/LogSinks.h` | Ready-made log sinks for stdio, ESP-IDF, Zephyr, and NuttX |
 | `SpyReporter` + `SpyLogSink` | **Explicit:** `extras/databus/SpyReporter.h`, `SpyLogSink.h` | Streams DataBus topics and `DMQ_LOG_*` lines to `dmq-spy` (works on MCUs too) |
@@ -95,7 +103,7 @@ Include `"DelegateMQ.h"` to get everything enabled by your build options. Header
 Full selection matrices live in [CHOOSING.md](CHOOSING.md) and implementation details in [PORTING.md](PORTING.md).
 
 - **OS / Threading (`DMQ_THREAD_*`):** `STDLIB`, `WIN32`, `POSIX`, `QT`, `FREERTOS`, `THREADX`, `ZEPHYR`, `CMSIS_RTOS2`, `NUTTX`, `NONE` (bare metal)
-- **Transports (`DMQ_TRANSPORT_*`):** `WIN32_UDP`, `WIN32_TCP`, `WIN32_PIPE`, `LINUX_UDP`, `LINUX_TCP`, `LINUX_UDS`, `ZEROMQ`, `NNG`, `MQTT`, `SERIAL_PORT`, `ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`, `THREADX_UDP`, `ZEPHYR_UDP`, `STM32_UART`, `NONE` — plus header-only `ShmRingTransport`, `Win32ShmTransport`, `LinuxShmTransport`
+- **Transports (`DMQ_TRANSPORT_*`):** `WIN32_UDP`, `WIN32_TCP`, `WIN32_PIPE`, `LINUX_UDP`, `LINUX_TCP`, `LINUX_UDS`, `ZEROMQ`, `NNG`, `MQTT`, `SERIAL_PORT`, `ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`, `ARM_LWIP_TCP`, `THREADX_UDP`, `THREADX_TCP`, `ZEPHYR_UDP`, `ZEPHYR_TCP`, `STM32_UART`, `NONE` — plus header-only `ShmRingTransport` (`Stm32HsemSignal`), `Win32ShmTransport`, `LinuxShmTransport`, `OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`
 - **Serializers (`DMQ_SERIALIZE_*`):** `SERIALIZE` (built-in), `MSGPACK`, `RAPIDJSON`, `CEREAL`, `BITSERY`, `NONE` — plus always-available `raw::Serializer`
 
 ---
@@ -112,11 +120,15 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_SIGNAL_SBO_COUNT` | `8` | Max subscribers per `Signal` for allocation-free emit |
 | `DMQ_MAX_MESSAGE_SIZE` | `65535` (`4096` w/ allocator) | Max serialized payload size in `ByteWriter` |
 | `DMQ_MAX_PARTICIPANTS` | `8` | Fixed DataBus remote participant table capacity |
-| `DMQ_NETWORK_NODE_MAX_PEERS` / `_TOPICS` | `4` / `16` | Fixed per-`NetworkNode` peer and topic capacities |
+| `DMQ_NETWORK_NODE_MAX_PEERS` / `_TOPICS` | `4` / `16` | Fixed per-`NetworkNode` peer and per-node topic capacities |
+| `DMQ_NETWORK_NODE_MONITOR_PERIOD_MS` | `100` | `NetworkNode` retry-monitor sweep interval (ms) |
+| `DMQ_LINK_NODE_MONITOR_PERIOD_MS` / `_RECV_POLL_PERIOD_MS` | `100` / `5` | `LinkNode` default monitor sweep and `INTERNAL_THREAD` poll intervals (ms) |
 | `DMQ_SERVICE_MAX_PENDING` / `_SERVICES` / `_ROUTES` | `8` / `8` / `4` | Fixed `ServiceLink` table capacities |
 | `DMQ_SHM_SLOT_COUNT` / `_MAX_PAYLOAD` | `16` / `256` | `ShmRingTransport` ring depth and slot payload bytes |
+| `DMQ_RPMSG_MAX_PAYLOAD` / `_RX_SLOTS` | `486` / `16` | `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` max payload (512 - 16 - 10) and MCU RX ring depth |
 | `DMQ_UART_RX_RING_SIZE` / `_MAX_PAYLOAD` | `1024` / `512` | Framed UART/serial RX ring and max frame payload |
 | `DMQ_RETRY_MONITOR_MAX_RETRIES` / `DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC` | `3` / `2` | Default reliable-delivery retry count and ACK timeout (s) |
 | `DMQ_LOG_LEVEL` / `DMQ_LOG_LINE_SIZE` | `3` (INF) / `128` | Compiled-in log verbosity (0–4) and stack line buffer |
 | `DMQ_MAX_WATCHDOG_THREADS` | `16` | Max threads registered for `WatchdogCheckAll()` |
+| `DMQ_REPLY_SCOPE_MAX_THREADS` | `8` | Max distinct threads simultaneously active on one `ReplyScope` |
 | `DMQ_NODE_ID` | `0` | Node ID (1–255) stamped into `DmqHeader` for multi-node duplicate filtering & `ServiceLink` routing |

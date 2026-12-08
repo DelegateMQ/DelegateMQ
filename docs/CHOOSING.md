@@ -32,17 +32,20 @@ How messages cross between processes and processors. Not needed between threads 
 | :--- | :--- | :--- |
 | Threads in one process | none | Async delegates and the DataBus |
 | Processes on one machine | Named pipe (`WIN32_PIPE`), Unix socket (`LINUX_UDS`), or shared memory (`Win32ShmTransport`, `LinuxShmTransport`) | Shared memory is the fastest; both sides must use the same `DMQ_SHM_SLOT_COUNT` and `DMQ_SHM_MAX_PAYLOAD`. Pair it with `raw::Serializer` when both sides are the same build. Sample: [transport/shm-ring](../example/sample-projects/transport/shm-ring/README.md) |
-| Cores of a dual-core MCU (AMP) | `ShmRingTransport` | No OS calls; you supply the chip's wake-up (`IShmSignal`), the linker placement and cache setup |
+| Cores of a dual-core MCU (AMP) | `ShmRingTransport` | No OS calls; uses an `IShmSignal` doorbell (`Stm32HsemSignal` is built in for STM32H7; supply your own on other chips) plus linker placement and cache setup |
+| Linux (Cortex-A) ⇄ MCU (Cortex-M) AMP | `OpenAmpRpmsgTransport` (MCU) + `LinuxRpmsgTransport` (Linux `/dev/rpmsgX`) | Header-only RPMsg pair; unit-tested with mock/socketpair, not yet hardware-validated |
 | Ethernet or Wi-Fi, desktop | UDP (`WIN32_UDP`, `LINUX_UDP`), TCP (`WIN32_TCP`, `LINUX_TCP`) | TCP for reliable, ordered delivery with no retry layer. UDP for low latency or multicast, with `ReliableTransport` for ACK and retry where needed |
-| Ethernet or Wi-Fi, MCU | lwIP (`ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`), NetX Duo (`THREADX_UDP`), Zephyr sockets (`ZEPHYR_UDP`) | lwIP also covers ESP-IDF |
-| Serial port / UART | `SERIAL_PORT` (PC, libserialport), `STM32_UART` (STM32 HAL) | Framed and CRC-checked. Another MCU's UART, USB-CDC or RS-485: a small adapter on `FramedStreamTransport` (`port/transport/framed-stream`), same frames |
+| Ethernet or Wi-Fi, MCU | UDP: lwIP (`ARM_LWIP_UDP`, `ARM_LWIP_NETCONN_UDP`), NetX Duo (`THREADX_UDP`), Zephyr sockets (`ZEPHYR_UDP`). TCP: `ARM_LWIP_TCP`, `THREADX_TCP`, `ZEPHYR_TCP` | lwIP also covers ESP-IDF. MCU TCP uses the desktop TCP wire format, so it pairs with `WIN32_TCP`/`LINUX_TCP` and `LinkNode`. Sample: [transport/tcp-mcu](../example/sample-projects/transport/tcp-mcu/README.md) (ESP32-S3 over Wi-Fi) |
+| Serial port / UART / USB-CDC / RS-485 | `SERIAL_PORT` (PC), `STM32_UART` (STM32 HAL), `Esp32UartTransport` (ESP-IDF), `ZephyrUartTransport` (Zephyr), `TinyUsbCdcTransport` / `Stm32UsbCdcTransport` / `Esp32UsbSerialJtagTransport` (USB-CDC), `Rs485Transport` (half-duplex RS-485) | All share `FramedStreamTransport` (`0xAA 0x55` sync + CRC-16 + ACKs), so PC `SerialTransport` interoperates directly with every MCU UART / USB-CDC / RS-485 adapter |
+| SPI inter-MCU / MCU ⇄ FPGA | `SpiTransport` (`port/transport/spi/SpiTransport.h`) | Coalesces each `FramedStreamTransport` frame into one contiguous SPI transfer via a 2-method `ISpiLink`; supports DMA/IRQ slave RX, IRQ-gated master polling, and `LinkNode` |
+| CAN / CAN-FD bus | `IsoTpTransport` + `SocketCanBus` (Linux) / `Stm32FdcanBus` / `Stm32BxcanBus` / `Esp32TwaiBus` | Header-only ISO 15765-2 (`SF`/`FF`/`FC`/`CF`) over Classic CAN (8 B) or CAN-FD (64 B); zero-heap, fits `LinkNode`. Sample: [transport/can-loopback](../example/sample-projects/transport/can-loopback/README.md) |
 | Through a broker, IoT | MQTT (`MQTT`) | For DataBus topics as JSON to MQTT tools (Node-RED, Grafana), see `MqttBridge` in [TOOLS.md](../tools/TOOLS.md#using-mqtt-tools) |
 | Messaging library already in use | ZeroMQ (`ZEROMQ`), NNG (`NNG`) | |
 | Anything else | your `ITransport` | `Send()` and `Receive()`; see [the transport README](../src/delegate-mq/port/transport/README.md) |
 
-The shared-memory transports have no `DMQ_TRANSPORT_*` option: include their header directly, beside whichever transport is selected (`DMQ_TRANSPORT_NONE` if there is no other).
+The shared-memory and RPMsg transports have no `DMQ_TRANSPORT_*` option: include their header directly, beside whichever transport is selected (`DMQ_TRANSPORT_NONE` if there is no other).
 
-Every transport: [port/transport/README.md](../src/delegate-mq/port/transport/README.md). Samples: [transport/](../example/sample-projects/transport/README.md).
+Every transport & side-by-side comparison: [Transport Decision Matrix](../src/delegate-mq/port/transport/README.md#decision-matrix) ([port/transport/README.md](../src/delegate-mq/port/transport/README.md)). Samples: [transport/](../example/sample-projects/transport/README.md).
 
 ## Serializer
 
@@ -57,7 +60,7 @@ How arguments become bytes for a transport. `DMQ_SERIALIZE_*` selects one; `raw:
 | Same build on both ends (cores of one chip, processes), lowest cost | `raw::Serializer` | Copies the bytes; trivially copyable types with fixed-width fields only |
 | No remote messages, only `raw::Serializer`, or your own `ISerializer` | `NONE` | Nothing selected; `raw::Serializer` is still available |
 
-Details: [port/serialize/README.md](../src/delegate-mq/port/serialize/README.md). Every serializer works with every transport: [transport/serializer](../example/sample-projects/transport/serializer/README.md) builds any pair.
+Side-by-side comparison & details: [Serializer Decision Matrix](../src/delegate-mq/port/serialize/README.md#decision-matrix) ([port/serialize/README.md](../src/delegate-mq/port/serialize/README.md)). Every serializer works with every transport: [transport/serializer](../example/sample-projects/transport/serializer/README.md) builds any pair.
 
 ## System Topology
 
@@ -65,8 +68,8 @@ How the pieces combine. Every row uses the same `Publish`/`Subscribe` (or remote
 
 | Your system | Use | Sample |
 | :--- | :--- | :--- |
-| One processor, many threads | Async delegates, signals, DataBus; no transport | [databus/local](../example/sample-projects/databus/local/README.md) |
-| Two nodes (PC ⇄ PC, PC ⇄ MCU) | DataBus with `NetworkNode` (UDP) or a `Participant` on any transport; or remote delegates (`RemoteChannel`) for point-to-point calls | [databus/basic](../example/sample-projects/databus/basic/README.md), [Pumptron](../example/pumptron/PUMPTRON.md) |
+| One processor, many threads | Async delegates, signals, DataBus (`SubscribeLatest` / `LatestDelegate` for `KEEP_LAST(1)` coalescing, `ReplyToCaller` / `AsyncRequest` for non-blocking request/response); no transport | [databus/local](../example/sample-projects/databus/local/README.md) |
+| Two nodes (PC ⇄ PC, PC ⇄ MCU) | DataBus with `NetworkNode` (UDP), `LinkNode<Transport>` (full-duplex UART, shared memory, or RPMsg), or a bare `Participant` on any transport; or remote delegates (`RemoteChannel`) for point-to-point calls | [databus/basic](../example/sample-projects/databus/basic/README.md), [Pumptron](../example/pumptron/PUMPTRON.md) |
 | One publisher, many subscribers | DataBus over UDP multicast | [databus/multicast](../example/sample-projects/databus/multicast/README.md) |
 | Several nodes on one network | `NetworkNode` with a peer per node | [Cellutron](../example/cellutron/CELLUTRON.md) (three nodes) |
 | Nodes on different links | A gateway node on both links relays topics between them (`AddRelayTopic`, `Delivery::RELAY`) | [databus/relay](../example/sample-projects/databus/relay/README.md) |

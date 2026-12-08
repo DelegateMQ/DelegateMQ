@@ -6,13 +6,13 @@
 #ifndef NETWORK_MGR_H
 #define NETWORK_MGR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "RemoteIds.h"
 #include "AlarmMsg.h"
 #include "DataMsg.h"
 #include "CommandMsg.h"
 #include "ActuatorMsg.h"
-#include "port/transport/zeromq/ZeroMqTransport.h"
+#include "delegate-mq/port/transport/zeromq/ZeroMqTransport.h"
 #include <optional>
 
 /// @brief NetworkMgr sends and receives data using a DelegateMQ transport implemented
@@ -112,10 +112,10 @@ private:
     dmq::rpc::RemoteDispatcher m_dispatcher;
 
     // Per-signature serializers (one per message type)
-    dmq::serialization::msgpack::Serializer<void(AlarmMsg&, AlarmNote&)> m_alarmSer;
-    dmq::serialization::msgpack::Serializer<void(CommandMsg&)>           m_commandSer;
-    dmq::serialization::msgpack::Serializer<void(DataMsg&)>              m_dataSer;
-    dmq::serialization::msgpack::Serializer<void(ActuatorMsg&)>          m_actuatorSer;
+    dmq::serialization::Serializer<void(AlarmMsg&, AlarmNote&)> m_alarmSer;
+    dmq::serialization::Serializer<void(CommandMsg&)>           m_commandSer;
+    dmq::serialization::Serializer<void(DataMsg&)>              m_dataSer;
+    dmq::serialization::Serializer<void(ActuatorMsg&)>          m_actuatorSer;
 
     // Channels aggregate the dispatcher, stream, serializer, and delegate binding
     // for each signature. Initialized in Create() once the send transport is available.

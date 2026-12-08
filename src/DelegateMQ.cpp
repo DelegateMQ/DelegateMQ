@@ -2,7 +2,7 @@
 /// @brief Single source file for builds without CMake.
 ///
 /// Add this one file to the project (Keil, IAR, Makefile, ...) and put
-/// src/delegate-mq on the include path. It compiles every DelegateMQ source
+/// src (the folder holding delegate-mq/) on the include path. It compiles every DelegateMQ source
 /// file; each one compiles to nothing unless the options select it, so the
 /// options in DelegateMQConfig.h (or -D flags) decide what is built.
 ///

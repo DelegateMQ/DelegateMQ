@@ -20,6 +20,8 @@ on:
       - 'example/sample-code/README.md'
       - 'example/sample-projects/README.md'
       - 'scripts/mkdocs_hooks.py'
+      - 'scripts/llms_full.py'
+      - 'llms.txt'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 

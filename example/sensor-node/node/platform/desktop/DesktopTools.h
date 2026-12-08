@@ -15,7 +15,7 @@
 #if defined(DMQ_DATABUS_TOOLS)
 #include "SpyBridge.h"
 #include "NodeBridge.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #endif
 
 namespace sensornode::desktop {

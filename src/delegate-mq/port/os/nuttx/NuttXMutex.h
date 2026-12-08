@@ -20,7 +20,9 @@ namespace dmq::os {
     class NuttXMutex {
     public:
         NuttXMutex() {
-            pthread_mutex_init(&m_mutex, nullptr);
+            const int err = pthread_mutex_init(&m_mutex, nullptr);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         ~NuttXMutex() {
@@ -28,7 +30,11 @@ namespace dmq::os {
         }
 
         void lock() {
-            pthread_mutex_lock(&m_mutex);
+            // Fails only on misuse (EDEADLK relocking a non-recursive mutex,
+            // EINVAL): carrying on would run the section unlocked
+            const int err = pthread_mutex_lock(&m_mutex);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         // REQUIRED for std::unique_lock compatibility
@@ -54,10 +60,18 @@ namespace dmq::os {
     public:
         NuttXRecursiveMutex() {
             pthread_mutexattr_t attr;
-            pthread_mutexattr_init(&attr);
-            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-            pthread_mutex_init(&m_mutex, &attr);
-            pthread_mutexattr_destroy(&attr);
+            const int attrErr = pthread_mutexattr_init(&attr);
+            DMQ_ASSERT_TRUE(attrErr == 0);
+            // Unchecked, a refused type would leave a non-recursive mutex that
+            // deadlocks on the first nested lock
+            const int typeErr = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+            DMQ_ASSERT_TRUE(typeErr == 0);
+            const int err = pthread_mutex_init(&m_mutex, &attr);
+            (void)pthread_mutexattr_destroy(&attr);   // attr is no longer needed; nothing to report
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)attrErr;
+            (void)typeErr;
+            (void)err;
         }
 
         ~NuttXRecursiveMutex() {
@@ -65,7 +79,11 @@ namespace dmq::os {
         }
 
         void lock() {
-            pthread_mutex_lock(&m_mutex);
+            // Fails only on misuse (EDEADLK relocking a non-recursive mutex,
+            // EINVAL): carrying on would run the section unlocked
+            const int err = pthread_mutex_lock(&m_mutex);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
         }
 
         bool try_lock() {

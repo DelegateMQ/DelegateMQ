@@ -1,7 +1,7 @@
 #ifndef REMOTE_CONFIG_H
 #define REMOTE_CONFIG_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/CentrifugeSpeedMsg.h"
 #include "messages/CentrifugeStatusMsg.h"
 #include "messages/RunStatusMsg.h"
@@ -28,15 +28,15 @@ static constexpr dmq::DelegateRemoteId RID_CONTROLLER_HB       = 109;
 static constexpr dmq::DelegateRemoteId RID_GUI_HB              = 110;
 
 // Shared Serializers
-extern dmq::serialization::serializer::Serializer<void(StartProcessMsg)>    serStart;
-extern dmq::serialization::serializer::Serializer<void(StopProcessMsg)>     serStop;
-extern dmq::serialization::serializer::Serializer<void(CentrifugeSpeedMsg)> serSpeed;
-extern dmq::serialization::serializer::Serializer<void(CentrifugeStatusMsg)> serStatus;
-extern dmq::serialization::serializer::Serializer<void(RunStatusMsg)>       serRun;
-extern dmq::serialization::serializer::Serializer<void(FaultMsg)>           serFault;
-extern dmq::serialization::serializer::Serializer<void(ActuatorStatusMsg)>  serActuator;
-extern dmq::serialization::serializer::Serializer<void(SensorStatusMsg)>    serSensor;
-extern dmq::serialization::serializer::Serializer<void(HeartbeatMsg)>       serHeartbeat;
+extern dmq::serialization::Serializer<void(StartProcessMsg)>    serStart;
+extern dmq::serialization::Serializer<void(StopProcessMsg)>     serStop;
+extern dmq::serialization::Serializer<void(CentrifugeSpeedMsg)> serSpeed;
+extern dmq::serialization::Serializer<void(CentrifugeStatusMsg)> serStatus;
+extern dmq::serialization::Serializer<void(RunStatusMsg)>       serRun;
+extern dmq::serialization::Serializer<void(FaultMsg)>           serFault;
+extern dmq::serialization::Serializer<void(ActuatorStatusMsg)>  serActuator;
+extern dmq::serialization::Serializer<void(SensorStatusMsg)>    serSensor;
+extern dmq::serialization::Serializer<void(HeartbeatMsg)>       serHeartbeat;
 
 void RegisterSerializers();
 void RegisterStringifiers();

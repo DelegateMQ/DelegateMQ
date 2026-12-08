@@ -29,7 +29,7 @@ source_group("Source Files" FILES DmqInterop.cpp DmqInterop.h)
 
 # Add include directories
 target_include_directories(DmqInterop PUBLIC 
-    "${DMQ_ROOT}"
+    "${DMQ_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 

@@ -447,6 +447,11 @@ def build_samples(use_clang=False, clean=False, full=False):
             dirnames[:] = [d for d in dirnames if d not in skip_dirs
                            and full_suite.sample_name(os.path.join(dirpath, d)) not in skip_dirs]
 
+            # transport/tcp-mcu: host/ is an ordinary sample; esp32s3/ is the
+            # board's ESP-IDF firmware (PlatformIO or idf.py), not a CMake app.
+            if full_suite.sample_name(dirpath) == "transport/tcp-mcu" and "esp32s3" in dirnames:
+                dirnames.remove("esp32s3")
+
             # Samples with QEMU targets have one build directory per target
             # (build-<target>). bare-metal has nothing else; os/freertos-bare-metal
             # also has its Win32 simulator build/, configured below on Windows.

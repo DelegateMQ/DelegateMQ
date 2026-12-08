@@ -8,7 +8,7 @@
 /// side B of the desktop sample transport/shm-ring.
 
 #include "amp.h"
-#include "HsemSignal.h"
+#include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -22,7 +22,7 @@ namespace {
 raw::Serializer<void(amp::Command)> s_commandSer;
 raw::Serializer<void(amp::Telemetry)> s_telemetrySer;
 
-HsemSignal s_signal(amp::HSEM_DOORBELL_M4, amp::HSEM_DOORBELL_M7);
+dmq::transport::Stm32HsemSignal s_signal(amp::HSEM_DOORBELL_M4, amp::HSEM_DOORBELL_M7);
 amp::Transport s_transport;
 RemoteChannel<void(amp::Telemetry)>* s_telemetry = nullptr;
 
@@ -120,9 +120,14 @@ namespace dmq::util {
     }
 }
 
+// HSEM doorbell interrupt forwarding (CM4 uses HSEM2_IRQHandler)
+extern "C" void HAL_HSEM_FreeCallback(uint32_t SemMask) { s_signal.OnFreeFromIsr(SemMask); }
+extern "C" void HSEM2_IRQHandler(void) { HAL_HSEM_IRQHandler(); }
+
 extern "C" void AmpM4Main(void)
 {
     InitLed();
+    dmq::Init();
     xTaskCreate(LinkTask, "AmpLink", 1024, nullptr, 3, nullptr);
     xTaskCreate(BlinkTask, "Blink", 256, nullptr, 1, nullptr);
     vTaskStartScheduler();

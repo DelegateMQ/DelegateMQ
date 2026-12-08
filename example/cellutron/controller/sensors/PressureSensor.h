@@ -1,7 +1,7 @@
 #ifndef _PRESSURE_SENSOR_H
 #define _PRESSURE_SENSOR_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/SensorStatusMsg.h"
 #include "util/Constants.h"
 

@@ -61,7 +61,7 @@
 /// allow: Create() then faults (DMQ_ASSERT).
 
 #include "FreeRTOSHeaders.h"
-#include "port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
 #include <cstdint>
 
 namespace dmq::os {
@@ -199,17 +199,22 @@ public:
     /// consuming the queues.
     /// Each message is canceled first (CancelThreadMsg()), releasing a sender
     /// blocked waiting on it.
-    void DrainAndDelete()
+    /// @return how many delegate messages were discarded
+    size_t DrainAndDelete()
     {
+        size_t discarded = 0;
         ThreadMsg* msg = nullptr;
         while (xQueueReceive(m_highQueue, &msg, 0) == pdPASS) {
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
         while (xQueueReceive(m_normalQueue, &msg, 0) == pdPASS) {
-            CancelThreadMsg(*msg);  // Release a sender blocked on it
+            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
+                ++discarded;
             delete msg;
         }
+        return discarded;
     }
 
     void Destroy()

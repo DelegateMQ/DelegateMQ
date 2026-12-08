@@ -19,7 +19,7 @@
 /// from an argument's Write()/Read() propagates); DelegateRemote reports them
 /// as ERR_SERIALIZE / ERR_DESERIALIZE.
 
-#include "delegate/ISerializer.h"
+#include "delegate-mq/delegate/ISerializer.h"
 #include "rapidjson/document.h"
 #include "rapidjson/prettywriter.h"
 

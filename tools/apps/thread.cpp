@@ -10,10 +10,10 @@
 #include <ftxui/component/screen_interactive.hpp>
 
 #include "UdpSocket.h"
-#include "extras/databus/NodePackets.h"
+#include "delegate-mq/extras/databus/NodePackets.h"
 #include "DmqFrame.h"
-#include "extras/util/ThreadMonitorSer.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/ThreadMonitorSer.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 #include <iostream>
 #include <vector>

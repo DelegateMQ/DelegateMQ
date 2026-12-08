@@ -367,7 +367,8 @@ language.settings.xml
 **/Objects/
 
 # Claude settings
-.claude/
+.claude/*
+!.claude/skills/
 
 # Native binaries
 *.dll

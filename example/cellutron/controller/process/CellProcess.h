@@ -10,7 +10,7 @@
 #ifndef _CELL_PROCESS_H
 #define _CELL_PROCESS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "StateMachine.h"   // active-fsm
 #include "actuators/Centrifuge.h"
 #include <chrono>

@@ -9,7 +9,7 @@
 
 #include "CoreDump.h"
 #include "messages/CoreDumpMsg.h"
-#include "extras/util/crc16.h"
+#include "delegate-mq/extras/util/crc16.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"

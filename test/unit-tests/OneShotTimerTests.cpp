@@ -1,7 +1,7 @@
 // dmq::util::OneShotTimer (extras/util/OneShotTimer.h). The test runner's own
 // thread calls Timer::ProcessTimers() every 5 ms, so timers fire by themselves.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
 #include <atomic>
 #include <chrono>

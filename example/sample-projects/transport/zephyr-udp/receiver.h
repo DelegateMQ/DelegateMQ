@@ -7,15 +7,16 @@
 /// 
 /// @brief ZeroMQ with remote delegates examples. 
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "data.h"
+#include "transport.h"
 
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 using namespace dmq::transport;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace std;
 
 /// @brief Receiver receives data from the Sender.
@@ -36,7 +37,7 @@ public:
         m_recvDelegate.SetSerializer(&m_serializer);
 
         // Set the transport
-        m_transport.Create(UdpTransport::Type::SUB, "127.0.0.1", 8080);
+        CreateReceiverTransport(m_transport);
 
         // Create the receiver thread
         m_thread.CreateThread();
@@ -98,7 +99,7 @@ private:
     dmq::ScopedConnection m_recvTimerConn;
 
     dmq::ByteWriter m_argStream;
-    UdpTransport m_transport;
+    SampleTransport m_transport;
     Serializer<void(Data&, DataAux&)> m_serializer;
     TransportMonitor m_transportMonitor; // Tracks sequence numbers
 

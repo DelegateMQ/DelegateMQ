@@ -111,7 +111,7 @@ receive-loop thread. A new user writes only a `SetupNetwork()` function.
 
 **`shared/Topics.h`** — shared between all nodes:
 ```cpp
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/TemperatureMsg.h"
 #include "messages/AlarmMsg.h"
 
@@ -133,8 +133,8 @@ namespace myapp {
 
 **`node_a/System.cpp`** — the sensor node (publishes temperature, receives alarms):
 ```cpp
-#include "extras/databus/NetworkNode.h"
-#include "port/transport/win32-udp/Win32UdpTransport.h"  // or LinuxUdpTransport
+#include "delegate-mq/extras/databus/NetworkNode.h"
+#include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"  // or LinuxUdpTransport
 #include "Topics.h"
 
 using Network = dmq::databus::NetworkNode<dmq::transport::Win32UdpTransport>;
@@ -179,7 +179,7 @@ void SetupNetwork() {
 - **Fixed allocation**: `MaxPeers` and `MaxTopics` template parameters control pre-allocated capacity. No heap for transport objects (`RemoteNode` members are by-value in `std::array`).
 - **Participant budget**: each peer registers two participants with the DataBus (reliable and unreliable), and every link in the process draws from the same `dmq::MAX_PARTICIPANTS` (`DMQ_MAX_PARTICIPANTS`, default 8). The defaults already meet: 4 peers × 2 = 8. A process with more links needs a larger `DMQ_MAX_PARTICIPANTS`; going over reports `ERR_CAPACITY_EXCEEDED` and calls `FaultHandler`.
 - **`Participant` allocation**: Uses `xmake_shared` — fixed-block allocator on embedded targets.
-- **Error & status signals**: `OnDeliveryFailed(peerName, remoteId, seqNum)` fires once when a RELIABLE message exhausts its retry budget; `OnPeerSendStatus(peerName, remoteId, seqNum, status)` fires on every per-attempt outcome (SUCCESS or TIMEOUT) leading up to that, so an app can tell "still retrying" apart from "permanently abandoned"; `OnPeerCapExceeded`/`OnPeerPendingExceeded(peerName, count)` are backpressure health signals. None of these overlap `DataBus::SubscribeError` — see [Error & Status Reporting](../../../../docs/DATABUS.md#error--status-reporting) in the full DataBus doc for the complete picture (including `DelegateError` codes) and usage examples.
+- **Error & status signals**: `OnDeliveryFailed(peerName, remoteId, seqNum)` fires once when a RELIABLE message exhausts its retry budget; `OnPeerSendStatus(peerName, remoteId, seqNum, status)` fires on every per-attempt outcome (SUCCESS or TIMEOUT) leading up to that, so an app can tell "still retrying" apart from "permanently abandoned"; `OnPeerCapExceeded`/`OnPeerPendingExceeded(peerName, count)` are backpressure health signals; `OnDuplicateDropped(remoteId, seqNum, nodeId)` fires when a frame whose sequence number was already seen from that sender (node ID) for that remote ID is filtered on receive. Inbound receive-participant errors are forwarded into `DataBus::SubscribeError` automatically, and DataBus, reliability, and service errors also reach `dmq::SetErrorHandler()` if registered — see [Error & Status Reporting](../../../../docs/DATABUS.md#error--status-reporting) in the full DataBus doc for the complete picture (including `DelegateError` codes) and usage examples.
 
 ### Template parameters
 
@@ -195,6 +195,29 @@ class NetworkNode;
 ---
 
 For the range of network topologies `NetworkNode` supports (star, mesh, broadcast/multicast, heterogeneous-transport gateways, broker-mediated, etc.), see [Topologies](../../../../docs/DATABUS.md#topologies) in the full DataBus doc.
+
+---
+
+## Point-to-Point Full-Duplex Links — `LinkNode`
+
+For single-peer full-duplex transports that implement `SetTransportMonitor()` and `Close()` — UART (`SerialTransport`, `Stm32UartTransport`), shared memory (`ShmRingTransport`, `Win32ShmTransport`, `LinuxShmTransport`), or RPMsg (`OpenAmpRpmsgTransport`, `LinuxRpmsgTransport`) — include `extras/databus/LinkNode.h` and instantiate `dmq::databus::LinkNode<Transport>`:
+
+```cpp
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/port/transport/serial/SerialTransport.h"
+
+dmq::databus::LinkNode<dmq::transport::SerialTransport> link("Mcu1"); // threads "Mcu1Tx" / "Mcu1Rx"
+link.GetTransport().Create("COM3", 115200);
+link.Send<AlarmMsg>(myapp::topics::ALARM, myapp::RID_ALARM, myapp::serAlarm,
+                    dmq::databus::Reliability::RELIABLE);
+link.Receive<TemperatureMsg>(myapp::topics::TEMPERATURE, myapp::RID_TEMPERATURE, myapp::serTemp);
+link.Start("SensorNode", decltype(link)::RecvMode::INTERNAL_THREAD);
+```
+
+- **API parity with `NetworkNode`**: identical `Send<T>()`, `Receive<T>()` (`Delivery::LOCAL` / `RELAY`), `Services()`, and status signals (`OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`, `OnDuplicateDropped`), plus `OnSendDropped` when the `FullPolicy::DROP` send queue overflows.
+- **Two receive modes**: `RecvMode::INTERNAL_THREAD` drives `Poll()` from an internal timer-triggered thread (`GetRecvThread()`); `RecvMode::EXTERNAL_POLL` lets an application task call `Poll()` directly (ideal for blocking interrupt/doorbell transports like `Stm32UartTransport` or `ShmRingTransport`). `Poll()` returns the number of frames processed (`>= 0`; `0` = idle), or `-1` when the link is not running (before `Start()` or after `Stop()`). An `EXTERNAL_POLL` loop should check for `< 0` (or `IsRunning()`) instead of spinning: sleep and retry if the link will be restarted, or exit and restart the polling task along with the next `Start()`.
+- **RTOS thread tuning & naming**: pass an optional name prefix to the constructor (`LinkNode("Mcu1")`) so multiple links have distinct names in `ThreadMonitor` / `dmq-thread`, and configure `GetSendThread()` / `GetRecvThread()` (priority, static stack, core affinity) before `Start()`. Default monitor and poll intervals are configurable via `DMQ_LINK_NODE_MONITOR_PERIOD_MS` (100 ms) / `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms) or per `Start()` call.
+- **Restart / reconnect**: after `Stop()`, re-open `GetTransport().Create(...)` and call `Start()` again — all `Send()`/`Receive()` topics and `Services()` registrations are preserved and re-applied automatically.
 
 ---
 

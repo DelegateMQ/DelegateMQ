@@ -14,7 +14,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "../common/Msg.h"
 #include "../common/MsgSerializer.h"
 
@@ -29,9 +29,14 @@
 class Server
 {
 public:
+    /// Never destroyed: native_sim's --stop_at (how this server is stopped)
+    /// calls exit() from the simulator loop, outside every Zephyr thread, with
+    /// SrvPoll frozen while holding its transport's lock. A static Server's
+    /// destructor would run there and close the transports, taking k_mutexes
+    /// from a context that can't wait for one (the lock fails and faults).
     static Server& GetInstance() {
-        static Server instance;
-        return instance;
+        static Server* instance = new Server();
+        return *instance;
     }
 
     /// Set up transports, DataBus participants, and the polling thread.
@@ -113,6 +118,8 @@ public:
     void Stop()
     {
         m_running = false;
+        if (m_subParticipant)
+            m_subParticipant->SetStopping(true);
         m_pollThread.ExitThread();
         m_pubTransport.Close();
         m_subTransport.Close();

@@ -2,7 +2,7 @@
 /// @brief Implement the command pattern using delegates.
 
 #include "Command.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 
 using namespace dmq;

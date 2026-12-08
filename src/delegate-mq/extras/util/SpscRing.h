@@ -45,8 +45,10 @@
 ///   IsrDelegate<void()> post, a task notification, or polling.
 /// - Indices are free-running 32-bit counts: `head - tail` is the fill level,
 ///   wrap-safe. N must be a power of 2.
-/// - Header-only, every port (bare metal included), no DelegateMQ dependency
-///   beyond <atomic>.
+/// - Header-only, every port (bare metal included), no OS or DelegateOpt.h
+///   dependency (uses only delegate/AtomicTraits.h and the standard library).
+
+#include "delegate-mq/delegate/AtomicTraits.h"
 
 #include <atomic>
 #include <cstddef>
@@ -55,18 +57,6 @@
 #include <type_traits>
 
 namespace dmq::util {
-
-namespace detail {
-/// Cores whose compilers report 32-bit atomics as not always lock-free only
-/// because they have no read-modify-write instructions: Armv6-M (Cortex-M0/M0+,
-/// no LDREX/STREX) and RISC-V without the A extension. Their aligned 32-bit
-/// loads and stores, all SpscRing uses, are atomic.
-#if defined(__ARM_ARCH_6M__) || (defined(__riscv) && !defined(__riscv_atomic))
-inline constexpr bool SPSC_NO_RMW_CORE = true;
-#else
-inline constexpr bool SPSC_NO_RMW_CORE = false;
-#endif
-} // namespace detail
 
 /// Alignment of the producer's fields, the consumer's index and the buffer, so
 /// the two sides' writes don't share a cache line on cores that have one.
@@ -86,8 +76,7 @@ class SpscRing
     static_assert(N <= 0x80000000u, "SpscRing: N too large for 32-bit indices");
     static_assert(std::is_trivially_copyable_v<T>,
         "SpscRing: T must be trivially copyable (copied in interrupts, and in blocks with memcpy)");
-    // See detail::SPSC_NO_RMW_CORE (bare-metal/qemu's arm-m0 target runs it)
-    static_assert(std::atomic<uint32_t>::is_always_lock_free || detail::SPSC_NO_RMW_CORE,
+    static_assert(dmq::detail::ATOMIC_32_LOAD_STORE_LOCK_FREE,
         "SpscRing needs lock-free 32-bit atomic loads and stores");
 
 public:
@@ -132,10 +121,51 @@ public:
         return n;
     }
 
+    /// @brief Reserve the next free slot for in-place writing (avoids a stack
+    /// copy for large `T`, e.g. packet buffers in an ISR). Producer only.
+    /// Follow every non-null return with `CommitPush()`.
+    /// @return pointer to the writable slot, or `nullptr` if full (counted).
+    T* TryAcquirePush()
+    {
+        const uint32_t head = m_head.load(std::memory_order_relaxed);
+        const uint32_t tail = m_tail.load(std::memory_order_acquire);
+        if (head - tail == N) {
+            CountDropped(1);
+            return nullptr;
+        }
+        return &m_buf[head & MASK];
+    }
+
+    /// @brief Publish the slot returned by `TryAcquirePush()`. Producer only.
+    void CommitPush()
+    {
+        const uint32_t head = m_head.load(std::memory_order_relaxed);
+        m_head.store(head + 1, std::memory_order_release);
+    }
+
     /// @brief Values dropped because the ring was full. Read from either side.
     uint32_t GetDroppedCount() const { return m_dropped.load(std::memory_order_relaxed); }
 
     // --- Consumer side -------------------------------------------------------
+
+    /// @brief Peek the oldest value in place without copying. Consumer only.
+    /// Follow a non-null return with `CommitPop()` once done reading.
+    /// @return pointer to the oldest slot, or `nullptr` if empty.
+    const T* TryPeekPop() const
+    {
+        const uint32_t tail = m_tail.load(std::memory_order_relaxed);
+        const uint32_t head = m_head.load(std::memory_order_acquire);
+        if (head == tail)
+            return nullptr;
+        return &m_buf[tail & MASK];
+    }
+
+    /// @brief Release the slot returned by `TryPeekPop()`. Consumer only.
+    void CommitPop()
+    {
+        const uint32_t tail = m_tail.load(std::memory_order_relaxed);
+        m_tail.store(tail + 1, std::memory_order_release);
+    }
 
     /// @brief Take the oldest value. Consumer only.
     /// @return false if the ring was empty (value unchanged).

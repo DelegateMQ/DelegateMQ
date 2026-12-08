@@ -87,6 +87,13 @@ static bool StartNetX()
         printf("nx_udp_enable failed: 0x%x\n", status);
         return false;
     }
+#if defined(SAMPLE_NETX_TCP)
+    status = nx_tcp_enable(&g_netxIp);
+    if (status != NX_SUCCESS) {
+        printf("nx_tcp_enable failed: 0x%x\n", status);
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -97,11 +104,13 @@ static void MainThreadEntry(ULONG)
         std::exit(1);
 
     const DelegateRemoteId id = 1;
+    // The receiver polls before the sender exists: a NetX TCP server only
+    // completes a connection inside Receive() (nx_tcp_server_socket_accept()
+    // sends the SYN-ACK), so the sender's connect needs it polling already
     std::unique_ptr<Receiver> receiver = std::make_unique<Receiver>(id);
-    std::unique_ptr<Sender> sender = std::make_unique<Sender>(id);
-
-    sender->Start();
     receiver->Start();
+    std::unique_ptr<Sender> sender = std::make_unique<Sender>(id);
+    sender->Start();
 
     tx_thread_sleep(TX_MS_TO_TICKS(RUN_SECONDS * 1000UL));
 

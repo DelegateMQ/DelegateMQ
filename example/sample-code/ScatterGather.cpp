@@ -15,7 +15,7 @@
 /// async calls.
 
 #include "ScatterGather.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <future>
 #include <chrono>

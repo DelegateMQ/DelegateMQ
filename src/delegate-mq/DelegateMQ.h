@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_MQ_H
-#define _DELEGATE_MQ_H
+#ifndef DMQ_DELEGATE_MQ_H
+#define DMQ_DELEGATE_MQ_H
 
 // Delegate.h
 // @see https://github.com/DelegateMQ/DelegateMQ
@@ -69,11 +69,11 @@
 // 1. Core Non-Thread-Safe Delegates
 // (Always available: Bare Metal, FreeRTOS, Windows, Linux)
 // -----------------------------------------------------------------------------
-#include "delegate/Delegate.h"
-#include "delegate/DelegateRemote.h"
-#include "delegate/MulticastDelegate.h"
-#include "delegate/UnicastDelegate.h"
-#include "delegate/Signal.h"
+#include "delegate-mq/delegate/Delegate.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/MulticastDelegate.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/delegate/Signal.h"
 
 // -----------------------------------------------------------------------------
 // 2. Thread-Safe Wrappers (Mutex Only)
@@ -92,8 +92,8 @@
     defined(DMQ_THREAD_NUTTX) || \
     defined(DMQ_THREAD_QT) || \
     defined(DMQ_THREAD_NONE)
-    #include "delegate/MulticastDelegateSafe.h"
-    #include "delegate/UnicastDelegateSafe.h"
+    #include "delegate-mq/delegate/MulticastDelegateSafe.h"
+    #include "delegate-mq/delegate/UnicastDelegateSafe.h"
 #endif
 
 // -----------------------------------------------------------------------------
@@ -112,7 +112,7 @@
     defined(DMQ_THREAD_CMSIS_RTOS2) || \
     defined(DMQ_THREAD_NUTTX) || \
     defined(DMQ_THREAD_QT)
-    #include "delegate/DelegateAsync.h"
+    #include "delegate-mq/delegate/DelegateAsync.h"
 #endif
 
 // -----------------------------------------------------------------------------
@@ -126,36 +126,36 @@
 // this set of ports, so it's used directly here instead of hand-copying the
 // port list again.
 #if defined(DMQ_HAS_SEMAPHORE)
-    #include "delegate/DelegateAsyncWait.h"
+    #include "delegate-mq/delegate/DelegateAsyncWait.h"
 #endif
 
 #if defined(DMQ_THREAD_STDLIB)
-    #include "port/os/stdlib/StdlibThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/stdlib/StdlibThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_WIN32)
-    #include "port/os/win32/Win32Thread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/win32/Win32Thread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_POSIX)
-    #include "port/os/posix/PosixThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/posix/PosixThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_FREERTOS)
-    #include "port/os/freertos/FreeRTOSThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_THREADX)
-    #include "port/os/threadx/ThreadXThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/threadx/ThreadXThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_ZEPHYR)
-    #include "port/os/zephyr/ZephyrThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_CMSIS_RTOS2)
-    #include "port/os/cmsis-rtos2/CmsisRtos2Thread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Thread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_NUTTX)
-    #include "port/os/nuttx/NuttXThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/nuttx/NuttXThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_QT)
-    #include "port/os/qt/QtThread.h"
-    #include "port/os/common/ThreadMsg.h"
+    #include "delegate-mq/port/os/qt/QtThread.h"
+    #include "delegate-mq/port/os/common/ThreadMsg.h"
 #elif defined(DMQ_THREAD_NONE)
     // Bare metal: User must implement their own polling/interrupt logic
 #else
@@ -164,19 +164,39 @@
 #endif
 
 #if !defined(DMQ_THREAD_NONE)
-    #include "port/os/common/WatchdogHook.h"   // dmq::os::SetWatchdogHook()
+    #include "delegate-mq/port/os/common/WatchdogHook.h"   // dmq::os::SetWatchdogHook()
 #endif
 
 #if defined(DMQ_SERIALIZE_MSGPACK)
-    #include "port/serialize/msgpack/MsgpackSerializer.h"
+    #include "delegate-mq/port/serialize/msgpack/MsgpackSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = msgpack::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_CEREAL)
-    #include "port/serialize/cereal/CerealSerializer.h"
+    #include "delegate-mq/port/serialize/cereal/CerealSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = cereal::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_BITSERY)
-    #include "port/serialize/bitsery/BitserySerializer.h"
+    #include "delegate-mq/port/serialize/bitsery/BitserySerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = bitsery::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_RAPIDJSON)
-    #include "port/serialize/rapidjson/RapidJsonSerializer.h"
+    #include "delegate-mq/port/serialize/rapidjson/RapidJsonSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = rapidjson::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_SERIALIZE)
-    #include "port/serialize/serialize/DmqSerializer.h"
+    #include "delegate-mq/port/serialize/serialize/DmqSerializer.h"
+    namespace dmq::serialization {
+        template <class Sig>
+        using Serializer = serializer::Serializer<Sig>;
+    }
 #elif defined(DMQ_SERIALIZE_NONE)
     // Create a custom application-specific serializer
 #else
@@ -185,60 +205,69 @@
 
 // Raw-copy serializer, alongside whichever serializer is selected above: no
 // dependencies, for peers that share an ABI (e.g. two cores over shared memory)
-#include "port/serialize/raw/RawSerializer.h"
+#include "delegate-mq/port/serialize/raw/RawSerializer.h"
 
 #if defined(DMQ_TRANSPORT_ZEROMQ)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/zeromq/ZeroMqTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/zeromq/ZeroMqTransport.h"
 #elif defined(DMQ_TRANSPORT_NNG)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/nng/NngTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/nng/NngTransport.h"
 #elif defined(DMQ_TRANSPORT_WIN32_PIPE)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/win32-pipe/Win32PipeTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/win32-pipe/Win32PipeTransport.h"
 #elif defined(DMQ_TRANSPORT_WIN32_UDP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
-    #include "port/transport/win32-udp/MulticastTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/MulticastTransport.h"
 #elif defined(DMQ_TRANSPORT_WIN32_TCP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/win32-tcp/Win32TcpTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/win32-tcp/Win32TcpTransport.h"
 #elif defined(DMQ_TRANSPORT_LINUX_UDP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
-    #include "port/transport/linux-udp/MulticastTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
 #elif defined(DMQ_TRANSPORT_LINUX_UDS)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/linux-uds/LinuxUdsTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/linux-uds/LinuxUdsTransport.h"
 #elif defined(DMQ_TRANSPORT_LINUX_TCP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/linux-tcp/LinuxTcpTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/linux-tcp/LinuxTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_MQTT)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/mqtt/MqttTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/mqtt/MqttTransport.h"
 #elif defined(DMQ_TRANSPORT_SERIAL_PORT)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/serial/SerialTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/serial/SerialTransport.h"
 #elif defined(DMQ_TRANSPORT_ARM_LWIP_UDP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/arm-lwip-udp/ArmLwipUdpTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/arm-lwip-udp/ArmLwipUdpTransport.h"
 #elif defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/arm-lwip-netconn-udp/ArmLwipNetconnUdpTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/arm-lwip-netconn-udp/ArmLwipNetconnUdpTransport.h"
+#elif defined(DMQ_TRANSPORT_ARM_LWIP_TCP)
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/arm-lwip-tcp/ArmLwipTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_THREADX_UDP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/netx-udp/NetXUdpTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/netx-udp/NetXUdpTransport.h"
+#elif defined(DMQ_TRANSPORT_THREADX_TCP)
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/netx-tcp/NetXTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_STM32_UART)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/stm32-uart/Stm32UartTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/stm32-uart/Stm32UartTransport.h"
 #elif defined(DMQ_TRANSPORT_ZEPHYR_UDP)
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/zephyr-udp/ZephyrUdpTransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/zephyr-udp/ZephyrUdpTransport.h"
+#elif defined(DMQ_TRANSPORT_ZEPHYR_TCP)
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/zephyr-tcp/ZephyrTcpTransport.h"
 #elif defined(DMQ_TRANSPORT_NONE)
     // No built-in transport. Include the interface and dispatcher so application code
     // can implement a custom ITransport and use RemoteChannel with a mock or stub.
-    #include "extras/dispatcher/Dispatcher.h"
-    #include "port/transport/common/ITransport.h"
+    #include "delegate-mq/extras/dispatcher/Dispatcher.h"
+    #include "delegate-mq/port/transport/common/ITransport.h"
 #else
     #warning "Transport implementation not found."
 #endif
@@ -253,14 +282,15 @@
     defined(DMQ_TRANSPORT_LINUX_TCP) || defined(DMQ_TRANSPORT_LINUX_UDS) || \
     defined(DMQ_TRANSPORT_MQTT) || \
     defined(DMQ_TRANSPORT_SERIAL_PORT) || defined(DMQ_TRANSPORT_ARM_LWIP_UDP) || \
-    defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) || defined(DMQ_TRANSPORT_THREADX_UDP) || \
+    defined(DMQ_TRANSPORT_ARM_LWIP_NETCONN_UDP) || defined(DMQ_TRANSPORT_ARM_LWIP_TCP) || \
+    defined(DMQ_TRANSPORT_THREADX_UDP) || defined(DMQ_TRANSPORT_THREADX_TCP) || \
     defined(DMQ_TRANSPORT_STM32_UART) || defined(DMQ_TRANSPORT_ZEPHYR_UDP) || \
-    defined(DMQ_TRANSPORT_NONE)
-    #include "extras/dispatcher/RemoteChannel.h"
+    defined(DMQ_TRANSPORT_ZEPHYR_TCP) || defined(DMQ_TRANSPORT_NONE)
+    #include "delegate-mq/extras/dispatcher/RemoteChannel.h"
 #endif
 
-#include "extras/util/Fault.h"
-#include "extras/util/ClockHelper.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/extras/util/ClockHelper.h"
 
 // Timer only needs dmq::Clock/dmq::CriticalSection (both of which the
 // bare-metal port -- BareMetalClock.h/BareMetalCriticalSection.h -- provides
@@ -268,14 +298,14 @@
 // with no RTOS at all, e.g. a SysTick_Handler; see BareMetalCriticalSection.h's
 // own doc comment). It has no dependency on dmq::os::Thread, so it's
 // available even under DMQ_THREAD_NONE.
-#include "extras/util/Timer.h"
+#include "delegate-mq/extras/util/Timer.h"
 
 // IsrDelegate needs only dmq::CriticalSection too: every port, bare metal included
-#include "extras/util/IsrDelegate.h"
+#include "delegate-mq/extras/util/IsrDelegate.h"
 
 // SpscRing: lock-free single-producer/single-consumer ring, plain 32-bit
 // atomic loads and stores only: every port, bare metal included
-#include "extras/util/SpscRing.h"
+#include "delegate-mq/extras/util/SpscRing.h"
 
 // TimerDelegate/AsyncInvoke/TransportMonitor/ThreadMonitor/RetryMonitor/
 // ReliableTransport/RemoteDispatcher all take or operate on a dmq::IThread&
@@ -293,24 +323,75 @@
 // dmq::transport::ITransport -- so unlike the old NetworkEngine it needs no
 // DMQ_TRANSPORT_* guard here.
 #if !defined(DMQ_THREAD_NONE)
-    #include "extras/util/TimerDelegate.h"
-    #include "extras/util/OneShotTimer.h"
-    #include "extras/util/AsyncInvoke.h"
-    #include "extras/util/TransportMonitor.h"
-    #include "extras/util/ThreadMonitor.h"
-    #include "extras/util/RetryMonitor.h"
-    #include "extras/util/ReliableTransport.h"
-    #include "extras/rpc/RemoteDispatcher.h"
+    #include "delegate-mq/extras/util/TimerDelegate.h"
+    #include "delegate-mq/extras/util/LatestDelegate.h"
+    #include "delegate-mq/extras/util/ReplyToCaller.h"
+    #include "delegate-mq/extras/util/OneShotTimer.h"
+    #include "delegate-mq/extras/util/AsyncInvoke.h"
+    #include "delegate-mq/extras/util/TransportMonitor.h"
+    #include "delegate-mq/extras/util/ThreadMonitor.h"
+    #include "delegate-mq/extras/util/RetryMonitor.h"
+    #include "delegate-mq/extras/util/ReliableTransport.h"
+    #include "delegate-mq/extras/rpc/RemoteDispatcher.h"
 #endif
 
 #if defined(DMQ_DATABUS)
-    #include "extras/databus/DataBus.h"
-    #include "extras/databus/Participant.h"
-    #include "extras/databus/DeadlineSubscription.h"
+    #include "delegate-mq/extras/databus/DataBus.h"
+    #include "delegate-mq/extras/databus/Participant.h"
+    #include "delegate-mq/extras/databus/DeadlineSubscription.h"
     #if defined(DMQ_HAS_THREADING)
-        #include "extras/databus/ServiceLink.h"     // request/reply on a DataBus link
+        #include "delegate-mq/extras/databus/ServiceLink.h"     // request/reply on a DataBus link
     #endif
 #endif
 
+#if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
+namespace dmq::util::detail {
+    // Defined in ThreadMonitor.cpp; forward-declared here because ThreadMonitor.h
+    // includes DelegateMQ.h before declaring class ThreadMonitor.
+    void InitThreadMonitor();
+} // namespace dmq::util::detail
+#endif
+
+namespace dmq {
+
+/// @brief Optional, idempotent eager initialization of DelegateMQ's internal
+/// locks and singletons.
+///
+/// Every library singleton and lock is already thread-safe on first use via
+/// `dmq::detail::Immortal<T>` (even on `gthr-single` toolchains), so calling
+/// `dmq::Init()` is optional. On embedded RTOS targets, calling it once at
+/// startup eliminates lazy OS mutex creation and first-touch jitter on worker
+/// tasks.
+///
+/// Must be called after the RTOS kernel is initialized (so OS mutexes can be
+/// created):
+/// - FreeRTOS: alongside task creation before `vTaskStartScheduler()` (after
+///   peripheral/HAL init) or at the top of the startup task.
+/// - ThreadX: inside `tx_application_define()`.
+/// - CMSIS-RTOS2: after `osKernelInitialize()`.
+/// - Zephyr / ESP-IDF / desktop / bare metal: at the start of `main()` /
+///   `app_main()`.
+inline void Init()
+{
+#if defined(DMQ_ALLOCATOR)
+    dmq::detail::InitXallocator();
+#endif
+#if defined(DMQ_HAS_SEMAPHORE)
+    (void)dmq::detail::AsyncWaitResultLock();
+#endif
+    dmq::util::Timer::Init();
+    dmq::util::IsrDelegates::Init();
+#if !defined(DMQ_THREAD_NONE)
+    dmq::os::Thread::Init();
+#endif
+#if defined(DMQ_DATABUS)
+    dmq::databus::DataBus::Init();
+#endif
+#if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
+    dmq::util::detail::InitThreadMonitor();
+#endif
+}
+
+} // namespace dmq
 
 #endif

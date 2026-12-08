@@ -1,7 +1,7 @@
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "UnitTestCommon.h"
-#include "extras/dispatcher/Dispatcher.h"
-#include "extras/dispatcher/RemoteChannel.h"
+#include "delegate-mq/extras/dispatcher/Dispatcher.h"
+#include "delegate-mq/extras/dispatcher/RemoteChannel.h"
 #include <iostream>
 
 using namespace std;

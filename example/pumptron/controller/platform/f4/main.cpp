@@ -5,7 +5,7 @@
  * Runs the exact same PumpController as the FreeRTOS simulator target, with
  * two substitutions made here and nowhere else:
  *   - F4Board (LIS3DSH, die temp sensor, user button, LEDs) instead of SimBoard
- *   - SerialLink<Stm32UartTransport> on USART6 (RS-232 via the STM32F4DIS-BB
+ *   - LinkNode<Stm32UartTransport> on USART6 (RS-232 via the STM32F4DIS-BB
  *     base board) instead of NetworkNode<UDP>
  *
  * Wiring: USART6 TX = PC6, RX = PC7, 115200 8N1. printf() goes to SWV ITM.
@@ -27,11 +27,11 @@
 #include "task.h"
 #include "timers.h"
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/LinkNode.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
-#include "util/SerialLink.h"
 #include "util/Topology.h"
 #include "F4Board.h"
 #include "CoreDump.h"
@@ -42,7 +42,7 @@
 
 using namespace pumptron;
 
-using ControllerLink = SerialLink<dmq::transport::Stm32UartTransport>;
+using ControllerLink = dmq::databus::LinkNode<dmq::transport::Stm32UartTransport>;
 
 // ---------------------------------------------------------------------------
 // Globals required by Stm32UartTransport / the HAL
@@ -118,8 +118,10 @@ static void Error_Handler();
 /// while idle.
 static void LinkRxTask(void*)
 {
-    for (;;)
-        s_link->Poll(1);
+    for (;;) {
+        if (s_link->Poll(1) < 0)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 /// Builds the application after the scheduler is running (dmq::os::Thread and
@@ -148,6 +150,7 @@ static void StartupTask(void*)
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.GetSendThread().SetStackMem(s_linkTxStack, LINK_TX_STACK_WORDS);
     link.GetSendThread().SetThreadPriority(PRIORITY_LINK);
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
     link.Start("GUI", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT);
 
     xTaskCreateStatic(LinkRxTask, "LinkRx", LINK_RX_STACK_WORDS, nullptr, PRIORITY_LINK,

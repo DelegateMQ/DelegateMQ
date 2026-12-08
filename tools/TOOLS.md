@@ -10,6 +10,7 @@ Diagnostic tools and Terminal User Interface (TUI) dashboards for the DelegateMQ
 | **Node Monitor** | `dmq-monitor` | Live network topology view — shows all active nodes, their status, uptime, and published topics |
 | **Thread Monitor**| `dmq-thread` | Real-time per-thread metrics — shows queue depths and dispatch latency across the system |
 | **Wireshark Dissector** | `wireshark/dmq.lua` | Decodes DelegateMQ UDP/TCP traffic in Wireshark — header fields, ACKs, topic labels. See [wireshark/README.md](wireshark/README.md) |
+| **MCP Server** | `mcp/dmq_mcp.py` | Lets a coding agent (Claude Code, Cursor, Copilot, any MCP client) observe the running system: topics, nodes and health, thread queues and latency, logs, and a `diagnose` summary. Reads the same packets as the consoles; optionally sends commands through `MqttBridge` to reproduce problems and check fixes. See [mcp/README.md](mcp/README.md) |
 | **MQTT Gateway** | `bridge/mqtt/MqttBridge` | Exposes chosen DataBus topics as MQTT topics with JSON payloads, and optionally accepts commands — standard MQTT, usable from any MQTT client. See [JSON Bridges](#json-bridges--jsontopics-and-mqttbridge) |
 
 ---
@@ -43,7 +44,7 @@ Diagnostic tools and Terminal User Interface (TUI) dashboards for the DelegateMQ
 In your application initialization, register the threads you want to monitor:
 
 ```cpp
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 
 // ... create your threads ...
 dmq::util::ThreadMonitor::Register(&mySystemThread);
@@ -119,6 +120,8 @@ You may occasionally see negative values in the Delta columns (e.g., `-0.015` ms
 2.  **The Spy Reporter** (`src/delegate-mq/extras/databus/SpyReporter.h`, library code): subscribes to `DataBus::Monitor()`, queues each message to its own thread and sends it through any DelegateMQ transport, as one message with remote ID `SPY_REMOTE_ID` (a message header, then a serialized `SpyPacket`). It runs on embedded targets as well as desktops.
 3.  **The Spy Bridge** (`bridge/spy/SpyBridge.cpp/.h`): the desktop front end, `SpyBridge::Start()`/`StartMulticast()`. It runs a `SpyReporter` over its own UDP socket, which can also send multicast.
 
+The spy sees DataBus traffic only: every message published on the node's DataBus or received into it, from any thread on any core that shares it. A direct async delegate or `Signal` between threads doesn't pass through the DataBus and doesn't appear. A core or MCU without a reporter of its own (one linked over shared memory or serial) shows only through the topics that cross its link.
+
 `dmq-spy` accepts only these framed messages. Apps built with DelegateMQ before the spy reporter (which sent bare `SpyPacket`s) don't show up in a newer `dmq-spy`, and the reverse; rebuild both.
 
 ### Integrating SpyBridge into Your App
@@ -157,7 +160,7 @@ int main() {
 A board with a network uses the library's `SpyReporter` directly, with its port's UDP transport (no `tools/` code, no iostreams). It reports as its own node, with its own clock:
 
 ```cpp
-#include "extras/databus/SpyReporter.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
 
 static dmq::transport::UdpTransport spyTransport;     // the port's UDP transport
 static dmq::databus::SpyReporter spy;
@@ -355,7 +358,7 @@ NodeBridge::Watch(retryMonitor);       // dmq::util::RetryMonitor
 A board with a network uses the library's `NodeReporter` directly, with its port's UDP transport. Send to the multicast group: `dmq-monitor` and `dmq-thread` share port 9998, and a unicast packet reaches only one of them.
 
 ```cpp
-#include "extras/databus/NodeReporter.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
 
 static dmq::transport::UdpTransport transport;    // the port's UDP transport
 static dmq::databus::NodeReporter reporter;

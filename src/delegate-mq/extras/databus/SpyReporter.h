@@ -37,11 +37,11 @@
 /// One transport per bridge, used only by the bridge: Send() runs on the
 /// bridge's thread.
 
-#include "delegate/DelegateOpt.h"
-#include "extras/databus/DataBus.h"
-#include "extras/databus/SpyPacket.h"
-#include "port/transport/common/ITransport.h"
-#include "port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/extras/databus/SpyPacket.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 #include <atomic>
 #include <cstdint>
@@ -176,13 +176,17 @@ private:
             Drop();
             return;
         }
-        m_sent.fetch_add(1);
+        dmq::detail::LockedAdd<SpyReporter>(m_sent, 1u);
     }
 
     // Publishing thread: the bridge's queue was full (FullPolicy::DROP)
     void OnQueueFull(size_t /*queueDepth*/) { Drop(); }
 
-    void Drop() { OnDropped(m_dropped.fetch_add(1) + 1); }
+    void Drop() {
+        const uint32_t total = dmq::detail::LockedAdd<SpyReporter>(m_dropped, 1u);
+        dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::DROPPED), static_cast<int>(total), 0, 0, "SpyReporter");
+        OnDropped(total);
+    }
 
     dmq::os::Thread m_thread;
     dmq::ScopedConnection m_monitorConn;

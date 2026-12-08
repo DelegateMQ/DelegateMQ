@@ -1,55 +1,14 @@
-#ifndef _TIMER_H
-#define _TIMER_H
+#ifndef DMQ_TIMER_H
+#define DMQ_TIMER_H
 
-#include "../../delegate/DelegateOpt.h"
-#include "../../delegate/Signal.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Signal.h"
 #include <atomic>
 #include <list>
 #include <new>
 #include <type_traits>
 
 namespace dmq::util {
-
-namespace detail {
-/// A lock that is never destroyed (it must outlive the last Timer destructor
-/// at shutdown) and, where it can be taken in an interrupt, needs no run-time
-/// initialization either.
-///
-/// Every embedded port's dmq::CriticalSection is trivially destructible, with
-/// constant member initializers: a plain static is then constant-initialized,
-/// so the compiler emits no thread-safe-static guard. That matters in an ISR:
-/// ESP-IDF's GCC calls __cxa_guard_acquire() on every pass through a guarded
-/// static, and that takes a FreeRTOS semaphore. An interrupt calling
-/// Timer::Start() hit it and the interrupt watchdog fired (found on an
-/// ESP32-S3, boards/esp32s3-devkitc).
-///
-/// A desktop lock (std::recursive_mutex) has a destructor and no ISR to worry
-/// about: built in static storage on first use, never destroyed.
-template <class Lock, bool = std::is_trivially_destructible_v<Lock>>
-struct ImmortalLock
-{
-    static Lock& Get()
-    {
-        alignas(Lock) static char storage[sizeof(Lock)];
-        static Lock* lock = new (storage) Lock();
-        return *lock;
-    }
-};
-
-template <class Lock>
-struct ImmortalLock<Lock, true>
-{
-    static Lock& Get()
-    {
-#if defined(__cpp_constinit)
-        constinit static Lock lock;     // a compile error if it needed run-time init
-#else
-        static Lock lock;               // constant-initialized: no guard
-#endif
-        return lock;
-    }
-};
-} // namespace detail
 
 /// @brief A thread-safe timer class that provides periodic or one-shot callbacks.
 ///
@@ -146,7 +105,14 @@ public:
     /// Constructor
     Timer(void);
 
-    /// Destructor
+    /// Destructor. When it returns, no OnExpired callback of this timer is running
+    /// or will run: a ProcessTimers() call that has copied the subscribers but not
+    /// called them yet skips them, and one calling them on another thread is waited
+    /// for. So a class can own a Thread and a Timer that dispatches to it (declare
+    /// the Thread first, so the Timer is destroyed before it).
+    /// @note Waits for this timer's own callback only. Don't destroy a timer from
+    /// a thread its synchronous callback waits on: that deadlocks. Destroying it
+    /// from its own callback is fine (it doesn't wait for itself).
     ~Timer(void);
 
     /// Starts a timer for callbacks on the specified timeout interval.
@@ -172,6 +138,14 @@ public:
     /// the class notes ("Bare Metal: ProcessTimers() in an ISR").
     static void ProcessTimers();
 
+    /// Eagerly construct Timer's internal locks (called by dmq::Init()).
+    static void Init()
+    {
+        (void)GetLock();
+        (void)GetProcessLock();
+        (void)GetInvokeLock();
+    }
+
     /// Time until the earliest running timer expires, for a driver that sleeps until
     /// then instead of calling ProcessTimers() on a fixed period (see the class notes).
     /// Takes only GetLock() (a dmq::CriticalSection), so an idle hook or ISR can call it.
@@ -196,6 +170,13 @@ private:
     /// @param[out] fellBehind set if a periodic timer missed whole periods
     bool CheckExpired(bool& fellBehind);
 
+    /// Cancels this timer's copied, not yet finished callbacks in a ProcessTimers()
+    /// pass. Caller holds GetProcessLock().
+    void CancelPending();
+
+    /// Removes this timer from the timer list. Caller holds GetProcessLock().
+    void Unlink();
+
     /// Get list head using the "Immortal" Pattern
     static Timer*& GetTimersHead()
     {
@@ -215,21 +196,29 @@ private:
     {
         // NEVER destroyed: the lock must outlive the last Timer destructor at
         // app shutdown. Not the heap. On the embedded ports also no run-time
-        // initialization, so an ISR can take it (see detail::ImmortalLock)
-        return detail::ImmortalLock<dmq::CriticalSection>::Get();
+        // initialization, so an ISR can take it (see dmq::detail::ImmortalLock)
+        return dmq::detail::ImmortalLock<dmq::CriticalSection, Timer>::Get();
     }
 
     /// Held by ProcessTimers() from finding the expired timers until their
     /// subscribers are copied, and by ~Timer() before it unlinks itself, so a
     /// timer can't be destroyed in between. Copying the subscribers takes the
     /// signal's OS mutexes and can allocate, so it can't happen under GetLock().
-    /// Lock order: this, then GetLock(). Not held while callbacks run.
+    /// Also guards m_slot and m_invoking. Lock order: GetInvokeLock(), this,
+    /// GetLock(). Not held while callbacks run.
     static dmq::RecursiveMutex& GetProcessLock()
     {
-        // Immortal, like GetLock().
-        alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-        static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-        return *lock;
+        static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+        return s_lock.Get();
+    }
+
+    /// Held by ProcessTimers() while one timer's callbacks run. ~Timer() takes it
+    /// only when its own callbacks are running, to wait for them; recursive, so
+    /// a callback destroying its own timer passes straight through.
+    static dmq::RecursiveMutex& GetInvokeLock()
+    {
+        static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+        return s_lock.Get();
     }
 
     dmq::Duration m_timeout = dmq::Duration(0);		
@@ -237,6 +226,11 @@ private:
     std::atomic<bool> m_enabled{false};
     bool m_once = false;
     Timer* m_next = nullptr;
+    // This timer's entry in a ProcessTimers() pass that copied its subscribers and
+    // hasn't finished calling them, or nullptr; m_invoking once they are running.
+    // Both under GetProcessLock().
+    Timer** m_slot = nullptr;
+    bool m_invoking = false;
     static std::atomic<bool> m_timerStopped;
     static std::atomic<void (*)()> m_scheduleChanged;
 };

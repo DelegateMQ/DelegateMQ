@@ -1,0 +1,14 @@
+{
+  "name": "delegatemq",
+  "owner": {
+    "name": "David Lafreniere"
+  },
+  "description": "Claude Code plugin for the DelegateMQ C++ library.",
+  "plugins": [
+    {
+      "name": "delegatemq",
+      "source": "./plugins/delegatemq",
+      "description": "Write correct application code with the DelegateMQ C++ library."
+    }
+  ]
+}

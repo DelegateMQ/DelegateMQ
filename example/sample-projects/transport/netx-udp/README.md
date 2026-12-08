@@ -36,6 +36,18 @@ Acknowledged 100 messages, 0 timeouts
 
 `build_all.py` builds and runs it on Linux.
 
+### Over TCP (`NetXTcpTransport`)
+
+`-DNETX_TCP=ON` builds the same app over `NetXTcpTransport` (`DMQ_TRANSPORT_THREADX_TCP`): the Receiver is a TCP server on 127.0.0.1:28080, the Sender connects to it, through NetX Duo's own TCP code. Same output (100 received, 100 acknowledged):
+
+```bash
+cmake -B build-tcp -DNETX_TCP=ON .
+cmake --build build-tcp
+./build-tcp/delegate_netx_udp
+```
+
+The Receiver starts polling before the Sender exists. A NetX TCP server answers a connection only from `nx_tcp_server_socket_accept()`, which `NetXTcpTransport::Receive()` calls: with the Sender created first, its connect timed out after 2 s (`NX_NOT_CONNECTED`) because nothing was polling yet.
+
 ## What this sample found
 
 `NetXUdpTransport` never sent an acknowledgment. An ACK has an empty payload, and appending zero bytes to a NetX packet fails with `NX_SIZE_ERROR` under NetX's default error checking, so `Send()` gave up before sending. Every message timed out and was retried until reported as failed. The transport now appends a payload only when there is one.

@@ -16,8 +16,9 @@ on:
 # macros, and compiler warnings (-Wdangling-pointer, etc.) that a desktop
 # build with DMQ_THREAD_STDLIB can never exercise, since none of these
 # ports are otherwise compiled by any other workflow in this repo.
-# Each job then checks the object file calls no libatomic function, which a
-# link would need and arm-none-eabi toolchains don't have.
+# Each job then checks the object file for symbols the library rules ban
+# (scripts/check_objects.sh): libatomic calls, which a link would need and
+# arm-none-eabi toolchains don't have, guarded statics, iostreams and throws.
 # Least privilege for GITHUB_TOKEN: these jobs only check out code.
 permissions:
   contents: read
@@ -48,22 +49,66 @@ jobs:
           src/delegate-mq/port/os/freertos/FreeRTOSThread.cpp \
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_MAX_TIMER_EXPIRED=8 \
-          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
-          -I src/delegate-mq \
-          -I example/sample-projects/boards/stm32-freertos/server/Inc \
-          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include \
-          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable \
+          -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
+          -I src \
+          -isystem example/sample-projects/boards/stm32-freertos/server/Inc \
+          -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include \
+          -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable \
           -o /tmp/freertos_thread.o
 
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
     # an __atomic_*_8 call, which arm-none-eabi toolchains can't link (see
     # CLAUDE.md, "No 64-bit std::atomic in embedded ports")
-    - name: Check for libatomic calls
+    # Banned symbols (scripts/check_objects.sh): libatomic calls, guarded
+    # statics, iostreams, throws, and a non-atomic shared_ptr
+    - name: Check object for banned symbols
+      run: bash scripts/check_objects.sh --lock-policy /tmp/freertos_thread.o
+
+    # Negative tests: DelegateOpt.h must #error when gthr-single libstdc++ is
+    # built under an RTOS without both -D__GTHREADS=1 and the shim header, or
+    # on Armv6-M (Cortex-M0+) without lock-free 32-bit atomics.
+    - name: Verify gthr-single guard rejects unshimmed RTOS builds
       run: |
-        if arm-none-eabi-nm -u /tmp/freertos_thread.o | grep __atomic_; then
-          echo "::error::freertos_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
+        COMMON_ARGS=(
+          src/delegate-mq/port/os/freertos/FreeRTOSThread.cpp
+          -mthumb -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_MAX_TIMER_EXPIRED=8
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit
+          -I src
+          -I example/sample-projects/boards/stm32-freertos/server/Inc
+          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/include
+          -I example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable
+          -o /tmp/freertos_guard_fail.o
+        )
+        if arm-none-eabi-g++ -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard "${COMMON_ARGS[@]}" 2>/tmp/guard1.err; then
+          echo "::error::DelegateOpt.h guard failed to reject FreeRTOS build without shim/flags"
           exit 1
         fi
+        if ! grep -q "DelegateMQ:" /tmp/guard1.err; then
+          echo "::error::Guard check 1 failed for an unexpected reason:"
+          cat /tmp/guard1.err
+          exit 1
+        fi
+        if arm-none-eabi-g++ -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard -D__GTHREADS=1 "${COMMON_ARGS[@]}" 2>/tmp/guard2.err; then
+          echo "::error::DelegateOpt.h guard failed to reject FreeRTOS build with -D__GTHREADS=1 alone (missing shim header)"
+          exit 1
+        fi
+        if ! grep -q "DelegateMQ:" /tmp/guard2.err; then
+          echo "::error::Guard check 2 failed for an unexpected reason:"
+          cat /tmp/guard2.err
+          exit 1
+        fi
+        if arm-none-eabi-g++ -mcpu=cortex-m0plus -mfloat-abi=soft -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx "${COMMON_ARGS[@]}" 2>/tmp/guard3.err; then
+          echo "::error::DelegateOpt.h guard failed to reject Cortex-M0+ (Armv6-M) RTOS build"
+          exit 1
+        fi
+        if ! grep -q "DelegateMQ:" /tmp/guard3.err; then
+          echo "::error::Guard check 3 failed for an unexpected reason:"
+          cat /tmp/guard3.err
+          exit 1
+        fi
+        echo "All 3 negative guard checks rejected by DelegateOpt.h as expected."
 
   threadx:
     name: ThreadX (Cortex-M4)
@@ -99,21 +144,19 @@ jobs:
           src/delegate-mq/port/os/threadx/ThreadXThread.cpp \
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_THREADX -DDMQ_MAX_TIMER_EXPIRED=8 \
-          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
-          -I src/delegate-mq \
-          -I /tmp/threadx/common/inc \
-          -I /tmp/threadx/ports/cortex_m4/gnu/inc \
+          -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
+          -I src \
+          -isystem /tmp/threadx/common/inc \
+          -isystem /tmp/threadx/ports/cortex_m4/gnu/inc \
           -o /tmp/threadx_thread.o
 
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
     # an __atomic_*_8 call, which arm-none-eabi toolchains can't link (see
     # CLAUDE.md, "No 64-bit std::atomic in embedded ports")
-    - name: Check for libatomic calls
-      run: |
-        if arm-none-eabi-nm -u /tmp/threadx_thread.o | grep __atomic_; then
-          echo "::error::threadx_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
-          exit 1
-        fi
+    - name: Check object for banned symbols
+      run: bash scripts/check_objects.sh /tmp/threadx_thread.o
 
   cmsis-rtos2:
     name: CMSIS-RTOS2 (Cortex-M4)
@@ -162,19 +205,90 @@ jobs:
           src/delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Thread.cpp \
           -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu++17 -DDMQ_THREAD_CMSIS_RTOS2 -DDMQ_MAX_TIMER_EXPIRED=8 \
+          -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
           -D__PROGRAM_START=1 \
-          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit -Wall \
-          -I src/delegate-mq \
-          -I /tmp/cmsis/RTOS2/Include \
-          -I /tmp/cmsis/Core/Include \
+          -c -O0 --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit \
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi \
+          -I src \
+          -isystem /tmp/cmsis/RTOS2/Include \
+          -isystem /tmp/cmsis/Core/Include \
           -o /tmp/cmsis_thread.o
 
     # -c can't catch a missing libatomic: a 64-bit std::atomic compiles to
     # an __atomic_*_8 call, which arm-none-eabi toolchains can't link (see
     # CLAUDE.md, "No 64-bit std::atomic in embedded ports")
-    - name: Check for libatomic calls
+    - name: Check object for banned symbols
+      run: bash scripts/check_objects.sh /tmp/cmsis_thread.o
+
+  bare-metal-m0:
+    name: Bare Metal (Cortex-M0, no atomic RMW)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Install ARM GCC toolchain
+      uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '14.2.Rel1'
+
+    # Armv6-M (Cortex-M0/M0+) has no LDREX/STREX instructions; any atomic RMW
+    # (fetch_add, exchange, CAS) emits undefined __atomic_* calls that cannot
+    # link on arm-none-eabi toolchains. Exercise every bare-metal-reachable
+    # transport, dispatcher, DataBus, allocator, and timer path here.
+    - name: Compile bare-metal Cortex-M0 components and check for banned symbols
       run: |
-        if arm-none-eabi-nm -u /tmp/cmsis_thread.o | grep __atomic_; then
-          echo "::error::cmsis_thread.o calls libatomic (a 64-bit std::atomic?): it won't link on a Cortex-M"
-          exit 1
-        fi
+        cat << 'EOF' > /tmp/m0_check.cpp
+        #include "delegate-mq/DelegateMQ.h"
+        #include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+        #include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
+
+        struct DummyStream : public dmq::transport::IByteStream {
+            bool Write(const uint8_t*, size_t) override { return true; }
+            int Read(uint8_t*, size_t, dmq::Duration) override { return 0; }
+        };
+
+        static DummyStream s_stream;
+        static dmq::transport::FramedStreamTransport s_framed(&s_stream);
+        static dmq::transport::ShmRingTransport<> s_shm;
+        static dmq::Dispatcher s_disp;
+        static dmq::databus::Participant s_part(s_framed);
+        static dmq::util::SpscRing<uint32_t, 16> s_ring;
+
+        void exercise_m0() {
+            dmq::Init();
+            dmq::ByteWriter os;
+            dmq::ByteReader is;
+            dmq::transport::DmqHeader hdr(1, 0);
+            s_disp.SetTransport(&s_framed);
+            s_disp.Dispatch(os, 1);
+            s_framed.Send(os, hdr);
+            s_framed.Receive(is, hdr);
+            s_shm.Send(os, hdr);
+            s_shm.Receive(is, hdr);
+            s_part.ProcessIncoming();
+            uint32_t v = 42;
+            s_ring.Push(v);
+            s_ring.Pop(v);
+            dmq::databus::DataBus::Publish<int>("t", 1);
+            dmq::util::Timer::ProcessTimers();
+            dmq::util::IsrDelegates::ProcessAll();
+        }
+        EOF
+
+        M0_FLAGS=(
+          -mcpu=cortex-m0 -mthumb -mfloat-abi=soft
+          -std=gnu++17 -DDMQ_THREAD_NONE -DDMQ_DATABUS
+          -DDMQ_TRANSPORT_NONE -DDMQ_SERIALIZE_SERIALIZE -DDMQ_ALLOCATOR
+          -c -Os --specs=nano.specs -fno-exceptions -fno-use-cxa-atexit
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion -Wshadow -Wundef -Wformat=2 -Werror -Wno-psabi
+          -I src
+        )
+        arm-none-eabi-g++ /tmp/m0_check.cpp "${M0_FLAGS[@]}" -o /tmp/m0_check.o
+        arm-none-eabi-g++ src/delegate-mq/extras/allocator/Allocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_alloc.o
+        arm-none-eabi-g++ src/delegate-mq/extras/allocator/xallocator.cpp "${M0_FLAGS[@]}" -o /tmp/m0_xalloc.o
+        arm-none-eabi-g++ src/delegate-mq/extras/util/Timer.cpp "${M0_FLAGS[@]}" -o /tmp/m0_timer.o
+
+        bash scripts/check_objects.sh /tmp/m0_check.o /tmp/m0_alloc.o /tmp/m0_xalloc.o /tmp/m0_timer.o

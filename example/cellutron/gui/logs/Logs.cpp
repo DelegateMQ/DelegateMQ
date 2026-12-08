@@ -8,7 +8,7 @@
 #include "messages/ActuatorStatusMsg.h"
 #include "messages/SensorStatusMsg.h"
 #include "Constants.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include <iomanip>
 #include <sstream>
 #include <chrono>

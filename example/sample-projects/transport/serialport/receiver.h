@@ -7,7 +7,7 @@
 /// 
 /// @brief Serial port with remote delegates examples. 
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "data.h"
 #include <atomic>
@@ -16,7 +16,7 @@ using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 using namespace dmq::transport;
-using namespace dmq::serialization::serializer;
+using namespace dmq::serialization;
 using namespace std;
 
 /// @brief Receiver receives data from the Sender.

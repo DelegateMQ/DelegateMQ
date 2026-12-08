@@ -3,7 +3,7 @@
 //
 // Simulates moving shapes and publishes their positions via Multicast.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #include <iostream>
@@ -28,7 +28,7 @@ static void SignalHandler(int) { g_running = false; }
 struct ServerState {
     dmq::transport::MulticastTransport transport;
     std::shared_ptr<dmq::databus::Participant> group;
-    dmq::serialization::serializer::Serializer<void(ShapeMsg)> serializer;
+    dmq::serialization::Serializer<void(ShapeMsg)> serializer;
 };
 
 // Create the multicast PUB transport.

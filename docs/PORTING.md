@@ -38,7 +38,25 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
 2. **Non-blocking transport receive.** Blocking UART calls (e.g. `HAL_UART_Receive`) starve other tasks. Use an interrupt-driven ring buffer and have the receive task wait on a semaphore. The `boards/stm32-freertos` example shows this, plus static stacks and FreeRTOS configuration.
 3. **From an interrupt to a thread.** An async delegate can't be invoked from an ISR: it allocates its message and takes the thread's mutex. Post through a `dmq::util::IsrDelegate` instead: `Post()` copies the arguments into a fixed ring under `CriticalSection`, and `IsrDelegates::ProcessAll()`, called from a task or the main loop, calls the target there (see `extras/util/IsrDelegate.h`).
 4. **ESP-IDF.** Four things differ from mainline FreeRTOS: `StackType_t` is a byte, so `FreeRTOSThread` stack sizes (`DMQ_FREERTOS_STACK_WORDS`, `SetStackMem()`) are bytes (4096 = 4 KB, not 16 KB); `SetCoreAffinity()` takes one core or all of them (`xTaskCreatePinnedToCore()`); a task watchdog timeout only warns unless `CONFIG_ESP_TASK_WDT_PANIC=y` (see [Hardware Watchdog](#hardware-watchdog)); and include kernel headers through `port/os/freertos/FreeRTOSHeaders.h` (ESP-IDF puts them under `freertos/`). Use `lwIP` sockets through the `arm-lwip-udp` transport over Wi-Fi. On an ESP32-S3-DevKitC, flash through the native USB port if the CH343 UART port fails. See `example/sensor-node` and `boards/esp32s3-devkitc`.
-5. **Transport buffer sizes.** Each transport defines its own `BUFFER_SIZE` in its header (NetX UDP uses a bare literal). Some are sized to the Ethernet MTU and can't grow without fragmentation; others can be lowered to save RAM or raised for larger messages. Check the header for the current value.
+5. **Transport buffer sizes.** UDP transports use `dmq::UDP_BUFFER_SIZE` (`DMQ_UDP_BUFFER_SIZE`, default 1500 bytes, sized to the Ethernet MTU so datagrams don't fragment); framed UART/serial uses `DMQ_UART_MAX_PAYLOAD` / `DMQ_UART_RX_RING_SIZE`, shared memory uses `DMQ_SHM_MAX_PAYLOAD`, and RPMsg uses `DMQ_RPMSG_MAX_PAYLOAD`. Lower them in `DelegateMQConfig.h` to save RAM or raise them where the link permits.
+6. **Atomic `std::shared_ptr` refcounting on `arm-none-eabi-g++` + RTOS.** The Arm GNU Toolchain (including STM32CubeIDE and PlatformIO's `toolchain-gccarmnoneeabi`) ships `libstdc++` built with `--enable-threads=single` (`bits/gthr-single.h`), so `std::shared_ptr` and `std::weak_ptr` default to non-atomic `++`/`--` reference counting (`_S_single`). Under an RTOS, concurrent copies/destructions across tasks corrupt reference counts and can destroy live objects mid-flight (both inside DelegateMQ and in application code).
+   - **Required fix (GCC >= 11, Cortex-M3/M4/M7/M33 with lock-free 32-bit `LDREX`/`STREX` atomics):**
+     - **CMake:** call `dmq_enable_libstdcxx_atomics()` right after including `DelegateMQ.cmake` and **before** any `add_executable()`, `add_library()`, or `add_subdirectory()` that builds C++ sources. It probes the compiler for `gthr-single` (doing nothing on host/ESP-IDF/MSVC toolchains) and adds `-D__GTHREADS=1` and `src/delegate-mq/port/os/common/libstdcxx` (`<sys/single_threaded.h>`) directory-wide so **every** C++ translation unit in the image uses hardware atomic refcounts (`_S_atomic`).
+     - **PlatformIO:** `library.json` registers `pio_atomic_shared_ptr.py`, which applies the same flags to the global build environment automatically when building an RTOS port with `arm-none-eabi-g++`. Set `DMQ_THREAD_*` (e.g. `-DDMQ_THREAD_FREERTOS`) in `build_flags` (not only in `DelegateMQConfig.h`) so the script can see it.
+     - **Manual / STM32CubeIDE builds:** add `-D__GTHREADS=1` and `-I<dmq>/src/delegate-mq/port/os/common/libstdcxx` to the project-wide C++ compiler settings (not just DelegateMQ's files — a translation unit built without them links fine and still updates the same refcounts non-atomically).
+   - **Compile-time guard and whole-image verification:** `DelegateOpt.h` fails with `#error` whenever `DMQ_HAS_THREADING` and `gthr-single` are both active without GCC >= 11, lock-free 32-bit atomics, `-D__GTHREADS=1`, and `DMQ_LIBSTDCXX_ATOMIC_SHIM` (defined by DelegateMQ's `<sys/single_threaded.h>`). To verify that no C++ translation unit in the linked firmware was missed, call `dmq_check_atomic_shared_ptr(<target>)` in CMake (runs `nm -C` as a `POST_BUILD` step and fails if any `_Lock_policy)0` symbol is present; no-op on non-`gthr-single` toolchains), or run `arm-none-eabi-nm -C firmware.elf | grep "_Lock_policy)0"` manually — it must print nothing.
+   - **Unsupported / caveats:**
+     - **GCC 9 / 10 (`arm-none-eabi-g++`):** `ext/atomicity.h` ignores `<sys/single_threaded.h>` and hardcodes `__gthread_active_p() == 0`; upgrade to GCC >= 11.
+     - **Armv6-M (Cortex-M0/M0+, RP2040) + RTOS:** lacks `LDREX`/`STREX` (`__GCC_ATOMIC_INT_LOCK_FREE < 2`), so `_S_atomic` is unavailable; bare-metal (`DMQ_THREAD_NONE`) works normally.
+     - **Single-threaded LLVM `libc++` (e.g. Arm Toolchain for Embedded / ATfE) + RTOS:** ATfE ships `libc++` built with `_LIBCPP_HAS_THREADS == 0`, which compiles `std::shared_ptr` refcounts as plain non-atomic `+= 1` / `-= 1`. `DelegateOpt.h` rejects single-threaded `libc++` under `DMQ_HAS_THREADING` with `#error`; bare-metal (`DMQ_THREAD_NONE`) works normally.
+     - **Arduino IDE:** does not expose global C++ include/define overrides for `arm-none-eabi-g++` RTOS builds; use PlatformIO or CMake for STM32 + FreeRTOS.
+     - **`std::atomic_load(&sp)` / `std::atomic<std::shared_ptr<T>>`:** with `-D__GTHREADS=1`, these call `_Sp_locker` symbols absent from single-threaded `libstdc++.a` and fail to link. DelegateMQ uses neither.
+     - **ESP-IDF / desktop toolchains:** already build `libstdc++` with gthreads enabled and need no shim.
+7. **Deterministic startup (`dmq::Init()`) and function-local statics on `gthr-single` toolchains.** `arm-none-eabi-g++` and `arm-zephyr-eabi-g++` ship `libsupc++` with single-threaded `__cxa_guard_acquire`/`__cxa_guard_release` (no mutex). DelegateMQ's own singletons and internal locks (`DataBus`, `ThreadMonitor`, `xallocator`, `Timer`, `IsrDelegates`, `DelegateAsyncWait`, OS `Thread` registries) avoid `__cxa_guard_*` via `dmq::detail::Immortal<T>`, so concurrent first use across RTOS tasks is safe out of the box.
+   - **Optional `dmq::Init()`:** calling `dmq::Init()` once at startup eagerly constructs all enabled library singletons and locks so worker tasks incur zero lazy OS-mutex creation or first-touch jitter. It is idempotent and must run after the RTOS kernel is initialized: on FreeRTOS alongside task creation before `vTaskStartScheduler()` (after peripheral/HAL init) or at the top of the startup task; on ThreadX in `tx_application_define()`; on CMSIS-RTOS2 after `osKernelInitialize()`; on Zephyr/ESP-IDF at the start of `main()`/`app_main()`.
+   - **Application code:** non-trivial function-local `static` objects in your own C++ code still use `libsupc++`'s single-threaded `__cxa_guard_*` on `gthr-single` toolchains. Either initialize them before starting worker tasks, or provide thread-safe `__cxa_guard_acquire`/`__cxa_guard_release` overrides in your BSP.
+8. **Newlib `malloc` thread safety on FreeRTOS (`__malloc_lock` / `__malloc_unlock`).** `arm-none-eabi-gcc`'s newlib (`libc.a` / `libc_nano.a`) ships no-op malloc locks by default, so concurrent `new`/`malloc`/`printf` calls across FreeRTOS tasks can corrupt the newlib heap even when `DMQ_ALLOCATOR` handles DelegateMQ's own blocks. `FreeRTOSThread.cpp` supplies weak `__malloc_lock`/`__malloc_unlock` hooks backed by `vTaskSuspendAll()`/`xTaskResumeAll()` (guarded against pre-scheduler calls, skipped on ESP-IDF).
+   - **Overrides & opt-out:** a BSP that defines strong `__malloc_lock`/`__malloc_unlock` overrides DelegateMQ's weak symbols automatically. If your BSP instead implements newlib's `__retarget_lock_*` hooks (or runs non-ESP32 multi-core FreeRTOS SMP where `vTaskSuspendAll()` only suspends one core), define `DMQ_NO_NEWLIB_MALLOC_LOCK` to omit DelegateMQ's weak hooks.
 
 ---
 
@@ -247,9 +265,61 @@ logThread.SetPriority(dmq::os::ThreadPriority::BELOW_NORMAL);
 
 - **A step stays within its band.** It orders threads inside a band without needing their numbers; one that would reach the next band's level, or pass the end of the range, faults (`DMQ_ASSERT`), so the bands keep their order. With few levels (FreeRTOS's 7) the bands use every level and a step has no room.
 - **The project places the bands.** `DMQ_PRIORITY_BAND_IDLE` ... `DMQ_PRIORITY_BAND_TIME_CRITICAL` in `DelegateMQConfig.h` give a band's native number, e.g. to keep `HIGHEST` below an ESP-IDF Wi-Fi task or a vendor stack. Unset bands keep the port's spread. Bands out of order or outside the port's range fault on the first `SetPriority()`.
-- **The native call stays.** `SetThreadPriority()` on each RTOS port takes the kernel's own number, for a thread that needs one exact level; whichever call comes last wins. A thread that never calls either keeps the port's default (`DMQ_THREADX_THREAD_PRIORITY` and the like), as before.
+- **The native call stays.** `SetThreadPriority()` on each RTOS port takes the kernel's own number, for a thread that needs one exact level; whichever call comes last wins. Both return `false` when the kernel rejects the change on a running thread (CMSIS-RTOS2, ThreadX, NuttX), on FreeRTOS when the number is outside `0`..`configMAX_PRIORITIES-1`, and on Zephyr when it is outside the application priorities (`K_HIGHEST_APPLICATION_THREAD_PRIO`..`K_LOWEST_APPLICATION_THREAD_PRIO`); a rejected number is not kept. Before `CreateThread()` an accepted number is stored and they return `true`. A thread that never calls either keeps the port's default (`DMQ_THREADX_THREAD_PRIORITY` and the like), as before.
 - **Desktop.** Raising a thread on Linux, also back to `NORMAL` after lowering it, needs `CAP_SYS_NICE` (or `RLIMIT_NICE`); without it `SetPriority()` on a running thread returns false and the thread keeps its priority. A band set before `CreateThread()` applies as the thread starts, best effort. macOS: any band but `NORMAL` returns false. The desktop ports ignore a step and the `DMQ_PRIORITY_BAND_*` values. Don't call `SetPriority()` while another thread runs `ExitThread()` on the same thread: the OS may reuse an exited thread's id.
 - **Tested** by `test/portable/PriorityPortableTest.h` on every port: the band arithmetic, every band set before and after `CreateThread()`, and on the single-core RTOS samples (FreeRTOS simulator, Zephyr, CMSIS-RTOS2, NuttX, and `os/freertos-bare-metal` on QEMU's Cortex-M3) that of two threads made ready together, the more urgent band runs first. The portable tests' consumer threads use `SetPriority(LOWEST)`, which replaced each sample's own priority numbers.
+
+#### From interrupt to task
+
+Every transport works in three layers: an interrupt (or the driver underneath) moves bytes, a task turns them into messages, and application threads use the messages. No layer busy-waits:
+
+```text
+interrupt / driver            link task                        application threads
+──────────────────            ─────────                        ───────────────────
+UART byte, DMA idle line ─►   ring ─give─► semaphore ─wakes─►  Receive(): frame, CRC, ACK ─►  DataBus subscribers,
+CAN frame (FDCAN/bxCAN)                                                                       ServiceLink handlers
+lwIP / NetX / Zephyr stack ─► socket or packet queue ─wakes─►  Receive()
+                              Send() ─► TX interrupt or DMA ─► completion ─give─► Send() wakes
+```
+
+| Transport | What wakes `Receive()` | What `Send()` waits on |
+| :--- | :--- | :--- |
+| `Stm32UartTransport` | `Create()`: one interrupt per byte. `CreateDma()`: one per burst (idle line, half or full buffer). Either fills an `IsrByteStream` ring that gives a semaphore | the transmit-complete interrupt (`OnTxCplt()`), by interrupt or by DMA (a linked `hdmatx`) |
+| `Esp32UartTransport`, `ZephyrUartTransport` | the vendor driver's interrupt-fed queue (Zephyr: or polled, without `CONFIG_UART_INTERRUPT_DRIVEN`) | the driver's TX queue; Zephyr `uart_poll_out()` busy-waits per byte |
+| `IsoTpTransport` | the bus adapter: an interrupt-fed ring (`Stm32FdcanBus`/`Stm32BxcanBus` with `isrDriven`), the TWAI driver's queue, a SocketCAN `poll()` | Flow Control frames from the peer |
+| TCP / UDP (lwIP, Zephyr, NetX, desktop) | the socket (the stack's own task did the interrupt-to-task step) | room in the TCP send window, at most `DMQ_TCP_SEND_TIMEOUT_MS` |
+| `ShmRingTransport`, RPMsg | a doorbell (`IShmSignal`, e.g. HSEM) or the RPMsg callback giving a semaphore; without a signal, nothing (poll it) | never waits (a full ring fails the send) |
+
+Who calls `Receive()` is the last layer. `LinkNode` offers three ways:
+
+| `RecvMode` | Receive thread | Idle cost | Use for |
+| :--- | :--- | :--- | :--- |
+| `INTERNAL_BLOCKING` | sleeps inside `Receive()` until data | none, beyond the transport's receive timeout | transports in the table above whose `Receive()` waits: the default choice on an RTOS |
+| `INTERNAL_THREAD` | a timer posts a `Poll()` every `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms) | a wake-up every 5 ms | transports whose `Receive()` returns at once (desktop `Win32TcpTransport`, `ShmRingTransport` without a signal); a receive thread that must also run other queued work or keep a watchdog |
+| `EXTERNAL_POLL` | none: your task loops on `Poll()` | yours to choose | a task you already have, or one with its own stack, priority and watchdog |
+
+Rules that keep the layers working:
+
+- **Interrupts that call RTOS functions need a low enough priority.** On FreeRTOS for Cortex-M, the interrupt's NVIC priority number must be at or above `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` (lower urgency; 5 in the STM32 samples, whose UART, DMA and CAN interrupts use 6). One more urgent than that which gives a semaphore corrupts the kernel. Zephyr, ThreadX and CMSIS-RTOS2 have the same rule under their own names.
+- **One producer per ring.** The UART and its DMA stream's interrupts feed one ring: give them the same preemption priority so neither interrupts the other. Likewise, only one interrupt per CAN bus adapter.
+- **Pick the UART mode by line rate.** One interrupt per byte is about 11,500 interrupts a second at 115200 baud, which is fine. At 1 Mbaud and above, use `CreateDma()`: one interrupt per burst. Size the DMA buffer for the bytes between two events (the half-buffer event bounds it). On a Cortex-M7, keep it out of DTCM, 32-byte aligned and a multiple of 32 bytes.
+- **Keep handlers short on the link task.** Work that takes time goes to its own thread (`Serve(..., &thread)`, `Subscribe(..., &thread)`), at its own priority.
+
+#### Link threads and the network stack
+
+A link's threads send through the network stack, so they belong **below** the stack's own tasks and above the application work that feeds them. An RTOS port's default priority is near the top (FreeRTOS: `configMAX_PRIORITIES - 2`), which puts a busy link level with, or above, the tasks it depends on:
+
+| Platform | Network stack tasks | Port default for a `Thread` | `LinkNode` default (`NORMAL`) |
+| :--- | :--- | :--- | :--- |
+| ESP-IDF (25 levels) | lwIP `tcpip` 18 (`CONFIG_LWIP_TCPIP_TASK_PRIO`), Wi-Fi 23 | 23 | 12 |
+| STM32 + FreeRTOS + lwIP, 7 levels (the H755 samples) | `TCPIP_THREAD_PRIO` 5 (`lwipopts.h`) | 5 | 3 |
+| ThreadX + NetX Duo | the IP thread, at the priority passed to `nx_ip_create()` (often 1-3) | `DMQ_THREADX_THREAD_PRIORITY` | 15 of 32 |
+| Zephyr | network RX/TX threads and work queue, cooperative or high preemptible | the port's default | the middle preemptible priority |
+
+- **`LinkNode` sets its send and receive threads to `NORMAL` when constructed.** Call `GetSendThread()`/`GetRecvThread().SetPriority()` (or `SetThreadPriority()`) after constructing it to choose another; that call wins. `NetworkNode`, `RemoteDispatcher` and the reporters keep the port's default: set theirs the same way.
+- **Handlers run at the link's priority.** DataBus subscribers given no thread (`Subscribe(..., nullptr)`) and `ServiceLink` handlers run on the link's receive thread. Keep them short, or give them their own thread (`Serve(..., &thread)`, `Subscribe(..., &thread)`), so a slow handler neither stalls the link nor runs above work it shouldn't.
+- **Event-driven receive.** A transport whose `Receive()` sleeps on a semaphore or socket (`Stm32UartTransport`, `ShmRingTransport` with a signal, the TCP transports) costs nothing while idle under `RecvMode::EXTERNAL_POLL` with a task looping on `Poll()`. `INTERNAL_THREAD` instead wakes every `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms).
+- **Sending blocks the sending thread, boundedly.** `Stm32UartTransport` sleeps while the UART shifts a frame out (interrupt-driven, at most `DMQ_UART_TX_TIMEOUT_MS`); the MCU TCP transports wait at most `DMQ_TCP_SEND_TIMEOUT_MS` for the send window, then drop the connection; `IsoTpTransport` waits for Flow Control (`N_Bs`). A thread that must never wait sends through a link's send thread rather than calling the transport itself.
 
 ### Core Affinity
 
@@ -339,7 +409,7 @@ worker.CreateThread();
 
 - **Start**: runs before any message; `CreateThread()` returns after it. For per-thread setup (COM init, runtime attach, thread-locals, CPU affinity). On an RTOS, a thread created before the scheduler starts runs it when the scheduler starts, still before any message.
 - **Exit**: runs after the last message on every exit path; `ExitThread()` returns after it. On a self-exit the `Thread` object may already be destroyed, so don't touch it.
-- **Idle**: runs once the queue has been empty for the interval, then every interval while it stays empty ("quiet for N ms", not a fixed rate; use `dmq::util::Timer` for that). Default interval `DMQ_THREAD_IDLE_INTERVAL` (100 ms). Stops once `ExitThread()` is requested.
+- **Idle**: runs once the queue has been empty for the interval, then every interval while it stays empty ("quiet for N ms", not a fixed rate; use `dmq::util::Timer` for that). A queue that never empties doesn't starve it: after 2 intervals without a run, it runs between two messages. Default interval `DMQ_THREAD_IDLE_INTERVAL` (100 ms). Stops once `ExitThread()` is requested.
 
 Set handlers only while the thread isn't running (setting one on a running thread faults). They run again on each `CreateThread()`.
 
@@ -615,3 +685,13 @@ A new RTOS port supplies a key function (nonzero and unique per thread, 0 in an 
 - **ThreadX** (`ThreadXThisThread.h`): in an ISR `tx_thread_identify()` returns the interrupted thread, so `GetCurrent()` returns its `IThread`. Return 0 from `ThreadXCurrentThreadKey()` in an ISR if you can detect it (e.g. IPSR on Cortex-M).
 - **CMSIS-RTOS2 on a core other than Cortex-M** (`CmsisRtos2ThisThread.h`): on Cortex-M the key is 0 in an ISR (`__get_IPSR() != 0`, through CMSIS-Core). On another core (e.g. Cortex-A), extend `detail::IsInsideCmsisRtos2Interrupt()` in `CmsisRtos2CriticalSection.h`.
 - **FreeRTOS on another non-ARM core** (`FreeRTOSThisThread.h`): ISR detection uses `xPortIsInsideInterrupt()` on Cortex-M and `xPortInIsrContext()` on ESP-IDF (ESP32 Xtensa and RISC-V). For another core (e.g. a non-ESP-IDF RISC-V port), extend `detail::IsInsideFreeRTOSInterrupt()` in `FreeRTOSCriticalSection.h`.
+
+## Shared-Memory AMP & Cache Setup
+
+For dual-core MCUs running separate firmware images (`ShmRingTransport`), the transport itself is OS- and hardware-agnostic. Three board-level pieces are still up to the BSP:
+
+1. **Shared SRAM placement:** Place `ShmRingTransport::ControlBlock` in a RAM domain reachable by both cores at the exact same address via linker script (`NOLOAD`, so neither core's startup zeroes the other's live rings). On STM32H745/H755, that is **SRAM4** in D3 (`0x38000000`, 64 KB) — see `example/sample-projects/boards/stm32h755-nucleo/common/amp_shared.cpp` and the `cm7`/`cm4` `.ld` scripts.
+2. **Data cache & MPU attributes (Cortex-M7):** A Cortex-M7 D-cache will hide ring head/tail and slot writes from a Cortex-M4 unless the shared region is configured **non-cacheable** in the M7 MPU (e.g. `MPU_TEX_LEVEL1`, `MPU_ACCESS_NOT_CACHEABLE`, `MPU_ACCESS_NOT_BUFFERABLE`, `MPU_ACCESS_SHAREABLE` — or `MPU_TEX_LEVEL0` + device/strongly-ordered, though Normal Non-Cacheable allows unaligned accesses). Configure the MPU *before* enabling `SCB_EnableDCache()`, and issue `__DSB()` after initializing shared memory before releasing the peer core.
+3. **Cross-core doorbell (`IShmSignal`):** On STM32H7 dual-core MCUs, include `port/transport/shm-ring/Stm32HsemSignal.h` (*hardware-verified on NUCLEO-H755ZI-Q*). It uses `dmq::Semaphore` on RTOS ports (or a monotonic wake counter on bare metal) and owns neither `HSEMx_IRQHandler` nor `HAL_HSEM_FreeCallback` — forward both from the app to `OnFreeFromIsr(SemMask)` and keep the HSEM NVIC priority numerically `>= configMAX_SYSCALL_INTERRUPT_PRIORITY` on FreeRTOS.
+
+For **Linux (Cortex-A) <-> MCU (Cortex-M)** AMP SoCs (STM32MP1/MP2, i.MX 8M/93, Zynq, TI AM62x), use the RPMsg transport pair instead of raw shared memory: `port/transport/openamp-rpmsg/OpenAmpRpmsgTransport.h` on the MCU and `port/transport/linux-rpmsg/LinuxRpmsgTransport.h` on Linux (*unit-tested via mock endpoint / `socketpair`; not yet hardware-validated*). On the MCU side, call `transport.Create(&ept)` **before** `rpmsg_create_ept()` so the internal semaphore is ready before any RX callback runs; default static RAM per MCU instance is ~9 KB (`DMQ_RPMSG_RX_SLOTS = 16`, `DMQ_RPMSG_MAX_PAYLOAD = 486` B for 512 B RPMsg buffers). Prefer `Reliability::UNRELIABLE` since VirtIO vrings do not drop frames in transit.

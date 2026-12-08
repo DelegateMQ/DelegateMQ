@@ -1,5 +1,5 @@
-#ifndef _XMAP_H
-#define _XMAP_H
+#ifndef DMQ_XMAP_H
+#define DMQ_XMAP_H
 
 #include "stl_allocator.h"
 #include <map>

@@ -3,7 +3,7 @@
 /// invoke the event handlers.
 
 #include "Reactor.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <map>
 #include <functional>

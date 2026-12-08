@@ -110,14 +110,31 @@ CROSS_PAIRS = {
         "server_subdir":  "server",
         "client_cmd":     [sys.executable, "-u", "main.py"],
         "client_cwd":     "client",
+        "python_modules": ["msgpack", "zmq"],
     },
     "databus/interop": {
         "server_project": "databus/interop",
         "server_subdir":  "server",
         "client_cmd":     [sys.executable, "-u", "main.py"],
         "client_cwd":     "python-client",
+        "python_modules": ["msgpack"],
     },
 }
+
+# pip package for each Python module a Python client imports
+PIP_PACKAGES = {"msgpack": "msgpack", "zmq": "pyzmq"}
+
+
+def missing_python_modules(modules):
+    """The skip reason when a Python client's third-party modules aren't
+    installed (so the run reports SKIPPED, not a FAILED traceback), else None."""
+    import importlib.util
+    missing = [m for m in modules if importlib.util.find_spec(m) is None]
+    if not missing:
+        return None
+    return ("missing Python module(s): " + ", ".join(missing)
+            + " (pip install " + " ".join(PIP_PACKAGES.get(m, m) for m in missing) + ")")
+
 
 # Projects made of more than two node apps, each in its own sub-directory with
 # its own CMakeLists.txt. Values list the node sub-directories in start order;
@@ -168,6 +185,8 @@ SUCCESS_OVERRIDES = {
 # Keys are project names; values are dicts mapping role ("client"/"server"/"app")
 # to a required substring.  Only roles listed here are checked.
 REQUIRED_OUTPUT = {
+    "transport/can-loopback":      {"app": "ALL CAN LOOPBACK TESTS PASSED"},
+    "transport/stream-loopback":   {"app": "ALL STREAM LOOPBACK TESTS PASSED"},
     "databus/local":               {"app": "ALL TESTS PASSED"},
     "databus/basic":               {"client": "Client received DataMsg"},
     "databus/freertos":            {"client": "[Client] sensor/temp"},
@@ -223,8 +242,19 @@ def find_executable(build_dir, exe_name):
     return None
 
 
+# Executables of samples whose CMakeLists.txt names its target directly (no
+# set(DELEGATE_APP ...)): project folder -> executable name.
+EXE_NAMES = {
+    "can-loopback":    "can_loopback",      # host build; falls back to --mock without vcan0
+    "stream-loopback": "stream_loopback",   # host build: the zero-hardware self-test
+}
+
+
 def get_exe_name(cmake_file):
     """Parse set(DELEGATE_APP "...") from a CMakeLists.txt."""
+    folder = os.path.basename(os.path.dirname(os.path.abspath(cmake_file)))
+    if folder in EXE_NAMES:
+        return EXE_NAMES[folder]
     if not os.path.isfile(cmake_file):
         return "delegate_app"
     with open(cmake_file, "r", errors="replace") as f:
@@ -453,6 +483,10 @@ def run_interop(repo_root, samples_dir, passed, failed, skipped):
     if not server or (IS_WINDOWS and not csharp):
         skipped.append((label, "not built"))
         return
+    reason = missing_python_modules(["msgpack"])
+    if reason:
+        skipped.append((label, reason))
+        return
     procs = [
         # The server outlives the clients, so they all finish on their own
         ("server", [server, str(APP_DURATION + 4)], server_dir),
@@ -544,7 +578,8 @@ def run_sensor_node(repo_root, passed, failed, skipped):
 def run_sensor_node_pair(label, node, prefix, pc, project_dir, passed, failed):
     print(f"[RUNNING] {label}  (node/pc-client)", flush=True)
     did_fail, results = run_group([
-        ("node", [node] + prefix + [str(APP_DURATION)], project_dir),
+        # The node outlives the PC client's self-test (run_group starts pc 1 s after node)
+        ("node", [node] + prefix + [str(APP_DURATION + 4)], project_dir),
         ("pc", [pc, str(APP_DURATION)], project_dir),
     ])
     for role, text in {"node": "NODE CHECKS PASSED", "pc": "ALL TESTS PASSED"}.items():
@@ -788,6 +823,35 @@ def run_transport(project_dir, use_clang, passed, failed, skipped):
             else:
                 print("   passed")
                 passed.append(label)
+
+
+def run_code_size(project_dir, passed, failed, skipped):
+    """patterns/code-size: no delegate_app; its run.py runs both versions
+    (each a receiver and a sender process) from the build directory. Passes
+    if run.py exits 0 and printed the line-count ratio."""
+    name = full_suite.CODE_SIZE_SAMPLE
+    build = full_suite.build_dir(project_dir)
+    if not find_executable(build, "dmq_sender"):
+        skipped.append((name, "not built"))
+        return
+    print(f"[RUNNING] {name}", flush=True)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run([sys.executable, os.path.join(project_dir, "run.py"), build],
+                           cwd=project_dir, env=env, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=APP_TIMEOUT * 6)
+        output, code, timed_out = r.stdout + r.stderr, r.returncode, False
+    except subprocess.TimeoutExpired as e:
+        output = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        code, timed_out = -1, True
+    if code == 0 and not timed_out and full_suite.CODE_SIZE_SUCCESS in output:
+        print("   passed")
+        passed.append(name)
+    else:
+        print("   FAILED" + (" (timed out)" if timed_out else f" (exit {code})"))
+        for line in output.strip().splitlines()[-25:]:
+            print(f"   {line}")
+        failed.append(name)
 
 
 def run_serial(project_dir, use_clang, passed, failed, skipped):
@@ -1195,6 +1259,10 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
         if project_name == full_suite.ESP32S3_BOARD_SAMPLE:
             run_esp32s3_board(project_dir, passed, failed, skipped)
             continue
+        if project_name == full_suite.TCP_MCU_SAMPLE:
+            # The host talks to the ESP32-S3 over Wi-Fi: run.py runs it with the board
+            skipped.append((project_name, full_suite.PENDING[project_name]))
+            continue
         if project_name == full_suite.SERIAL_SAMPLE:
             run_serial(project_dir, use_clang, passed, failed, skipped)
             continue
@@ -1216,6 +1284,9 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
         if project_name == full_suite.TRANSPORT_SAMPLE:
             run_transport(project_dir, use_clang, passed, failed, skipped)
             continue
+        if project_name == full_suite.CODE_SIZE_SAMPLE:
+            run_code_size(project_dir, passed, failed, skipped)
+            continue
 
         # --- Determine topology ---
         client_dir = os.path.join(project_dir, "client")
@@ -1232,6 +1303,10 @@ def run_samples(use_clang=False, assume_yes=False, full=False, results_path=None
 
             if not server_exe:
                 skipped.append((project_name, f"{spec['server_project']} server not built"))
+                continue
+            reason = missing_python_modules(spec.get("python_modules", []))
+            if reason:
+                skipped.append((project_name, reason))
                 continue
 
             client_cwd = os.path.join(project_dir, spec["client_cwd"])

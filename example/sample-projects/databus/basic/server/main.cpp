@@ -10,7 +10,7 @@
 // 1. Build with -DDMQ_DATABUS_TOOLS=ON.
 // 2. Start dmq-spy.exe before running this application.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
 #ifdef DMQ_DATABUS_TOOLS
@@ -40,8 +40,8 @@ struct ServerState {
     std::unique_ptr<dmq::util::ReliableTransport> reliableTransport;
     std::shared_ptr<dmq::databus::Participant> dataParticipant;
     std::shared_ptr<dmq::databus::Participant> commandParticipant;
-    dmq::serialization::serializer::Serializer<void(DataMsg)> dataSerializer;
-    dmq::serialization::serializer::Serializer<void(CommandMsg)> commandSerializer;
+    dmq::serialization::Serializer<void(DataMsg)> dataSerializer;
+    dmq::serialization::Serializer<void(CommandMsg)> commandSerializer;
     dmq::ScopedConnection commandConn;
     dmq::ScopedConnection statusConn;
 };
@@ -168,6 +168,8 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\nShutting down..." << std::endl;
     running = false;
+    s.dataParticipant->SetStopping(true);
+    s.commandParticipant->SetStopping(true);
     netThread.join();
     s.transportData.Close();
     s.transportCmd.Close();

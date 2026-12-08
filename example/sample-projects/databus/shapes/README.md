@@ -14,7 +14,7 @@ The **Shapes Demo** is a graphical demonstration of the **DelegateMQ DataBus** c
 ## How to Run
 
 1. **Configure and Build**:
-   Run CMake in both `client` and `server` folders (`scripts/build_all.py` builds the samples into `out/` instead):
+   Run CMake in both `client` and `server` folders (`build_all.py` at the repository root builds the samples into `out/` instead):
    ```bash
    cmake -B build .
    cmake --build build --config Release

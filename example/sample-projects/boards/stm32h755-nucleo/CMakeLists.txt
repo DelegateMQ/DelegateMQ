@@ -64,6 +64,7 @@ set(DMQ_TRANSPORT "DMQ_TRANSPORT_NONE")
 set(FREERTOS_PORT_DIR "GCC/ARM_CM4F")
 set(FREERTOS_HEAP "heap_4")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../src/delegate-mq/DelegateMQ.cmake")
+dmq_enable_libstdcxx_atomics()
 
 # --------------------------------------------------------------------------
 # STM32H7 HAL and CMSIS, shared by both cores
@@ -122,6 +123,7 @@ function(h755_image target core)
         -Wl,--print-memory-usage)
     target_link_libraries(${target} PRIVATE c m)
     set_target_properties(${target} PROPERTIES SUFFIX ".elf" LINK_DEPENDS "${ld}")
+    dmq_check_atomic_shared_ptr(${target})
 endfunction()
 
 # --------------------------------------------------------------------------
@@ -136,7 +138,6 @@ add_executable(h755_cm7
     cm7/transport_check.cpp
     cm7/amp_cm7.cpp
     common/amp_shared.cpp
-    common/HsemSignal.cpp
     "${SUITE_DIR}/main_delegate.cpp"
     ${DMQ_LIB_SOURCES}
     ${DMQ_PORT_SOURCES}
@@ -177,7 +178,6 @@ add_executable(h755_cm4
     cm4/hooks.c
     cm4/amp_cm4.cpp
     common/amp_shared.cpp
-    common/HsemSignal.cpp
     ${DMQ_LIB_SOURCES}
     ${DMQ_PORT_SOURCES}
     ${FREERTOS_SOURCES}

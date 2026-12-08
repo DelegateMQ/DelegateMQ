@@ -1,7 +1,7 @@
-#include "DelegateMQ.h"
-#include "extras/util/TransportMonitor.h"
-#include "extras/dispatcher/Dispatcher.h"
-#include "port/transport/common/ITransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/TransportMonitor.h"
+#include "delegate-mq/extras/dispatcher/Dispatcher.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
 #include <iostream>
 #include <cassert>
 

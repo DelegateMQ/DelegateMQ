@@ -40,11 +40,11 @@
 /// 3. **Reliability**: Fully integrated with `TransportMonitor` for ACKs/Retries.
 /// 4. **Endianness**: Uses `htons`/`ntohs` for standard network byte order compatibility.
 
-#include "delegate/DelegateOpt.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/TransportAck.h"
-#include "port/transport/common/DmqHeader.h"
-#include "port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/TransportAck.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>
@@ -73,6 +73,9 @@ public:
     {
         Close();
     }
+
+    ZephyrUdpTransport(const ZephyrUdpTransport&) = delete;
+    ZephyrUdpTransport& operator=(const ZephyrUdpTransport&) = delete;
 
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
@@ -103,7 +106,7 @@ public:
 
         if (type == Type::PUB)
         {
-            if (zsock_inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
+            if (addr == nullptr || zsock_inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
             {
                 // printk("Invalid IP address format.\n");
                 Close();
@@ -124,7 +127,7 @@ public:
         {
             m_addr.sin_addr.s_addr = INADDR_ANY;
 
-            if (zsock_bind(m_socket, (struct sockaddr*)&m_addr, sizeof(m_addr)) < 0)
+            if (zsock_bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
             {
                 // printk("Bind failed: %d\n", errno);
                 Close();
@@ -166,9 +169,7 @@ public:
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socket >= 0)
         {
-            struct timeval tv;
-            tv.tv_sec = timeout.count() / 1000;
-            tv.tv_usec = (timeout.count() % 1000) * 1000;
+            struct timeval tv = ToTimeval(timeout);
             zsock_setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         }
     }
@@ -208,8 +209,8 @@ public:
         size_t totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
         ssize_t sent = zsock_sendto(m_socket, m_sendBuffer, totalSize, 0,
-            (struct sockaddr*)&m_addr, sizeof(m_addr));
-        if (sent != (ssize_t)totalSize) return -1;
+            reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
+        if (sent != static_cast<ssize_t>(totalSize)) return -1;
 
         return 0;
     }
@@ -228,7 +229,7 @@ public:
         socklen_t addrLen = sizeof(fromAddr);
         
         ssize_t size = zsock_recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0,
-            (struct sockaddr*)&fromAddr, &addrLen);
+            reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
         {
@@ -271,7 +272,7 @@ public:
 
         // ACK step (common/TransportAck.h): clear a received ACK in the monitor,
         // or ACK the message back through the send transport
-        AckReceived(header, m_transportMonitor, m_sendTransport);
+        AckReceived(header, m_transportMonitor, m_sendTransport, "ZephyrUdpTransport");
 
         return 0;
     }
@@ -302,9 +303,11 @@ private:
 
     static struct timeval ToTimeval(std::chrono::milliseconds ms)
     {
-        struct timeval tv;
-        tv.tv_sec = static_cast<long>(ms.count() / 1000);
-        tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        struct timeval tv{};
+        if (ms.count() > 0) {
+            tv.tv_sec = static_cast<long>(ms.count() / 1000);
+            tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        }
         return tv;
     }
 

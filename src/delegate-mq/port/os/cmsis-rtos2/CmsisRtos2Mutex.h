@@ -2,7 +2,6 @@
 #define CMSIS_RTOS2_MUTEX_H
 
 #include "cmsis_os2.h"
-#include <cassert>
 
 namespace dmq::os {
 
@@ -13,10 +12,10 @@ namespace dmq::os {
     public:
         CmsisRtos2Mutex() {
             // Explicitly define attributes as 0 (Non-Recursive)
-            osMutexAttr_t attr = {0};
+            osMutexAttr_t attr = {};
             attr.attr_bits = 0; 
             m_id = osMutexNew(&attr);
-            assert(m_id != NULL);
+            DMQ_ASSERT_TRUE(m_id != NULL);
         }
 
         ~CmsisRtos2Mutex() {
@@ -24,7 +23,13 @@ namespace dmq::os {
         }
 
         void lock() {
-            if (m_id) osMutexAcquire(m_id, osWaitForever);
+            if (m_id) {
+                // A wait-forever acquire fails only on misuse (osErrorISR from an
+                // interrupt): carrying on would run the section unlocked
+                const osStatus_t status = osMutexAcquire(m_id, osWaitForever);
+                DMQ_ASSERT_TRUE(status == osOK);
+                (void)status;
+            }
         }
 
         // REQUIRED for std::unique_lock compatibility
@@ -52,10 +57,10 @@ namespace dmq::os {
     class CmsisRtos2RecursiveMutex {
     public:
         CmsisRtos2RecursiveMutex() {
-            osMutexAttr_t attr = {0};
+            osMutexAttr_t attr = {};
             attr.attr_bits = osMutexRecursive; 
             m_id = osMutexNew(&attr);
-            assert(m_id != NULL);
+            DMQ_ASSERT_TRUE(m_id != NULL);
         }
 
         ~CmsisRtos2RecursiveMutex() {
@@ -63,7 +68,13 @@ namespace dmq::os {
         }
 
         void lock() {
-            if (m_id) osMutexAcquire(m_id, osWaitForever);
+            if (m_id) {
+                // A wait-forever acquire fails only on misuse (osErrorISR from an
+                // interrupt): carrying on would run the section unlocked
+                const osStatus_t status = osMutexAcquire(m_id, osWaitForever);
+                DMQ_ASSERT_TRUE(status == osOK);
+                (void)status;
+            }
         }
 
         bool try_lock() {

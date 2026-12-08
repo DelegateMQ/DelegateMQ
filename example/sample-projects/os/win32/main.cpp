@@ -10,7 +10,7 @@
 /// dmq::os::Thread here is Win32Thread (CreateThread, CRITICAL_SECTION,
 /// CONDITION_VARIABLE). main() runs the tests and returns 0.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdio>
 #include <cstdlib>
 #include <functional>

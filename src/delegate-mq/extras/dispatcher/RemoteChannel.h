@@ -38,9 +38,9 @@
 /// instance is required per distinct function signature.
 
 #include "Dispatcher.h"
-#include "delegate/DelegateRemote.h"
-#include "delegate/Signal.h"
-#include "port/transport/common/ITransport.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
 
 namespace dmq {
 

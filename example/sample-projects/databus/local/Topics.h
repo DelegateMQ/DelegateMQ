@@ -11,7 +11,7 @@
 // dmq::serialization::raw::Serializer (raw byte copies, for peers that share
 // an ABI) and this header stays unchanged.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #include <cstdint>
 #include <cstdio>

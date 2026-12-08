@@ -1,5 +1,5 @@
-#ifndef _DELEGATEMQ_CONFIG_H
-#define _DELEGATEMQ_CONFIG_H
+#ifndef DMQ_DELEGATEMQ_CONFIG_H
+#define DMQ_DELEGATEMQ_CONFIG_H
 
 /// @file
 /// @brief User configuration for the DelegateMQ library.
@@ -35,6 +35,17 @@
 /// Default quiet time (milliseconds) before a Thread's idle handler runs, and
 /// between calls while the queue stays empty. See Thread::SetIdleHandler().
 #define DMQ_THREAD_IDLE_INTERVAL        100
+
+/// How long (milliseconds) a NetworkNode's or LinkNode's timer tick may stop
+/// arriving before the node reports TIMER/NOT_DRIVEN: nothing is calling
+/// Timer::ProcessTimers(), or its caller is blocked. 0 turns the check off.
+#define DMQ_TIMER_STALL_TIMEOUT         2000
+
+/// How long (milliseconds) RemoteDispatcher::Stop() waits for sends already
+/// queued on its network thread before it closes the transports anyway. A send
+/// still queued after that fails on the closed transport and is reported as a
+/// delivery failure.
+#define DMQ_STOP_FLUSH_TIMEOUT          2000
 
 /// Max timers processed in one tick without heap allocation.
 #define DMQ_MAX_TIMER_EXPIRED           16
@@ -89,6 +100,17 @@
 /// (dmq::GetLogTruncatedCount()).
 #define DMQ_LOG_LINE_SIZE               128
 
+/// RTOS per-task re-entrancy table size for dmq::ReportError()
+/// (extras/util/Error.h): max concurrent RTOS tasks inside the global error
+/// handler at once (plus one separate slot for ISR / pre-scheduler callers).
+/// Additional concurrent calls are skipped and counted (GetErrorSkippedCount()).
+#define DMQ_MAX_ACTIVE_ERROR_HANDLERS   8
+
+/// Per-thread in-flight tracking table size for dmq::util::ReplyScope
+/// (extras/util/ReplyToCaller.h): max distinct threads simultaneously executing
+/// callbacks or cross-thread dispatches on one ReplyScope.
+#define DMQ_REPLY_SCOPE_MAX_THREADS     8
+
 /// Native priority of each dmq::os::ThreadPriority band (Thread::SetPriority()) on
 /// the RTOS ports. Left undefined, the port spreads the seven bands across its
 /// own range (FreeRTOS: 0 to configMAX_PRIORITIES-1; ThreadX: TX_MAX_PRIORITIES-1
@@ -123,6 +145,11 @@
 // #define DMQ_XALLOC_POOL_64     8
 // #define DMQ_XALLOC_POOL_128    4
 
+/// DMQ_ALLOCATOR without static pools: max number of distinct block sizes
+/// (one bucket per power-of-two size). Most applications use 8-12; raise it
+/// only if xallocator faults at runtime.
+#define DMQ_XALLOCATOR_MAX_ALLOCATORS   15
+
 /// Max number of threads that can be registered with the watchdog.
 #define DMQ_MAX_WATCHDOG_THREADS        16
 
@@ -143,6 +170,8 @@
 /// How long (ms) a received sequence number counts toward duplicate detection.
 /// Should cover the sender's whole retry window: (retries + 1) x ACK timeout.
 /// Older entries are ignored so a restarted peer's reused numbers aren't dropped.
+/// Keep expiry < 65536 / (per-sender msg/s) so 16-bit sequence numbers do not wrap
+/// within the window.
 #define DMQ_SEQ_HISTORY_EXPIRY_MS       ((DMQ_RETRY_MONITOR_MAX_RETRIES + 1) * DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC * 1000)
 
 /// This node's ID, sent in every message header (1-255). Give every node on a
@@ -158,9 +187,20 @@
 /// Override per-instantiation via NetworkNode's MaxPeers template parameter.
 #define DMQ_NETWORK_NODE_MAX_PEERS      4
 
-/// Default max in- or out-topics per NetworkNode instance (fixed allocation).
-/// Override per-instantiation via NetworkNode's MaxTopics template parameter.
-#define DMQ_NETWORK_NODE_MAX_TOPICS     16
+/// Default max in- or out-topics per NetworkNode/LinkNode instance (fixed allocation).
+/// Override per-instantiation via the MaxTopics template parameter.
+#define DMQ_NETWORK_NODE_MAX_TOPICS         16
+
+/// Interval (ms) between TransportMonitor::Process() sweeps in NetworkNode.
+#define DMQ_NETWORK_NODE_MONITOR_PERIOD_MS  100
+
+/// Default interval (ms) between TransportMonitor::Process() and ServiceLink
+/// timeout sweeps in LinkNode (overridable per Start() call).
+#define DMQ_LINK_NODE_MONITOR_PERIOD_MS     100
+
+/// Default receive poll interval (ms) in LinkNode RecvMode::INTERNAL_THREAD
+/// (overridable per Start() call).
+#define DMQ_LINK_NODE_RECV_POLL_PERIOD_MS   5
 
 /// ServiceLink (request/reply, extras/databus/ServiceLink.h): requests in flight
 /// at once per link. A request past it fails with RequestStatus::TABLE_FULL.
@@ -199,6 +239,11 @@
 /// Default per-message ACK timeout (seconds) for TransportMonitor.
 #define DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC 2
 
+/// Max unacknowledged messages a TransportMonitor tracks at once. Past it,
+/// a new message isn't tracked: Add() fails,
+/// OnCapExceeded fires and the error hook gets CAP_EXCEEDED.
+#define DMQ_TRANSPORT_MONITOR_MAX_PENDING 100
+
 /// Largest serialized message (payload bytes) a remote delegate can send; a
 /// larger one fails with ERR_MESSAGE_TOO_LARGE before anything is allocated.
 /// At most 65535. Default 65535, or 4096 under DMQ_ALLOCATOR (at most 8181
@@ -213,6 +258,26 @@
 #define DMQ_UDP_BUFFER_SIZE             1500
 #define DMQ_UDP_PUB_RECV_TIMEOUT_MS     2
 #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
+
+/// MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport):
+/// frame buffer size (header + payload), max simultaneous SERVER clients
+/// (fixed-size slot array, zero heap), default Receive() timeout (wait for a
+/// frame to start), and how long a started frame may stall mid-way before the
+/// connection is dropped. Keep the frame timeout well above the network's
+/// worst stall (Wi-Fi retransmits can pause a stream for hundreds of ms).
+#define DMQ_TCP_BUFFER_SIZE             1536
+#define DMQ_TCP_MAX_CLIENTS             4
+#define DMQ_TCP_RECV_TIMEOUT_MS         100
+#define DMQ_TCP_FRAME_TIMEOUT_MS        2000
+/// How long a frame may wait for room in the TCP send window before the peer
+/// is treated as dead and the connection shut down.
+#define DMQ_TCP_SEND_TIMEOUT_MS         2000
+/// TCP keepalive (0 = off): a silent peer is detected after IDLE + INTERVAL *
+/// COUNT seconds. Needs LWIP_TCP_KEEPALIVE=1 (lwIP), CONFIG_NET_TCP_KEEPALIVE=y
+/// (Zephyr) or NX_ENABLE_TCP_KEEPALIVE (NetX, which uses its own timing).
+#define DMQ_TCP_KEEPALIVE_IDLE_S        0
+#define DMQ_TCP_KEEPALIVE_INTERVAL_S    1
+#define DMQ_TCP_KEEPALIVE_COUNT         3
 
 /// Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 /// SerialTransport, any UART/USB-CDC link): RX ring buffer bytes (absorbs
@@ -237,6 +302,35 @@
 #define DMQ_SHM_MAX_PAYLOAD             256
 #define DMQ_SHM_RECV_TIMEOUT_MS         100
 
+/// OpenAMP / Linux RPMsg transports (OpenAmpRpmsgTransport, LinuxRpmsgTransport):
+/// max payload per datagram (default 486 = 512-byte RPMsg buffer - 16-byte RPMsg
+/// header - 10-byte DmqHeader), MCU RX SpscRing slot count (power of 2, >= 2),
+/// and the default Receive() wait timeout.
+/// Footprint per MCU instance: about RX_SLOTS x (MAX_PAYLOAD + 12) + 2 x MAX_PAYLOAD
+/// bytes (~9 KB at defaults); reduce RX_SLOTS or MAX_PAYLOAD on tight MCUs.
+#define DMQ_RPMSG_MAX_PAYLOAD           486
+#define DMQ_RPMSG_RX_SLOTS              16
+#define DMQ_RPMSG_RECV_TIMEOUT_MS       100
+
+// CAN / ISO-TP transport (IsoTpTransport)
+#define DMQ_CAN_MAX_PAYLOAD             512
+#define DMQ_CAN_RECV_TIMEOUT_MS         100
+#define DMQ_CAN_FC_TIMEOUT_MS           1000
+#define DMQ_CAN_CF_TIMEOUT_MS           1000
+#define DMQ_CAN_BLOCK_SIZE              8
+#define DMQ_CAN_STMIN_MS                0
+/// Completed messages IsoTpTransport holds for Receive() (>= 2). Each slot
+/// is DMQ_CAN_MAX_PAYLOAD + 10 bytes. A message that finds it full is
+/// dropped and reported (CAN_ERR_RX_QUEUE_FULL).
+#define DMQ_CAN_RX_QUEUE_DEPTH          2
+/// ISO-TP N_WFTmax: Flow Control WAIT frames a Send() accepts in a row (0..255).
+#define DMQ_CAN_MAX_WAIT_FRAMES         10
+/// How long a CAN adapter's SendFrame() waits for a free TX mailbox (ms).
+#define DMQ_CAN_TX_TIMEOUT_MS           20
+/// RX frames buffered per STM32 CAN adapter and per CanLoopbackDemux
+/// endpoint (power of 2). A full ring drops the frame and counts it.
+#define DMQ_CAN_RX_SLOTS                32
+
 /// serialize (msg_serialize.h, DMQ_SERIALIZE_SERIALIZE): max string length and max
 /// container element count, on write and on read. Both must be <= 65535 (16-bit
 /// length field on the wire). Raising them also raises how much a received message
@@ -247,4 +341,4 @@
 /// serialize: max depth of serialize::I objects nested inside each other.
 #define DMQ_SERIALIZE_MAX_NESTING       5
 
-#endif // _DELEGATEMQ_CONFIG_H
+#endif // DMQ_DELEGATEMQ_CONFIG_H

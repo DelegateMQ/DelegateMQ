@@ -7,7 +7,7 @@
 ///
 /// @brief Windows named pipe transport (Windows only).
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 using SampleTransport = dmq::transport::Win32PipeTransport;
 

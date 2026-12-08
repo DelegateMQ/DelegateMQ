@@ -1,0 +1,36 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "DelegateMQ",
+  "description": "C++17 messaging library for embedded and desktop: synchronous, asynchronous and remote delegates, Signal/Slot, a DataBus publish/subscribe layer and timers, on bare metal, RTOS (FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2, NuttX) and desktop, with pluggable transports and serializers.",
+  "excludeFolders": [
+    "external",
+    "out",
+    "build",
+    "test",
+    "docker",
+    "scripts",
+    ".github",
+    ".claude",
+    ".agents",
+    "**/managed_components",
+    "**/.pio"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "LOCAL-ENV.md"
+  ],
+  "rules": [
+    "Read docs/APP-GUIDE.md before writing application code; check the result against its Checklist.",
+    "Include the library as #include \"delegate-mq/DelegateMQ.h\" (and \"delegate-mq/<path>\" for other headers) with src on the include path. Versions before 4.0.0 used \"DelegateMQ.h\" with src/delegate-mq on the path: match the version in the project.",
+    "Store every dmq::ScopedConnection returned by Signal::Connect() and Subscribe*(): discarding it disconnects at once, with no error.",
+    "Shut down in order: stop the emitters, ExitThread() the worker explicitly, then destroy the object. Never rely on ~Thread().",
+    "Non-blocking async arguments are copied one way: pass std::string, not const char*; out-parameters need an async-wait call.",
+    "Something must call dmq::util::Timer::ProcessTimers(), from a task on RTOS ports, never an ISR.",
+    "Reach a thread from an ISR only through dmq::util::IsrDelegate::Post(), never an async delegate, Signal or DataBus call.",
+    "Choose each Thread queue's FullPolicy: the default FAULT halts when the queue is full.",
+    "DataBus: one C++ type per topic; subscribe with MakeDelegate plus the target thread, and a handler taking const T&.",
+    "CLAUDE.md and the no-heap, no-lambda rules apply only to the library under src/delegate-mq, not to application code."
+  ]
+}

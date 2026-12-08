@@ -1,16 +1,16 @@
 // Compiles to nothing unless DMQ_THREAD_STDLIB is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_STDLIB)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "StdlibThread.h"
 #include <cstdio>
 #include <stdexcept>
-#include "port/os/common/ThreadHooks.h"
-#include "port/os/common/CoreAffinity.h"
-#include "port/os/common/DesktopPriority.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/port/os/common/CoreAffinity.h"
+#include "delegate-mq/port/os/common/DesktopPriority.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <new>
 
 #ifdef _WIN32
@@ -246,8 +246,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         m_cvNotFull.notify_all();
     }
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    size_t discarded = CancelAll(discardedHigh) + CancelAll(discardedNormal);
 
     // A thread held at its start gate isn't waiting on its queue: wake it so it
     // sees the exit flag (set above) and leaves. Never touches the gate itself,
@@ -290,8 +289,8 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         m_cvNotFull.notify_all();
     }
 
-    CancelAll(discardedHigh);
-    CancelAll(discardedNormal);
+    discarded += CancelAll(discardedHigh) + CancelAll(discardedNormal);
+    ReportDiscarded(discarded, THREAD_NAME.c_str());
 }
 
 //----------------------------------------------------------------------------
@@ -300,8 +299,10 @@ void StdlibThread::ExitThread(ExitPolicy policy)
 bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     // Early check, though we re-check inside lock for safety
-    if (m_exit.load())
+    if (m_exit.load()) {
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
+    }
 
     if (!m_thread.has_value())
         throw std::invalid_argument("Thread pointer is null");
@@ -315,9 +316,10 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         {
             size_t depth = m_highQueue.size() + m_normalQueue.size();
             lk.unlock();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
-            return false;  // silently discard — caller is not stalled, no allocation wasted
+            return false;  // reported above; caller is not stalled, no allocation wasted
         }
 
         if (FULL_POLICY == FullPolicy::FAULT)
@@ -336,6 +338,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
                 DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
                 size_t depth = m_highQueue.size() + m_normalQueue.size();
                 lk.unlock();
+                dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
                 if (m_droppedHandler)
                     m_droppedHandler(depth);
                 return false;
@@ -352,8 +355,11 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #endif
 
     // If we woke up because of exit (or exit happened while waiting), abort
-    if (m_exit.load())
+    if (m_exit.load()) {
+        lk.unlock();
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
+    }
 
     if (threadMsg->GetPriority() == dmq::Priority::URGENT)
         m_highQueue.push_back(threadMsg);
@@ -445,10 +451,8 @@ StdlibThread*& StdlibThread::GetWatchdogHead()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& StdlibThread::GetWatchdogLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 //----------------------------------------------------------------------------
@@ -653,6 +657,10 @@ void StdlibThread::Process()
 
         // Any message restarts the idle countdown
         idle.Restart();
+        // A queue that never empties mustn't starve the idle handler (a
+        // self-exit from it ends the loop at while (!selfExit))
+        if (!m_exit.load())
+            (void)idle.RunIfStarved();   // result: only for a self-exit, checked by while()
 
         // msg goes out of scope here — may trigger self-destruction of 'this'.
         // After this point do not access any member; check selfExit in while().
@@ -679,22 +687,22 @@ StdlibThread::ThreadStats StdlibThread::SnapshotStats()
     stats.queue_size_limit = MAX_QUEUE_SIZE;
     
     if (m_latencyCountWindow > 0) {
-        stats.latency_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count() / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
+        stats.latency_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count()) / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
     } else {
         stats.latency_avg_ms = 0.0f;
     }
 
-    stats.latency_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count() / 1000.0f;
-    stats.latency_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count() / 1000.0f;
+    stats.latency_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count()) / 1000.0f;
+    stats.latency_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count()) / 1000.0f;
 
     if (m_invokeCountWindow > 0) {
-        stats.invoke_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count() / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
+        stats.invoke_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count()) / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
     } else {
         stats.invoke_avg_ms = 0.0f;
     }
 
-    stats.invoke_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count() / 1000.0f;
-    stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
+    stats.invoke_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count()) / 1000.0f;
+    stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
     stats.stack_size = GetStackSize();

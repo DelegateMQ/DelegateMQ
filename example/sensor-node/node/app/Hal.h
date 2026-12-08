@@ -6,7 +6,7 @@
 /// platform provides them: platform/desktop with stand-ins (a generated
 /// signal, console output), platform/esp32s3 with the board's peripherals.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstddef>
 #include <cstdint>
 

@@ -12,13 +12,13 @@
 /// user type's read()/write() propagates); DelegateRemote reports them as
 /// ERR_SERIALIZE / ERR_DESERIALIZE. No try/catch here, per the library rules.
 
-#include "delegate/ISerializer.h"
+#include "delegate-mq/delegate/ISerializer.h"
 #include "msg_serialize.h"
 
 namespace dmq::serialization::serializer {
 
 template <class R>
-struct Serializer; // Not defined
+class Serializer; // Not defined
 
 // Serialize all target function argument data using serialize class
 template<class RetType, class... Args>

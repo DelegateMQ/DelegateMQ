@@ -1,7 +1,7 @@
 #ifndef _VALVE_H
 #define _VALVE_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "Logger.h"
 #include "messages/ActuatorStatusMsg.h"
 #include "util/Constants.h"

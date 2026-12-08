@@ -16,7 +16,7 @@ idf_component_register(
         "."
         "${SENSOR_ROOT}/node/app"
         "${SENSOR_ROOT}/common"
-        "${DMQ_ROOT}/src/delegate-mq"
+        "${DMQ_ROOT}/src"
     REQUIRES
         esp_wifi
         esp_netif

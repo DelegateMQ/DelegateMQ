@@ -20,7 +20,7 @@
 /// it would be by a real ISR -- Timer's own locking doesn't know or care
 /// which kind of caller it has.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>

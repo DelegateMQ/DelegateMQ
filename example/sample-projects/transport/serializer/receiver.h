@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include "transport.h"
 #include "data.h"
@@ -122,7 +122,7 @@ private:
 
     dmq::ByteWriter m_argStream;
     SampleTransport m_transport;
-    SampleSerializer<SampleSig> m_serializer;
+    dmq::serialization::Serializer<SampleSig> m_serializer;
 #if SAMPLE_ACKS
     TransportMonitor m_transportMonitor;
 #endif

@@ -1,7 +1,7 @@
 #ifndef _HEARTBEAT_H
 #define _HEARTBEAT_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/HeartbeatMsg.h"
 #include "util/Constants.h"
 #include <string>

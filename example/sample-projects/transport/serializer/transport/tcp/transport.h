@@ -12,7 +12,7 @@
 /// are on as with UDP: a TCP connection can still drop, and the sample shows
 /// the same retry machinery on both.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 #if defined(_WIN32)
 using SampleTransport = dmq::transport::Win32TcpTransport;

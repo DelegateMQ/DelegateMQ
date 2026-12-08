@@ -17,7 +17,7 @@
 /// not on the stack the port reports. On the desktop ports both values are
 /// dmq::STACK_UNKNOWN, which is checked too.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <cstdint>
 #include <cstdio>
 

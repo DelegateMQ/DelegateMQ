@@ -14,7 +14,7 @@
 /// while something calls Timer::ProcessTimers() (here, test/main.cpp's loop).
 
 #include "Debounce.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <chrono>
 #include <iostream>
 #include <thread>

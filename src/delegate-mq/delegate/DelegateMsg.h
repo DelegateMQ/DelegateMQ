@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_MSG_H
-#define _DELEGATE_MSG_H
+#ifndef DMQ_DELEGATE_MSG_H
+#define DMQ_DELEGATE_MSG_H
 
 /// @file
 /// @brief Delegate inter-thread message base class. 

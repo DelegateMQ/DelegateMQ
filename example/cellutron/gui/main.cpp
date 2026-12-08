@@ -12,18 +12,26 @@
 
 #include "system/System.h"
 #include "ui/UI.h"
-#include "extras/util/NetworkConnect.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 
 using namespace cellutron;
 
 static void OnUnhandledTopic(const dmq::xstring& topic) {
-    std::cout << "GUI WARNING: Unhandled topic: " << topic.c_str() << std::endl;
+    DMQ_LOG_WRN("GUI", "unhandled topic: %s", topic.c_str());
 }
 
-static void OnTechnicalError(const dmq::xstring& topic, dmq::DelegateError error) {
-    std::cerr << "GUI ERROR: Technical failure on topic: " << topic.c_str() << ", Error: " << (int)error << std::endl;
+static void OnDmqError(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
+        e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    DMQ_LOG_ERR("DmqErr", "[GUI] %s code=%d aux=%d id=%u seq=%u name=%s",
+                dmq::ErrorSourceName(e.source), e.code, e.aux,
+                static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
+                e.name ? e.name : "");
 }
 
 static void OnTick() {
@@ -42,6 +50,7 @@ static void OnWatchdog() {
 
 int main() {
     ::InstallCrashHandlers();
+    dmq::SetErrorHandler(&OnDmqError);
     static dmq::util::NetworkContext networkContext;
     std::cout << "Cellutron GUI Processor starting..." << std::endl;
 
@@ -49,9 +58,6 @@ int main() {
 
     // Catch unhandled topics (sent but no subscribers)
     static auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(dmq::MakeDelegate(&OnUnhandledTopic));
-
-    // Catch technical errors (e.g. serialization failures)
-    static auto errorConn = dmq::databus::DataBus::SubscribeError(dmq::MakeDelegate(&OnTechnicalError));
 
     // Start a background thread to tick the system (heartbeat warmup, etc.)
     // since UI::Start() is a blocking call.
@@ -70,6 +76,7 @@ int main() {
     cellutron::gui::UI::GetInstance().Start();
 
     cellutron::System::GetInstance().Shutdown();
+    dmq::SetErrorHandler(nullptr);
 
     return 0;
 }

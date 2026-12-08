@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_ASYNC_WAIT_H
-#define _DELEGATE_ASYNC_WAIT_H
+#ifndef DMQ_DELEGATE_ASYNC_WAIT_H
+#define DMQ_DELEGATE_ASYNC_WAIT_H
 
 #include "DelegateOpt.h"
 #ifdef DMQ_HAS_SEMAPHORE
@@ -174,10 +174,8 @@ namespace detail {
 /// result in or out. Intentionally never destroyed (same as `Timer::GetLock()`), so a
 /// delegate destroyed during static destruction can still use it.
 inline RecursiveMutex& AsyncWaitResultLock() {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(RecursiveMutex) static char storage[sizeof(RecursiveMutex)];
-    static RecursiveMutex* lock = new (storage) RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 /// @brief Non-template holder for a `DelegateXAsyncWait<...>` instance's dispatch state

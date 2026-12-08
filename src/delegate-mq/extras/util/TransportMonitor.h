@@ -1,9 +1,9 @@
-#ifndef _TRANSPORT_MONITOR_HH
-#define _TRANSPORT_MONITOR_HH
+#ifndef DMQ_TRANSPORT_MONITOR_H
+#define DMQ_TRANSPORT_MONITOR_H
 
-#include "delegate/DelegateOpt.h"
-#include "delegate/Signal.h"
-#include "../../port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include <cstdint>
 #include <array>
 #include <chrono>
@@ -32,6 +32,10 @@ class TransportMonitor : public dmq::transport::ITransportMonitor
 {
     XALLOCATOR
 public:
+    /// @brief Name sent as ErrorEvent::name with this monitor's reports
+    ///        (NetworkNode and LinkNode set the peer name). Call before use.
+    void SetName(const char* name) { m_name.Set(name); }
+
     enum class Status
     {
         SUCCESS,  // Message received by remote
@@ -93,10 +97,12 @@ public:
 
         if (collision) {
             DMQ_LOG_ERR("TransportMonitor", "seq number wraparound collision for seq %u", static_cast<unsigned>(seqNum));
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::SEQ_COLLISION), 0, remoteId, seqNum, m_name.Get());
             return false;
         }
         if (capSize > 0) {
             DMQ_LOG_ERR("TransportMonitor", "pending map full (%lu entries): check ACK logic or the link", static_cast<unsigned long>(capSize));
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::CAP_EXCEEDED), static_cast<int>(capSize), remoteId, seqNum, m_name.Get());
             OnCapExceeded(capSize);
             return false;
         }
@@ -165,6 +171,16 @@ public:
         return true;
     }
 
+    /// @brief Discard all pending unacknowledged entries without firing status callbacks.
+    /// @return Number of pending entries discarded.
+    size_t Clear()
+    {
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
+        const size_t count = m_pending.size();
+        m_pending.clear();
+        return count;
+    }
+
     /// @brief The ACK timeout: how long a message waits for its ACK before
     /// TIMEOUT is reported.
     dmq::Duration GetTimeout() const { return TRANSPORT_TIMEOUT; }
@@ -224,6 +240,7 @@ public:
             // Notify app if a full pass still left entries; loop to drain them
             if (remaining > 0) {
                 DMQ_LOG_WRN("TransportMonitor", "cleanup cap reached, %lu entries remain: continuing", static_cast<unsigned long>(remaining));
+                dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::PENDING_EXCEEDED), static_cast<int>(remaining), 0, 0, m_name.Get());
                 OnPendingExceeded(remaining);
             }
 
@@ -244,6 +261,7 @@ private:
     dmq::xmap<uint32_t, TimeoutData> m_pending;
     const dmq::Duration TRANSPORT_TIMEOUT;
     dmq::RecursiveMutex m_lock;
+    dmq::ErrorName m_name;          // SetName(): ErrorEvent::name of its reports
 };
 
 } // namespace dmq::util

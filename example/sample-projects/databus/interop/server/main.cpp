@@ -17,15 +17,15 @@
 ///             port 8001 and is ACKed back to the sending client.
 /// Serializer: MessagePack
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "SystemMessages.h"
 #include "SystemIds.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 
 #if defined(_WIN32)
-#include "port/transport/win32-udp/MulticastTransport.h"
+#include "delegate-mq/port/transport/win32-udp/MulticastTransport.h"
 #else
-#include "port/transport/linux-udp/MulticastTransport.h"
+#include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
 #endif
 
 #include <iostream>
@@ -81,11 +81,11 @@ int main(int argc, char* argv[])
 
     // 4. DataBus participant for incoming CommandMsg
     auto commandParticipant = std::make_shared<dmq::databus::Participant>(transportCmd);
-    dmq::serialization::msgpack::Serializer<void(CommandMsg)> commandSerializer;
+    dmq::serialization::Serializer<void(CommandMsg)> commandSerializer;
     dmq::databus::DataBus::AddIncomingTopic<CommandMsg>(SystemTopic::CommandMsg, SystemTopic::CommandMsgId, *commandParticipant, commandSerializer);
 
     // 5. Register DataMsg serializer
-    dmq::serialization::msgpack::Serializer<void(DataMsg)> dataSerializer;
+    dmq::serialization::Serializer<void(DataMsg)> dataSerializer;
     dmq::databus::DataBus::RegisterSerializer<DataMsg>(SystemTopic::DataMsg, dataSerializer);
 
     // 6. Subscribe to CommandMsg on local DataBus
@@ -150,6 +150,7 @@ int main(int argc, char* argv[])
 
     std::cout << "\nShutting down..." << std::endl;
     netRunning = false;
+    commandParticipant->SetStopping(true);
     netThread.join();
     transportData.Close();
     transportCmd.Close();

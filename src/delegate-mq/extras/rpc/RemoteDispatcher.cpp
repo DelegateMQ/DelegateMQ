@@ -1,11 +1,11 @@
 // Needs a real thread port (DMQ_HAS_THREADING) and compiles to nothing on bare
 // metal, so every DelegateMQ source file can be added to a build (see
 // src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_HAS_THREADING)
 
 #include "RemoteDispatcher.h"
-#include "extras/util/TimerDelegate.h"
+#include "delegate-mq/extras/util/TimerDelegate.h"
 
 namespace dmq::rpc {
 
@@ -95,7 +95,22 @@ void RemoteDispatcher::Stop()
         // 1. Signal exit flag FIRST so RecvThread knows it should terminate
         m_recvThreadExit = true;
 
-        // 2. Close transports to unblock any pending Receive() calls.
+        // 2. Let sends already queued on the network thread go out before the
+        // transports close: an application that sends and then calls Stop()
+        // (a final STOP command) otherwise has that send fail on a closed
+        // transport and reported as a delivery failure. Waits for the sends
+        // only, not for their ACKs, and at most STOP_FLUSH_TIMEOUT: a network
+        // thread stuck in a send must not hang shutdown. On timeout the no-op
+        // is abandoned, not run later, and the sends still queued fail on the
+        // closed transport, each reported by its own delivery-failure path.
+        const bool flushed = dmq::MakeDelegate(this, &RemoteDispatcher::FlushQueued, m_thread,
+                                               dmq::STOP_FLUSH_TIMEOUT).AsyncInvoke().has_value();
+        if (!flushed) {
+            DMQ_LOG_WRN("RemoteDispatcher", "Stop(): queued sends not done after %ld ms; closing anyway",
+                        static_cast<long>(dmq::STOP_FLUSH_TIMEOUT.count()));
+        }
+
+        // 3. Close transports to unblock any pending Receive() calls.
         // This is necessary because some transports (like sockets) are blocking
         // and won't return until a message arrives or the resource is closed.
         // ITransport has no Close() of its own -- the owning class supplies a
@@ -104,10 +119,10 @@ void RemoteDispatcher::Stop()
         if (m_closeHandler)
             m_closeHandler();
 
-        // 3. Exit/Join the receive thread.
+        // 4. Exit/Join the receive thread.
         m_recvThread.ExitThread();
 
-        // 4. Marshal the rest of the cleanup to the Network Thread.
+        // 5. Marshal the rest of the cleanup to the Network Thread.
         return dmq::MakeDelegate(this, &RemoteDispatcher::Stop, m_thread, dmq::WAIT_INFINITE)();
     }
     m_timeoutTimer.Stop();
@@ -153,14 +168,32 @@ void RemoteDispatcher::RecvThread()
         // Block reading from the physical transport
         int error = m_rxTransport->Receive(received, header);
 
-        if (!error && received.size() > 0 && !m_recvThreadExit)
+        if (error == 0 && !m_recvThreadExit)
         {
-            // The bytes are in the transport's receive buffer, valid only until its
-            // next Receive(): copy them for the RemoteDispatcher thread, which
-            // gets them through a shared_ptr (no further copy)
-            auto arg_data = dmq::xmake_shared<dmq::ByteWriter>();
-            arg_data->write(received.data(), received.size());
-            dmq::MakeDelegate(this, &RemoteDispatcher::Incoming, m_thread, INVOKE_TIMEOUT).AsyncInvoke(header, arg_data);
+            // Filter out ACKs before marshaling so empty ACK frames don't consume
+            // queue slots on m_thread, while valid 0-byte payloads (e.g. void() RPCs)
+            // still dispatch to Incoming().
+            if (header.GetId() != dmq::ACK_REMOTE_ID)
+            {
+                // The bytes are in the transport's receive buffer, valid only until its
+                // next Receive(): copy them for the RemoteDispatcher thread, which
+                // gets them through a shared_ptr (no further copy)
+                auto arg_data = dmq::xmake_shared<dmq::ByteWriter>();
+                if (received.size() > 0)
+                    arg_data->write(received.data(), received.size());
+                const auto dispatched = dmq::MakeDelegate(this, &RemoteDispatcher::Incoming, m_thread, INVOKE_TIMEOUT)
+                    .AsyncInvoke(header, arg_data);
+                if (!dispatched.has_value() && !m_recvThreadExit)
+                {
+                    // The transport already ACKed this packet, so a full-queue drop
+                    // or invoke timeout is a real message loss. aux 0: no transport
+                    // error (a send-side ERR_DISPATCH carries the transport's code,
+                    // where -1 usually means "closed"); the thread's own
+                    // THREAD/QUEUE_DROPPED or QUEUE_TIMEOUT report says which.
+                    dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_DISPATCH), 0, header.GetId(), header.GetSeqNum());
+                    InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_DISPATCH, 0);
+                }
+            }
         }
         else if (error < 0 && !m_recvThreadExit)
         {
@@ -168,6 +201,7 @@ void RemoteDispatcher::RecvThread()
             // ITransport::RECEIVE_NO_DATA (a receive timeout) is not reported.
             // The m_recvThreadExit guard excludes the one expected non-fault
             // case: Stop() closing the socket to unblock this call.
+            dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), error, dmq::INVALID_REMOTE_ID);
             InternalErrorHandler(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, error);
         }
     }
@@ -188,6 +222,9 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
         if (it != m_receiveIdMap.end() && it->second) {
             dmq::ByteReader reader(*arg_data);
             it->second->Invoke(reader);
+        } else {
+            dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_NO_DISPATCHER), 0, header.GetId(), header.GetSeqNum());
+            InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_NO_DISPATCHER, 0);
         }
     }
 }

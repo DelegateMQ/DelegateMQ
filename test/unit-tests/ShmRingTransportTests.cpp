@@ -14,8 +14,8 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
 
-#include "DelegateMQ.h"
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include "UnitTestCommon.h"
 
 #include <atomic>

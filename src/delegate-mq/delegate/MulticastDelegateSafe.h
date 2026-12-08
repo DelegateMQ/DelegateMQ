@@ -1,5 +1,5 @@
-#ifndef _MULTICAST_DELEGATE_SAFE_H
-#define _MULTICAST_DELEGATE_SAFE_H
+#ifndef DMQ_MULTICAST_DELEGATE_SAFE_H
+#define DMQ_MULTICAST_DELEGATE_SAFE_H
 
 /// @file
 /// @brief Delegate container for storing and iterating over a collection of

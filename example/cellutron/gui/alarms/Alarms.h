@@ -1,12 +1,12 @@
 #ifndef _ALARMS_H
 #define _ALARMS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "messages/HeartbeatMsg.h"
 #include "messages/FaultMsg.h"
 #include "messages/RunStatusMsg.h"
 #include "util/MessageGuard.h"
-#include "extras/databus/DeadlineSubscription.h"
+#include "delegate-mq/extras/databus/DeadlineSubscription.h"
 #include <string>
 #include <memory>
 

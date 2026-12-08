@@ -1,14 +1,14 @@
 // Compiles to nothing unless DMQ_THREAD_CMSIS_RTOS2 is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_CMSIS_RTOS2)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "CmsisRtos2Thread.h"
 #include "CmsisRtos2Ticks.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/ThreadHooks.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <cstdio>
 #include <stdexcept>
 #include <new>
@@ -162,6 +162,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         m_lastAliveTime.store(ClockCount(Timer::GetNow()));
         m_watchdogTimeout.store(ClockCount(watchdogTimeout.value_or(dmq::Duration(0))));
         m_discard.store(false);
+        m_discardedAtExit = 0;
 
         // 1. Create Exit Semaphore (Max 1, Initial 0)
         // We use this to wait for the thread to shut down gracefully. Created
@@ -176,7 +177,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
 
         // 3. Create Thread
-        osThreadAttr_t attr = {0};
+        osThreadAttr_t attr = {};
         attr.name = THREAD_NAME.c_str();
         attr.stack_size = STACK_SIZE;
         attr.priority = m_priority;
@@ -263,14 +264,21 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
+bool CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
 {
-    m_priority = priority;
-
-    // If the thread is already running, update it live
+    // If the thread is already running, update it live. m_priority changes
+    // only once the kernel accepts the value: GetThreadPriority() and a later
+    // CreateThread() must not see a rejected one.
     if (m_thread != NULL) {
-        osThreadSetPriority(m_thread, m_priority);
+        const osStatus_t status = osThreadSetPriority(m_thread, priority);
+        if (status != osOK) {
+            DMQ_LOG_WRN("CmsisRtos2Thread", "%s: priority %d rejected (osStatus %d)",
+                THREAD_NAME.c_str(), static_cast<int>(priority), static_cast<int>(status));
+            return false;
+        }
     }
+    m_priority = priority;
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -284,8 +292,7 @@ bool CmsisRtos2Thread::SetPriority(ThreadPriority band, int step)
         { osPriorityLow, osPriorityLow4, osPriorityBelowNormal, osPriorityNormal,
           osPriorityAboveNormal, osPriorityHigh, osPriorityRealtime },
         osPriorityLow, osPriorityRealtime7 };
-    SetThreadPriority(static_cast<osPriority_t>(detail::PriorityToNative(BANDS, band, step)));
-    return true;
+    return SetThreadPriority(static_cast<osPriority_t>(detail::PriorityToNative(BANDS, band, step)));
 }
 
 //----------------------------------------------------------------------------
@@ -356,7 +363,8 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Last, as FreeRTOSThread does: a thread polling GetThreadId() for a
@@ -433,11 +441,15 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         } else { // DROP
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         }
         // Failed to send (queue full or timed out)
         delete threadMsg;
@@ -553,10 +565,8 @@ CmsisRtos2Thread*& CmsisRtos2Thread::GetWatchdogHead()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& CmsisRtos2Thread::GetWatchdogLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 void CmsisRtos2Thread::Run()
@@ -660,6 +670,7 @@ void CmsisRtos2Thread::Run()
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
+                m_discardedAtExit = m_discardedAtExit + 1;
             }
             else if (msgId == MSG_DISPATCH_DELEGATE)
             {
@@ -741,6 +752,10 @@ void CmsisRtos2Thread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // A queue that never empties mustn't starve the idle handler. It may
+            // exit this thread: leave without touching 'this', as after Run()
+            if (!m_exit.load() && idle.RunIfStarved() && selfExit)
+                return;
         }
     }
 

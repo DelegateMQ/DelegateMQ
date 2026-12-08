@@ -9,9 +9,9 @@
 ///
 /// Usage: cpp_server [seconds]. With no argument it runs until stopped.
 
-#include "extras/databus/DataBus.h"
-#include "port/serialize/msgpack/MsgpackSerializer.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/databus/DataBus.h"
+#include "delegate-mq/port/serialize/msgpack/MsgpackSerializer.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -25,12 +25,12 @@
 // sequence number, and two clients sharing one would each start at seq 1, so one
 // client's commands would be dropped as duplicates of the other's.
 #ifdef _WIN32
-#include "port/transport/win32-udp/Win32UdpTransport.h"
-#include "port/transport/win32-udp/MulticastTransport.h"
+#include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
+#include "delegate-mq/port/transport/win32-udp/MulticastTransport.h"
 using CommandTransportType = dmq::transport::Win32UdpTransport;
 #else
-#include "port/transport/linux-udp/LinuxUdpTransport.h"
-#include "port/transport/linux-udp/MulticastTransport.h"
+#include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
+#include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
 using CommandTransportType = dmq::transport::LinuxUdpTransport;
 #endif
 using SensorDataTransportType = dmq::transport::MulticastTransport;
@@ -138,6 +138,8 @@ int main(int argc, char* argv[]) {
             g_running = false;
     }
 
+    csharpSubParticipant->SetStopping(true);
+    pythonSubParticipant->SetStopping(true);
     for (auto& t : recvThreads)
         t.join();
     pubTransport->Close();

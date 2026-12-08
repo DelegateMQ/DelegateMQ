@@ -17,7 +17,7 @@
 ///   use `Timer` objects to drive periodic sending and polling.
 
 #include "RemoteCommunication.h"
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <mutex>
 #include <chrono>
@@ -146,7 +146,7 @@ namespace Example
         Timer m_sendTimer;
         dmq::ScopedConnection m_sendTimerConn;
 
-        dmq::serialization::serializer::Serializer<void(Data)> m_serializer;
+        dmq::serialization::Serializer<void(Data)> m_serializer;
         dmq::RemoteChannel<void(Data)> m_channel;
         DelegateRemoteId m_id;
     };
@@ -211,7 +211,7 @@ namespace Example
         dmq::ScopedConnection m_recvTimerConn;
 
         MockTransport& m_transport;
-        dmq::serialization::serializer::Serializer<void(Data)> m_serializer;
+        dmq::serialization::Serializer<void(Data)> m_serializer;
         dmq::RemoteChannel<void(Data)> m_channel;
         DelegateRemoteId m_id;
     };

@@ -1,0 +1,9 @@
+# Local Wi-Fi credentials & build outputs -- never commit
+sdkconfig
+sdkconfig.esp32s3
+sdkconfig.old
+.pio/
+.vscode/
+build/
+managed_components/
+dependencies.lock

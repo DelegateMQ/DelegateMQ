@@ -13,13 +13,13 @@ It serves as a proof-of-concept for using synchronous delegates, multicast deleg
 
 ### Include Path
 
-The project requires the DelegateMQ source directory on the compiler include path. In the Keil project options under **C/C++ > Include Paths**, the path is set to:
+The project requires the DelegateMQ `src` directory (the folder holding `delegate-mq/`) on the compiler include path. In the Keil project options under **C/C++ > Include Paths**, the path is set to:
 
 ```
-.\..\..\..\..\src\delegate-mq
+.\..\..\..\..\src
 ```
 
-This resolves to `DelegateMQ/src/delegate-mq` relative to the repository root.
+This resolves to `DelegateMQ/src` relative to the repository root; sources include `"delegate-mq/DelegateMQ.h"`.
 
 ### Preprocessor Defines
 

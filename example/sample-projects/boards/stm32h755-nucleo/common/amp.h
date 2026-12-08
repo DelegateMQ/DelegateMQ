@@ -18,8 +18,8 @@
 #ifndef H755_AMP_H
 #define H755_AMP_H
 
-#include "DelegateMQ.h"
-#include "port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
 #include <cstdint>
 
 namespace amp {

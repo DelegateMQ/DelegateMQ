@@ -1,5 +1,5 @@
-#ifndef _CURRENT_THREAD_STORAGE_H
-#define _CURRENT_THREAD_STORAGE_H
+#ifndef DMQ_CURRENT_THREAD_STORAGE_H
+#define DMQ_CURRENT_THREAD_STORAGE_H
 
 /// @file CurrentThreadStorage.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
@@ -35,6 +35,13 @@ namespace dmq::os {
 /// are native OS threads (stdlib, Win32, Qt, POSIX).
 struct ThreadLocalCurrentThread
 {
+    /// @return a nonzero key uniquely identifying the calling OS thread
+    ///         (including non-IThread threads such as main() or std::thread).
+    static uintptr_t CurrentKey() noexcept
+    {
+        return reinterpret_cast<uintptr_t>(&Slot());
+    }
+
     /// @return the IThread whose worker is the calling thread, or nullptr.
     static dmq::IThread* GetCurrent() noexcept { return Slot(); }
 
@@ -76,6 +83,12 @@ template <uintptr_t (*GetKey)(), typename Lock, size_t Capacity = DMQ_MAX_CURREN
 class RegistryCurrentThread
 {
 public:
+    /// @return the calling thread's native key (nonzero), or 0 inside an ISR.
+    static uintptr_t CurrentKey() noexcept
+    {
+        return GetKey();
+    }
+
     /// @return the IThread whose worker is the calling thread, or nullptr.
     static dmq::IThread* GetCurrent() noexcept
     {
@@ -143,6 +156,9 @@ private:
         return nullptr;
     }
 
+    // RTOS ports pass CriticalSection here: constant-initialized (no __cxa_guard
+    // or OS mutex) and held only to scan/claim one of Capacity slots on thread
+    // start/exit (bounded, no allocation or blocking).
     static Lock& GetLock()
     {
         static Lock lock;
@@ -155,6 +171,9 @@ private:
 /// @brief For ports without threads (bare metal): GetCurrent() always returns nullptr.
 struct NoCurrentThread
 {
+    /// @return always 0 (bare metal: single thread of control).
+    static uintptr_t CurrentKey() noexcept { return 0; }
+
     /// @return always nullptr.
     static dmq::IThread* GetCurrent() noexcept { return nullptr; }
 

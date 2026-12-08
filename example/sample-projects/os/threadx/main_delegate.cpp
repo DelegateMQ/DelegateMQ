@@ -8,7 +8,7 @@
 /// Signal, ScopedConnection, Thread, and Timer usage -- to show that the
 /// application code is identical across RTOS ports; only DMQ_THREAD changes.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "tx_api.h"
 #include <cstdio>
 #include <cstdlib>
@@ -270,6 +270,8 @@ static void MainThreadEntry(ULONG)
 // --------------------------------------------------------------------------
 extern "C" void main_delegate(void* /*first_unused_memory*/)
 {
+    dmq::Init();
+
     // Periodic software timer wakes TimerThreadEntry(), which runs DelegateMQ's
     // Timer::ProcessTimers(). Priority 1: above every other application thread
     // (0 is left to ThreadX's own timer thread).

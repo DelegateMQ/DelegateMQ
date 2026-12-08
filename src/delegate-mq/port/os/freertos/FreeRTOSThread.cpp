@@ -1,19 +1,16 @@
 // Compiles to nothing unless DMQ_THREAD_FREERTOS is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_FREERTOS)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "FreeRTOSThread.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/ThreadHooks.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
-
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) configASSERT(x)
-#endif
 
 namespace dmq::os {
 
@@ -185,6 +182,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // No watchdog unless one is given below; set before the task exists
     m_watchdogTimeout.store(0);
     m_discard.store(false);
+    m_discardedAtExit = 0;
 
     // 1. Create Synchronization Semaphore (Critical for cleanup)
     if (!m_exitSem) {
@@ -273,25 +271,38 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // One core: only a mask that includes it
     DMQ_ASSERT_TRUE(m_coreMask == 0 || (m_coreMask & 1u) != 0);
 #endif
+    DMQ_ASSERT_TRUE(m_priority >= 0 && m_priority < configMAX_PRIORITIES);
+    const UBaseType_t priority = static_cast<UBaseType_t>(m_priority);
+
+    // FreeRTOS 10+ defines configSTACK_DEPTH_TYPE (uint16_t by default; also
+    // used by xTaskCreateStatic() in FreeRTOS 11+). FreeRTOS 8/9 used uint16_t.
+#if defined(configSTACK_DEPTH_TYPE)
+    using StackDepthType = configSTACK_DEPTH_TYPE;
+#else
+    using StackDepthType = uint16_t;
+#endif
+    DMQ_ASSERT_TRUE(m_stackSize <= std::numeric_limits<StackDepthType>::max());
+    const StackDepthType stackDepth = static_cast<StackDepthType>(m_stackSize);
+
 #if (configSUPPORT_STATIC_ALLOCATION == 1)
     if (m_stackBuffer != nullptr)
     {
         // --- STATIC ALLOCATION ---
 #if defined(ESP_PLATFORM)
         m_thread = xTaskCreateStaticPinnedToCore(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, m_stackBuffer, &m_tcb, coreId);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, m_stackBuffer, &m_tcb, coreId);
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
         m_thread = xTaskCreateStaticAffinitySet(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, m_stackBuffer, &m_tcb, affinity);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, m_stackBuffer, &m_tcb, affinity);
 #else
         m_thread = xTaskCreateStatic(
-            (TaskFunction_t)&FreeRTOSThread::Process,
+            &FreeRTOSThread::Process,
             THREAD_NAME.c_str(),
-            m_stackSize,
+            stackDepth,
             this,
-            m_priority,
+            priority,
             m_stackBuffer,
             &m_tcb
         );
@@ -309,19 +320,19 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // changes it only together with a static buffer (the branch above).
 #if defined(ESP_PLATFORM)
         BaseType_t xReturn = xTaskCreatePinnedToCore(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, &created, coreId);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, &created, coreId);
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
         BaseType_t xReturn = xTaskCreateAffinitySet(
-            (TaskFunction_t)&FreeRTOSThread::Process, THREAD_NAME.c_str(), m_stackSize,
-            this, m_priority, affinity, &created);
+            &FreeRTOSThread::Process, THREAD_NAME.c_str(), stackDepth,
+            this, priority, affinity, &created);
 #else
         BaseType_t xReturn = xTaskCreate(
-            (TaskFunction_t)&FreeRTOSThread::Process,
+            &FreeRTOSThread::Process,
             THREAD_NAME.c_str(),
-            m_stackSize,
+            stackDepth,
             this,
-            m_priority,
+            priority,
             &created);
 #endif
 
@@ -411,7 +422,8 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
         m_thread = nullptr;
     }
@@ -439,19 +451,24 @@ void FreeRTOSThread::Sleep(dmq::Duration timeout) {
     dmq::ThisThread::sleep_for(timeout);
 }
 
-void FreeRTOSThread::SetThreadPriority(int priority) {
+bool FreeRTOSThread::SetThreadPriority(int priority) {
+    if (priority < 0 || priority >= static_cast<int>(configMAX_PRIORITIES)) {
+        DMQ_LOG_WRN("FreeRTOSThread", "%s: priority %d out of range 0-%d",
+            THREAD_NAME.c_str(), priority, static_cast<int>(configMAX_PRIORITIES) - 1);
+        return false;
+    }
     m_priority = priority;
     if (m_thread) {
         vTaskPrioritySet(m_thread, static_cast<UBaseType_t>(m_priority));
     }
+    return true;
 }
 
 bool FreeRTOSThread::SetPriority(ThreadPriority band, int step) {
     // IDLE at the idle task's level, TIME_CRITICAL at configMAX_PRIORITIES - 1
     const int most = static_cast<int>(configMAX_PRIORITIES) - 1;
     const auto bands = detail::SpreadPriorityBands(static_cast<int>(tskIDLE_PRIORITY), most / 2, most);
-    SetThreadPriority(detail::PriorityToNative(bands, band, step));
-    return true;
+    return SetThreadPriority(detail::PriorityToNative(bands, band, step));
 }
 
 //----------------------------------------------------------------------------
@@ -461,6 +478,7 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
     if (!m_queue.IsCreated()) {
         DMQ_LOG_ERR("Thread", "dispatch to \'%s\' before its queue exists", THREAD_NAME.c_str());
+        ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
 
@@ -491,11 +509,15 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         } else { // DROP
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         }
         delete threadMsg;
         return false;
@@ -503,12 +525,10 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
-    size_t currentDepth = GetQueueSize();
-    size_t oldDepth = m_queueDepthMaxWindow.load();
-    while (currentDepth > oldDepth && !m_queueDepthMaxWindow.compare_exchange_weak(oldDepth, currentDepth));
-    
-    oldDepth = m_queueDepthMaxAll.load();
-    while (currentDepth > oldDepth && !m_queueDepthMaxAll.compare_exchange_weak(oldDepth, currentDepth));
+    // Locked max, not a compare_exchange loop: no atomic RMW on Cortex-M0
+    const size_t currentDepth = GetQueueSize();
+    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxWindow, currentDepth);
+    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxAll, currentDepth);
 #endif
 
     return true;
@@ -691,6 +711,7 @@ void FreeRTOSThread::Run()
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
+                m_discardedAtExit = m_discardedAtExit + 1;
             }
             else if (msgId == MSG_DISPATCH_DELEGATE)
             {
@@ -773,6 +794,10 @@ void FreeRTOSThread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // A queue that never empties mustn't starve the idle handler. It may
+            // exit this thread: leave without touching 'this', as after Run()
+            if (!m_exit.load() && idle.RunIfStarved() && selfExit)
+                return;
         }
     }
 
@@ -827,7 +852,7 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;
     stats.queue_depth = GetQueueSize();
-    stats.queue_depth_max_window = m_queueDepthMaxWindow.exchange(0);
+    stats.queue_depth_max_window = dmq::detail::LockedExchange<FreeRTOSThread>(m_queueDepthMaxWindow, size_t{0});
     stats.queue_depth_max_all = m_queueDepthMaxAll.load();
     stats.queue_size_limit = m_queueSize;
     
@@ -839,14 +864,14 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
         m_latencyTotalWindow = 0;
 
         if (count > 0) {
-            stats.latency_avg_ms = (float)total / (static_cast<float>(count) * 1000000.0f);
+            stats.latency_avg_ms = static_cast<float>(total) / (static_cast<float>(count) * 1000000.0f);
         } else {
             stats.latency_avg_ms = 0.0f;
         }
 
-        stats.latency_max_window_ms = (float)m_latencyMaxWindow / 1000000.0f;
+        stats.latency_max_window_ms = static_cast<float>(m_latencyMaxWindow) / 1000000.0f;
         m_latencyMaxWindow = 0;
-        stats.latency_max_all_ms = (float)m_latencyMaxAll / 1000000.0f;
+        stats.latency_max_all_ms = static_cast<float>(m_latencyMaxAll) / 1000000.0f;
 
         uint32_t iCount = m_invokeCountWindow;
         m_invokeCountWindow = 0;
@@ -854,14 +879,14 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
         m_invokeTotalWindow = 0;
 
         if (iCount > 0) {
-            stats.invoke_avg_ms = (float)iTotal / (static_cast<float>(iCount) * 1000000.0f);
+            stats.invoke_avg_ms = static_cast<float>(iTotal) / (static_cast<float>(iCount) * 1000000.0f);
         } else {
             stats.invoke_avg_ms = 0.0f;
         }
 
-        stats.invoke_max_window_ms = (float)m_invokeMaxWindow / 1000000.0f;
+        stats.invoke_max_window_ms = static_cast<float>(m_invokeMaxWindow) / 1000000.0f;
         m_invokeMaxWindow = 0;
-        stats.invoke_max_all_ms = (float)m_invokeMaxAll / 1000000.0f;
+        stats.invoke_max_all_ms = static_cast<float>(m_invokeMaxAll) / 1000000.0f;
 
         stats.dispatch_count = m_dispatchCountAll;
     }
@@ -873,5 +898,48 @@ FreeRTOSThread::ThreadStats FreeRTOSThread::SnapshotStats()
 #endif
 
 } // namespace dmq::os
+
+// Newlib's malloc/free are not thread-safe by default on bare-metal toolchains
+// (arm-none-eabi-gcc): its built-in __malloc_lock/__malloc_unlock call empty
+// retarget stubs unless the BSP overrides them. Provide weak FreeRTOS-backed
+// defaults so multi-task C++ allocations (std::shared_ptr, STL containers,
+// printf) don't corrupt the newlib heap. A BSP or app that defines strong
+// __malloc_lock/__malloc_unlock overrides these automatically; define
+// DMQ_NO_NEWLIB_MALLOC_LOCK to omit them (e.g. when using newlib
+// __retarget_lock_* hooks or a custom SMP heap lock). Skipped on ESP-IDF,
+// which ships its own multi-heap lock.
+#if defined(_NEWLIB_VERSION) && !defined(ESP_PLATFORM) && !defined(DMQ_NO_NEWLIB_MALLOC_LOCK)
+#include <reent.h>
+
+extern "C" __attribute__((weak)) void __malloc_lock(struct _reent* r)
+{
+    (void)r;
+#if (defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+    (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1))
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+        vTaskSuspendAll();
+#elif defined(INCLUDE_xTaskGetCurrentTaskHandle) && (INCLUDE_xTaskGetCurrentTaskHandle == 1)
+    if (xTaskGetCurrentTaskHandle() != nullptr)
+        vTaskSuspendAll();
+#else
+    vTaskSuspendAll();
+#endif
+}
+
+extern "C" __attribute__((weak)) void __malloc_unlock(struct _reent* r)
+{
+    (void)r;
+#if (defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+    (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1))
+    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
+        (void)xTaskResumeAll();
+#elif defined(INCLUDE_xTaskGetCurrentTaskHandle) && (INCLUDE_xTaskGetCurrentTaskHandle == 1)
+    if (xTaskGetCurrentTaskHandle() != nullptr)
+        (void)xTaskResumeAll();
+#else
+    (void)xTaskResumeAll();
+#endif
+}
+#endif
 
 #endif // DMQ_THREAD_FREERTOS

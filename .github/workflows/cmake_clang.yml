@@ -28,3 +28,52 @@ jobs:
 
     - name: Run delegate_app
       run: ./build/delegate_app/delegate_app  # Run the built executable
+
+    - name: Strict warning check (src/delegate-mq)
+      run: |
+        cat << 'EOF' > /tmp/dmq_strict_check.cpp
+        #include "delegate-mq/DelegateMQ.h"
+        #include "delegate-mq/extras/util/LogSinks.h"
+        #include "delegate-mq/extras/databus/SpyReporter.h"
+        #include "delegate-mq/extras/databus/NodeReporter.h"
+        #include "delegate-mq/extras/databus/SpyLogSink.h"
+        #include "delegate-mq/extras/databus/ServiceLink.h"
+        #include "delegate-mq/extras/util/NetworkConnect.h"
+        #include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
+        #include "delegate-mq/port/transport/framed-stream/IsrByteStream.h"
+        #include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
+        #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
+        #include "delegate-mq/port/transport/linux-udp/MulticastTransport.h"
+        #include "delegate-mq/port/transport/linux-tcp/LinuxTcpTransport.h"
+        #include "delegate-mq/port/transport/linux-uds/LinuxUdsTransport.h"
+        #include "delegate-mq/port/transport/linux-shm/LinuxShmTransport.h"
+        void dmq_strict_touch() {
+            dmq::Init();
+            dmq::log::InitStdioSink();
+            dmq::transport::LinuxUdpTransport u; (void)u;
+            dmq::transport::MulticastTransport m; (void)m;
+            dmq::transport::LinuxTcpTransport t; (void)t;
+            dmq::transport::LinuxUdsTransport uds; (void)uds;
+            dmq::transport::LinuxShmTransport<> shm; (void)shm;
+        }
+        EOF
+        STRICT_FLAGS=(
+          -std=c++17 -DDMQ_DATABUS -DDMQ_DATABUS_TOOLS -DDMQ_ALLOCATOR
+          -DDMQ_TRANSPORT_NONE -DDMQ_SERIALIZE_SERIALIZE
+          -I src -c
+          -Wall -Wextra -Wold-style-cast -Wconversion -Wsign-conversion
+          -Wshadow -Wundef -Wformat=2 -Werror
+        )
+        for f in \
+          /tmp/dmq_strict_check.cpp \
+          src/delegate-mq/port/os/stdlib/StdlibThread.cpp \
+          src/delegate-mq/extras/allocator/Allocator.cpp \
+          src/delegate-mq/extras/allocator/xallocator.cpp \
+          src/delegate-mq/extras/util/Timer.cpp \
+          src/delegate-mq/extras/util/ThreadMonitor.cpp \
+          src/delegate-mq/extras/rpc/RemoteDispatcher.cpp \
+          src/delegate-mq/port/fault/Fault.cpp; do
+          clang++ -DDMQ_THREAD_STDLIB "${STRICT_FLAGS[@]}" "$f" -o /tmp/dmq_strict.o
+        done
+        clang++ -DDMQ_THREAD_POSIX "${STRICT_FLAGS[@]}" \
+          src/delegate-mq/port/os/posix/PosixThread.cpp -o /tmp/dmq_strict.o

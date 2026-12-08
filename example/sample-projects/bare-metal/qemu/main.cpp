@@ -11,7 +11,7 @@
 /// and exit go through semihosting, so under QEMU the exit status becomes
 /// QEMU's own. See README.md.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "bsp.h"
 #include <cstdio>
 #include <chrono>

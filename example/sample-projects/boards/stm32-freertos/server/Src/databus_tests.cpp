@@ -9,8 +9,8 @@
  *
  * No network transport is used; all traffic stays in-process.
  */
-#include "DelegateMQ.h"
-#include "extras/databus/DataBus.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/DataBus.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"

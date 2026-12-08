@@ -49,7 +49,7 @@
   <text x="200" y="338" text-anchor="middle" class="node">DataBus</text>
 
   <rect x="40" y="371" width="320" height="58" rx="8" fill="#ffffff" stroke="#fd7e14" stroke-width="1.5"/>
-  <text x="200" y="394" text-anchor="middle" class="mono">SerialLink&lt;Stm32UartTransport&gt;</text>
+  <text x="200" y="394" text-anchor="middle" class="mono">LinkNode&lt;Stm32UartTransport&gt;</text>
   <text x="200" y="416" text-anchor="middle" class="sub">USART6 · LinkTx thread + LinkRx task</text>
 
   <!-- ===================== PC node ===================== -->
@@ -74,7 +74,7 @@
   <text x="800" y="338" text-anchor="middle" class="node">DataBus</text>
 
   <rect x="640" y="371" width="320" height="58" rx="8" fill="#ffffff" stroke="#007bff" stroke-width="1.5"/>
-  <text x="800" y="394" text-anchor="middle" class="mono">SerialLink&lt;SerialTransport&gt;</text>
+  <text x="800" y="394" text-anchor="middle" class="mono">LinkNode&lt;SerialTransport&gt;</text>
   <text x="800" y="416" text-anchor="middle" class="sub">libserialport · COM / tty port</text>
 
   <!-- ===================== Topics over the link ===================== -->

@@ -1,22 +1,17 @@
 // Compiles to nothing unless DMQ_THREAD_ZEPHYR is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_THREAD_ZEPHYR)
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include "ZephyrThread.h"
-#include "port/os/common/ThreadMsg.h"
-#include "port/os/common/ThreadHooks.h"
-#include "extras/util/Fault.h"
+#include "delegate-mq/port/os/common/ThreadMsg.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/extras/util/Fault.h"
 #include <cstdio>
 #include <stdexcept>
 #include <new>
 #include <cstring> // for memset
-
-// Define DMQ_ASSERT_TRUE if not already defined
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) __ASSERT(x, "DelegateMQ Assertion Failed")
-#endif
 
 namespace dmq::os {
 
@@ -114,6 +109,7 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
         m_watchdogTimeout.store(WatchdogMs(watchdogTimeout.value_or(dmq::Duration(0))));
         m_discard.store(false);
+        m_discardedAtExit = 0;
 
         // 1. Create Message Queues
         DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
@@ -123,7 +119,7 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // We use k_aligned_alloc instead of new char[].
         // K_THREAD_STACK_LEN calculates the correct size including guard pages/metadata.
         size_t stackBytes = K_THREAD_STACK_LEN(STACK_SIZE);
-        char* stackBuf = (char*)k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes);
+        char* stackBuf = static_cast<char*>(k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes));
         if (!stackBuf)
             BAD_ALLOC();
 
@@ -144,9 +140,9 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 #endif
 
         k_tid_t tid = k_thread_create(&m_thread,
-                                      (k_thread_stack_t*)m_stackMemory.get(),
+                                      reinterpret_cast<k_thread_stack_t*>(m_stackMemory.get()),
                                       STACK_SIZE,
-                                      (k_thread_entry_t)ZephyrThread::Process,
+                                      &ZephyrThread::Process,
                                       this, NULL, NULL,
                                       m_priority,
                                       0,
@@ -294,7 +290,8 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        m_queue.DrainAndDelete();
+        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Reset buffer to mark as exited. This prevents a double-entry deadlock:
@@ -313,12 +310,21 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 // SetThreadPriority
 //----------------------------------------------------------------------------
-void ZephyrThread::SetThreadPriority(int priority)
+bool ZephyrThread::SetThreadPriority(int priority)
 {
+    // k_thread_priority_set() returns nothing and only __ASSERTs (often compiled
+    // out) on a bad value, so the range is checked here, as on FreeRTOS
+    if (priority < K_HIGHEST_APPLICATION_THREAD_PRIO || priority > K_LOWEST_APPLICATION_THREAD_PRIO) {
+        DMQ_LOG_WRN("ZephyrThread", "%s: priority %d out of range %d-%d",
+            THREAD_NAME.c_str(), priority, static_cast<int>(K_HIGHEST_APPLICATION_THREAD_PRIO),
+            static_cast<int>(K_LOWEST_APPLICATION_THREAD_PRIO));
+        return false;
+    }
     m_priority = priority;
     if (m_stackMemory) {
         k_thread_priority_set(&m_thread, m_priority);
     }
+    return true;
 }
 
 //----------------------------------------------------------------------------
@@ -335,8 +341,7 @@ bool ZephyrThread::SetPriority(ThreadPriority band, int step)
     const int top = least >= 0 ? K_PRIO_PREEMPT(0) : K_HIGHEST_APPLICATION_THREAD_PRIO;
     auto bands = detail::SpreadPriorityBands(least, (least + top) / 2, top);
     bands.most = K_HIGHEST_APPLICATION_THREAD_PRIO;
-    SetThreadPriority(detail::PriorityToNative(bands, band, step));
-    return true;
+    return SetThreadPriority(detail::PriorityToNative(bands, band, step));
 }
 
 //----------------------------------------------------------------------------
@@ -424,11 +429,15 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         } else { // DROP
+            const size_t depth = GetQueueSize();
+            dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
-                m_droppedHandler(GetQueueSize());
+                m_droppedHandler(depth);
         }
         // Failed to enqueue (queue full or timed out)
         delete threadMsg;
@@ -536,10 +545,8 @@ ZephyrThread*& ZephyrThread::GetWatchdogHead()
 //----------------------------------------------------------------------------
 dmq::RecursiveMutex& ZephyrThread::GetWatchdogLock()
 {
-    // Static storage, not the heap: constructed on first use, never destroyed
-    alignas(dmq::RecursiveMutex) static char storage[sizeof(dmq::RecursiveMutex)];
-    static dmq::RecursiveMutex* lock = new (storage) dmq::RecursiveMutex();
-    return *lock;
+    static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+    return s_lock.Get();
 }
 
 //----------------------------------------------------------------------------
@@ -633,6 +640,7 @@ void ZephyrThread::Run()
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
+                m_discardedAtExit = m_discardedAtExit + 1;
             }
             else if (msgId == MSG_DISPATCH_DELEGATE)
             {
@@ -714,6 +722,10 @@ void ZephyrThread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // A queue that never empties mustn't starve the idle handler. It may
+            // exit this thread: leave without touching 'this', as after Run()
+            if (!m_exit.load() && idle.RunIfStarved() && selfExit)
+                return;
         }
     }
 
@@ -743,22 +755,22 @@ ZephyrThread::ThreadStats ZephyrThread::SnapshotStats()
     stats.queue_size_limit = m_queueSize;
     
     if (m_latencyCountWindow > 0) {
-        stats.latency_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count() / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
+        stats.latency_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyTotalWindow).count()) / (static_cast<float>(m_latencyCountWindow) * 1000.0f);
     } else {
         stats.latency_avg_ms = 0.0f;
     }
 
-    stats.latency_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count() / 1000.0f;
-    stats.latency_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count() / 1000.0f;
+    stats.latency_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxWindow).count()) / 1000.0f;
+    stats.latency_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_latencyMaxAll).count()) / 1000.0f;
 
     if (m_invokeCountWindow > 0) {
-        stats.invoke_avg_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count() / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
+        stats.invoke_avg_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeTotalWindow).count()) / (static_cast<float>(m_invokeCountWindow) * 1000.0f);
     } else {
         stats.invoke_avg_ms = 0.0f;
     }
 
-    stats.invoke_max_window_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count() / 1000.0f;
-    stats.invoke_max_all_ms = (float)std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count() / 1000.0f;
+    stats.invoke_max_window_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxWindow).count()) / 1000.0f;
+    stats.invoke_max_all_ms = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(m_invokeMaxAll).count()) / 1000.0f;
 
     stats.dispatch_count = m_dispatchCountAll;
     stats.stack_size = GetStackSize();

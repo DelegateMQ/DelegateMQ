@@ -1,7 +1,7 @@
 #ifndef SYSTEM_IDS_H
 #define SYSTEM_IDS_H
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 
 namespace SystemTopic {
     // Topic names for different shapes

@@ -6,15 +6,15 @@
  * Win32/POSIX simulator port, with two substitutions made here and nowhere
  * else:
  *   - SimBoard instead of F4Board (no real sensors/LEDs)
- *   - NetworkNode<UDP> instead of SerialLink<Stm32UartTransport>
+ *   - NetworkNode<UDP> instead of LinkNode<Stm32UartTransport>
  *
  * Start the GUI with `--udp` to talk to this process.
  */
 
-#include "DelegateMQ.h"
-#include "extras/util/LogSinks.h"
-#include "extras/util/NetworkConnect.h"
-#include "extras/databus/NetworkNode.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/Topology.h"
@@ -30,10 +30,10 @@
 #include "timers.h"
 
 #if defined(_WIN32)
-    #include "port/transport/win32-udp/Win32UdpTransport.h"
+    #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
     using UdpLink = dmq::databus::NetworkNode<dmq::transport::Win32UdpTransport>;
 #else
-    #include "port/transport/linux-udp/LinuxUdpTransport.h"
+    #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
     using UdpLink = dmq::databus::NetworkNode<dmq::transport::LinuxUdpTransport>;
 #endif
 
@@ -113,8 +113,15 @@ static void MainTask(void*)
 
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
-    link.Start("Controller", CONTROLLER_UDP_PORT);
-    link.AddPeer("GUI", "127.0.0.1", GUI_UDP_PORT);
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
+    if (!link.Start("Controller", CONTROLLER_UDP_PORT)) {
+        DMQ_LOG_ERR("Controller", "could not open UDP port %u", CONTROLLER_UDP_PORT);
+        DMQ_ASSERT();
+    }
+    if (!link.AddPeer("GUI", "127.0.0.1", GUI_UDP_PORT)) {
+        DMQ_LOG_ERR("Controller", "could not add GUI peer on UDP %u", GUI_UDP_PORT);
+        DMQ_ASSERT();
+    }
 
     pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
     pumpController.Start(WATCHDOG_TIMEOUT);

@@ -2,7 +2,7 @@
 // by an in-memory pipe, each with its own Participant, ServiceLink and receive
 // loop, in one process.
 
-#include "DelegateMQ.h"
+#include "delegate-mq/DelegateMQ.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>

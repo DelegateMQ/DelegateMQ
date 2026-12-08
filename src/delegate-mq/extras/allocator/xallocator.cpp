@@ -1,11 +1,11 @@
 // Compiles to nothing unless DMQ_ALLOCATOR is selected, so every DelegateMQ source
 // file can be added to a build (see src/DelegateMQ.cpp).
-#include "delegate/DelegateSelect.h"
+#include "delegate-mq/delegate/DelegateSelect.h"
 #if defined(DMQ_ALLOCATOR)
 
 #include "Allocator.h"
 #include "xallocator.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -128,7 +128,11 @@ struct BlockHeader {
 // and xalloc_destroy() before main exits. In all other situations
 // XallocInitDestroy must be used to call xalloc_init() and xalloc_destroy().
 #ifdef AUTOMATIC_XALLOCATOR_INIT_DESTROY
+#if defined(DMQ_THREAD_NONE)
+int32_t XallocInitDestroy::refCount = 0;
+#else
 std::atomic<int32_t> XallocInitDestroy::refCount(0);
+#endif
 XallocInitDestroy::XallocInitDestroy() 
 { 
 	// Track how many static instances of XallocInitDestroy are created
@@ -164,9 +168,8 @@ static dmq::Mutex& get_mutex()
 	// sequence; any static destructor that runs afterward and calls xalloc_*
 	// would then use a destroyed mutex. Static storage rather than new: the
 	// allocator itself must not need the heap (DMQ_XALLOCATOR_STATIC_POOLS).
-	alignas(dmq::Mutex) static char storage[sizeof(dmq::Mutex)];
-	static dmq::Mutex* _mutex = new (storage) dmq::Mutex();
-	return *_mutex;
+	static dmq::detail::Immortal<dmq::Mutex> s_mutex;
+	return s_mutex.Get();
 }
 
 #ifdef CHECK_ALIGNMENT
@@ -199,11 +202,11 @@ static inline void *set_block_allocator(void* block, Allocator* allocator)
 	pHeader->magic = XALLOC_MAGIC;
 	pHeader->canary = XALLOC_CANARY;
 	size_t userSize = allocator->GetBlockSize() - BLOCK_HEADER_SIZE - BLOCK_FOOTER_SIZE;
-	uint32_t* pFooter = (uint32_t*)((char*)block + BLOCK_HEADER_SIZE + userSize);
+	uint32_t* pFooter = reinterpret_cast<uint32_t*>(static_cast<char*>(block) + BLOCK_HEADER_SIZE + userSize);
 	*pFooter = XALLOC_CANARY;
 #endif
 	// Advance by BLOCK_HEADER_SIZE bytes (cast to char* first to do byte math)
-	return (char*)block + BLOCK_HEADER_SIZE;
+	return static_cast<char*>(block) + BLOCK_HEADER_SIZE;
 }
 
 /// Gets the size of the memory block stored within the block.
@@ -211,13 +214,13 @@ static inline void *set_block_allocator(void* block, Allocator* allocator)
 /// @return	The original allocator instance stored in the memory block.
 static inline Allocator* get_block_allocator(void* block)
 {
-	BlockHeader* pHeader = (BlockHeader*)((char*)block - BLOCK_HEADER_SIZE);
+	BlockHeader* pHeader = reinterpret_cast<BlockHeader*>(static_cast<char*>(block) - BLOCK_HEADER_SIZE);
 #ifdef DMQ_ALLOCATOR_SAFEGUARDS
 	DMQ_ASSERT_TRUE(pHeader->magic != XALLOC_FREED);
 	DMQ_ASSERT_TRUE(pHeader->magic == XALLOC_MAGIC);
 	DMQ_ASSERT_TRUE(pHeader->canary == XALLOC_CANARY);
 	size_t userSize = pHeader->allocator->GetBlockSize() - BLOCK_HEADER_SIZE - BLOCK_FOOTER_SIZE;
-	uint32_t* pFooter = (uint32_t*)((char*)pHeader + BLOCK_HEADER_SIZE + userSize);
+	uint32_t* pFooter = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(pHeader) + BLOCK_HEADER_SIZE + userSize);
 	DMQ_ASSERT_TRUE(*pFooter == XALLOC_CANARY);
 #endif
 	return pHeader->allocator;
@@ -228,7 +231,7 @@ static inline Allocator* get_block_allocator(void* block)
 /// @return	A pointer to the original raw memory block address. 
 static inline void *get_block_ptr(void* block)
 {
-	return (char*)block - BLOCK_HEADER_SIZE;
+	return static_cast<char*>(block) - BLOCK_HEADER_SIZE;
 }
 
 /// Returns an allocator instance matching the size provided
@@ -280,6 +283,14 @@ extern "C" void xalloc_init()
 	dmq::init_static_pools();
 #endif
 }
+
+namespace dmq::detail {
+void InitXallocator()
+{
+	::xalloc_init();
+	(void)dmq::get_mutex();
+}
+} // namespace dmq::detail
 
 /// Called one time when the application exits to cleanup any allocated memory.
 /// ~XallocInitDestroy destructor calls this function automatically. 
@@ -407,7 +418,7 @@ extern "C" void *xmalloc(size_t size)
 		// with standard library internal locks (e.g., MSVC _Lockit in debug builds).
 		// nothrow: an exception must not leave this extern "C" function (see
 		// CLAUDE.md). Callers (XALLOCATOR, stl_allocator) report NULL with BAD_ALLOC().
-		blockMemoryPtr = (void*)new (std::nothrow) char[allocator->GetBlockSize()];
+		blockMemoryPtr = static_cast<void*>(new (std::nothrow) char[allocator->GetBlockSize()]);
 		if (blockMemoryPtr != NULL)
 		{
 			dmq::get_mutex().lock();
@@ -447,7 +458,7 @@ extern "C" void xfree(void* ptr)
 	void* blockPtr = dmq::get_block_ptr(ptr);
 
 #ifdef DMQ_ALLOCATOR_SAFEGUARDS
-	dmq::BlockHeader* pHeader = (dmq::BlockHeader*)blockPtr;
+	dmq::BlockHeader* pHeader = static_cast<dmq::BlockHeader*>(blockPtr);
 	pHeader->magic = XALLOC_FREED;
 #endif
 
@@ -545,7 +556,10 @@ extern "C" size_t xalloc_get_pool_stats(XallocPoolStats* stats, size_t maxPools)
 			continue;
 		// A block over 4 GB (only a direct xmalloc() can ask for one) reads as UINT32_MAX
 		const size_t blockSize = allocator->GetBlockSize();
-		stats[n].blockSize = static_cast<uint64_t>(blockSize) > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(blockSize);
+		if constexpr (sizeof(size_t) > 4)
+			stats[n].blockSize = blockSize > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(blockSize);
+		else
+			stats[n].blockSize = static_cast<uint32_t>(blockSize);
 		stats[n].blocksInUse = allocator->GetBlocksInUse();
 		stats[n].peakBlocks = allocator->GetBlockCount();
 		stats[n].capacity = allocator->GetMaxBlocks();

@@ -1,9 +1,9 @@
 #ifndef REMOTE_ENDPOINT_H
 #define REMOTE_ENDPOINT_H
 
-#include "delegate/DelegateRemote.h"
-#include "port/transport/common/ITransport.h"
-#include "port/transport/common/DmqHeader.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/port/transport/common/ITransport.h"
+#include "delegate-mq/port/transport/common/DmqHeader.h"
 #include <string>
 
 namespace dmq::rpc {

@@ -1,5 +1,5 @@
-#ifndef _DELEGATE_OPT_H
-#define _DELEGATE_OPT_H
+#ifndef DMQ_DELEGATE_OPT_H
+#define DMQ_DELEGATE_OPT_H
 
 /// @file
 /// @brief Delegate library options header file.
@@ -61,10 +61,43 @@
 #include <chrono>
 #include "DelegateCast.h"       // dynamic_cast, or its replacement under DMQ_NO_RTTI
 #if defined(DMQ_HAS_THREADING)
+    #include <memory>
     #include <mutex>
     #if !defined(__cpp_lib_scoped_lock)
         // No std::scoped_lock on this toolchain; see dmq::ScopedLock below.
-        #include "port/os/common/PortableScopedLock.h"
+        #include "delegate-mq/port/os/common/PortableScopedLock.h"
+    #endif
+
+    // arm-none-eabi-g++ ships libstdc++ built with --enable-threads=single
+    // (bits/gthr-single.h), making std::shared_ptr / std::weak_ptr use
+    // non-atomic refcounting (_S_single) even on Cortex-M3/M4/M7. Under an
+    // RTOS, concurrent copies/destructions across tasks corrupt refcounts.
+    // Guard every required piece of the atomic-refcount shim:
+    //   1. libstdc++ >= 11 (older ext/atomicity.h ignores <sys/single_threaded.h>)
+    //   2. lock-free 32-bit atomics (Armv7-M/v8-M; rejects Armv6-M / Cortex-M0+)
+    //   3. -D__GTHREADS=1 AND DelegateMQ's <sys/single_threaded.h> on the
+    //      global include path (defines DMQ_LIBSTDCXX_ATOMIC_SHIM)
+    #if defined(__GLIBCXX__) && defined(_GLIBCXX_GCC_GTHR_SINGLE_H)
+        #if !defined(_GLIBCXX_RELEASE) || (_GLIBCXX_RELEASE < 11)
+            #error "DelegateMQ: libstdc++ < 11 with gthr-single uses non-atomic std::shared_ptr refcounts " \
+                   "and ignores <sys/single_threaded.h>. Upgrade to GCC >= 11 (see docs/PORTING.md)."
+        #elif !defined(__GCC_ATOMIC_INT_LOCK_FREE) || (__GCC_ATOMIC_INT_LOCK_FREE < 2)
+            #error "DelegateMQ: RTOS builds on Armv6-M (e.g. Cortex-M0/M0+/RP2040) or targets without " \
+                   "lock-free 32-bit atomics cannot enable libstdc++ _S_atomic std::shared_ptr refcounts " \
+                   "(see docs/PORTING.md)."
+        #elif !defined(__GTHREADS) || !defined(DMQ_LIBSTDCXX_ATOMIC_SHIM)
+            #error "DelegateMQ: libstdc++ uses gthr-single (non-atomic std::shared_ptr refcounts) under " \
+                   "an RTOS. Call dmq_enable_libstdcxx_atomics() in CMake, or pass -D__GTHREADS=1 and " \
+                   "-I<dmq>/port/os/common/libstdcxx to EVERY C++ file in the image. Under PlatformIO, " \
+                   "set DMQ_THREAD_* in build_flags so the library script can detect it (see docs/PORTING.md)."
+        #endif
+    #elif defined(_LIBCPP_VERSION) && (defined(_LIBCPP_HAS_NO_THREADS) || (defined(_LIBCPP_HAS_THREADS) && !_LIBCPP_HAS_THREADS))
+        // Arm Toolchain for Embedded (ATfE) and other single-threaded libc++
+        // runtimes compile __shared_count::__add_shared() / __release_shared()
+        // as plain non-atomic ++/-- when _LIBCPP_HAS_THREADS == 0 (or
+        // _LIBCPP_HAS_NO_THREADS on older libc++). Reject RTOS builds up front.
+        #error "DelegateMQ: libc++ is built without thread support (non-atomic std::shared_ptr refcounts) " \
+               "under an RTOS. Use a thread-enabled C++ runtime or bare-metal DMQ_THREAD_NONE (see docs/PORTING.md)."
     #endif
 #endif
 
@@ -74,8 +107,8 @@
 // Some OS port headers below (e.g. ThreadXMutex.h, ThreadXConditionVariable.h) use
 // DMQ_ASSERT_TRUE in constructors. Include Fault.h here, ahead of those port headers,
 // so the macro is defined before first use. Fault.h is include-guarded, so the
-// later #include "extras/util/Fault.h" below is a harmless no-op.
-#include "extras/util/Fault.h"
+// later #include "delegate-mq/extras/util/Fault.h" below is a harmless no-op.
+#include "delegate-mq/extras/util/Fault.h"
 
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     // Windows / Linux / macOS / Qt (Standard Library) / POSIX (raw pthreads,
@@ -83,47 +116,47 @@
     // see port/os/posix/PosixThread.h, the only file this port adds)
     #include <condition_variable>
     #include <thread>
-    #include "port/os/stdlib/StdlibThisThread.h"
+    #include "delegate-mq/port/os/stdlib/StdlibThisThread.h"
 #elif defined(DMQ_THREAD_FREERTOS)
-    #include "port/os/freertos/FreeRTOSClock.h"
-    #include "port/os/freertos/FreeRTOSMutex.h"
-    #include "port/os/freertos/FreeRTOSConditionVariable.h"
-    #include "port/os/freertos/FreeRTOSSemaphore.h"
-    #include "port/os/freertos/FreeRTOSCriticalSection.h"
-    #include "port/os/freertos/FreeRTOSThisThread.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSClock.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSMutex.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSConditionVariable.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSSemaphore.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSCriticalSection.h"
+    #include "delegate-mq/port/os/freertos/FreeRTOSThisThread.h"
 #elif defined(DMQ_THREAD_THREADX)
-    #include "port/os/threadx/ThreadXClock.h"
-    #include "port/os/threadx/ThreadXMutex.h"
-    #include "port/os/threadx/ThreadXConditionVariable.h"
-    #include "port/os/threadx/ThreadXSemaphore.h"
-    #include "port/os/threadx/ThreadXCriticalSection.h"
-    #include "port/os/threadx/ThreadXThisThread.h"
+    #include "delegate-mq/port/os/threadx/ThreadXClock.h"
+    #include "delegate-mq/port/os/threadx/ThreadXMutex.h"
+    #include "delegate-mq/port/os/threadx/ThreadXConditionVariable.h"
+    #include "delegate-mq/port/os/threadx/ThreadXSemaphore.h"
+    #include "delegate-mq/port/os/threadx/ThreadXCriticalSection.h"
+    #include "delegate-mq/port/os/threadx/ThreadXThisThread.h"
 #elif defined(DMQ_THREAD_ZEPHYR)
-    #include "port/os/zephyr/ZephyrClock.h"
-    #include "port/os/zephyr/ZephyrMutex.h"
-    #include "port/os/zephyr/ZephyrCriticalSection.h"
-    #include "port/os/zephyr/ZephyrSemaphore.h"
-    #include "port/os/zephyr/ZephyrThisThread.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrClock.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrMutex.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrCriticalSection.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrSemaphore.h"
+    #include "delegate-mq/port/os/zephyr/ZephyrThisThread.h"
 #elif defined(DMQ_THREAD_CMSIS_RTOS2)
-    #include "port/os/cmsis-rtos2/CmsisRtos2Clock.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2Mutex.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2CriticalSection.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2Semaphore.h"
-    #include "port/os/cmsis-rtos2/CmsisRtos2ThisThread.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Clock.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Mutex.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2CriticalSection.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Semaphore.h"
+    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2ThisThread.h"
 #elif defined(DMQ_THREAD_NUTTX)
-    #include "port/os/nuttx/NuttXClock.h"
-    #include "port/os/nuttx/NuttXMutex.h"
-    #include "port/os/nuttx/NuttXCriticalSection.h"
-    #include "port/os/nuttx/NuttXSemaphore.h"
-    #include "port/os/nuttx/NuttXThisThread.h"
+    #include "delegate-mq/port/os/nuttx/NuttXClock.h"
+    #include "delegate-mq/port/os/nuttx/NuttXMutex.h"
+    #include "delegate-mq/port/os/nuttx/NuttXCriticalSection.h"
+    #include "delegate-mq/port/os/nuttx/NuttXSemaphore.h"
+    #include "delegate-mq/port/os/nuttx/NuttXThisThread.h"
 #elif defined(DMQ_THREAD_NONE)
-    #include "port/os/bare-metal/BareMetalClock.h"
-    #include "port/os/bare-metal/BareMetalCriticalSection.h"
-    #include "port/os/bare-metal/BareMetalThisThread.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalClock.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalCriticalSection.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalThisThread.h"
 #else
-    #include "port/os/bare-metal/BareMetalClock.h"
-    #include "port/os/bare-metal/BareMetalCriticalSection.h"
-    #include "port/os/bare-metal/BareMetalThisThread.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalClock.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalCriticalSection.h"
+    #include "delegate-mq/port/os/bare-metal/BareMetalThisThread.h"
 #endif
 
 namespace dmq
@@ -310,6 +343,18 @@ namespace dmq
     inline constexpr std::chrono::milliseconds THREAD_IDLE_INTERVAL{DMQ_THREAD_IDLE_INTERVAL};
     static_assert(DMQ_THREAD_IDLE_INTERVAL > 0, "DMQ_THREAD_IDLE_INTERVAL must be greater than zero");
 
+    /// @brief How long a NetworkNode's or LinkNode's timer tick may stop arriving
+    /// before the node reports TIMER/NOT_DRIVEN (see TickSupervisor.h). 0 = off.
+    /// Override via DMQ_TIMER_STALL_TIMEOUT in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds TIMER_STALL_TIMEOUT{DMQ_TIMER_STALL_TIMEOUT};
+    static_assert(DMQ_TIMER_STALL_TIMEOUT >= 0, "DMQ_TIMER_STALL_TIMEOUT must not be negative");
+
+    /// @brief How long RemoteDispatcher::Stop() waits for sends already queued on
+    /// its network thread before closing the transports anyway.
+    /// Override via DMQ_STOP_FLUSH_TIMEOUT in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds STOP_FLUSH_TIMEOUT{DMQ_STOP_FLUSH_TIMEOUT};
+    static_assert(DMQ_STOP_FLUSH_TIMEOUT >= 0, "DMQ_STOP_FLUSH_TIMEOUT must not be negative");
+
     // --- RESOURCE LIMITS & SBO CONFIGURATION ---
 
     /// @brief Max timers processed in one tick without heap allocation.
@@ -366,6 +411,18 @@ namespace dmq
     inline constexpr int LOG_LEVEL = DMQ_LOG_LEVEL;
     inline constexpr size_t LOG_LINE_SIZE = DMQ_LOG_LINE_SIZE;
     static_assert(DMQ_LOG_LINE_SIZE >= 2, "DMQ_LOG_LINE_SIZE must be at least 2 (one character and the NUL)");
+
+    /// @brief RTOS per-task re-entrancy table capacity for dmq::ReportError()
+    /// (extras/util/Error.h). Override via DMQ_MAX_ACTIVE_ERROR_HANDLERS in
+    /// DelegateMQConfig.h.
+    inline constexpr size_t MAX_ACTIVE_ERROR_HANDLERS = DMQ_MAX_ACTIVE_ERROR_HANDLERS;
+    static_assert(DMQ_MAX_ACTIVE_ERROR_HANDLERS >= 1, "DMQ_MAX_ACTIVE_ERROR_HANDLERS must be at least 1");
+
+    /// @brief Per-thread in-flight table capacity for dmq::util::ReplyScope
+    /// (extras/util/ReplyToCaller.h). Override via DMQ_REPLY_SCOPE_MAX_THREADS in
+    /// delegatemqconfig.h.
+    inline constexpr size_t REPLY_SCOPE_MAX_THREADS = DMQ_REPLY_SCOPE_MAX_THREADS;
+    static_assert(DMQ_REPLY_SCOPE_MAX_THREADS >= 1, "DMQ_REPLY_SCOPE_MAX_THREADS must be at least 1");
 
     /// @brief Native priority of each dmq::os::ThreadPriority band on the RTOS
     /// ports, least urgent first (IDLE ... TIME_CRITICAL); PRIORITY_BAND_AUTO
@@ -430,10 +487,30 @@ namespace dmq
     /// via NetworkNode's MaxPeers template parameter.
     inline constexpr size_t NETWORK_NODE_MAX_PEERS = DMQ_NETWORK_NODE_MAX_PEERS;
 
-    /// @brief Default max in- or out-topics per NetworkNode instance (fixed allocation).
+    /// @brief Default max in- or out-topics per NetworkNode/LinkNode instance (fixed allocation).
     /// Override via DMQ_NETWORK_NODE_MAX_TOPICS in delegatemqconfig.h, or per-instantiation
-    /// via NetworkNode's MaxTopics template parameter.
+    /// via the MaxTopics template parameter.
     inline constexpr size_t NETWORK_NODE_MAX_TOPICS = DMQ_NETWORK_NODE_MAX_TOPICS;
+
+    /// @brief Interval (ms) between TransportMonitor::Process() sweeps in NetworkNode.
+    /// Override via DMQ_NETWORK_NODE_MONITOR_PERIOD_MS in delegatemqconfig.h.
+    inline constexpr uint32_t NETWORK_NODE_MONITOR_PERIOD_MS = DMQ_NETWORK_NODE_MONITOR_PERIOD_MS;
+    static_assert(DMQ_NETWORK_NODE_MONITOR_PERIOD_MS >= 1,
+                  "DMQ_NETWORK_NODE_MONITOR_PERIOD_MS must be at least 1");
+
+    /// @brief Default interval (ms) between TransportMonitor::Process() and ServiceLink
+    /// timeout sweeps in LinkNode. Override via DMQ_LINK_NODE_MONITOR_PERIOD_MS in
+    /// delegatemqconfig.h, or per Start() call.
+    inline constexpr uint32_t LINK_NODE_MONITOR_PERIOD_MS = DMQ_LINK_NODE_MONITOR_PERIOD_MS;
+    static_assert(DMQ_LINK_NODE_MONITOR_PERIOD_MS >= 1,
+                  "DMQ_LINK_NODE_MONITOR_PERIOD_MS must be at least 1");
+
+    /// @brief Default receive poll interval (ms) in LinkNode RecvMode::INTERNAL_THREAD.
+    /// Override via DMQ_LINK_NODE_RECV_POLL_PERIOD_MS in delegatemqconfig.h, or per
+    /// Start() call.
+    inline constexpr uint32_t LINK_NODE_RECV_POLL_PERIOD_MS = DMQ_LINK_NODE_RECV_POLL_PERIOD_MS;
+    static_assert(DMQ_LINK_NODE_RECV_POLL_PERIOD_MS >= 1,
+                  "DMQ_LINK_NODE_RECV_POLL_PERIOD_MS must be at least 1");
 
     /// @brief ServiceLink: requests in flight at once per link (fixed table).
     /// Override via DMQ_SERVICE_MAX_PENDING in delegatemqconfig.h.
@@ -480,6 +557,10 @@ namespace dmq
     /// Override via DMQ_SEQ_HISTORY_EXPIRY_MS in delegatemqconfig.h.
     inline constexpr Duration SEQ_HISTORY_EXPIRY = std::chrono::milliseconds(DMQ_SEQ_HISTORY_EXPIRY_MS);
 
+    /// @brief Duplicate-detection history depth per remote Participant.
+    /// Override via DMQ_SEQ_HISTORY_SIZE in delegatemqconfig.h.
+    inline constexpr size_t SEQ_HISTORY_SIZE = DMQ_SEQ_HISTORY_SIZE;
+
     /// @brief Default node ID sent in every DmqHeader (0 = unset).
     /// Override via DMQ_NODE_ID in delegatemqconfig.h.
     static_assert(DMQ_NODE_ID >= 0 && DMQ_NODE_ID <= 255, "DMQ_NODE_ID must be 0-255");
@@ -504,6 +585,28 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
 
+    /// @brief MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
+    /// NetXTcpTransport): frame buffer size (header + payload), max simultaneous
+    /// SERVER clients (fixed-size array, zero heap), default Receive() timeout
+    /// (wait for a frame to start), and the longest a started frame may stall
+    /// before the connection is dropped. Override via DMQ_TCP_BUFFER_SIZE /
+    /// DMQ_TCP_MAX_CLIENTS / DMQ_TCP_RECV_TIMEOUT_MS / DMQ_TCP_FRAME_TIMEOUT_MS
+    /// in DelegateMQConfig.h.
+    inline constexpr size_t TCP_BUFFER_SIZE = DMQ_TCP_BUFFER_SIZE;
+    inline constexpr size_t TCP_MAX_CLIENTS = DMQ_TCP_MAX_CLIENTS;
+    inline constexpr std::chrono::milliseconds TCP_RECV_TIMEOUT{ DMQ_TCP_RECV_TIMEOUT_MS };
+    inline constexpr std::chrono::milliseconds TCP_FRAME_TIMEOUT{ DMQ_TCP_FRAME_TIMEOUT_MS };
+    /// @brief MCU TCP send window wait before the peer is treated as dead (DMQ_TCP_SEND_TIMEOUT_MS).
+    inline constexpr std::chrono::milliseconds TCP_SEND_TIMEOUT{ DMQ_TCP_SEND_TIMEOUT_MS };
+    /// @brief MCU TCP keepalive (DMQ_TCP_KEEPALIVE_IDLE_S, 0 = off; _INTERVAL_S; _COUNT).
+    inline constexpr int TCP_KEEPALIVE_IDLE_S = DMQ_TCP_KEEPALIVE_IDLE_S;
+    inline constexpr int TCP_KEEPALIVE_INTERVAL_S = DMQ_TCP_KEEPALIVE_INTERVAL_S;
+    inline constexpr int TCP_KEEPALIVE_COUNT = DMQ_TCP_KEEPALIVE_COUNT;
+    static_assert(DMQ_TCP_BUFFER_SIZE > 10 && DMQ_TCP_BUFFER_SIZE <= 65545,
+        "DMQ_TCP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit 16-bit payload length");
+    static_assert(DMQ_TCP_MAX_CLIENTS >= 1,
+        "DMQ_TCP_MAX_CLIENTS must be at least 1");
+
     /// @brief Framed stream (UART) transport sizes and timeouts.
     /// Override via DMQ_UART_RX_RING_SIZE / DMQ_UART_MAX_PAYLOAD /
     /// DMQ_UART_TX_TIMEOUT_MS / DMQ_UART_FRAME_TIMEOUT_MS /
@@ -521,6 +624,50 @@ namespace dmq
     inline constexpr size_t SHM_SLOT_COUNT = DMQ_SHM_SLOT_COUNT;
     inline constexpr size_t SHM_MAX_PAYLOAD = DMQ_SHM_MAX_PAYLOAD;
     inline constexpr std::chrono::milliseconds SHM_RECV_TIMEOUT{ DMQ_SHM_RECV_TIMEOUT_MS };
+
+    /// @brief OpenAMP / Linux RPMsg transport defaults: max payload per datagram
+    /// (512 - 16 RPMsg hdr - 10 DmqHeader = 486), MCU RX ring slots (power of 2),
+    /// and Receive() timeout.
+    /// Override via DMQ_RPMSG_MAX_PAYLOAD / DMQ_RPMSG_RX_SLOTS /
+    /// DMQ_RPMSG_RECV_TIMEOUT_MS in DelegateMQConfig.h.
+    inline constexpr size_t RPMSG_MAX_PAYLOAD = DMQ_RPMSG_MAX_PAYLOAD;
+    inline constexpr size_t RPMSG_RX_SLOTS = DMQ_RPMSG_RX_SLOTS;
+    inline constexpr std::chrono::milliseconds RPMSG_RECV_TIMEOUT{ DMQ_RPMSG_RECV_TIMEOUT_MS };
+    static_assert(DMQ_RPMSG_MAX_PAYLOAD > 0 && DMQ_RPMSG_MAX_PAYLOAD <= 65535,
+        "DMQ_RPMSG_MAX_PAYLOAD must be 1 to 65535");
+    static_assert(DMQ_RPMSG_RX_SLOTS >= 2 && (DMQ_RPMSG_RX_SLOTS & (DMQ_RPMSG_RX_SLOTS - 1)) == 0,
+        "DMQ_RPMSG_RX_SLOTS must be a power of 2, at least 2");
+
+    /// @brief CAN / ISO-TP transport defaults (ISO 15765-2 over Classic CAN or CAN-FD).
+    /// Override via DMQ_CAN_* in DelegateMQConfig.h.
+    inline constexpr size_t CAN_MAX_PAYLOAD = DMQ_CAN_MAX_PAYLOAD;
+    inline constexpr std::chrono::milliseconds CAN_RECV_TIMEOUT{ DMQ_CAN_RECV_TIMEOUT_MS };
+    inline constexpr uint32_t CAN_FC_TIMEOUT_MS = DMQ_CAN_FC_TIMEOUT_MS;
+    inline constexpr uint32_t CAN_CF_TIMEOUT_MS = DMQ_CAN_CF_TIMEOUT_MS;
+    inline constexpr uint8_t CAN_BLOCK_SIZE = DMQ_CAN_BLOCK_SIZE;
+    inline constexpr uint8_t CAN_STMIN_MS = DMQ_CAN_STMIN_MS;
+    /// Completed messages IsoTpTransport holds for Receive() (DMQ_CAN_RX_QUEUE_DEPTH).
+    inline constexpr size_t CAN_RX_QUEUE_DEPTH = DMQ_CAN_RX_QUEUE_DEPTH;
+    static_assert(DMQ_CAN_RX_QUEUE_DEPTH >= 2,
+        "DMQ_CAN_RX_QUEUE_DEPTH must be at least 2 (Send() and Receive() can each complete a message)");
+    static_assert(DMQ_CAN_MAX_PAYLOAD > 0 && DMQ_CAN_MAX_PAYLOAD <= 4085,
+        "DMQ_CAN_MAX_PAYLOAD must be 1 to 4085 (4095 - 10-byte DmqHeader)");
+    // Narrowed to uint8_t above: out of range would wrap silently (256 -> 0,
+    // an unlimited block size)
+    static_assert(DMQ_CAN_BLOCK_SIZE >= 0 && DMQ_CAN_BLOCK_SIZE <= 255,
+        "DMQ_CAN_BLOCK_SIZE must be 0 (no limit) to 255");
+    static_assert(DMQ_CAN_STMIN_MS >= 0 && DMQ_CAN_STMIN_MS <= 127,
+        "DMQ_CAN_STMIN_MS must be 0 to 127 ms (the ISO-TP STmin millisecond range)");
+    /// ISO-TP N_WFTmax default (DMQ_CAN_MAX_WAIT_FRAMES).
+    inline constexpr uint8_t CAN_MAX_WAIT_FRAMES = DMQ_CAN_MAX_WAIT_FRAMES;
+    static_assert(DMQ_CAN_MAX_WAIT_FRAMES >= 0 && DMQ_CAN_MAX_WAIT_FRAMES <= 255,
+        "DMQ_CAN_MAX_WAIT_FRAMES must be 0 to 255");
+    /// CAN adapter TX mailbox wait, ms (DMQ_CAN_TX_TIMEOUT_MS).
+    inline constexpr uint32_t CAN_TX_TIMEOUT_MS = DMQ_CAN_TX_TIMEOUT_MS;
+    /// RX ring slots per CAN adapter / demux endpoint (DMQ_CAN_RX_SLOTS).
+    inline constexpr size_t CAN_RX_SLOTS = DMQ_CAN_RX_SLOTS;
+    static_assert(DMQ_CAN_RX_SLOTS >= 2 && (DMQ_CAN_RX_SLOTS & (DMQ_CAN_RX_SLOTS - 1)) == 0,
+        "DMQ_CAN_RX_SLOTS must be a power of 2, at least 2");
 
     // --- MUTEX / LOCK SELECTION ---
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
@@ -641,6 +788,7 @@ namespace dmq
     // NullMutex satisfies BasicLockable; PortableLockGuard compiles to nothing meaningful.
     struct NullMutex {
         void lock() {}
+        bool try_lock() { return true; }
         void unlock() {}
     };
     using Mutex = NullMutex;
@@ -658,6 +806,11 @@ namespace dmq
 #endif
 }
 
+// Thread-safe immortal singleton helpers (depend on CriticalSection, LockGuard, ThisThread)
+#include "delegate-mq/delegate/Immortal.h"
+// Read-modify-write on a std::atomic without atomic RMW instructions (Cortex-M0)
+#include "delegate-mq/delegate/LockedAtomic.h"
+
 // Detect if exceptions are disabled at the compiler level
 #if !defined(__cpp_exceptions)
     #ifndef DMQ_ASSERTS
@@ -671,11 +824,11 @@ namespace dmq
 // to replace the handler, define DMQ_CUSTOM_FAULT_HANDLER and provide
 // FaultHandler(). See "Capturing the Failure" in docs/PORTING.md.
 #ifdef DMQ_ASSERTS
-    #include "extras/util/Fault.h"
+    #include "delegate-mq/extras/util/Fault.h"
     // Use assert error handling (FaultHandler())
     #define BAD_ALLOC() DMQ_ASSERT()
 #else
-    #include "extras/util/Fault.h"
+    #include "delegate-mq/extras/util/Fault.h"
     #include <new>
     // Use exception error handling
     #define BAD_ALLOC() throw std::bad_alloc()
@@ -690,14 +843,14 @@ namespace dmq
 // pools (DMQ_XALLOC_POOL_<size>): see "No Heap After Startup" in docs/SAFETY.md.
 #ifdef DMQ_ALLOCATOR
     // Use stl_allocator fixed-block allocator for dynamic storage allocation
-    #include "extras/allocator/xstring.h"
-    #include "extras/allocator/xlist.h"
-    #include "extras/allocator/xmap.h"
-    #include "extras/allocator/xset.h"
-    #include "extras/allocator/xqueue.h"
-    #include "extras/allocator/stl_allocator.h"
-    #include "extras/allocator/xnew.h"
-    #include "extras/allocator/xmake_shared.h"
+    #include "delegate-mq/extras/allocator/xstring.h"
+    #include "delegate-mq/extras/allocator/xlist.h"
+    #include "delegate-mq/extras/allocator/xmap.h"
+    #include "delegate-mq/extras/allocator/xset.h"
+    #include "delegate-mq/extras/allocator/xqueue.h"
+    #include "delegate-mq/extras/allocator/stl_allocator.h"
+    #include "delegate-mq/extras/allocator/xnew.h"
+    #include "delegate-mq/extras/allocator/xmake_shared.h"
 #else
     #include <string>
     #include <list>
@@ -765,7 +918,11 @@ namespace dmq
 // Logging: dmq::Log(), DMQ_LOG_ERR/WRN/INF/DBG and dmq::SetLogHandler(), on
 // every port (extras/util/Log.h). With DMQ_LOG (spdlog, desktop) the handler
 // starts as spdlog.
-#include "extras/util/Log.h"
+#include "delegate-mq/extras/util/Log.h"
+
+// Global recoverable error hook: dmq::SetErrorHandler() / dmq::ReportError(),
+// POD ErrorEvent on every port with no subsystem dependencies (extras/util/Error.h).
+#include "delegate-mq/extras/util/Error.h"
 
 // @TODO: Select the desired template optimization level.
 // Enable DMQ_FORCE_OPTIMIZE_DEBUG in your build system (e.g. CMake) to force
@@ -800,4 +957,4 @@ namespace dmq
 #include "ByteWriter.h"
 #include "ByteReader.h"
 
-#endif // _DELEGATE_OPT_H
+#endif // DMQ_DELEGATE_OPT_H

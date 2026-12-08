@@ -24,16 +24,19 @@
 /// or manually wire a `Participant` — either way, see `docs/DATABUS.md` for
 /// the full guide and `extras/databus/README.md` for a quickstart.
 
-#include "delegate/Signal.h"
-#include "delegate/DelegateRemote.h"
-#include "delegate/DelegateAsync.h"
-#include "delegate/IThread.h"
-#include "delegate/DelegateOpt.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/delegate/DelegateRemote.h"
+#include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/IThread.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include "Participant.h"
 #include "DataBusQos.h"
 #include "SpyPacket.h"
-#include "extras/util/Fault.h"
-#include "extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/extras/util/NetworkConnect.h"
+#if !defined(DMQ_THREAD_NONE)
+    #include "delegate-mq/extras/util/LatestDelegate.h"
+#endif
 
 #include <string>
 #include <memory>
@@ -168,6 +171,42 @@ public:
             typedFunc = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));  // bridge callable → const T& signature
         return GetInstance().InternalSubscribe<T>(topic, std::move(typedFunc), thread, qos);
     }
+
+#if !defined(DMQ_THREAD_NONE)
+    /// @brief Subscribe to a topic with latest-value-only (KEEP_LAST(1))
+    ///        coalescing async delivery onto `thread`.
+    /// @details At most one wake-up message is queued on `thread` at any time;
+    ///          newer publishes overwrite any undelivered value so the subscriber
+    ///          always receives the freshest snapshot without queue buildup
+    ///          (including the final value after a burst stops, unlike
+    ///          `QoS::minSeparation`).
+    ///          Separate from `Subscribe()` so callers that do not use coalescing
+    ///          incur zero `LatestDelegate` template instantiation overhead.
+    /// @tparam T     Copy-constructible value message type (raw pointers are
+    ///               rejected at compile time by `LatestDelegate`).
+    /// @tparam F     Callable matching `void(const T&)`.
+    /// @param topic  Topic string to subscribe to.
+    /// @param func   Handler invoked on `thread` with the latest value.
+    /// @param thread Target thread on which `func` executes.
+    /// @param qos    Optional QoS (`lastValueCache` and `lifespan` supported;
+    ///               `minSeparation` is mutually exclusive with coalescing and
+    ///               triggers `DMQ_ASSERT_TRUE`).
+    /// @return A `ScopedConnection` owning the subscription. Destroying it
+    ///         unsubscribes and cancels any queued wake-up not yet started.
+    /// @note `SubscribeLatest()` does not expose the per-subscription overwrite
+    ///       count. To inspect `GetOverwrittenCount()`, construct a
+    ///       `dmq::util::LatestDelegate<void(const T&)>` directly and connect it
+    ///       to `DataBus::Subscribe<T>()` with `thread = nullptr`.
+    template <typename T, typename F>
+    [[nodiscard]] static dmq::ScopedConnection SubscribeLatest(const dmq::xstring& topic, F&& func, dmq::IThread& thread, QoS qos = {}) {
+        dmq::UnicastDelegate<void(const T&)> typedFunc;
+        if constexpr (std::is_base_of_v<dmq::Delegate<void(const T&)>, std::decay_t<F>>)
+            typedFunc = std::forward<F>(func);
+        else
+            typedFunc = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));
+        return GetInstance().InternalSubscribeLatest<T>(topic, std::move(typedFunc), thread, qos);
+    }
+#endif
 
     /// @brief Subscribe to a topic, but only receive deliveries for which
     /// `predicate` returns true — messages that fail the predicate are
@@ -374,6 +413,17 @@ public:
         return GetInstance().m_errorSignal.Connect(std::move(ud));
     }
 
+    /// @brief Forward a receive-only Participant's errors into DataBus::SubscribeError
+    /// without adding it as an outbound publish target (no MAX_PARTICIPANTS slot used,
+    /// no overhead on Publish()). Follows DataBus::EnableContinuousErrors() dynamically.
+    /// @note Calls `participant.EnableContinuousErrors(true)` permanently so DataBus
+    /// owns the latching policy; the participant stays in continuous-error mode even
+    /// after the returned connection is disconnected.
+    /// @return A ScopedConnection that stops forwarding when disconnected or destroyed.
+    [[nodiscard]] static dmq::ScopedConnection ForwardParticipantErrors(Participant& participant) {
+        return GetInstance().InternalForwardParticipantErrors(participant);
+    }
+
     // Reset the DataBus (mostly for testing).
     static void ResetForTesting() {
         GetInstance().InternalReset();
@@ -382,6 +432,11 @@ public:
     // Enable or disable continuous error mode (disables error latching).
     static void EnableContinuousErrors(bool enable) {
         GetInstance().InternalEnableContinuousErrors(enable);
+    }
+
+    /// Eagerly construct the DataBus singleton (called by dmq::Init()).
+    static void Init() {
+        (void)GetInstance();
     }
 
 private:
@@ -417,10 +472,29 @@ private:
         m_errorSignal(topic, error);
     }
 
+    // Report a DataBus-originated error unlatched to the global error hook, then
+    // through DataBus::SubscribeError (latched unless EnableContinuousErrors(true)).
+    // Called outside m_mutex.
+    void ReportBusError(const dmq::xstring& topic, dmq::DelegateError error) {
+        dmq::ReportError(dmq::ErrorSource::DATABUS, static_cast<int>(error), 0, 0, 0, topic.c_str());
+        InternalReportLatchedError(topic, error);
+    }
+
+    dmq::ScopedConnection InternalForwardParticipantErrors(Participant& participant) {
+        // Let Participant emit every error to DataBus so DataBus::InternalReportLatchedError
+        // owns latching/continuous policy dynamically (including EnableContinuousErrors()
+        // called after this connection is made, and ResetForTesting()).
+        participant.EnableContinuousErrors(true);
+        return participant.SubscribeError(
+            dmq::MakeDelegate(this, &DataBus::InternalReportLatchedError));
+    }
+
     void InternalLastValueCache(const dmq::xstring& topic, bool enabled) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_topicQos[topic].lastValueCache = enabled;
     }
+
+    friend class dmq::detail::Immortal<DataBus>;
 
     DataBus() = default;
     ~DataBus() = default;
@@ -429,8 +503,10 @@ private:
     DataBus& operator=(const DataBus&) = delete;
 
     static DataBus& GetInstance() {
-        static DataBus instance;
-        return instance;
+        // Immortal singleton: safe under gthr-single / -fno-threadsafe-statics
+        // and outlives any static ScopedConnection destructors at process exit.
+        static dmq::detail::Immortal<DataBus> s_instance;
+        return s_instance.Get();
     }
 
     template <typename T>
@@ -472,7 +548,7 @@ private:
         if (!signal) {
             // Type mismatch: report through the error signal for diagnosability,
             // then hard fault (wrong type is an invariant violation).
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
             return {};
         }
@@ -533,12 +609,75 @@ private:
         return conn;
     }
 
+#if !defined(DMQ_THREAD_NONE)
+    template <typename T>
+    [[nodiscard]] dmq::ScopedConnection InternalSubscribeLatest(
+        const dmq::xstring& topic,
+        dmq::UnicastDelegate<void(const T&)> typedFunc,
+        dmq::IThread& thread,
+        QoS qos)
+    {
+        // minSeparation silently drops newer values inside its window, which
+        // directly contradicts SubscribeLatest's latest-value guarantee.
+        DMQ_ASSERT_TRUE(!qos.minSeparation.has_value());
+
+        SignalPtr<T> signal;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (qos.lastValueCache) {
+                m_topicQos[topic].lastValueCache = true;
+            }
+            signal = GetOrCreateSignal<T>(topic);
+        }
+
+        if (!signal) {
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            DMQ_ASSERT();
+            return {};
+        }
+
+        auto latestDel = dmq::xmake_shared<dmq::util::LatestDelegate<void(const T&)>>(
+            std::move(typedFunc), thread);
+        dmq::ScopedConnection conn = signal->Connect(
+            dmq::DelegateMember<dmq::util::LatestDelegate<void(const T&)>, void(const T&)>(
+                latestDel, &dmq::util::LatestDelegate<void(const T&)>::operator()));
+
+        T* cachedValPtr = nullptr;
+        std::optional<T> cachedVal;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (qos.lastValueCache) {
+                auto it = m_lastValues.find(topic);
+                if (it != m_lastValues.end()) {
+                    bool expired = false;
+                    if (qos.lifespan.has_value()) {
+                        auto age = dmq::Clock::now() - it->second.timestamp;
+                        expired = (age > qos.lifespan.value());
+                    }
+                    if (!expired) {
+                        cachedVal.emplace(*std::static_pointer_cast<T>(it->second.value));
+                        cachedValPtr = &cachedVal.value();
+                    }
+                }
+            }
+        }
+
+        // Deliver cached LVC only if no live publish has already reached latestDel,
+        // preventing a stale cached value from overwriting or rewinding a newer one.
+        if (cachedValPtr) {
+            latestDel->DeliverIfEmpty(*cachedValPtr);
+        }
+
+        return conn;
+    }
+#endif
+
     template <typename T>
     void InternalPublish(const dmq::xstring& topic, const T& data, bool localOnly) {
         // Capture timestamp before lock acquisition for maximum accuracy and 
         // monotonic ordering using dmq::Clock.
         auto now = dmq::Clock::now();
-        uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        uint64_t timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
 
         std::shared_ptr<void> signalVoid;
         std::shared_ptr<void> serializerPtr;
@@ -637,7 +776,7 @@ private:
         }
 
         if (typeMismatch) {
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
             return;
         }
@@ -666,8 +805,9 @@ private:
 
             if (anyInterested) {
                 if (!serializer) {
-                    // Topic has remote interest but no serializer — fire once per topic.
-                    InternalReportLatchedError(topic, dmq::DelegateError::ERR_NO_SERIALIZER);
+                    // Topic has remote interest but no serializer — fire once per topic
+                    // on SubscribeError (and unlatched to dmq::SetErrorHandler).
+                    ReportBusError(topic, dmq::DelegateError::ERR_NO_SERIALIZER);
                 }
                 handled = true;
             }
@@ -701,19 +841,24 @@ private:
         auto conn = participant->SubscribeError(
             dmq::MakeDelegate(this, &DataBus::InternalReportLatchedError));
 
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_participantCount >= dmq::MAX_PARTICIPANTS) {
-            // Report via the error signal for diagnosability, then hard fault —
-            // same "report, then fault" hybrid as the ERR_TYPE_MISMATCH sites
-            // above. Recursive mutex allows re-entry into InternalReportLatchedError
-            // while m_mutex is already held.
-            InternalReportLatchedError("<AddParticipant>", dmq::DelegateError::ERR_CAPACITY_EXCEEDED);
+        bool capacityExceeded = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_participantCount >= dmq::MAX_PARTICIPANTS) {
+                capacityExceeded = true;
+            } else {
+                m_participantErrorConnections[m_participantCount] = std::move(conn);
+                participant->EnableContinuousErrors(m_continuousErrors);
+                m_participants[m_participantCount++] = participant;
+            }
+        }
+        if (capacityExceeded) {
+            // Report outside m_mutex for diagnosability, then hard fault —
+            // same "report, then fault" hybrid as the ERR_TYPE_MISMATCH sites.
+            ReportBusError("<AddParticipant>", dmq::DelegateError::ERR_CAPACITY_EXCEEDED);
             DMQ_ASSERT();
             return;
         }
-        m_participantErrorConnections[m_participantCount] = std::move(conn);
-        participant->EnableContinuousErrors(m_continuousErrors);
-        m_participants[m_participantCount++] = participant;
     }
 
     template <typename T>
@@ -727,7 +872,7 @@ private:
             }
         }
         if (typeMismatch) {
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
         }
     }
@@ -750,7 +895,7 @@ private:
             }
         }
         if (typeMismatch) {
-            InternalReportLatchedError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
+            ReportBusError(topic, dmq::DelegateError::ERR_TYPE_MISMATCH);
             DMQ_ASSERT();
         }
     }

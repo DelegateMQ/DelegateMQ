@@ -49,10 +49,12 @@ source_group("DelegateMQ/Extras Files" FILES ${DMQ_EXTRAS_SOURCES})
 
 add_executable(${DELEGATE_APP} ${SOURCES} ${DMQ_LIB_SOURCES})
 
-# StateMachine.h includes "DelegateMQ.h", found in DMQ_INCLUDE_DIR
+# active-fsm's StateMachine.h still uses the pre-4.0.0 form ("DelegateMQ.h",
+# "extras/util/Fault.h"), so the old include root DMQ_ROOT_DIR is added too
 target_include_directories(${DELEGATE_APP} PRIVATE
     .
     "${DMQ_INCLUDE_DIR}"
+    "${DMQ_ROOT_DIR}"
     "${ACTIVE_FSM_DIR}/state-machine"
 )
 

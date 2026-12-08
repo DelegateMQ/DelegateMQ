@@ -29,13 +29,13 @@
  * printf() is ESP-IDF's (UART console, 115200).
  */
 
-#include "DelegateMQ.h"
-#include "extras/databus/NetworkNode.h"
-#include "extras/databus/SpyReporter.h"
-#include "extras/databus/SpyLogSink.h"
-#include "extras/util/LogSinks.h"
-#include "extras/databus/NodeReporter.h"
-#include "extras/util/ThreadMonitor.h"
+#include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/extras/databus/NetworkNode.h"
+#include "delegate-mq/extras/databus/SpyReporter.h"
+#include "delegate-mq/extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/databus/NodeReporter.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include "pump/PumpController.h"
 #include "pump/LinkErrorReporter.h"
 #include "util/Stringifiers.h"
@@ -199,11 +199,15 @@ extern "C" void app_main()
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.SetCoreAffinity(NET_CORE_MASK);
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
     if (!link.Start("Controller", CONTROLLER_UDP_PORT)) {
         printf("Controller: ERROR - could not open UDP port %u\n", CONTROLLER_UDP_PORT);
         abort();
     }
-    link.AddPeer("GUI", CONFIG_APP_GUI_ADDRESS, GUI_UDP_PORT);
+    if (!link.AddPeer("GUI", CONFIG_APP_GUI_ADDRESS, GUI_UDP_PORT)) {
+        DMQ_LOG_ERR("Controller", "invalid GUI peer address %s:%u", CONFIG_APP_GUI_ADDRESS, GUI_UDP_PORT);
+        abort();
+    }
 
     pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
     pumpController.GetThread().SetCoreAffinity(PUMP_CORE_MASK);
