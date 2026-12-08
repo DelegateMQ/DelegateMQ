@@ -7,6 +7,8 @@ Versions correspond to git tags. Changes are from the perspective of library use
 
 ---
 
+## [Unreleased]
+
 ## [4.0.0] - 2026-12-08
 
 ### Added
