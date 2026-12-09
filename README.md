@@ -309,7 +309,9 @@ private:
 
 ## Timers
 
-`dmq::util::Timer` provides periodic and one-shot callbacks. `OnExpired` is a `dmq::Signal`, so a slot connects the same way as above and can be dispatched onto any worker thread. 
+`dmq::util::Timer` provides periodic and one-shot callbacks. `OnExpired` is a `dmq::Signal`, so a slot connects the same way as above and can be dispatched onto any worker thread.
+
+Timers fire only when the application calls `Timer::ProcessTimers()`, since the library starts no timer thread of its own.
 
 ```cpp
 dmq::util::Timer heartbeat;
@@ -318,7 +320,7 @@ auto conn = heartbeat.OnExpired.Connect(dmq::MakeDelegate([] { /* ... */ }, thre
 heartbeat.Start(std::chrono::milliseconds(1000));          // periodic
 // heartbeat.Start(std::chrono::milliseconds(500), true);  // one-shot
 
-dmq::util::Timer::ProcessTimers();   // call periodically: main loop or RTOS task (an ISR only on bare metal)
+dmq::util::Timer::ProcessTimers();   // from a main loop or RTOS task (an ISR only on bare metal)
 ```
 
 For a timeout, retry or debounce, `dmq::util::OneShotTimer` does it in one member.
