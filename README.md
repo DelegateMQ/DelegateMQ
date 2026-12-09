@@ -24,7 +24,7 @@ C++17, unit-tested, MIT license. Delegates and signals can be sync, async, block
 
 ## A Quick Tour
 
-The whole API in one example. A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and invoked later. DelegateMQ lets you invoke it right here or on another thread without changing the calling code:
+The whole API in one example. A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and called later:
 
 ```cpp
 #include "delegate-mq/DelegateMQ.h"
@@ -78,14 +78,14 @@ int main()
 }
 ```
 
-The same call can run in four places. Only where the delegate is created changes:
+The same call can run in four places. Only how it is created changes:
 
 | The call runs... | Create it with |
 | :--- | :--- |
 | here, now | `MakeDelegate(&f)` |
 | on another thread | `MakeDelegate(&f, thread)` |
 | on another thread, waiting for the result | `MakeDelegate(&f, thread, timeout)` |
-| in another process or on another processor | `MakeDelegate(&f, id, channel)` |
+| in another process or on another processor | `RemoteChannel<Sig>(transport, serializer, id)` |
 
 For a one-page map of every class, port, tool, and configuration macro in the library, see the [**Library Reference**](docs/REFERENCE.md). To pick an OS port, transport, and serializer for your system, see [**Choosing a Configuration**](docs/CHOOSING.md).
 
@@ -97,20 +97,19 @@ What DelegateMQ adds over a callback, signal/slot, or messaging library:
 | --- | --- |
 | Targeted thread dispatch | Each handler names its thread; the library queues the call, so code always runs in the right thread context. |
 | Safe with object lifetimes | Bound through `std::shared_ptr`, an async call to an object destroyed in the meantime is skipped, never run through a dangling pointer. |
-| Interrupt to thread | An ISR posts a call that runs later on any thread: no heap, mutex or blocking in the ISR. |
 | Application owns every thread | The core library creates no hidden threads, so scheduling, stacks and watchdogs stay under your control. |
-| Portable worker threads | One `dmq::os::Thread` on every OS: priority queue, queue-full and shutdown policies, watchdog and hooks built in. |
 | Reliable delivery built in | Acknowledgments, retries, duplicate filtering and delivery-failure signals: the hardest parts of a link to get right by hand. See [Hand-Coded Infrastructure](docs/COMPARISON.md#hand-coded-infrastructure). |
-| Tested infrastructure | Unit and stress tests with sanitizers, every RTOS port, QEMU targets and real boards, on every change. See [Platform Support](#platform-support). |
 
 Typical uses:
 
-- Async callback between a subsystem and the UI
-- Blocking call into a worker thread with a timeout, returning its result
+- Async notifications between subsystems: sensor, control and comms tasks on an RTOS, or a backend and its UI
 - Handing interrupt data (button, DMA, CAN frame) to a worker thread
+- Blocking call into a worker thread with a timeout, returning its result
 - Thread-safe wrapper around a non-thread-safe library (database, HTTP client, file system)
 - Data distribution between threads and CPUs over Ethernet, serial, or both
-- C# or Python tools commanding and monitoring an embedded device
+- Messages between the two cores of a dual-core MCU over shared memory
+- Developing and testing firmware logic on a PC before the hardware is ready
+- C# or Python tools commanding and monitoring a networked device
 - Bridging device data to MQTT as JSON, for dashboards and IoT platforms
 
 # Getting Started
@@ -121,7 +120,7 @@ Build and run it in a few commands, on the desktop or on a microcontroller board
 
 ### Desktop (Windows, Linux)
 
-Clone and build the main delegate application. No third-party libraries needed.
+Clone and build the test app, which runs the unit tests and the samples in `example/sample-code`. No third-party libraries needed.
 
 ```shell
 git clone https://github.com/DelegateMQ/DelegateMQ.git
@@ -143,12 +142,12 @@ build\delegate_app\Debug\delegate_app.exe
 To build and run all the example projects as well, run `build_all.py` from the repository root. It fetches the third-party libraries into `external/`, builds them, then builds and runs every sample and reports pass/fail. Requires Python 3 and Git.
 
 ```shell
-python3 build_all.py            # --from N resumes at step N
+python3 build_all.py
 ```
 
 ### Microcontroller (PlatformIO)
 
-From the clone above, build the example sketch for a board, flash it and watch the serial output. For another board (ESP32, STM32, Raspberry Pi Pico), use its environment from the sketch's `platformio.ini`; `native` runs it on the desktop.
+With [PlatformIO](https://platformio.org/install) installed, from the clone above, build the example sketch for a board, flash it and watch the serial output. For another board (ESP32, STM32, Raspberry Pi Pico), use its environment from the sketch's `platformio.ini`; `native` runs it on the desktop.
 
 ```shell
 cd example/platformio/async-delegates
