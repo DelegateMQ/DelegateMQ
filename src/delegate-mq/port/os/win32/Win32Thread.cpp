@@ -200,7 +200,7 @@ bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     }
 
     // If using XALLOCATOR explicit operator new required. See xallocator.h.
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_DISPATCH_DELEGATE, msg);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
     #if defined(DMQ_DATABUS_TOOLS)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
     #endif
@@ -358,7 +358,7 @@ void Win32Thread::Process()
 
         switch (msg->GetId())
         {
-            case MSG_DISPATCH_DELEGATE:
+            case ThreadMsg::DISPATCH_DELEGATE:
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
@@ -429,7 +429,7 @@ void Win32Thread::Process()
                 break;
             }
 
-            case MSG_EXIT_THREAD:
+            case ThreadMsg::EXIT_THREAD:
             {
                 t_self_exit = nullptr;
                 return;
@@ -490,7 +490,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
     // Explicitly allow Exit message to bypass the MAX_QUEUE_SIZE limit.
     // We do not wait on m_cvNotFull here to prevent deadlock during shutdown.
     // Queued last, so DRAIN invokes every message already queued first.
-    m_normalQueue.push_back(xmake_shared<ThreadMsg>(MSG_EXIT_THREAD, nullptr));
+    m_normalQueue.push_back(xmake_shared<ThreadMsg>(ThreadMsg::EXIT_THREAD, nullptr));
 
     // Wake up consumers
     WakeConditionVariable(&m_cvNotEmpty);

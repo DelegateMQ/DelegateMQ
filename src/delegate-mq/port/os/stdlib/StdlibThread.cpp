@@ -213,7 +213,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         return;
 
     // Create a new ThreadMsg
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_EXIT_THREAD, nullptr);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::EXIT_THREAD, nullptr);
 
     // Messages taken off the queues without being invoked; canceled outside the lock
     decltype(m_highQueue) discardedHigh;
@@ -349,7 +349,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     }
 
     // If using XALLOCATOR explicit operator new required. See xallocator.h.
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_DISPATCH_DELEGATE, msg);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
 #if defined(DMQ_DATABUS_TOOLS)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
@@ -574,7 +574,7 @@ void StdlibThread::Process()
 
         switch (msg->GetId())
         {
-            case MSG_DISPATCH_DELEGATE:
+            case ThreadMsg::DISPATCH_DELEGATE:
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
@@ -644,7 +644,7 @@ void StdlibThread::Process()
                 break;
             }
 
-            case MSG_EXIT_THREAD:
+            case ThreadMsg::EXIT_THREAD:
             {
                 t_self_exit = nullptr;
                 return;

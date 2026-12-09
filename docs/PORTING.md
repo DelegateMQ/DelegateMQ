@@ -131,7 +131,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             return false;  // timed out — dropped
     }
 
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_DISPATCH_DELEGATE, msg);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
     m_queue.push(threadMsg);
     m_cv.notify_one();
     return true;
@@ -140,7 +140,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 // RTOS style (e.g. FreeRTOS) — allocate first, let the queue wrapper enforce the limit
 bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(MSG_DISPATCH_DELEGATE, msg);
+    ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
     if (!threadMsg) return false;
 
     // TIMEOUT waits up to m_dispatchTimeout; DROP and FAULT don't wait
@@ -178,7 +178,7 @@ Your thread loop calls it for each dequeued message:
 void Thread::Process()
 {
     // ...
-            case MSG_DISPATCH_DELEGATE:
+            case ThreadMsg::DISPATCH_DELEGATE:
             {
                 auto delegateMsg = msg->GetData();
                 DMQ_ASSERT_TRUE(delegateMsg);

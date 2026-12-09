@@ -394,7 +394,7 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
             if (m_staticTask)
                 m_parkedTask = m_thread;
         } else {
-            ThreadMsg* msg = new (std::nothrow) ThreadMsg(MSG_EXIT_THREAD);
+            ThreadMsg* msg = new (std::nothrow) ThreadMsg(ThreadMsg::EXIT_THREAD);
             if (!msg)
                 BAD_ALLOC();   // never skip the exit message: ExitThread() would wait forever
 
@@ -483,7 +483,7 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     }
 
     // If using XALLOCATOR explicit operator new required. See xallocator.h.
-    ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(MSG_DISPATCH_DELEGATE, msg);
+    ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
 
     if (threadMsg == nullptr)
         BAD_ALLOC();
@@ -707,13 +707,13 @@ void FreeRTOSThread::Run()
         {
 
             int msgId = msg->GetId();
-            if (msgId == MSG_DISPATCH_DELEGATE && m_discard.load())
+            if (msgId == ThreadMsg::DISPATCH_DELEGATE && m_discard.load())
             {
                 // ExitPolicy::DISCARD: skip messages queued ahead of the exit message
                 CancelThreadMsg(*msg);
                 m_discardedAtExit = m_discardedAtExit + 1;
             }
-            else if (msgId == MSG_DISPATCH_DELEGATE)
+            else if (msgId == ThreadMsg::DISPATCH_DELEGATE)
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
@@ -788,7 +788,7 @@ void FreeRTOSThread::Run()
 
             delete msg;
 
-            if (msgId == MSG_EXIT_THREAD) {
+            if (msgId == ThreadMsg::EXIT_THREAD) {
                 break;
             }
 

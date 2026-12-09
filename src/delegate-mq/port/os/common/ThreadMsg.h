@@ -19,13 +19,14 @@
 
 namespace dmq::os {
 
-// Message IDs
-#define MSG_DISPATCH_DELEGATE   1
-#define MSG_EXIT_THREAD         2
-
 class ThreadMsg
 {
 public:
+    /// Message IDs (GetId()). Class constants, not macros: an application's own
+    /// MSG_* names can't collide with them.
+    static constexpr int DISPATCH_DELEGATE = 1;   ///< Invoke the DelegateMsg in GetData()
+    static constexpr int EXIT_THREAD       = 2;   ///< Exit the thread's loop
+
     /// Constructor
     /// @param[in] id - a unique identifier for the thread message
     /// @param[in] data - a pointer to the message data to be typecast

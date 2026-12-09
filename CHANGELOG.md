@@ -9,6 +9,9 @@ Versions correspond to git tags. Changes are from the perspective of library use
 
 ## [Unreleased]
 
+### Fixed
+- **The thread ports no longer define `MSG_DISPATCH_DELEGATE` and `MSG_EXIT_THREAD` macros.** `port/os/common/ThreadMsg.h`, which `DelegateMQ.h` includes on every port, defined them as global macros. An application with its own message IDs of the same names got a redefinition warning (an error with `-Werror`) if it defined them after including DelegateMQ, silently used DelegateMQ's values if it defined them before, and could not use the names for an `enum` or a constant at all. Found by the [IntegrationTestFramework](https://github.com/DelegateMQ/IntegrationTestFramework) ESP32-S3 example, whose `Logger` uses both names (MSVC hid it there: the framework's `Fault.h` turns off warning C4005). They are now class constants, `ThreadMsg::DISPATCH_DELEGATE` and `ThreadMsg::EXIT_THREAD` (same values). The library itself was not affected: it uses them only in its `.cpp` files. **Upgrading:** a custom thread port written from `docs/PORTING.md` that uses the old names replaces them with the new ones.
+
 ## [4.0.0] - 2026-12-08
 
 ### Added
