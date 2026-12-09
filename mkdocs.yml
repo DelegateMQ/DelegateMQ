@@ -76,7 +76,7 @@ nav:
   - Embedded & Porting:
       - Porting Guide: PORTING.md
       - Safety & Static Pools: SAFETY.md
-      - Comparison & Benchmarks: COMPARISON.md
+      - Comparison: COMPARISON.md
   - Tools & Examples:
       - Diagnostic Tools: tools/TOOLS.md
       - Sample Code Patterns: examples/sample-code.md
