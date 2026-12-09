@@ -12,18 +12,19 @@
 
 Write a function call once, then choose where it runs: on the calling thread, on a worker thread, or on another processor over a link such as serial, Ethernet, Wi-Fi, CAN, SPI or shared memory. DelegateMQ does the queuing, argument copying and message packing in between, so callbacks, inter-thread messages and inter-processor communication share one type-safe API.
 
+- **Use only what you need.** Callbacks and signals alone, header-only, or add threads, timers, remote calls and publish/subscribe as the design grows.
+- **Built for MCUs.** Runs heap-free, without exceptions or dependencies. A complete Cortex-M0 app with delegates, signals and timers [measures](example/sample-projects/bare-metal/qemu/README.md#code-size) 21 KB flash and under 1 KB static RAM.
 - **Same call, any thread or CPU.** Move a handler to another thread or processor without touching the calling code.
-- **Less code.** One line per cross-thread or cross-processor call. Measured: the same app hand-coded took 2.4x the lines of code, and the ratio grows with each DelegateMQ feature used, such as heartbeats, multiple peers or error reporting.
+- **Less code.** One line per cross-thread or cross-processor call. [Measured](example/sample-projects/patterns/code-size/README.md): the same app hand-coded took 2.4x the lines of code.
+- **Isolates the app from the platform.** Threads, queues, locks and links sit behind one API: bare metal to desktop, every major RTOS, any transport or serializer, without changing application code.
 - **Embedded code on the PC.** Build and test most of a design on Windows or Linux, without hardware.
-- **Portable.** Bare metal to desktop, every major RTOS, any transport, any serializer.
-- **Built for MCUs.** Runs heap-free, without exceptions or dependencies. Under 20 KB flash and 1 KB RAM on a Cortex-M0.
 - **Works with coding agents.** Agents write code by the library's rules, and debug by watching the live system.
 
-A C++17 library with a header-only core plus optional components: **delegates and signals** (sync, async, blocking or fire-and-forget), **remote calls (RPC)** between processes and processors, and **DataBus**, DDS-style publish/subscribe with quality-of-service options. Unit-tested, full source, MIT license.
+C++17, unit-tested, MIT license. Delegates and signals can be sync, async, blocking or fire-and-forget; publish/subscribe is the **DataBus**.
 
 ## A Quick Tour
 
-A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and invoked later. DelegateMQ lets you invoke it right here or on another thread without changing the calling code:
+The whole API in one example. A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and invoked later. DelegateMQ lets you invoke it right here or on another thread without changing the calling code:
 
 ```cpp
 #include "delegate-mq/DelegateMQ.h"
@@ -156,36 +157,46 @@ pio run -e esp32dev -t upload -t monitor
 
 ## Adding DelegateMQ to Your Project
 
-- **CMake:** `FetchContent` or `add_subdirectory()`, then `target_link_libraries(app PRIVATE DelegateMQ::DelegateMQ)`. Options such as `DMQ_THREAD` are set in CMake. See [With CMake](docs/BUILD.md#with-cmake).
-- **Without CMake (Keil, IAR, STM32CubeIDE, Makefiles):** add `src` to the include path (code includes `"delegate-mq/DelegateMQ.h"`), put your options in a `DelegateMQConfig.h`, and compile either `src/DelegateMQ.cpp` or every `.cpp` in `src/delegate-mq`. See [Without CMake](docs/BUILD.md#without-cmake).
-- **PlatformIO:** add `lib_deps = endurodave/DelegateMQ@^4.0.0`, enable C++17, and put `DelegateMQConfig.h` in `include/`. See [PlatformIO](example/platformio/PLATFORMIO.md).
+**What you have to configure:** nothing on Windows or Linux. On an MCU, one define for the OS port (`DMQ_THREAD_FREERTOS`, ...), plus a transport and serializer for remote calls. Every other `DMQ_*` option has a working default. MCU settings: [Embedded Build Profile](docs/CHOOSING.md#embedded-build-profile).
+
+| Build system | Add DelegateMQ | Options go in | Details |
+| :--- | :--- | :--- | :--- |
+| CMake | `FetchContent` or `add_subdirectory()`, link `DelegateMQ::DelegateMQ` | CMake variables | [With CMake](docs/BUILD.md#with-cmake) |
+| Keil, IAR, STM32CubeIDE, Makefiles | `src` on the include path, compile `src/DelegateMQ.cpp` | `DelegateMQConfig.h` | [Without CMake](docs/BUILD.md#without-cmake) |
+| PlatformIO | `lib_deps = endurodave/DelegateMQ@^4.0.0`, C++17 | `include/DelegateMQConfig.h` | [PlatformIO](example/platformio/PLATFORMIO.md) |
 
 ## Coding Agents
 
-- **Claude Code plugin:** `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ` adds a skill that applies the [Application Guide](docs/APP-GUIDE.md) rules when Claude writes code that uses DelegateMQ.
-- **Docs in one file:** [llms.txt](https://delegatemq.github.io/DelegateMQ/llms.txt) (index) and [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (full API and usage docs) for any agent or chat.
-- **Live debugging (MCP):** [dmq-mcp](tools/mcp/README.md) shows an agent DataBus traffic, node health, thread queues and logs from the running system, with a `diagnose` summary. Started with `--allow-commands`, it can also send commands through `MqttBridge` to reproduce a problem or check a fix.
-- **Changing the library:** [CLAUDE.md](CLAUDE.md) and the skills in `.claude/skills/` (other agents: [AGENTS.md](AGENTS.md)) hold the library rules; Claude Code loads them in a clone.
+- **Claude Code plugin:** Claude follows the [Application Guide](docs/APP-GUIDE.md) rules when it writes code that uses DelegateMQ. Install steps are at the top of the guide.
+- **Docs in one file:** [llms.txt](https://delegatemq.github.io/DelegateMQ/llms.txt) and [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) give any agent or chat the full docs.
+- **Live debugging:** an [MCP server](tools/mcp/README.md) lets an agent watch the running system (messages, node health, thread queues, logs) and, if allowed, send commands to reproduce a problem or check a fix.
+- **Changing the library:** [CLAUDE.md](CLAUDE.md) and the skills in `.claude/skills/` ([AGENTS.md](AGENTS.md) for other agents) hold the library rules, loaded automatically in a clone.
 
 # Overview
 
-DelegateMQ builds everything on one primitive, the delegate: the same delegate that fires a local callback can also dispatch onto a worker thread or a remote processor.
+Everything is built on one primitive, the delegate: the same delegate can run a local callback, a call on a worker thread, or a call on a remote processor.
 
-The OS, transport, and serializer sit behind small pure-virtual interfaces, so underlying technologies swap without changing application logic. DelegateMQ's implementations of those interfaces for each supported OS, transport and serializer form the **DelegateMQ Abstraction Layer** (`src/delegate-mq/port`); only the platform beneath it (OS kernels, network stacks, third-party libraries) is external:
+The OS, transport and serializer sit behind small interfaces, so any of them can change without touching application code. The implementations form the **DelegateMQ Abstraction Layer** (`src/delegate-mq/port`):
 
 <img src="docs/images/LayerDiagram.svg" alt="DelegateMQ Layer Diagram"><br>
 *DelegateMQ Layer Diagram*
 
 ## Delegates
 
-A synchronous delegate (`MakeDelegate(&f)`) calls its target right away, on the calling thread, and needs no OS. An asynchronous delegate runs the call on a thread you choose, with no locking or queue code of your own: fire-and-forget (`MakeDelegate(&f, thread)`, shown in the [Quick Tour](#a-quick-tour)), or blocking until the result comes back, with an optional timeout:
+- **Synchronous** `MakeDelegate(&f)`: runs now, on the calling thread. Needs no OS.
+- **Asynchronous** `MakeDelegate(&f, thread)`: queued to `thread`; the caller continues.
+- **Blocking** `MakeDelegate(&f, thread, timeout)`: queued to `thread`; the caller waits for the return value.
+
+The library does the queuing and argument copying; you write no locks or queues.
+
+A blocking call. On timeout it returns empty, and the call is skipped if it hasn't started:
 
 ```cpp
-// size_t MsgOut(const std::string&) runs on 'thread'; the caller waits up to 1 s for its result
+// size_t MsgOut(const std::string&) runs on 'thread'; the caller waits up to 1 s
 auto asyncWait = dmq::MakeDelegate(&MsgOut, thread, std::chrono::seconds(1));
-auto retVal = asyncWait.AsyncInvoke("Hello");
-if (retVal.has_value())   // completed within 1 second?
-    size_t size = retVal.value();   // MsgOut's return value
+auto retVal = asyncWait.AsyncInvoke("Hello");   // std::optional<size_t>: empty if it didn't complete
+if (retVal)
+    printf("MsgOut returned %zu\n", *retVal);
 ```
 
 ### Passing Arguments
@@ -471,6 +482,8 @@ Each platform below states how it has been verified. The OS port is selected wit
 | Bare metal: Cortex-M, RISC-V | `NONE` | CI: Cortex-M0 compile (no atomics or `__cxa_guard_*`). Test suite: Cortex-M0, M3, M4, M33 and RISC-V (RV32) under QEMU, with hardware timer interrupts | [bare-metal/qemu](example/sample-projects/bare-metal/qemu/README.md) |
 | STM32 Nucleo, RP2040 (Arduino) | `NONE` (synchronous only) | CI: PlatformIO build | [platformio](example/platformio/PLATFORMIO.md) |
 | Desktop via PlatformIO | `STDLIB` | CI: PlatformIO build and run | [platformio](example/platformio/PLATFORMIO.md) |
+
+How far each transport has been exercised, on hardware, simulators and unit tests: [Transport Verification](src/delegate-mq/port/transport/README.md#transport-verification).
 
 ## Build Status
 

@@ -111,6 +111,27 @@ make run    # builds and runs it on QEMU
 
 It needs GNU Make and a POSIX shell (Linux, macOS, or Git Bash/MSYS2 on Windows). See "Without CMake" in `docs/BUILD.md` for the general steps.
 
+## Code Size
+
+The `arm-m0` build, as the linker's memory report (printed at the end of the build) gives it, with Arm GNU Toolchain 15.2 and newlib-nano. The image is the whole program: DelegateMQ, the eight tests above, `printf`, semihosting and startup code. RAM is static data, not counting the 4 KB stack the linker script reserves.
+
+| Build | Flash | RAM | All tests |
+|---|---|---|---|
+| As in Build and Run above (`-Os`, `-fno-rtti`, exceptions on) | 51,100 B | 2,008 B | Pass |
+| Embedded profile: plus `-fno-exceptions` and unused-section removal | 21,072 B | 880 B | Pass |
+
+Most of the difference is the exception unwinder, which `-fno-exceptions` leaves out (DelegateMQ then reports faults through `FaultHandler()`). To reproduce the second row:
+
+```bash
+F="-mcpu=cortex-m0 -mthumb -mfloat-abi=soft --specs=nano.specs"
+cmake -B build-arm-m0-size -G Ninja -DBM_TARGET=arm-m0 -DCMAKE_BUILD_TYPE=MinSizeRel \
+  "-DCMAKE_CXX_FLAGS=$F -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections" \
+  "-DCMAKE_C_FLAGS=$F -ffunction-sections -fdata-sections" \
+  "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--gc-sections"
+cmake --build build-arm-m0-size
+arm-none-eabi-size build-arm-m0-size/delegate_app
+```
+
 ## Target Notes
 
 ### arm-m4
