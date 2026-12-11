@@ -1294,6 +1294,7 @@ public:
 
     /// @brief Serve a registered service: each request's handler result goes
     /// back to the requester. Replaces an earlier handler.
+    /// @param id the service's remote ID, as given to AddService()
     /// @param handler returns the reply (OK) or a status, e.g. REJECTED
     /// @param handlerThread where the handler runs; nullptr: on the receive thread
     /// @note With a handler thread whose queue drops when full

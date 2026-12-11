@@ -59,6 +59,8 @@ inline void ReportAckFailed(uint16_t seqNum, int result, const char* name)
 }
 
 /// The whole ACK step for a transport that ACKs through an ITransport.
+/// @param header the received message's header
+/// @param monitor the transport's monitor, told when an ACK arrives; may be nullptr
 /// @param sendTransport the send path (often the transport itself); nullptr
 /// to send no ACKs
 /// @param name the transport, for a failed ACK's report (`ErrorEvent::name`)

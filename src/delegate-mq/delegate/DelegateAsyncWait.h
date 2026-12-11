@@ -594,6 +594,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
@@ -1031,6 +1032,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
@@ -1385,6 +1387,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
@@ -1741,6 +1744,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())

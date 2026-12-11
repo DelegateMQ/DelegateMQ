@@ -76,6 +76,7 @@ public:
     /// Create the underlying URGENT and NORMAL queues, each with room for
     /// 'capacity' pointers, plus the counting semaphore doorbell (initial
     /// count 0).
+    /// @param capacity The number of messages each queue holds.
     /// @param name Queue/semaphore name; ThreadX stores this pointer, not a
     ///   copy, so it must outlive the queue (callers pass THREAD_NAME.c_str(),
     ///   which lives as long as the owning Thread). The same name is shared

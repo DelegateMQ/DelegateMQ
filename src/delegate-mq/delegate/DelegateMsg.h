@@ -45,6 +45,7 @@ class DelegateMsg
 public:
 	/// Constructor
 	/// @param[in] invoker - the invoker instance the delegate is registered with.
+	/// @param[in] priority - the message's priority in the destination thread's queue.
 	DelegateMsg(std::shared_ptr<IThreadInvoker> invoker, Priority priority) :
 		m_invoker(invoker), m_priority(priority)
 	{

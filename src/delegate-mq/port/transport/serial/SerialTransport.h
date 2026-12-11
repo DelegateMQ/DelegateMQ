@@ -49,6 +49,7 @@ public:
 
     /// Open a serial port, 8N1, no flow control.
     /// @param portName e.g. "COM5" or "/dev/ttyUSB0"
+    /// @param baudRate e.g. 115200
     /// @return 0, or -1 if the port isn't there or can't be opened
     int Create(const char* portName, int baudRate)
     {

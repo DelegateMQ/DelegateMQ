@@ -560,7 +560,10 @@ public:
 
     /// @brief Register a topic this node receives from the peer.
     /// @details May be called before or after Start().
-    /// @param delivery LOCAL (default) or RELAY, as for NetworkNode::Receive().
+    /// @param topic      DataBus topic string.
+    /// @param remoteId   Wire ID embedded in the serialized frame.
+    /// @param serializer Serializer instance for type T.
+    /// @param delivery   LOCAL (default) or RELAY, as for NetworkNode::Receive().
     template <typename T>
     void Receive(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId,
                  dmq::ISerializer<void(T)>& serializer,
