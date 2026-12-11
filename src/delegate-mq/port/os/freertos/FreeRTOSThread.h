@@ -44,6 +44,7 @@
 #include "delegate-mq/extras/util/Timer.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/DispatchGate.h"
 #include "delegate-mq/port/os/common/StackWatermark.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
 #include "FreeRTOSDelegateQueue.h"
@@ -113,7 +114,9 @@ public:
     /// Called once to create the worker thread. If watchdogTimeout value
     /// provided, the maximum watchdog interval is used. Otherwise no watchdog.
     /// @param[in] watchdogTimeout - optional watchdog timeout.
-    /// @return TRUE if thread is created. FALSE otherwise.
+    /// @return TRUE if thread is created (or already was). FALSE if the OS
+    /// couldn't create its queue or thread (out of memory): logged, and the
+    /// Thread is left as before, so CreateThread() may be called again.
     bool CreateThread(std::optional<dmq::Duration> watchdogTimeout = std::nullopt);
 
     /// Returns true if the thread is created
@@ -401,6 +404,9 @@ private:
     // Optional start gate (SetStartGate()): its state, and whether the thread is
     // held at it (the watchdog doesn't report a thread waiting by design)
     StartGateClient m_startGate;
+    // Closed while the thread isn't running: DispatchDelegate() refuses posts,
+    // and ExitThread() waits out the ones in progress before deleting the queue
+    detail::DispatchGate m_gate;
     FreeRTOSThread* m_watchdogNext = nullptr;
 
 #if defined(DMQ_DATABUS_TOOLS)

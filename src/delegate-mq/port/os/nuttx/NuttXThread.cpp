@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <cstring> // for memset
+#include <nuttx/arch.h>  // up_interrupt_context()
 #include <new>
 
 namespace dmq::os {
@@ -61,6 +62,14 @@ NuttXThread::NuttXThread(const char* threadName, size_t maxQueueSize, FullPolicy
 //----------------------------------------------------------------------------
 NuttXThread::~NuttXThread()
 {
+    // Deleting a NuttXThread from one of its own callbacks is not supported,
+    // as on ThreadX and Zephyr: the thread couldn't be joined, so its queue and
+    // the messages in it would never be cleaned up. Fault instead. To stop a
+    // thread from inside its own callback, call ExitThread() and delete the
+    // object from another thread.
+    if (m_created.load() && pthread_equal(pthread_self(), m_thread))
+        DMQ_ASSERT();
+
     ExitThread();
 
     sem_destroy(&m_exitSem);
@@ -90,6 +99,14 @@ NuttXThread::~NuttXThread()
 //----------------------------------------------------------------------------
 bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
+    // A thread that exited itself is still joinable and has its queue: finish
+    // that exit first, as ExitThread() from another thread does. Not from the
+    // thread itself (it can't join itself).
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(!pthread_equal(pthread_self(), m_thread));
+        ExitThread();
+    }
+
     if (!m_created.load())
     {
         // Reset from a previous ExitThread(), so the thread can be created again
@@ -105,7 +122,12 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_discardedAtExit = 0;
 
         // 1. Create the message queue
-        DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
+        if (!m_queue.Create(m_queueSize)) {
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
+            m_watchdogTimeout.store(0);
+            m_startGate.OnCreateFailed();
+            return false;
+        }
 
         // 2. Create the pthread
         pthread_attr_t attr;
@@ -134,7 +156,15 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         int rc = pthread_create(&m_thread, &attr, NuttXThread::Process, this);
         pthread_attr_destroy(&attr);
-        DMQ_ASSERT_TRUE(rc == 0);
+        if (rc != 0) {
+            // Undo the above, so the Thread is as before and ExitThread() has
+            // nothing to do (the gate is still closed: nothing was posted)
+            DMQ_LOG_ERR("Thread", "failed to create thread \'%s\' (error %d)", THREAD_NAME.c_str(), rc);
+            m_watchdogTimeout.store(0);
+            m_queue.Destroy();
+            m_startGate.OnCreateFailed();
+            return false;
+        }
 
 #if defined(PTHREAD_NAME_MAX) || defined(CONFIG_TASK_NAME_SIZE)
         // NuttX supports naming a pthread for debugging (non-portable POSIX
@@ -142,13 +172,18 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         pthread_setname_np(m_thread, THREAD_NAME.c_str());
 #endif
 
+        // Created from here on, before the start handler runs: it may exit this
+        // thread, post to it or ask IsCurrentThread(), as on the other ports
+        m_created.store(true);
+        // Posts are accepted from here on
+        m_gate.Open();
+
         // pthread_create() stores m_thread only after the (SCHED_FIFO, possibly
         // higher priority) thread may already be running: release Run() to the
         // start handler now, then wait for it to complete.
         sem_post(&m_goSem);
         sem_wait(&m_startSem);
 
-        m_created.store(true);
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
 
         if (watchdogTimeout.has_value())
@@ -184,8 +219,14 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 void NuttXThread::ExitThread(ExitPolicy policy)
 {
+    // It blocks (the exit message, the join): never from an ISR
+    DMQ_ASSERT_TRUE(!up_interrupt_context());
+
     if (m_created.load())
     {
+        // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
+        m_gate.Close();
+
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
         m_exit.store(true);
@@ -204,10 +245,11 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         // checks m_selfExitPtr immediately after the current callback
         // invoke returns, and unwinds without touching 'this' again.
         //
-        // Crucially, a self-exiting thread must NOT touch m_queue here: it
+        // Crucially, a self-exiting thread must NOT destroy m_queue here: it
         // is still physically executing on its own stack (unwinding back
-        // through Invoke()/Run()), and it cannot pthread_join() itself. Set
-        // the flag and return immediately; the actual cleanup (queue
+        // through Invoke()/Run()), and it cannot pthread_join() itself. It
+        // cancels the queued messages (the queue stays), sets the flag and
+        // returns; the actual cleanup (queue
         // drain/destroy, pthread_join) is deferred to a later ExitThread()
         // call made from a different thread context -- typically
         // ~NuttXThread() -- once m_selfExited tells that call it's safe to
@@ -220,6 +262,12 @@ void NuttXThread::ExitThread(ExitPolicy policy)
             // Self-exit: this thread runs no more messages, and the object may be
             // destroyed once this handler returns. Stop watchdog checks now.
             m_watchdogTimeout.store(0);
+            // The messages already queued will never run: cancel them now, so
+            // a sender waiting on one (async-wait) isn't left waiting until the
+            // deferred cleanup, which may never come. The queue itself stays.
+            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }),
+                THREAD_NAME.c_str());
+            m_discardedAtExit = 0;
             return;
         }
 
@@ -256,7 +304,11 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        // A post that got in before the gate closed may still be inside its
+        // send: drain, wait for it, drain again, so nothing is sent to the queue once it's closed
+        // (see DispatchGate::DrainIdle())
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }),
+            THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
 
@@ -338,7 +390,13 @@ bool NuttXThread::IsCurrentThread()
 //----------------------------------------------------------------------------
 size_t NuttXThread::GetQueueSize()
 {
-    return m_queue.Size();
+    // Inside the gate, so ExitThread() can't delete the queue meanwhile (a
+    // monitor may ask at any time). 0 while the thread isn't running.
+    if (!m_gate.Enter())
+        return 0;
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+    return depth;
 }
 
 void NuttXThread::Sleep(dmq::Duration timeout) {
@@ -350,7 +408,12 @@ void NuttXThread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    DMQ_ASSERT_TRUE(m_created.load());
+    // Not running: refuse before allocating (checked again, under the gate's
+    // lock, once the message exists)
+    if (!m_gate.IsOpen()) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // 1. Allocate message container
     ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
@@ -360,6 +423,14 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
+    // Not created yet, exiting or exited (a self-exit too): the queue may be
+    // gone, or never read again. Reported, not logged.
+    if (!m_gate.Enter()) {
+        delete threadMsg;
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
+
     // 2. Send pointer to queue
     dmq::Duration timeout;
     if (FULL_POLICY == FullPolicy::TIMEOUT)
@@ -368,7 +439,11 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         timeout = dmq::Duration::zero();  // DROP and FAULT: non-blocking
 
     // URGENT routes through mq_send()'s native msg_prio argument.
-    bool sent = m_queue.Send(threadMsg, msg->GetPriority() == dmq::Priority::URGENT, timeout);
+    const bool sent = m_queue.Send(threadMsg, msg->GetPriority() == dmq::Priority::URGENT, timeout);
+    // Read while the queue surely exists (inside the gate)
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+
     if (!sent)
     {
         if (FULL_POLICY == FullPolicy::FAULT) {
@@ -376,12 +451,10 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
         } else { // DROP
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
@@ -395,9 +468,8 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // Update monitoring stats
     {
         pthread_mutex_lock(&m_statMutex);
-        size_t currentDepth = GetQueueSize();
-        if (currentDepth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = currentDepth;
-        if (currentDepth > m_queueDepthMaxAll) m_queueDepthMaxAll = currentDepth;
+        if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
+        if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
         pthread_mutex_unlock(&m_statMutex);
     }
 #endif

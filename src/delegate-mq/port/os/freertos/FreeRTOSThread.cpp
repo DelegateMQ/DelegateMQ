@@ -191,7 +191,11 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 #else
         m_exitSem = CreateBinarySem(nullptr);
 #endif
-        DMQ_ASSERT_TRUE(m_exitSem != nullptr);
+        if (!m_exitSem) {
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its exit semaphore", THREAD_NAME.c_str());
+            m_startGate.OnCreateFailed();
+            return false;
+        }
     }
 
     // 2. Create the Queue NOW (Synchronously)
@@ -242,7 +246,14 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 #else
         m_startSem = CreateBinarySem(nullptr);
 #endif
-        DMQ_ASSERT_TRUE(m_startSem != nullptr);
+        if (!m_startSem) {
+            // Undo the queue and watchdog setup above, as for a failed task create
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its start semaphore", THREAD_NAME.c_str());
+            m_watchdogTimeout.store(0);
+            m_queue.Destroy();
+            m_startGate.OnCreateFailed();
+            return false;
+        }
     }
 
     // Read by Process() as the task starts, so set before it exists
@@ -339,6 +350,10 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         if (xReturn != pdPASS) {
             DMQ_LOG_ERR("Thread", "failed to create task \'%s\' (out of memory?)", THREAD_NAME.c_str());
             m_watchdogTimeout.store(0);     // no task to refresh the heartbeat
+            // No task: delete the queue too, so the Thread is as before (the
+            // gate is still closed, so nothing was posted to it). Left alive,
+            // ExitThread() would send to it and wait forever for a task.
+            m_queue.Destroy();
             m_startGate.OnCreateFailed();
             return false;
         }
@@ -352,6 +367,10 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
     DMQ_ASSERT_TRUE(m_thread != nullptr);
     m_stackWatermark.Start();   // GetStackFreeMin() may query the task now
+
+    // Posts are accepted from here on: before the start handler, which may post
+    // to this thread
+    m_gate.Open();
 
     if (m_startSync) {
         // m_thread is now stored: let Run() proceed to the start handler (see Run()),
@@ -367,7 +386,25 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 void FreeRTOSThread::ExitThread(ExitPolicy policy)
 {
-    if (m_queue.IsCreated()) {
+    // It blocks (the exit message, the wait for the task): never from an ISR
+    DMQ_ASSERT_TRUE(detail::IsInsideFreeRTOSInterrupt() == pdFALSE);
+
+    if (!m_queue.IsCreated()) {
+        // A static task that exited itself earlier: delete it now, so its
+        // stack and control block are free when this returns, as after any
+        // other ExitThread(). Not from that task (a later callback of its own
+        // can't be running: it has left Run()).
+        if (m_parkedTask != nullptr && m_parkedTask != xTaskGetCurrentTaskHandle()) {
+            ReapStaticTask(m_parkedTask);
+            m_parkedTask = nullptr;
+        }
+        return;
+    }
+
+    {
+        // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
+        m_gate.Close();
+
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
         m_exit.store(true);
@@ -422,7 +459,11 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        // A post that got in before the gate closed may still be inside its
+        // send: drain, wait for it, drain again, so nothing is sent to the queue once it's deleted
+        // (see DispatchGate::DrainIdle())
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { vTaskDelay(1); }),
+            THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
         m_thread = nullptr;
@@ -444,7 +485,13 @@ bool FreeRTOSThread::IsCurrentThread()
 //----------------------------------------------------------------------------
 size_t FreeRTOSThread::GetQueueSize()
 {
-    return m_queue.Size();
+    // Inside the gate, so ExitThread() can't delete the queue meanwhile (a
+    // monitor may ask at any time). 0 while the thread isn't running.
+    if (!m_gate.Enter())
+        return 0;
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+    return depth;
 }
 
 void FreeRTOSThread::Sleep(dmq::Duration timeout) {
@@ -476,8 +523,9 @@ bool FreeRTOSThread::SetPriority(ThreadPriority band, int step) {
 //----------------------------------------------------------------------------
 bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    if (!m_queue.IsCreated()) {
-        DMQ_LOG_ERR("Thread", "dispatch to \'%s\' before its queue exists", THREAD_NAME.c_str());
+    // Not running: refuse before allocating (checked again, under the gate's
+    // lock, once the message exists)
+    if (!m_gate.IsOpen()) {
         ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
@@ -491,6 +539,14 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
+    // Not created yet, exiting or exited: the queue may be gone. Reported,
+    // not logged (a timer or signal can keep posting to a stopped thread).
+    if (!m_gate.Enter()) {
+        delete threadMsg;
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
+
     // Compute send timeout based on policy.
     TickType_t timeout;
     if (FULL_POLICY == FullPolicy::TIMEOUT)
@@ -501,7 +557,10 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // URGENT routes to its own lane (drained before NORMAL), preserving
     // FIFO order within each lane -- see FreeRTOSDelegateQueue.h for why this is
     // NOT xQueueSendToFront (that would make URGENT messages LIFO, not FIFO).
-    bool sent = m_queue.Send(threadMsg, msg->GetPriority() == Priority::URGENT, timeout);
+    const bool sent = m_queue.Send(threadMsg, msg->GetPriority() == Priority::URGENT, timeout);
+    // Read while the queue surely exists (inside the gate)
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
 
     if (!sent) {
         if (FULL_POLICY == FullPolicy::FAULT) {
@@ -509,12 +568,10 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
         } else { // DROP
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
@@ -526,9 +583,8 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
     // Locked max, not a compare_exchange loop: no atomic RMW on Cortex-M0
-    const size_t currentDepth = GetQueueSize();
-    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxWindow, currentDepth);
-    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxAll, currentDepth);
+    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxWindow, depth);
+    dmq::detail::LockedMax<FreeRTOSThread>(m_queueDepthMaxAll, depth);
 #endif
 
     return true;

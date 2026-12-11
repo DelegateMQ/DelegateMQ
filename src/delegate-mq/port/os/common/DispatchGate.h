@@ -1,0 +1,111 @@
+#ifndef DMQ_DISPATCH_GATE_H
+#define DMQ_DISPATCH_GATE_H
+
+/// @file DispatchGate.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief DispatchGate: lets an RTOS Thread drain and delete its queue while
+/// other threads may be posting to it.
+///
+/// @details DispatchDelegate() runs on the posting thread, so a post can be in
+/// the middle of its queue send when the Thread exits and deletes the queue
+/// (a freed kernel object, or on Zephyr a freed buffer, written to). The gate
+/// closes the queue to new posts and counts the ones in progress:
+///
+/// - DispatchDelegate(): `Enter()` before the send (false: the thread is not
+///   running, report NOT_RUNNING), `Leave()` after it.
+/// - ExitThread(): `Close()` first, so no new post gets in, then
+///   `DrainIdle()` before the queue is deleted: it empties the queue, waits
+///   for the posts already inside to finish, and empties it again. Emptying it
+///   first frees the slots a post blocked on a full queue (FullPolicy::TIMEOUT)
+///   is waiting for, so the exit doesn't wait out its dispatch timeout.
+/// - CreateThread(): `Open()` once the queue exists.
+///
+/// The count is updated under a short dmq::CriticalSection (no OS mutex, so it
+/// works before the scheduler starts and never blocks; no atomic
+/// read-modify-write, for Cortex-M0). Closed until the first Open().
+
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace dmq::os::detail {
+
+class DispatchGate
+{
+public:
+    /// Before a post. @return false if the gate is closed: post nothing
+    bool Enter()
+    {
+        dmq::LockGuard<dmq::CriticalSection> lock(Lock());
+        if (m_closed.load())
+            return false;
+        m_inFlight.store(m_inFlight.load() + 1u);
+        return true;
+    }
+
+    /// After a post that Enter() let in, sent or not
+    void Leave()
+    {
+        dmq::LockGuard<dmq::CriticalSection> lock(Lock());
+        m_inFlight.store(m_inFlight.load() - 1u);
+    }
+
+    /// Refuse new posts (the thread is exiting)
+    void Close()
+    {
+        dmq::LockGuard<dmq::CriticalSection> lock(Lock());
+        m_closed.store(true);
+    }
+
+    /// Accept posts (the queue exists)
+    void Open()
+    {
+        dmq::LockGuard<dmq::CriticalSection> lock(Lock());
+        m_closed.store(false);
+    }
+
+    bool IsOpen() const { return !m_closed.load(); }
+
+    /// After Close(): wait until every post that got in has left.
+    /// @param sleep yields for about one tick; called only while one is in
+    /// progress, so never before the scheduler runs (no post can be)
+    template <class Sleep>
+    void WaitIdle(Sleep sleep) const
+    {
+        while (m_inFlight.load() != 0u)
+            sleep();
+    }
+
+    /// After Close(): drain the queue (cancelling each message, see
+    /// CancelThreadMsg()), wait for the posts in progress, drain what they
+    /// added. The queue is then empty for good and may be deleted.
+    /// @param queue the port's delegate queue (its DrainAndDelete())
+    /// @param sleep as for WaitIdle()
+    /// @return the messages discarded, for ReportDiscarded()
+    template <class Queue, class Sleep>
+    size_t DrainIdle(Queue& queue, Sleep sleep) const
+    {
+        // Drain on every pass: each message taken frees a slot, so a post
+        // blocked on a full queue finishes now, even when more posts are
+        // blocked than the queue has slots
+        size_t discarded = queue.DrainAndDelete();
+        while (m_inFlight.load() != 0u) {
+            sleep();
+            discarded += queue.DrainAndDelete();
+        }
+        return discarded + queue.DrainAndDelete();
+    }
+
+private:
+    static dmq::CriticalSection& Lock() { return dmq::detail::ImmortalLock<dmq::CriticalSection, DispatchGate>::Get(); }
+
+    std::atomic<bool> m_closed{true};
+    std::atomic<uint32_t> m_inFlight{0};
+};
+
+} // namespace dmq::os::detail
+
+#endif // DMQ_DISPATCH_GATE_H

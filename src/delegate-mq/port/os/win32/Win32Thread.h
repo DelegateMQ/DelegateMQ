@@ -270,6 +270,9 @@ private:
 
     HANDLE m_hThread = NULL;
     DWORD m_threadId = 0;
+    // m_hThread != NULL, for DispatchDelegate(), which reads it on other
+    // threads without m_cs (m_hThread itself is written by Create/ExitThread)
+    std::atomic<bool> m_created{false};
 
     // Manual-reset event to synchronize thread startup
     HANDLE m_hStartEvent = NULL;

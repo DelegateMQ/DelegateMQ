@@ -279,7 +279,8 @@ private:
     static void MakeAbsTimeout(dmq::Duration timeout, struct timespec& ts);
 
     pthread_t m_thread{};
-    bool m_threadCreated = false;
+    // Atomic: DispatchDelegate() reads it on other threads, without m_mutex
+    std::atomic<bool> m_threadCreated{false};
 
     // Startup synchronization: CreateThread() blocks here until Process() signals it has started.
     pthread_mutex_t m_startMutex;

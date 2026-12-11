@@ -13,11 +13,6 @@
 #include <stdexcept>
 #include <new>
 
-// Define DMQ_ASSERT_TRUE if not already defined
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) if(!(x)) { while(1); }
-#endif
-
 namespace dmq::os {
 
 using namespace dmq;
@@ -27,6 +22,37 @@ using namespace dmq::util;
 // m_lastAliveTime in CmsisRtos2Thread.h)
 static uint32_t ClockCount(dmq::TimePoint t) { return static_cast<uint32_t>(t.time_since_epoch().count()); }
 static uint32_t ClockCount(dmq::Duration d) { return static_cast<uint32_t>(d.count()); }
+
+// True once osKernelStart() has run: before it nothing can block, and a mutex
+// can't be waited on (Keil RTX5 refuses osMutexAcquire() then).
+//
+// Zephyr's CMSIS-RTOS2 compatibility layer (subsys/portability/cmsis_rtos_v2/)
+// never implements osKernelGetState() -- calling it is a link error -- but on
+// Zephyr the kernel is already scheduling before main() runs (there is no
+// separate osKernelStart() call on this backend; see os/cmsis-rtos2's
+// main_delegate.cpp), so it would always report osKernelRunning anyway.
+// __ZEPHYR__ is defined by Zephyr's own build system on every compile.
+static bool KernelRunning()
+{
+#if defined(__ZEPHYR__)
+    return true;
+#else
+    return osKernelGetState() == osKernelRunning;
+#endif
+}
+
+// Runs f under lock once the kernel runs, without it before (no other thread
+// runs yet then)
+template <class F>
+static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
+{
+    if (KernelRunning()) {
+        const dmq::LockGuard<dmq::RecursiveMutex> guard(lock);
+        f();
+    } else {
+        f();
+    }
+}
 
 //----------------------------------------------------------------------------
 // Thread Constructor
@@ -64,18 +90,20 @@ CmsisRtos2Thread::~CmsisRtos2Thread()
         m_parkedThread = NULL;
     }
 
-    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    CmsisRtos2Thread** pp = &GetWatchdogHead();
-    while (*pp != nullptr)
-    {
-        if (*pp == this)
+    // As in CreateThread(): no lock before osKernelStart()
+    WithRegistryLock(GetWatchdogLock(), [this] {
+        CmsisRtos2Thread** pp = &GetWatchdogHead();
+        while (*pp != nullptr)
         {
-            *pp = this->m_watchdogNext;
-            this->m_watchdogNext = nullptr;
-            break;
+            if (*pp == this)
+            {
+                *pp = this->m_watchdogNext;
+                this->m_watchdogNext = nullptr;
+                break;
+            }
+            pp = &((*pp)->m_watchdogNext);
         }
-        pp = &((*pp)->m_watchdogNext);
-    }
+    });
 
 #if defined(DMQ_DATABUS_TOOLS)
     if (m_statMutex) {
@@ -170,11 +198,21 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         // doesn't delete it; the destructor does), so a restart doesn't leak one.
         if (m_exitSem == NULL) {
             m_exitSem = osSemaphoreNew(1, 0, NULL);
-            DMQ_ASSERT_TRUE(m_exitSem != NULL);
+            if (m_exitSem == NULL) {
+                DMQ_LOG_ERR("Thread", "\'%s\' failed to create its exit semaphore", THREAD_NAME.c_str());
+                m_watchdogTimeout.store(0);
+                m_startGate.OnCreateFailed();
+                return false;
+            }
         }
 
         // 2. Create Message Queue
-        DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
+        if (!m_queue.Create(m_queueSize)) {
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
+            m_watchdogTimeout.store(0);
+            m_startGate.OnCreateFailed();
+            return false;
+        }
 
         // 3. Create Thread
         osThreadAttr_t attr = {};
@@ -199,25 +237,34 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         // If the kernel is running, CreateThread() waits for the start handler.
         // Before osKernelStart() it cannot block; the start handler then runs
         // when the kernel starts, still before any message is processed.
-        //
-        // Zephyr's CMSIS-RTOS2 compatibility layer (subsys/portability/cmsis_rtos_v2/)
-        // never implements osKernelGetState() -- calling it is a link error -- but on
-        // Zephyr the kernel is already scheduling before main() runs (there is no
-        // separate osKernelStart() call on this backend; see os/cmsis-rtos2's
-        // main_delegate.cpp), so it would always report osKernelRunning anyway.
-        // __ZEPHYR__ is defined by Zephyr's own build system on every compile.
-#if defined(__ZEPHYR__)
-        m_startSync = true;
-#else
-        m_startSync = (osKernelGetState() == osKernelRunning);
-#endif
+        m_startSync = KernelRunning();
         if (m_startSync && m_startSem == NULL) {
             m_startSem = osSemaphoreNew(1, 0, NULL);
-            DMQ_ASSERT_TRUE(m_startSem != NULL);
+            if (m_startSem == NULL) {
+                // Undo the queue created above, as for a failed thread create
+                DMQ_LOG_ERR("Thread", "\'%s\' failed to create its start semaphore", THREAD_NAME.c_str());
+                m_watchdogTimeout.store(0);
+                m_queue.Destroy();
+                m_startGate.OnCreateFailed();
+                return false;
+            }
         }
 
         m_thread = osThreadNew(CmsisRtos2Thread::Process, this, &attr);
-        DMQ_ASSERT_TRUE(m_thread != NULL);
+        if (m_thread == NULL) {
+            // Undo the above, so the Thread is as before and ExitThread() has
+            // nothing to do (the gate is still closed: nothing was posted)
+            DMQ_LOG_ERR("Thread", "failed to create thread \'%s\' (out of memory?)", THREAD_NAME.c_str());
+            m_watchdogTimeout.store(0);
+            m_queue.Destroy();
+            m_startGate.OnCreateFailed();
+            return false;
+        }
+
+        // Posts are accepted from here on: before the start handler (it runs
+        // once START_FLAG is set below, or when the kernel starts), which may
+        // post to this thread
+        m_gate.Open();
         // The stack the kernel actually gave the thread, which the free-stack
         // readings are relative to (Zephyr's layer may give more than asked)
         const uint32_t actualSize = osThreadGetStackSize(m_thread.load());
@@ -228,15 +275,20 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             // m_thread is now stored: let Run() proceed to the start handler (see
             // Run()), then wait for it to complete.
             osThreadFlagsSet(m_thread, START_FLAG);
-            osSemaphoreAcquire(m_startSem, osWaitForever);
+            const osStatus_t st = osSemaphoreAcquire(m_startSem, osWaitForever);
+            DMQ_ASSERT_TRUE(st == osOK);
+            (void)st;
         }
 
         m_lastAliveTime.store(ClockCount(Timer::GetNow()));
 
         if (watchdogTimeout.has_value())
         {
-
-            const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+            // Before osKernelStart() no other thread runs, and a mutex can't be
+            // waited on (Keil RTX5 refuses osMutexAcquire() then): no lock
+            std::optional<dmq::LockGuard<dmq::RecursiveMutex>> lock;
+            if (m_startSync)
+                lock.emplace(GetWatchdogLock());
 
             // Add to watchdog registry if not already present
             bool found = false;
@@ -308,8 +360,25 @@ osPriority_t CmsisRtos2Thread::GetThreadPriority()
 //----------------------------------------------------------------------------
 void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
 {
-    if (m_queue.IsCreated())
+    // It blocks (the exit message, the wait for the thread): never from an ISR
+    DMQ_ASSERT_TRUE(!detail::IsInsideCmsisRtos2Interrupt());
+
+    if (!m_queue.IsCreated())
     {
+        // A thread on an application stack that exited itself earlier:
+        // terminate it now, so its stack is free when this returns, as after
+        // any other ExitThread(). Not from that thread.
+        if (m_parkedThread != NULL && m_parkedThread != osThreadGetId()) {
+            ReapUserStackThread(m_parkedThread);
+            m_parkedThread = NULL;
+        }
+        return;
+    }
+
+    {
+        // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
+        m_gate.Close();
+
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
         m_exit.store(true);
@@ -350,7 +419,11 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
             }
 
             // Wait for thread to process the exit message and signal completion.
-            if (m_exitSem != NULL) osSemaphoreAcquire(m_exitSem, osWaitForever);
+            if (m_exitSem != NULL) {
+                const osStatus_t st = osSemaphoreAcquire(m_exitSem, osWaitForever);
+                DMQ_ASSERT_TRUE(st == osOK);
+                (void)st;
+            }
 
             // On an application stack the thread doesn't end itself: terminate
             // it here, so the stack is free when this returns
@@ -363,7 +436,11 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        // A post that got in before the gate closed may still be inside its
+        // send: drain, wait for it, drain again, so nothing is sent to the queue once it's deleted
+        // (see DispatchGate::DrainIdle())
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { osDelay(1); }),
+            THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
 
@@ -403,7 +480,13 @@ bool CmsisRtos2Thread::IsCurrentThread()
 //----------------------------------------------------------------------------
 size_t CmsisRtos2Thread::GetQueueSize()
 {
-    return m_queue.Size();
+    // Inside the gate, so ExitThread() can't delete the queue meanwhile (a
+    // monitor may ask at any time). 0 while the thread isn't running.
+    if (!m_gate.Enter())
+        return 0;
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+    return depth;
 }
 
 void CmsisRtos2Thread::Sleep(dmq::Duration timeout) {
@@ -415,7 +498,12 @@ void CmsisRtos2Thread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    DMQ_ASSERT_TRUE(m_queue.IsCreated());
+    // Not running: refuse before allocating (checked again, under the gate's
+    // lock, once the message exists)
+    if (!m_gate.IsOpen()) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // 1. Allocate message container
     ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
@@ -425,6 +513,14 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
+    // Not created yet, exiting or exited: the queue may be gone. Reported,
+    // not logged (a timer or signal can keep posting to a stopped thread).
+    if (!m_gate.Enter()) {
+        delete threadMsg;
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
+
     // 2. Send pointer to queue
     uint32_t timeout;
     if (FULL_POLICY == FullPolicy::TIMEOUT)
@@ -433,7 +529,11 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         timeout = 0;  // DROP and FAULT: non-blocking
 
     // URGENT goes to the queue's URGENT lane, drained first (see CmsisRtos2DelegateQueue).
-    bool sent = m_queue.Send(threadMsg, msg->GetPriority() == Priority::URGENT, timeout);
+    const bool sent = m_queue.Send(threadMsg, msg->GetPriority() == Priority::URGENT, timeout);
+    // Read while the queue surely exists (inside the gate)
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+
     if (!sent)
     {
         if (FULL_POLICY == FullPolicy::FAULT) {
@@ -441,12 +541,10 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
         } else { // DROP
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
@@ -459,9 +557,8 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
     osMutexAcquire(m_statMutex, osWaitForever);
-    size_t currentDepth = GetQueueSize();
-    if (currentDepth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = currentDepth;
-    if (currentDepth > m_queueDepthMaxAll) m_queueDepthMaxAll = currentDepth;
+    if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
+    if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
     osMutexRelease(m_statMutex);
 #endif
 

@@ -95,6 +95,8 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             return false;
         }
 
+        m_created.store(true);
+
         // Set the thread name so it shows in the Visual Studio Debug Location toolbar
         std::wstring wname(THREAD_NAME.begin(), THREAD_NAME.end());
         SetThreadDescription(m_hThread, wname.c_str());
@@ -151,7 +153,7 @@ DWORD WINAPI Win32Thread::ThreadProc(LPVOID lpParam)
 //----------------------------------------------------------------------------
 bool Win32Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    if (m_exit.load() || m_hThread == NULL) {
+    if (m_exit.load() || !m_created.load()) {
         ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
@@ -532,6 +534,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
     // ExitThread() waits for it is still reported.
     m_watchdogTimeout.store(dmq::Duration(0));
 
+    m_created.store(false);
     CloseHandle(m_hThread);
     m_hThread = NULL;
 }

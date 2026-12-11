@@ -329,6 +329,8 @@ private:
     const FullPolicy m_fullPolicy;
     const dmq::Duration m_dispatchTimeout;
     QThread* m_thread = nullptr;
+    // m_thread exists: read by DispatchDelegate() on other threads, without m_mutex
+    std::atomic<bool> m_created{ false };
     Worker* m_worker = nullptr;
     std::atomic<size_t> m_queueSize{0};
     QMutex m_mutex;

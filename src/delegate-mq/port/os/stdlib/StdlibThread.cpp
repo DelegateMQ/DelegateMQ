@@ -304,10 +304,15 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         return false;
     }
 
-    if (!m_thread.has_value())
-        throw std::invalid_argument("Thread pointer is null");
-
     std::unique_lock<std::mutex> lk(m_mutex);
+
+    // Under m_mutex: CreateThread() and ExitThread() set m_thread under it.
+    // Not created yet: reported as on the other ports.
+    if (!m_thread.has_value()) {
+        lk.unlock();
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // [BACK PRESSURE / DROP / FAULT / TIMEOUT LOGIC]
     if (MAX_QUEUE_SIZE > 0 && (m_highQueue.size() + m_normalQueue.size()) >= MAX_QUEUE_SIZE)

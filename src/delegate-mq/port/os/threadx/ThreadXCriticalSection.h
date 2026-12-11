@@ -56,7 +56,48 @@
 
 #include "tx_api.h"
 
+#if !defined(TX_THREAD_SMP_MAX_CORES) && !defined(TX_THREAD_H)
+// Declared in tx_thread.h, an internal header not included here: on SMP it holds
+// inline scheduler code that isn't valid C++. The SMP build reads the state
+// through _tx_thread_smp_current_state_get(), declared in its tx_api.h. Not
+// declared again if the application included tx_thread.h first (its own
+// declaration, with whatever linkage it got there, is the one to use).
+extern "C" volatile ULONG _tx_thread_system_state;
+#endif
+
 namespace dmq::os {
+
+    namespace detail {
+        /// @brief ThreadX's system state, as its own service checks read it: 0 in
+        /// a thread, TX_INITIALIZE_IN_PROGRESS (0xF0F0F0F0) or above during
+        /// initialization (tx_application_define()), otherwise an ISR nesting
+        /// count (on Cortex-M ports ORed with the IPSR, by the port's
+        /// TX_THREAD_GET_SYSTEM_STATE()).
+        inline ULONG ThreadXSystemState()
+        {
+#if defined(TX_THREAD_SMP_MAX_CORES)
+            return _tx_thread_smp_current_state_get();
+#else
+            return TX_THREAD_GET_SYSTEM_STATE();
+#endif
+        }
+
+        /// @brief True during initialization (tx_application_define()): no
+        /// thread runs, and nothing may wait (tx_mutex_get() returns
+        /// TX_WAIT_ERROR).
+        inline bool IsThreadXInitializing()
+        {
+            return ThreadXSystemState() >= 0xF0F0F0F0UL;
+        }
+
+        /// @brief True in a hardware ISR. tx_thread_identify() can't tell: in an
+        /// ISR it returns the thread that was interrupted.
+        inline bool IsInsideThreadXInterrupt()
+        {
+            const ULONG state = ThreadXSystemState();
+            return state != 0u && state < 0xF0F0F0F0UL;
+        }
+    } // namespace detail
 
     // =========================================================================
     // ThreadXCriticalSection
@@ -66,6 +107,19 @@ namespace dmq::os {
     public:
         ThreadXCriticalSection() = default;
 
+#if defined(TX_THREAD_SMP_MAX_CORES)
+        // SMP: tx_interrupt_control() masks only this core, so another core
+        // could enter at the same time. _tx_thread_smp_protect() is what the
+        // SMP kernel's own TX_DISABLE uses: interrupts off on this core plus
+        // the inter-core protection (nestable on one core), ISR-callable.
+        void lock() {
+            m_savedPosture = _tx_thread_smp_protect();
+        }
+
+        void unlock() {
+            _tx_thread_smp_unprotect(m_savedPosture);
+        }
+#else
         void lock() {
             m_savedPosture = tx_interrupt_control(TX_INT_DISABLE);
         }
@@ -73,6 +127,7 @@ namespace dmq::os {
         void unlock() {
             tx_interrupt_control(m_savedPosture);
         }
+#endif
 
         // No try_lock(): interrupt masking cannot fail to "acquire", so a
         // try_lock() here would always trivially succeed and isn't meaningful.

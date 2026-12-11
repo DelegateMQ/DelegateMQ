@@ -13,11 +13,6 @@
 #include <cstring> // for memset
 #include <new> // for std::nothrow
 
-// Define DMQ_ASSERT_TRUE if not already defined
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) if(!(x)) { while(1); } // Replace with your fault handler
-#endif
-
 namespace dmq::os {
 
 using namespace dmq;
@@ -38,6 +33,21 @@ static uint32_t WatchdogMs(dmq::Duration d)
 static dmq::Duration WatchdogDuration(uint32_t ms)
 {
     return std::chrono::duration_cast<dmq::Duration>(std::chrono::milliseconds(ms));
+}
+
+// Runs f under lock, or without it from tx_application_define(): no thread runs
+// yet then, and a TX_MUTEX can't be waited on there (tx_mutex_get() returns
+// TX_WAIT_ERROR during initialization, and ThreadXMutex faults on that). From
+// an ISR the lock faults, as it should: the callers aren't ISR-safe.
+template <class F>
+static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
+{
+    if (detail::IsThreadXInitializing()) {
+        f();
+    } else {
+        const dmq::LockGuard<dmq::RecursiveMutex> guard(lock);
+        f();
+    }
 }
 
 //----------------------------------------------------------------------------
@@ -82,18 +92,20 @@ ThreadXThread::~ThreadXThread()
 
     ExitThread();
 
-    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    ThreadXThread** pp = &GetWatchdogHead();
-    while (*pp != nullptr)
-    {
-        if (*pp == this)
+    // As in CreateThread(): no lock in tx_application_define()
+    WithRegistryLock(GetWatchdogLock(), [this] {
+        ThreadXThread** pp = &GetWatchdogHead();
+        while (*pp != nullptr)
         {
-            *pp = this->m_watchdogNext;
-            this->m_watchdogNext = nullptr;
-            break;
+            if (*pp == this)
+            {
+                *pp = this->m_watchdogNext;
+                this->m_watchdogNext = nullptr;
+                break;
+            }
+            pp = &((*pp)->m_watchdogNext);
         }
-        pp = &((*pp)->m_watchdogNext);
-    }
+    });
 
 #if defined(DMQ_DATABUS_TOOLS)
     tx_mutex_delete(&m_statMutex);
@@ -113,9 +125,34 @@ ThreadXThread::~ThreadXThread()
 //----------------------------------------------------------------------------
 bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
+    // From a thread or tx_application_define(), never an ISR (it allocates
+    // and creates kernel objects)
+    DMQ_ASSERT_TRUE(!detail::IsInsideThreadXInterrupt());
+
+    // A thread that exited itself still has its control block, stack and queue
+    // (it couldn't delete what it was running on): finish that exit first, as
+    // ExitThread() from another thread does. Not from the thread itself.
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(tx_thread_identify() != &m_thread);
+        ExitThread();
+    }
+
     // Check if thread is already created (tx_thread_id is non-zero if created)
     if (m_thread.tx_thread_id == 0)
     {
+        // ThreadX requires the caller to supply the stack. Allocated first, so
+        // a failure (BAD_ALLOC() may throw) leaves nothing half set up. With
+        // new (std::nothrow) on purpose (the CLAUDE.md "no new" rule allows a
+        // justified exception): the fixed-block allocator is sized for small
+        // objects and has a limited number of size classes
+        // (DMQ_XALLOCATOR_MAX_ALLOCATORS), so multi-KB buffers would exhaust it,
+        // and a ThreadX byte pool would require the application to create one.
+        // Freed by ExitThread()/the destructor. Stack must be ULONG aligned.
+        const ULONG stackSizeWords = (STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG);
+        m_stackMemory.reset(new (std::nothrow) ULONG[stackSizeWords]);
+        if (!m_stackMemory)
+            BAD_ALLOC();
+
         // Reset from a previous ExitThread(), so the thread can be created again
         m_exit.store(false);
         // Held from creation, so the watchdog never sees a gated thread as hung
@@ -130,10 +167,14 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // 0. Create Synchronization Semaphore (Critical for cleanup)
         if (m_exitSem.tx_semaphore_id == 0) {
-            tx_semaphore_create(&m_exitSem, const_cast<CHAR*>("ExitSem"), 0);
+            const UINT st = tx_semaphore_create(&m_exitSem, const_cast<CHAR*>("ExitSem"), 0);
+            DMQ_ASSERT_TRUE(st == TX_SUCCESS);
+            (void)st;
         }
         if (m_startSem.tx_semaphore_id == 0) {
-            tx_semaphore_create(&m_startSem, const_cast<CHAR*>("StartSem"), 0);
+            const UINT st = tx_semaphore_create(&m_startSem, const_cast<CHAR*>("StartSem"), 0);
+            DMQ_ASSERT_TRUE(st == TX_SUCCESS);
+            (void)st;
         }
 
         // Called from a thread, CreateThread() waits for the start handler. From
@@ -142,26 +183,16 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_startSync = (tx_thread_identify() != TX_NULL);
 
         // --- 1. Create Queue ---
-        DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize, THREAD_NAME.c_str()));
+        if (!m_queue.Create(m_queueSize, THREAD_NAME.c_str())) {
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
+            m_watchdogTimeout.store(0);
+            m_stackMemory.reset();
+            m_startGate.OnCreateFailed();
+            return false;
+        }
 
         // --- 2. Create Thread ---
-        // Stack must be ULONG aligned.
-
-        // Stack Size Rounding
-        ULONG stackSizeWords = (STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG);
-
-        // ThreadX requires the caller to supply this memory. It's allocated with
-        // new (std::nothrow) on purpose (the CLAUDE.md "no new" rule allows a
-        // justified exception): the fixed-block allocator is sized for small
-        // objects and has a limited number of size classes
-        // (DMQ_XALLOCATOR_MAX_ALLOCATORS), so multi-KB buffers would exhaust it,
-        // and a ThreadX byte pool would require the application to create one.
-        // Allocated once per CreateThread(), freed by ExitThread()/the destructor.
-        m_stackMemory.reset(new (std::nothrow) ULONG[stackSizeWords]);
-        if (!m_stackMemory)
-            BAD_ALLOC();
-
-        UINT ret = tx_thread_create(&m_thread,
+        const UINT ret = tx_thread_create(&m_thread,
                                const_cast<CHAR*>(THREAD_NAME.c_str()),
                                &ThreadXThread::Process,
                                0, // Unused: see GetInstanceRegistry()
@@ -172,60 +203,79 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                                TX_NO_TIME_SLICE,
                                TX_DONT_START);
 
-        if (ret == TX_SUCCESS) {
-            m_stackWatermark.Start();   // GetStackFreeMin() may scan the stack now
+        if (ret != TX_SUCCESS) {
+            DMQ_LOG_ERR("Thread", "failed to create thread \'%s\' (status %u)",
+                THREAD_NAME.c_str(), static_cast<unsigned>(ret));
 
-            // Register before resuming: the thread must never be able to run
-            // (and call Process()) before its registry entry exists.
-            {
-                const dmq::LockGuard<dmq::RecursiveMutex> lock(GetInstanceRegistryLock());
-                GetInstanceRegistry()[&m_thread] = this;
-            }
+            // In tx_application_define() the queue can't be deleted again
+            // (TX_CALLER_ERROR during initialization): fault, as a thread that
+            // can't be created at startup is a configuration error
+            DMQ_ASSERT_TRUE(!detail::IsThreadXInitializing());
 
-            // The cores set by SetCoreAffinity(), before the thread first runs
-#if defined(TX_THREAD_SMP_MAX_CORES)
-            if (m_coreMask != 0) {
-                const ULONG allCores = (1ul << TX_THREAD_SMP_MAX_CORES) - 1ul;
-                DMQ_ASSERT_TRUE((m_coreMask & ~allCores) == 0);
-                tx_thread_smp_core_exclude(&m_thread, allCores & ~static_cast<ULONG>(m_coreMask));
-            }
-#else
-            DMQ_ASSERT_TRUE(m_coreMask == 0 || (m_coreMask & 1u) != 0);
-#endif
-            tx_thread_resume(&m_thread);
-
-            // Wait for the start handler to complete
-            if (m_startSync)
-                tx_semaphore_get(&m_startSem, TX_WAIT_FOREVER);
+            // Undo the above, so the Thread is as before and ExitThread() has
+            // nothing to do (the gate is still closed: nothing was posted)
+            m_watchdogTimeout.store(0);
+            m_queue.Destroy();
+            memset(&m_thread, 0, sizeof(m_thread));
+            m_stackMemory.reset();
+            m_startGate.OnCreateFailed();
+            return false;
         }
 
-        DMQ_ASSERT_TRUE(ret == TX_SUCCESS);
+        m_stackWatermark.Start();   // GetStackFreeMin() may scan the stack now
+
+        // Register before resuming: the thread must never be able to run
+        // (and call Process()) before its registry entry exists.
+        WithRegistryLock(GetInstanceRegistryLock(), [this] { GetInstanceRegistry()[&m_thread] = this; });
+
+        // The cores set by SetCoreAffinity(), before the thread first runs
+#if defined(TX_THREAD_SMP_MAX_CORES)
+        if (m_coreMask != 0) {
+            const ULONG allCores = (1ul << TX_THREAD_SMP_MAX_CORES) - 1ul;
+            DMQ_ASSERT_TRUE((m_coreMask & ~allCores) == 0);
+            tx_thread_smp_core_exclude(&m_thread, allCores & ~static_cast<ULONG>(m_coreMask));
+        }
+#else
+        DMQ_ASSERT_TRUE(m_coreMask == 0 || (m_coreMask & 1u) != 0);
+#endif
+
+        // Posts are accepted from here on: before the start handler, which may
+        // post to this thread
+        m_gate.Open();
+
+        tx_thread_resume(&m_thread);
+
+        // Wait for the start handler to complete
+        if (m_startSync) {
+            const UINT st = tx_semaphore_get(&m_startSem, TX_WAIT_FOREVER);
+            DMQ_ASSERT_TRUE(st == TX_SUCCESS);
+            (void)st;
+        }
 
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
 
         if (watchdogTimeout.has_value())
         {
-
-            const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-
             // Add to watchdog registry if not already present
-            bool found = false;
-            ThreadXThread* p = GetWatchdogHead();
-            while (p != nullptr)
-            {
-                if (p == this)
+            WithRegistryLock(GetWatchdogLock(), [this] {
+                bool found = false;
+                ThreadXThread* p = GetWatchdogHead();
+                while (p != nullptr)
                 {
-                    found = true;
-                    break;
+                    if (p == this)
+                    {
+                        found = true;
+                        break;
+                    }
+                    p = p->m_watchdogNext;
                 }
-                p = p->m_watchdogNext;
-            }
 
-            if (!found)
-            {
-                m_watchdogNext = GetWatchdogHead();
-                GetWatchdogHead() = this;
-            }
+                if (!found)
+                {
+                    m_watchdogNext = GetWatchdogHead();
+                    GetWatchdogHead() = this;
+                }
+            });
         }
     }
     return true;
@@ -276,8 +326,22 @@ UINT ThreadXThread::GetThreadPriority()
 //----------------------------------------------------------------------------
 void ThreadXThread::ExitThread(ExitPolicy policy)
 {
+    // It blocks (the exit message, the wait for the thread) and deletes kernel
+    // objects: never from an ISR (tx_thread_identify() would return the
+    // interrupted thread there, not tell it apart)
+    DMQ_ASSERT_TRUE(!detail::IsInsideThreadXInterrupt());
+
     if (m_queue.IsCreated())
     {
+        // Not from tx_application_define(): ThreadX refuses to terminate or
+        // delete a thread, queue or semaphore during initialization
+        // (TX_CALLER_ERROR), so nothing created could be undone. Exit it once
+        // the kernel runs.
+        DMQ_ASSERT_TRUE(!detail::IsThreadXInitializing());
+
+        // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
+        m_gate.Close();
+
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
         m_exit.store(true);
@@ -299,7 +363,8 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         // A self-exiting thread must also NOT do the cleanup below: it is still
         // running on m_stackMemory with m_thread linked in the kernel, so
         // deleting the queue, wiping m_thread or freeing the stack here would
-        // corrupt ThreadX state. Set the flags and return; the cleanup runs in a
+        // corrupt ThreadX state. It cancels the queued messages (the queue
+        // stays), sets the flags and returns; the cleanup runs in a
         // later ExitThread() from another thread (typically ~ThreadXThread()),
         // which sees m_selfExited and waits for the thread to finish instead of
         // doing the exit-message handshake. Same approach as ZephyrThread.
@@ -313,6 +378,12 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // Self-exit: this thread runs no more messages, and the object may be
             // destroyed once this handler returns. Stop watchdog checks now.
             m_watchdogTimeout.store(0);
+            // The messages already queued will never run: cancel them now, so
+            // a sender waiting on one (async-wait) isn't left waiting until the
+            // deferred cleanup, which may never come. The queue itself stays.
+            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { tx_thread_sleep(1); }),
+                THREAD_NAME.c_str());
+            m_discardedAtExit = 0;
             return;
         }
 
@@ -320,14 +391,12 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // The thread self-exited earlier and is returning (or has returned)
             // from Run() on its own, possibly still running its exit handler.
             // Wait until ThreadX marks it finished before terminating/deleting
-            // it below. Not from an ISR: there it can't block, as above.
-            if (currentThread != nullptr) {
-                UINT state = TX_READY;
-                while (tx_thread_info_get(&m_thread, nullptr, &state, nullptr, nullptr, nullptr,
-                                          nullptr, nullptr, nullptr) == TX_SUCCESS
-                       && state != TX_COMPLETED && state != TX_TERMINATED) {
-                    tx_thread_sleep(1);
-                }
+            // it below
+            UINT state = TX_READY;
+            while (tx_thread_info_get(&m_thread, nullptr, &state, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr) == TX_SUCCESS
+                   && state != TX_COMPLETED && state != TX_TERMINATED) {
+                tx_thread_sleep(1);
             }
         } else {
             // Send exit message
@@ -343,11 +412,10 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
                 }
             }
 
-            // If tx_thread_identify() returns NULL (ISR context), we shouldn't block.
-            if (currentThread != nullptr) {
-                // Wait for Run() to signal completion
-                tx_semaphore_get(&m_exitSem, TX_WAIT_FOREVER);
-            }
+            // Wait for Run() to signal completion
+            const UINT st = tx_semaphore_get(&m_exitSem, TX_WAIT_FOREVER);
+            DMQ_ASSERT_TRUE(st == TX_SUCCESS);
+            (void)st;
         }
 
         // Force terminate if still running (safety net)
@@ -359,24 +427,22 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
 
         // The thread is done: its last stack reading, before the control block
         // is cleared below (its stack pointers go with it)
-        m_stackWatermark.Finish(MeasureStackFree(), [currentThread] {
-            if (currentThread != nullptr)
-                tx_thread_sleep(1);
-        });
+        m_stackWatermark.Finish(MeasureStackFree(), [] { tx_thread_sleep(1); });
 
         tx_thread_terminate(&m_thread);
         tx_thread_delete(&m_thread);
 
-        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        // A post that got in before the gate closed may still be inside its
+        // send: drain, wait for it, drain again, so nothing is sent to the
+        // queue once it's deleted (see DispatchGate::DrainIdle())
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { tx_thread_sleep(1); }),
+            THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
 
         // Remove the registry entry before clearing/reusing the control block
         // (see GetInstanceRegistry() for why this exists).
-        {
-            const dmq::LockGuard<dmq::RecursiveMutex> lock(GetInstanceRegistryLock());
-            GetInstanceRegistry().erase(&m_thread);
-        }
+        WithRegistryLock(GetInstanceRegistryLock(), [this] { GetInstanceRegistry().erase(&m_thread); });
 
         // Clear control block so CreateThread could potentially be called again
         memset(&m_thread, 0, sizeof(m_thread));
@@ -446,7 +512,13 @@ bool ThreadXThread::IsCurrentThread()
 //----------------------------------------------------------------------------
 size_t ThreadXThread::GetQueueSize()
 {
-    return m_queue.Size();
+    // Inside the gate, so ExitThread() can't delete the queue meanwhile (a
+    // monitor may ask at any time). 0 while the thread isn't running.
+    if (!m_gate.Enter())
+        return 0;
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+    return depth;
 }
 
 void ThreadXThread::Sleep(dmq::Duration timeout) {
@@ -458,8 +530,9 @@ void ThreadXThread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    // Safety check if queue is valid
-    if (!m_queue.IsCreated()) {
+    // Not running: refuse before allocating (checked again, under the gate's
+    // lock, once the message exists)
+    if (!m_gate.IsOpen()) {
         ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
@@ -472,6 +545,14 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
+    // Not created yet, exiting or exited (a self-exit too): the queue may be
+    // gone, or never read again. Reported, not logged.
+    if (!m_gate.Enter()) {
+        delete threadMsg;
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
+
     // Compute wait option based on policy.
     ULONG wait_option;
     if (FULL_POLICY == FullPolicy::TIMEOUT) {
@@ -483,7 +564,10 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // URGENT routes to its own lane (drained before NORMAL), preserving
     // FIFO order within each lane -- see ThreadXDelegateQueue.h for why this is
     // NOT tx_queue_front_send (that would make URGENT messages LIFO, not FIFO).
-    bool sent = m_queue.Send(threadMsg, msg->GetPriority() == Priority::URGENT, wait_option);
+    const bool sent = m_queue.Send(threadMsg, msg->GetPriority() == Priority::URGENT, wait_option);
+    // Read while the queue surely exists (inside the gate)
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
 
     if (!sent)
     {
@@ -492,12 +576,10 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
         } else { // DROP
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
@@ -509,9 +591,8 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
     tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
-    size_t currentDepth = GetQueueSize();
-    if (currentDepth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = currentDepth;
-    if (currentDepth > m_queueDepthMaxAll) m_queueDepthMaxAll = currentDepth;
+    if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
+    if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
     tx_mutex_put(&m_statMutex);
 #endif
 

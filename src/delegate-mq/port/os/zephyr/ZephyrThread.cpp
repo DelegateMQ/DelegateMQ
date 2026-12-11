@@ -96,9 +96,27 @@ ZephyrThread::~ZephyrThread()
 //----------------------------------------------------------------------------
 bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
+    // A thread that exited itself still has its stack and queue (it couldn't
+    // free what it was running on): finish that exit first, as ExitThread()
+    // from another thread does. Not from the thread itself.
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(k_current_get() != &m_thread);
+        ExitThread();
+    }
+
     // Check if thread is already created (dummy check on stack ptr)
     if (!m_stackMemory)
     {
+        // CRITICAL: Stacks must be aligned to Z_KERNEL_STACK_OBJ_ALIGN for MPU/Arch reasons.
+        // We use k_aligned_alloc instead of new char[].
+        // K_THREAD_STACK_LEN calculates the correct size including guard pages/metadata.
+        // Allocated first, so a failure (BAD_ALLOC() may throw) leaves nothing
+        // half set up.
+        const size_t stackBytes = K_THREAD_STACK_LEN(STACK_SIZE);
+        char* stackBuf = static_cast<char*>(k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes));
+        if (!stackBuf)
+            BAD_ALLOC();
+
         // Reset from a previous ExitThread(), so the thread can be created again
         m_exit.store(false);
         // Held from creation, so the watchdog never sees a gated thread as hung
@@ -112,17 +130,15 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_discardedAtExit = 0;
 
         // 1. Create Message Queues
-        DMQ_ASSERT_TRUE(m_queue.Create(m_queueSize));
+        if (!m_queue.Create(m_queueSize)) {
+            DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
+            k_free(stackBuf);
+            m_watchdogTimeout.store(0);
+            m_startGate.OnCreateFailed();
+            return false;
+        }
 
         // 2. Create Thread
-        // CRITICAL: Stacks must be aligned to Z_KERNEL_STACK_OBJ_ALIGN for MPU/Arch reasons.
-        // We use k_aligned_alloc instead of new char[].
-        // K_THREAD_STACK_LEN calculates the correct size including guard pages/metadata.
-        size_t stackBytes = K_THREAD_STACK_LEN(STACK_SIZE);
-        char* stackBuf = static_cast<char*>(k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes));
-        if (!stackBuf)
-            BAD_ALLOC();
-
         m_stackMemory.reset(stackBuf); // Ownership passed to unique_ptr
 
         // Called from a thread, CreateThread() waits for the start handler.
@@ -131,14 +147,17 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_startSync = !k_is_pre_kernel() && !k_is_in_isr();
 
         // The CPUs set by SetCoreAffinity(): with CONFIG_SCHED_CPU_MASK the thread
-        // is created unstarted, given its mask, then started
+        // is given its mask below, before it starts
 #if defined(CONFIG_SCHED_CPU_MASK)
         const bool pinned = (m_coreMask != 0);
 #else
         DMQ_ASSERT_TRUE(m_coreMask == 0 || (m_coreMask & 1u) != 0);
-        const bool pinned = false;
 #endif
 
+        // Created unstarted (K_FOREVER), as ThreadX's TX_DONT_START: the stack
+        // watermark, name and CPU mask are set before the thread can run, so
+        // its start handler (which may exit it, or query GetStackFreeMin()) sees
+        // them, and nothing here touches a thread that already ended
         k_tid_t tid = k_thread_create(&m_thread,
                                       reinterpret_cast<k_thread_stack_t*>(m_stackMemory.get()),
                                       STACK_SIZE,
@@ -146,7 +165,7 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                                       this, NULL, NULL,
                                       m_priority,
                                       0,
-                                      pinned ? K_FOREVER : K_NO_WAIT);
+                                      K_FOREVER);
 
         DMQ_ASSERT_TRUE(tid != nullptr);
         m_stackWatermark.Start();   // GetStackFreeMin() may query the thread now
@@ -162,9 +181,14 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                 if (m_coreMask & (1u << cpu))
                     DMQ_ASSERT_TRUE(k_thread_cpu_mask_enable(tid, static_cast<int>(cpu)) == 0);
             }
-            k_thread_start(tid);
         }
 #endif
+
+        // Posts are accepted from here on: before the start handler, which may
+        // post to this thread
+        m_gate.Open();
+
+        k_thread_start(tid);
 
         // Wait for the start handler to complete
         if (m_startSync)
@@ -205,8 +229,14 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 void ZephyrThread::ExitThread(ExitPolicy policy)
 {
+    // It blocks (the exit message, the join) and frees the stack: never from an ISR
+    DMQ_ASSERT_TRUE(!k_is_in_isr());
+
     if (m_stackMemory)
     {
+        // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
+        m_gate.Close();
+
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
         m_exit.store(true);
@@ -225,10 +255,11 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // m_selfExitPtr immediately after the current callback invoke
         // returns, and unwinds without touching 'this' again.
         //
-        // Crucially, a self-exiting thread must NOT touch m_queue or
+        // Crucially, a self-exiting thread must NOT destroy m_queue or free
         // m_stackMemory here: it is still physically executing on
         // m_stackMemory (unwinding back through Invoke()/Run()), and it
-        // cannot k_thread_join() itself. Set the flag and return immediately;
+        // cannot k_thread_join() itself. It cancels the queued messages (the
+        // queue stays), sets the flag and returns;
         // the actual cleanup (queue drain/destroy, k_thread_join, stack free)
         // is deferred to a later ExitThread() call made from a different
         // thread context -- typically ~ZephyrThread(), which must itself run on
@@ -243,6 +274,12 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
             // Self-exit: this thread runs no more messages, and the object may be
             // destroyed once this handler returns. Stop watchdog checks now.
             m_watchdogTimeout.store(0);
+            // The messages already queued will never run: cancel them now, so
+            // a sender waiting on one (async-wait) isn't left waiting until the
+            // deferred cleanup, which may never come. The queue itself stays.
+            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { k_sleep(K_MSEC(1)); }),
+                THREAD_NAME.c_str());
+            m_discardedAtExit = 0;
             return;
         }
 
@@ -290,7 +327,11 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // ExitThread() waits for it is still reported.
         m_watchdogTimeout.store(0);
 
-        ReportDiscarded(m_discardedAtExit + m_queue.DrainAndDelete(), THREAD_NAME.c_str());
+        // A post that got in before the gate closed may still be inside its
+        // send: drain, wait for it, drain again, so nothing is written to the queue's buffers once freed
+        // (see DispatchGate::DrainIdle())
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { k_sleep(K_MSEC(1)); }),
+            THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
 
@@ -391,7 +432,13 @@ uint32_t ZephyrThread::GetStackFreeMin()
 //----------------------------------------------------------------------------
 size_t ZephyrThread::GetQueueSize()
 {
-    return m_queue.Size();
+    // Inside the gate, so ExitThread() can't delete the queue meanwhile (a
+    // monitor may ask at any time). 0 while the thread isn't running.
+    if (!m_gate.Enter())
+        return 0;
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+    return depth;
 }
 
 void ZephyrThread::Sleep(dmq::Duration timeout) {
@@ -403,7 +450,12 @@ void ZephyrThread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    DMQ_ASSERT_TRUE(m_stackMemory != nullptr);
+    // Not running: refuse before allocating (checked again, under the gate's
+    // lock, once the message exists)
+    if (!m_gate.IsOpen()) {
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // 1. Allocate message container
     ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
@@ -413,6 +465,14 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
 
+    // Not created yet, exiting or exited (a self-exit too): the queue may be
+    // gone, or never read again. Reported, not logged.
+    if (!m_gate.Enter()) {
+        delete threadMsg;
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
+
     // 2. Send pointer to queue
     k_timeout_t timeout;
     if (FULL_POLICY == FullPolicy::TIMEOUT)
@@ -421,7 +481,11 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         timeout = K_NO_WAIT;  // DROP and FAULT: non-blocking
 
     // URGENT routes to the queue Receive() always drains first.
-    bool sent = m_queue.Send(threadMsg, msg->GetPriority() == dmq::Priority::URGENT, timeout);
+    const bool sent = m_queue.Send(threadMsg, msg->GetPriority() == dmq::Priority::URGENT, timeout);
+    // Read while the queue surely exists (inside the gate)
+    const size_t depth = m_queue.Size();
+    m_gate.Leave();
+
     if (!sent)
     {
         if (FULL_POLICY == FullPolicy::FAULT) {
@@ -429,12 +493,10 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             DMQ_ASSERT_TRUE(sent);
         } else if (FULL_POLICY == FullPolicy::TIMEOUT) {
             DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
         } else { // DROP
-            const size_t depth = GetQueueSize();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
@@ -448,9 +510,8 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // Update monitoring stats
     {
         k_mutex_lock(&m_statMutex, K_FOREVER);
-        size_t currentDepth = GetQueueSize();
-        if (currentDepth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = currentDepth;
-        if (currentDepth > m_queueDepthMaxAll) m_queueDepthMaxAll = currentDepth;
+        if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
+        if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
         k_mutex_unlock(&m_statMutex);
     }
 #endif

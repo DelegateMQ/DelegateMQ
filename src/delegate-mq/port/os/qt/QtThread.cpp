@@ -205,7 +205,6 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 {
     if (!m_thread)
     {
-        m_exiting.store(false);
         // A message dispatched while the previous thread was exiting may have
         // been counted but never dequeued: start the new thread empty
         m_queueSize.store(0);
@@ -298,6 +297,15 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // Also delete the QThread object itself when finished (optional, depending on ownership)
         // connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
 
+        // m_exiting cleared only now, with m_thread and m_worker set up, and
+        // under m_mutex: a post that saw the previous thread's m_created and
+        // waited for m_mutex must not find m_exiting clear and m_thread null
+        // or half built (see DispatchDelegate()). Before start: the start
+        // handler may post to this thread.
+        m_mutex.lock();
+        m_exiting.store(false);
+        m_created.store(true);
+        m_mutex.unlock();
         m_thread->start();
 
         // Wait for the start handler to complete
@@ -483,6 +491,7 @@ void QtThread::ExitThread(ExitPolicy policy)
             m_worker->ClearThread();
         }
 
+        m_created.store(false);
         m_thread = nullptr;
         m_worker = nullptr;
     }
@@ -521,8 +530,10 @@ void QtThread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 bool QtThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    // Safety check: Don't emit if thread is tearing down
-    if (m_thread && m_thread->isRunning() && !m_exiting.load())
+    // Don't emit if the thread isn't created or is tearing down. m_created
+    // first: m_thread is deleted by ExitThread() without m_mutex, after it set
+    // m_exiting, so it's only touched under m_mutex once m_exiting is clear.
+    if (m_created.load() && !m_exiting.load())
     {
         m_mutex.lock();
         if (m_queueSize >= m_maxQueueSize)
