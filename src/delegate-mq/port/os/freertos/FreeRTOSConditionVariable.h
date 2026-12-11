@@ -9,6 +9,7 @@
 
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
+#include "FreeRTOSTicks.h"
 #include <chrono>
 
 namespace dmq::os {
@@ -97,7 +98,15 @@ namespace dmq::os {
         template <typename Lock, typename Predicate>
         bool wait_for(Lock& lock, std::chrono::milliseconds timeout, Predicate pred)
         {
-            const TickType_t timeoutTicks = pdMS_TO_TICKS(timeout.count());
+            // max() is forever: the elapsed-time arithmetic below would turn
+            // portMAX_DELAY into a finite wait after the first tick
+            if (timeout == (std::chrono::milliseconds::max)()) {
+                wait(lock, pred);
+                return true;
+            }
+            // Rounded up; negative is 0 (pdMS_TO_TICKS() of a negative count
+            // wrapped to a huge wait)
+            const TickType_t timeoutTicks = FreeRTOSToTicks(timeout);
             const TickType_t start = xTaskGetTickCount();
 
             while (!pred())

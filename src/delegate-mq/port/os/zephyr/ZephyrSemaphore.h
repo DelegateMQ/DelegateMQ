@@ -28,6 +28,8 @@
 /// dmq::Duration is itself a std::chrono::duration specialization.
 
 #include <zephyr/kernel.h>
+#include "ZephyrTicks.h"
+#include <errno.h>
 #include <chrono>
 #include <cstdint>
 
@@ -58,12 +60,24 @@ namespace dmq::os {
         /// @return Return true if semaphore signaled, false if timeout occurred.
         template<typename Rep, typename Period>
         bool Wait(const std::chrono::duration<Rep, Period>& timeout) {
-            using DurationT = std::chrono::duration<Rep, Period>;
-            if (timeout == DurationT::max()) {
+            // Rounded up, in ticks: a sub-millisecond timeout used to become
+            // K_NO_WAIT, and a long one overflowed K_MSEC() with 32-bit
+            // timeouts. One longer than k_ticks_t holds (dmq::WAIT_INFINITE
+            // at a fast tick without CONFIG_TIMEOUT_64BIT) waits in steps.
+            if (timeout == (std::chrono::duration<Rep, Period>::max)())
                 return k_sem_take(&m_sem, K_FOREVER) == 0;
+            // Zero or negative: one non-blocking try
+            uint64_t ticks = detail::DurationToTicks(timeout, CONFIG_SYS_CLOCK_TICKS_PER_SEC, UINT64_MAX);
+            for (;;) {
+                const uint64_t step = ticks > ZEPHYR_MAX_TIMEOUT_TICKS ? ZEPHYR_MAX_TIMEOUT_TICKS : ticks;
+                const int err = k_sem_take(&m_sem, step == 0 ? K_NO_WAIT : K_TICKS(static_cast<k_ticks_t>(step)));
+                // Only a timeout (-EAGAIN) goes on to the next step
+                if (err != -EAGAIN)
+                    return err == 0;
+                ticks -= step;
+                if (ticks == 0)
+                    return false;
             }
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-            return k_sem_take(&m_sem, K_MSEC(ms)) == 0;
         }
 
         /// Called to signal a semaphore.

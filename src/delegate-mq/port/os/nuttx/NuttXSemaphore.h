@@ -38,6 +38,8 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <time.h>
+#include <errno.h>
+#include "NuttXTime.h"
 #include <chrono>
 #include <cstdint>
 
@@ -71,20 +73,33 @@ namespace dmq::os {
         template<typename Rep, typename Period>
         bool Wait(const std::chrono::duration<Rep, Period>& timeout) {
             using DurationT = std::chrono::duration<Rep, Period>;
-            if (timeout == DurationT::max()) {
+            if (timeout == (DurationT::max)()) {
                 return sem_wait(&m_sem) == 0;
             }
 
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
-            ts.tv_sec += static_cast<time_t>(ns / 1000000000LL);
-            ts.tv_nsec += static_cast<long>(ns % 1000000000LL);
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_nsec -= 1000000000L;
-                ts.tv_sec += 1;
+            // Zero or negative: one non-blocking try (a negative timeout
+            // used to build an invalid deadline, EINVAL even when signaled)
+            if (timeout <= std::chrono::duration<Rep, Period>::zero())
+                return sem_trywait(&m_sem) == 0;
+            // Rounded up, in steps of at most NUTTX_MAX_WAIT_STEP_NS: NuttX turns
+            // the absolute deadline back into ticks, 32 bits without
+            // CONFIG_SYSTEM_TIME64, so one long wait (dmq::WAIT_INFINITE)
+            // would overflow there. Each step waits in full.
+            int64_t left = detail::NuttXCeilNs(timeout);
+            while (left > 0) {
+                const int64_t step = left > detail::NUTTX_MAX_WAIT_STEP_NS ? detail::NUTTX_MAX_WAIT_STEP_NS : left;
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                detail::NuttXAddToDeadline(ts, std::chrono::nanoseconds(step));
+                if (sem_timedwait(&m_sem, &ts) == 0)
+                    return true;
+                // Only a timeout goes on to the next step (EINTR: see the
+                // NuttX signal handling in the port's audit notes)
+                if (errno != ETIMEDOUT)
+                    return false;
+                left -= step;
             }
-            return sem_timedwait(&m_sem, &ts) == 0;
+            return false;
         }
 
         /// Called to signal a semaphore.

@@ -30,6 +30,7 @@
 #include <mqueue.h>
 #include <fcntl.h>
 #include <time.h>
+#include "NuttXTime.h"
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
@@ -167,19 +168,15 @@ public:
 private:
     static constexpr mqd_t INVALID_MQD = static_cast<mqd_t>(-1);
 
-    /// Add 'timeout' (clamped to zero for a non-positive/immediate wait) to
-    /// 'ts' in place, carrying seconds/nanoseconds correctly.
+    /// Add 'timeout' to 'ts' in place: rounded up, nothing for a
+    /// non-positive (immediate) wait. Capped at NUTTX_MAX_WAIT_STEP_NS
+    /// (1000 s), the longest single wait NuttX's 32-bit tick conversion takes
+    /// safely: a longer FullPolicy::TIMEOUT dispatch timeout waits that long.
     static void AddDuration(struct timespec& ts, dmq::Duration timeout)
     {
-        if (timeout < dmq::Duration::zero())
-            timeout = dmq::Duration::zero();
-        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
-        ts.tv_sec += static_cast<time_t>(ns / 1000000000LL);
-        ts.tv_nsec += static_cast<long>(ns % 1000000000LL);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_nsec -= 1000000000L;
-            ts.tv_sec += 1;
-        }
+        if (timeout > std::chrono::nanoseconds(detail::NUTTX_MAX_WAIT_STEP_NS))
+            timeout = std::chrono::duration_cast<dmq::Duration>(std::chrono::nanoseconds(detail::NUTTX_MAX_WAIT_STEP_NS));
+        detail::NuttXAddToDeadline(ts, timeout);
     }
 
     mqd_t m_mqd = INVALID_MQD;

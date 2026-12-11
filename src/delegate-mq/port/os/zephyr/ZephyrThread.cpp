@@ -5,6 +5,7 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include "ZephyrThread.h"
+#include "ZephyrTicks.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
@@ -476,7 +477,7 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // 2. Send pointer to queue
     k_timeout_t timeout;
     if (FULL_POLICY == FullPolicy::TIMEOUT)
-        timeout = K_MSEC(std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count());
+        timeout = ZephyrToTimeout(m_dispatchTimeout);   // rounded up; saturates with 32-bit timeouts
     else
         timeout = K_NO_WAIT;  // DROP and FAULT: non-blocking
 

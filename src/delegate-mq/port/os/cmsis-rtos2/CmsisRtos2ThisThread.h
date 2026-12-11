@@ -42,7 +42,24 @@ namespace dmq::os {
     struct CmsisRtos2ThisThread : RegistryCurrentThread<CmsisRtos2CurrentThreadKey, CmsisRtos2CriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
-            osDelay(CmsisRtos2ToTicks(d));  // kernel ticks, rounded up
+            // Zero or negative: yield, as std::this_thread::sleep_for() may
+            // (osDelay(0) is an error on some kernels)
+            if (d <= std::chrono::duration<Rep, Period>::zero()) {
+                osThreadYield();
+                return;
+            }
+            // Kernel ticks, rounded up. A wait too long for one osDelay() goes
+            // in steps (half the 32-bit range, which Zephyr's layer also takes)
+            uint64_t ticks = detail::DurationToTicks(d, CmsisRtos2TickFreq(), UINT64_MAX);
+            constexpr uint64_t MAX_STEP = 0x7FFFFFFFu;
+            while (ticks > 0) {
+                const uint64_t step = ticks > MAX_STEP ? MAX_STEP : ticks;
+                // Fails only when it can't sleep at all (an ISR, the kernel
+                // not running): return rather than spin
+                if (osDelay(static_cast<uint32_t>(step)) != osOK)
+                    return;
+                ticks -= step;
+            }
         }
 
         /// @brief Sleep until dmq::Clock reaches t; returns at once if it
@@ -66,10 +83,19 @@ namespace dmq::os {
                 const uint64_t now = CmsisRtos2Clock::NowTicks();
                 if (now >= target)
                     return;
+#if defined(__ZEPHYR__)
+                // Zephyr's CMSIS layer doesn't reject a past target in
+                // osDelayUntil(): it sleeps for the wrapped difference (about
+                // 49 days), and a preemption between NowTicks() and the call
+                // can make the target past. A relative delay for the ticks
+                // left instead: a preemption delays this wake, never the
+                // next period's (the target is still absolute).
+                const uint64_t left = target - now;
+                const osStatus_t status = osDelay(static_cast<uint32_t>(left > MAX_STEP ? MAX_STEP : left));
+#else
                 const uint64_t step = (target - now > MAX_STEP) ? now + MAX_STEP : target;
                 // One tick left: a relative delay. An absolute one could see
-                // the tick pass before the call, and not every layer rejects
-                // a past target (Zephyr's sleeps for the wrapped difference)
+                // the tick pass before the call.
                 // A target that passes before the call returns at once
                 // (osErrorParameter on RTX and FreeRTOS); the loop then sees
                 // it reached. Any other error (called from an ISR, kernel not
@@ -77,6 +103,7 @@ namespace dmq::os {
                 const osStatus_t status = (target - now <= 1u)
                     ? osDelay(1u)
                     : osDelayUntil(static_cast<uint32_t>(step));
+#endif
                 if (status != osOK && status != osErrorParameter)
                     return;
             }

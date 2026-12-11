@@ -8,6 +8,7 @@
 /// @brief dmq::ConditionVariable for ThreadX, over a counting semaphore, with ISR-safe notify.
 
 #include "tx_api.h"
+#include "ThreadXTicks.h"
 #include <chrono>
 
 namespace dmq::os {
@@ -63,16 +64,15 @@ namespace dmq::os {
         template <typename Lock, typename Predicate>
         bool wait_for(Lock& lock, std::chrono::milliseconds timeout, Predicate pred)
         {
-            // 1. Convert timeout to ticks safely
-            // Use unsigned long long to prevent overflow during multiplication (ms * ticks_per_sec)
-            const ULONG ticksPerSec = TX_TIMER_TICKS_PER_SECOND;
-            unsigned long long totalTicks = (static_cast<unsigned long long>(timeout.count()) * ticksPerSec) / 1000ULL;
-
-            // Ensure at least 1 tick if timeout > 0 to avoid immediate timeout
-            if (totalTicks == 0 && timeout.count() > 0) totalTicks = 1;
-
-            // Cap at ThreadX max wait if necessary, though unlikely for ms ranges
-            const ULONG timeoutTicks = (totalTicks > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : static_cast<ULONG>(totalTicks);
+            // max() is forever: the elapsed-time arithmetic below would turn
+            // TX_WAIT_FOREVER into a finite wait after the first tick
+            if (timeout == (std::chrono::milliseconds::max)()) {
+                wait(lock, pred);
+                return true;
+            }
+            // Rounded up; negative is TX_NO_WAIT (cast to unsigned, a negative
+            // count used to become 0xFFFFFFFF, TX_WAIT_FOREVER)
+            const ULONG timeoutTicks = ThreadXToTicks(timeout);
 
             const ULONG startTick = tx_time_get();
 

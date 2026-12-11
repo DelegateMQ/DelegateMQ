@@ -36,6 +36,7 @@
 
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
+#include "FreeRTOSTicks.h"
 #include <chrono>
 #include <cstdint>
 
@@ -82,13 +83,27 @@ namespace dmq::os {
 
         /// Wait for Signal().
         /// @param[in] timeout How long to wait; duration::max() waits forever.
-        /// A timeout shorter than one tick waits one tick, not zero.
+        /// A timeout shorter than one tick waits one tick, not zero; one
+        /// longer than TickType_t holds (dmq::WAIT_INFINITE with 16-bit ticks)
+        /// waits in steps, in full.
         /// @return true if signaled, false on timeout.
         template<typename Rep, typename Period>
         bool Wait(const std::chrono::duration<Rep, Period>& timeout) {
             if (!m_sem)
                 return false;
-            return xSemaphoreTake(m_sem, ToTicks(timeout)) == pdTRUE;
+            if (timeout == (std::chrono::duration<Rep, Period>::max)())
+                return xSemaphoreTake(m_sem, portMAX_DELAY) == pdTRUE;
+            // Zero or negative: one non-blocking try
+            uint64_t ticks = detail::DurationToTicks(timeout, configTICK_RATE_HZ, UINT64_MAX);
+            constexpr uint64_t MAX_STEP = static_cast<uint64_t>(portMAX_DELAY) - 1u;
+            for (;;) {
+                const uint64_t step = ticks > MAX_STEP ? MAX_STEP : ticks;
+                if (xSemaphoreTake(m_sem, static_cast<TickType_t>(step)) == pdTRUE)
+                    return true;
+                ticks -= step;
+                if (ticks == 0)
+                    return false;
+            }
         }
 
         /// Signal the semaphore (task or interrupt context): add one to the count.
@@ -114,29 +129,6 @@ namespace dmq::os {
         FreeRTOSSemaphore& operator=(const FreeRTOSSemaphore&) = delete;
 
     private:
-        template<typename Rep, typename Period>
-        static TickType_t ToTicks(const std::chrono::duration<Rep, Period>& timeout) {
-            if (timeout == std::chrono::duration<Rep, Period>::max())
-                return portMAX_DELAY;
-            if (timeout <= std::chrono::duration<Rep, Period>::zero())
-                return 0;
-            // Saturate before converting to milliseconds, which would overflow
-            // int64 for a huge finite seconds/hours value (as CmsisRtos2ToTicks()
-            // does). 2,000,000 hours is more than 2^32 ticks at any tick rate of
-            // 1 Hz or above, and keeps ms * tick rate within 64 bits up to 1 MHz.
-            if (timeout > std::chrono::hours(2000000))
-                return static_cast<TickType_t>(static_cast<uint64_t>(portMAX_DELAY) - 1u);
-            // Round up, in 64 bits (pdMS_TO_TICKS() can overflow a 32-bit
-            // TickType_t for long timeouts), and stay below portMAX_DELAY,
-            // which means "forever"
-            const uint64_t ms = static_cast<uint64_t>(
-                std::chrono::ceil<std::chrono::milliseconds>(timeout).count());
-            uint64_t ticks = (ms * configTICK_RATE_HZ + 999u) / 1000u;
-            if (ticks == 0)
-                ticks = 1;
-            const uint64_t maxTicks = static_cast<uint64_t>(portMAX_DELAY) - 1u;
-            return static_cast<TickType_t>(ticks < maxTicks ? ticks : maxTicks);
-        }
 
         SemaphoreHandle_t m_sem = NULL;
 #if (configSUPPORT_STATIC_ALLOCATION == 1)

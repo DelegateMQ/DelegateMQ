@@ -28,6 +28,7 @@
 /// templated on the chrono duration type (a dmq::Duration deduces through it).
 
 #include "tx_api.h"
+#include "ThreadXTicks.h"
 #include <chrono>
 #include <cstdint>
 
@@ -51,11 +52,27 @@ namespace dmq::os {
 
         /// Wait for Signal().
         /// @param[in] timeout How long to wait; duration::max() waits forever.
-        /// A timeout shorter than one tick waits one tick, not zero.
-        /// @return true if signaled, false on timeout.
+        /// A timeout shorter than one tick waits one tick, not zero; one
+        /// longer than a ULONG of ticks holds waits in steps, in full.
+        /// @return true if signaled, false on timeout (or a call that can't
+        /// wait, such as from an ISR with a timeout).
         template<typename Rep, typename Period>
         bool Wait(const std::chrono::duration<Rep, Period>& timeout) {
-            return tx_semaphore_get(&m_sem, ToTicks(timeout)) == TX_SUCCESS;
+            if (timeout == (std::chrono::duration<Rep, Period>::max)())
+                return tx_semaphore_get(&m_sem, TX_WAIT_FOREVER) == TX_SUCCESS;
+            // Zero or negative: one non-blocking try
+            uint64_t ticks = detail::DurationToTicks(timeout, TX_TIMER_TICKS_PER_SECOND, UINT64_MAX);
+            constexpr uint64_t MAX_STEP = static_cast<uint64_t>(TX_WAIT_FOREVER) - 1u;
+            for (;;) {
+                const uint64_t step = ticks > MAX_STEP ? MAX_STEP : ticks;
+                const UINT status = tx_semaphore_get(&m_sem, static_cast<ULONG>(step));
+                // Only a timeout (TX_NO_INSTANCE) goes on to the next step
+                if (status != TX_NO_INSTANCE)
+                    return status == TX_SUCCESS;
+                ticks -= step;
+                if (ticks == 0)
+                    return false;
+            }
         }
 
         /// Signal the semaphore (thread or interrupt context). Already
@@ -70,28 +87,6 @@ namespace dmq::os {
         ThreadXSemaphore& operator=(const ThreadXSemaphore&) = delete;
 
     private:
-        template<typename Rep, typename Period>
-        static ULONG ToTicks(const std::chrono::duration<Rep, Period>& timeout) {
-            if (timeout == std::chrono::duration<Rep, Period>::max())
-                return TX_WAIT_FOREVER;
-            if (timeout <= std::chrono::duration<Rep, Period>::zero())
-                return TX_NO_WAIT;
-            // Saturate before converting to milliseconds, which would overflow
-            // int64 for a huge finite seconds/hours value (as CmsisRtos2ToTicks()
-            // does). 2,000,000 hours is more than 2^32 ticks at any tick rate of
-            // 1 Hz or above, and keeps ms * tick rate within 64 bits up to 1 MHz.
-            if (timeout > std::chrono::hours(2000000))
-                return static_cast<ULONG>(static_cast<uint64_t>(TX_WAIT_FOREVER) - 1u);
-            // Round up, in 64 bits, and stay below TX_WAIT_FOREVER
-            const uint64_t ms = static_cast<uint64_t>(
-                std::chrono::ceil<std::chrono::milliseconds>(timeout).count());
-            uint64_t ticks = (ms * TX_TIMER_TICKS_PER_SECOND + 999u) / 1000u;
-            if (ticks == 0)
-                ticks = 1;
-            const uint64_t maxTicks = static_cast<uint64_t>(TX_WAIT_FOREVER) - 1u;
-            return static_cast<ULONG>(ticks < maxTicks ? ticks : maxTicks);
-        }
-
         TX_SEMAPHORE m_sem;
         const ULONG m_max;
     };

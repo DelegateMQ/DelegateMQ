@@ -143,9 +143,11 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
     if (!threadMsg) return false;
 
-    // TIMEOUT waits up to m_dispatchTimeout; DROP and FAULT don't wait
+    // TIMEOUT waits up to m_dispatchTimeout; DROP and FAULT don't wait.
+    // FreeRTOSToTicks() (FreeRTOSTicks.h) rounds up and saturates: every
+    // port converts its timeouts through port/os/common/TickConversion.h
     TickType_t timeout = (FULL_POLICY == FullPolicy::TIMEOUT)
-        ? pdMS_TO_TICKS(std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count())
+        ? FreeRTOSToTicks(m_dispatchTimeout)
         : 0;
     if (!m_queue.Send(threadMsg, msg->GetPriority() == dmq::Priority::URGENT, timeout))
     {

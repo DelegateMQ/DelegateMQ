@@ -5,6 +5,7 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include "ThreadXThread.h"
+#include "ThreadXTicks.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
@@ -556,8 +557,8 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // Compute wait option based on policy.
     ULONG wait_option;
     if (FULL_POLICY == FullPolicy::TIMEOUT) {
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count();
-        wait_option = (ms <= 0) ? TX_NO_WAIT : static_cast<ULONG>((static_cast<uint64_t>(ms) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
+        // Rounded up (this rounded down before: under one tick became TX_NO_WAIT)
+        wait_option = ThreadXToTicks(m_dispatchTimeout);
     } else
         wait_option = TX_NO_WAIT;  // DROP and FAULT: non-blocking
 

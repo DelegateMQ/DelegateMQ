@@ -20,6 +20,7 @@
 #include <sched.h>
 #include "NuttXCriticalSection.h"
 #include "NuttXClock.h"
+#include "NuttXTime.h"
 #include <errno.h>
 #include <nuttx/arch.h>
 #include <pthread.h>
@@ -39,11 +40,33 @@ namespace dmq::os {
     struct NuttXThisThread : RegistryCurrentThread<NuttXCurrentThreadKey, NuttXCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            struct timespec ts;
-            ts.tv_sec = static_cast<time_t>(ms.count() / 1000);
-            ts.tv_nsec = static_cast<long>((ms.count() % 1000) * 1000000L);
-            nanosleep(&ts, nullptr);
+            // Zero or negative: yield, as std::this_thread::sleep_for() may
+            if (d <= std::chrono::duration<Rep, Period>::zero()) {
+                sched_yield();
+                return;
+            }
+            // Rounded up to nanoseconds (a sub-millisecond sleep used to
+            // truncate to none). Slept in steps of NUTTX_MAX_WAIT_STEP_NS
+            // (NuttXTime.h): NuttX turns a nanosleep() into 32-bit ticks
+            // without CONFIG_SYSTEM_TIME64.
+            int64_t left = detail::NuttXCeilNs(d);
+            while (left > 0) {
+                const int64_t step = left > detail::NUTTX_MAX_WAIT_STEP_NS ? detail::NUTTX_MAX_WAIT_STEP_NS : left;
+                struct timespec ts;
+                ts.tv_sec = static_cast<time_t>(step / 1000000000LL);
+                ts.tv_nsec = static_cast<long>(step % 1000000000LL);
+                // A signal (EINTR) ends the sleep early: sleep the rest
+                struct timespec rem;
+                int err;
+                while ((err = nanosleep(&ts, &rem)) != 0 && errno == EINTR)
+                    ts = rem;
+                // Any other failure (EINVAL) means the timespec is wrong,
+                // which this code guarantees it isn't
+                const bool slept = (err == 0);
+                DMQ_ASSERT_TRUE(slept);
+                (void)slept;
+                left -= step;
+            }
         }
 
         /// @brief Sleep until dmq::Clock (CLOCK_MONOTONIC) reaches t; returns

@@ -5,6 +5,7 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include "FreeRTOSThread.h"
+#include "FreeRTOSTicks.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
@@ -550,7 +551,7 @@ bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     // Compute send timeout based on policy.
     TickType_t timeout;
     if (FULL_POLICY == FullPolicy::TIMEOUT)
-        timeout = pdMS_TO_TICKS(std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count());
+        timeout = FreeRTOSToTicks(m_dispatchTimeout);   // rounded up, saturated below portMAX_DELAY
     else
         timeout = 0;  // DROP and FAULT: non-blocking
 

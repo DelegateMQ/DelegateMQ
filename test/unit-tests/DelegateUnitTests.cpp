@@ -1307,6 +1307,7 @@ extern void RetryMonitorTests();
 extern void ReliableTransportTests();
 extern void RemoteDispatcherTests();
 extern void MonotonicGuardTests();
+extern void TickConversionTests();
 extern void TimerDelegateTests();
 extern void LatestDelegateTests();
 extern void ReplyToCallerTests();
@@ -1347,6 +1348,7 @@ static const NamedUnitTest s_unitTests[] = {
 	{ "ReliableTransport", ReliableTransportTests },
 	{ "RemoteDispatcher", RemoteDispatcherTests },
 	{ "MonotonicGuard", MonotonicGuardTests },
+	{ "TickConversion", TickConversionTests },
 	{ "TimerDelegate", TimerDelegateTests },
 	{ "LatestDelegate", LatestDelegateTests },
 	{ "ReplyToCaller", ReplyToCallerTests },

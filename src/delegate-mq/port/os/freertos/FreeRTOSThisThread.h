@@ -20,6 +20,7 @@
 #include "FreeRTOSMutex.h"
 #include "FreeRTOSCriticalSection.h"
 #include "FreeRTOSClock.h"
+#include "FreeRTOSTicks.h"
 #include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
@@ -41,13 +42,23 @@ namespace dmq::os {
     struct FreeRTOSThisThread : RegistryCurrentThread<FreeRTOSCurrentThreadKey, FreeRTOSCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            TickType_t ticks = pdMS_TO_TICKS(ms.count());
-            // Round up so a sub-tick sleep (e.g. 1 ms at 100 Hz) yields for at
-            // least one tick rather than calling vTaskDelay(0).
-            if (ticks == 0 && ms.count() > 0)
-                ticks = 1;
-            vTaskDelay(ticks);
+            // Zero or negative: yield, as std::this_thread::sleep_for() may
+            // (pdMS_TO_TICKS() of a negative count wrapped to a huge delay)
+            if (d <= std::chrono::duration<Rep, Period>::zero()) {
+                taskYIELD();
+                return;
+            }
+            // Rounded up to whole ticks, from microseconds: a sub-tick or
+            // sub-millisecond sleep still waits a tick. A wait too long for
+            // TickType_t goes in steps (portMAX_DELAY - 1, the longest finite
+            // timeout the rest of the port uses).
+            uint64_t ticks = detail::DurationToTicks(d, configTICK_RATE_HZ, UINT64_MAX);
+            constexpr uint64_t MAX_STEP = static_cast<uint64_t>(portMAX_DELAY) - 1u;
+            while (ticks > 0) {
+                const uint64_t step = ticks > MAX_STEP ? MAX_STEP : ticks;
+                vTaskDelay(static_cast<TickType_t>(step));
+                ticks -= step;
+            }
         }
 
         /// @brief Sleep until the tick dmq::Clock reaches t; returns at once if
