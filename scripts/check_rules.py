@@ -24,6 +24,12 @@ Usage:
     python scripts/check_rules.py                    # check the tree
     python scripts/check_rules.py --list             # list the rules
     python scripts/check_rules.py --write-baseline   # record today's findings
+    python scripts/check_rules.py <file>...          # check only these library files
+
+    With files (absolute, or relative to the current directory or the
+    repository root), only those are checked, against the same baseline.
+    A path that is not a library source file exits 2, so a typo never
+    passes as clean. The after-edit hook (scripts/agent_check.py) uses this.
 
 Baseline:
     scripts/check_rules_baseline.txt lists findings that predate the check,
@@ -277,9 +283,41 @@ def main():
                 sources.append(os.path.relpath(os.path.join(dirpath, name), LIB).replace("\\", "/"))
     lib_files = LibFiles(sources)
 
+    # Positional arguments narrow the run to those library files. --write-baseline
+    # always records the whole tree.
+    only = None
+    paths = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if paths and "--write-baseline" not in sys.argv:
+        only = set()
+        unknown = []
+        for p in paths:
+            # Relative to the current directory, else to the repository root.
+            candidates = [os.path.abspath(p)] if os.path.isabs(p) else \
+                [os.path.abspath(p), os.path.abspath(os.path.join(ROOT, p))]
+            match = None
+            for full in candidates:
+                try:
+                    rel = os.path.relpath(full, LIB).replace("\\", "/")
+                except ValueError:      # another drive on Windows
+                    continue
+                if rel in sources:
+                    match = rel
+                    break
+            if match:
+                only.add(match)
+            else:
+                unknown.append(p)
+        if unknown:
+            # A run that checked nothing must not pass as clean.
+            print("check_rules: not a library source file (src/delegate-mq/**/*.h, .hpp, .cpp, .c): "
+                  + ", ".join(unknown))
+            return 2
+
     findings = []
     files = 0
     for rel in sources:
+        if only is not None and rel not in only:
+            continue
         with open(os.path.join(LIB, rel), encoding="utf-8", errors="replace") as f:
             text = f.read()
         files += 1
@@ -320,6 +358,8 @@ def main():
             if gha:
                 print(f"::error file=src/delegate-mq/{rel},line={line},title={rule}::{msg}")
     for key, n in sorted(baseline.items()):
+        if only is not None and key[0] not in only:
+            continue
         if counts.get(key, 0) < n:
             print(f"note: {key[0]} {key[1]}: {counts.get(key, 0)} finding(s), baseline {n}: "
                   f"lower it in {os.path.relpath(BASELINE, ROOT)}")

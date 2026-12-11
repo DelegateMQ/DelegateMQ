@@ -31,7 +31,8 @@ Then run `build/delegate_app/delegate_app` (Windows, multi-config: `build\delega
 
 ## Rule checks (run before committing library changes)
 
-- `python scripts/check_rules.py` (CI `rules.yml`): iostreams, std heap containers, atomic RMW, `throw std::bad_alloc`, raw `ESP_LOGx`/spdlog, direct FreeRTOS includes, includes without the `delegate-mq/` prefix, self-guarding `.cpp` layout. An exception is a `// dmq-allow: <rule> (reason)` comment on the line or alone above it. `scripts/check_rules_baseline.txt` grandfathers old findings: lower a count when you fix one, never raise it.
+- `python scripts/check_rules.py` (CI `rules.yml`): iostreams, std heap containers, atomic RMW, `throw std::bad_alloc`, raw `ESP_LOGx`/spdlog, direct FreeRTOS includes, includes without the `delegate-mq/` prefix, self-guarding `.cpp` layout. An exception is a `// dmq-allow: <rule> (reason)` comment on the line or alone above it. `scripts/check_rules_baseline.txt` grandfathers old findings: lower a count when you fix one, never raise it. With file arguments (`check_rules.py src/delegate-mq/<file>...`) it checks only those; the after-edit hook (`scripts/agent_check.py`, in `.claude/settings.json` and `.agents/hooks.json`) runs it that way on each library file an agent edits.
+- `python scripts/test_agent_scripts.py` (also in `rules.yml`): the review agents' read-only guard, the critical-change list and the after-edit hook. Run it after changing any `scripts/review_*.py` or `scripts/agent_check.py`.
 - `scripts/check_objects.sh [--lock-policy] <file.o>...` (in `embedded_ports_compile.yml`): no `__atomic_*`, `__cxa_guard_*`, iostream or `__cxa_throw` symbols in embedded objects. Add any new embedded compile there.
 - Rules the scripts can't see (logging under a lock, capturing lambdas, never dropping without a report) rest on review: skill `dmq-library`.
 

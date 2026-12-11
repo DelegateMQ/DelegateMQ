@@ -366,9 +366,15 @@ language.settings.xml
 **/Listings/
 **/Objects/
 
-# Claude settings
+# Claude settings: skills, reviewer agents and the shared hooks are committed;
+# settings.local.json stays per machine
 .claude/*
 !.claude/skills/
+!.claude/agents/
+!.claude/settings.json
+
+# Code review exchanges between agents (skill dmq-review)
+.reviews/
 
 # Native binaries
 *.dll

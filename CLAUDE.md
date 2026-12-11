@@ -6,7 +6,7 @@ Rules for modifying the `delegate-mq` library itself: code under `src/delegate-m
 
 ## Skills
 
-The detailed rules are in skills (`.claude/skills/`). Load the matching one before working in its area. After editing a skill, run `python scripts/sync_agent_skills.py` to update the copy in `.agents/skills/`.
+The detailed rules are in skills (`.claude/skills/`). Load the matching one before working in its area. After editing a skill, run `python scripts/sync_agent_skills.py` to update the copy in `.agents/skills/` (in Claude Code and agy the after-edit hook does it for you; stage `.agents/skills/` with the skill).
 
 - `dmq-library`: any change to or review of code under `src/delegate-mq/`. The full rules behind the list below, with their recipes (a new `DMQ_*` constant, a new self-guarding `.cpp`, a new allocator type) and reference implementations.
 - `dmq-rtos-port`: anything under `port/os/`, `dmq::CriticalSection`, ISR-callable code, `Timer::ProcessTimers()`, Thread exit and stack ownership, FreeRTOS config guards, atomics in embedded code. Holds the per-port ISR verification table.
@@ -15,6 +15,13 @@ The detailed rules are in skills (`.claude/skills/`). Load the matching one befo
 - `dmq-public-api`: a change users can see (public API, a default, a config macro, an error code, a transport, the interop C API): the docs, samples, wrappers and changelog to update with it.
 - `dmq-tools-bridge`: `tools/bridge/`.
 - `dmq-release`: releasing a version: the version bump, changelog, release PR, tag, GitHub release and PlatformIO publish.
+- `dmq-review`: reviewing a change or a plan: the `dmq-reviewer` agent, a second opinion from the other agent (`agy-review` from Claude Code, `claude-review` from agy), the snapshot and scope, the model, triage and the report format. A review reads and reports: it fixes, builds and runs nothing unless asked.
+
+## Hooks
+
+The hooks and the agents in `.claude/agents/` load only when this repository is the session's root. If your working directory is another project (this file was loaded because you opened a file under a DelegateMQ submodule or dependency), they are not active: tell the developer once, run `python <this repository>/scripts/check_rules.py <file>` yourself after each library edit, and for a review suggest opening a session in this folder ([docs/QUALITY.md](docs/QUALITY.md#5-extending-it-yourself)).
+
+`.claude/settings.json` and `.agents/hooks.json` run `scripts/agent_check.py` after every file edit: an edited library file gets `scripts/check_rules.py`, and its new findings come back in place of the edit's result. Fix them (or add a `// dmq-allow: <rule> (reason)` comment when the exception is real). A Claude Code hook (`scripts/review_model.py --hook`) also makes `dmq-reviewer` start on `opus` when the change touches RTOS-critical code or the review tooling. New agent types in `.claude/agents/` load only when a session starts.
 
 ## Library rules, one line each
 
