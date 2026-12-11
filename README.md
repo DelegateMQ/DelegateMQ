@@ -16,9 +16,9 @@ Write a function call once, then choose where it runs: on the calling thread, on
 - **Built for MCUs.** Runs heap-free, without exceptions or dependencies. A complete Cortex-M0 app with delegates, signals and timers [measures](example/sample-projects/bare-metal/qemu/README.md#code-size) 21 KB flash and under 1 KB static RAM.
 - **Same call, any thread or CPU.** Move a handler to another thread or processor without touching the calling code.
 - **Less code.** One line per cross-thread or cross-processor call. [Measured](example/sample-projects/patterns/code-size/README.md): the same app hand-coded took 2.4x the lines of code.
-- **Isolates the app from the platform.** Threads, queues, locks and links sit behind one API: bare metal to desktop, every major RTOS, any transport or serializer, without changing application code.
-- **Embedded code on the PC.** Build and test most of a design on Windows or Linux, without hardware.
+- **Portable, testable on a PC.** One API over threads, queues, locks and links, from bare metal to every major RTOS and the desktop, with any transport or serializer: build and test most of a design on Windows or Linux before the hardware exists.
 - **Works with coding agents.** Agents write code by the library's rules, and debug by watching the live system.
+- **AI peer-reviewed.** Rule checks on every edit, and two AI agents (e.g. Claude and Gemini) review each other's changes. See [Quality](docs/QUALITY.md).
 
 C++17, unit-tested, MIT license. Delegates and signals can be sync, async, blocking or fire-and-forget; publish/subscribe is the **DataBus**.
 
@@ -166,10 +166,10 @@ pio run -e esp32dev -t upload -t monitor
 
 ## Coding Agents
 
-- **Claude Code plugin:** Claude follows the [Application Guide](docs/APP-GUIDE.md) rules when it writes code that uses DelegateMQ. Install steps are at the top of the guide.
-- **Docs in one file:** [llms.txt](https://delegatemq.github.io/DelegateMQ/llms.txt) and [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) give any agent or chat the full docs.
-- **Live debugging:** an [MCP server](tools/mcp/README.md) lets an agent watch the running system (messages, node health, thread queues, logs) and, if allowed, send commands to reproduce a problem or check a fix.
-- **Changing the library:** [CLAUDE.md](CLAUDE.md) and the skills in `.claude/skills/` ([AGENTS.md](AGENTS.md) for other agents) hold the library rules, loaded automatically in a clone. Each library edit is checked against them, and reviewer agents check changes ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
+- **Writing apps:** one skill, [`SKILL.md`](plugins/delegatemq/skills/delegatemq/SKILL.md), holds the [Application Guide](docs/APP-GUIDE.md) rules. Claude Code: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`. agy: copy the skill folder to `.agents/skills/`. Others (Codex, Cursor, Copilot, ...): point your `AGENTS.md` at it.
+- **Chat:** attach [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (all docs in one file).
+- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client.
+- **Changing the library:** [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md) and their skills load automatically in a clone ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
 
 # Overview
 
