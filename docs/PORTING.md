@@ -2,7 +2,7 @@
 
 Supported out of the box: Windows, Linux, POSIX, FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2, NuttX, Qt, and bare metal (ARM and RISC-V).
 
-The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and serializers (`port/serialize`) form the **DelegateMQ Abstraction Layer** (see the [layer diagram](../README.md#overview)). Porting means implementing an interface in that layer; nothing above it changes.
+The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and serializers (`port/serialize`) form the **DelegateMQ Abstraction Layer** (see the [layer diagram](../README.md#overview)). Porting means implementing an interface in that layer; nothing above it changes. A new port gets the same rule checks, tests and agent review as the built-in ones: see [Extending It Yourself](QUALITY.md#5-extending-it-yourself).
 
 ---
 

@@ -169,7 +169,7 @@ pio run -e esp32dev -t upload -t monitor
 - **Claude Code plugin:** Claude follows the [Application Guide](docs/APP-GUIDE.md) rules when it writes code that uses DelegateMQ. Install steps are at the top of the guide.
 - **Docs in one file:** [llms.txt](https://delegatemq.github.io/DelegateMQ/llms.txt) and [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) give any agent or chat the full docs.
 - **Live debugging:** an [MCP server](tools/mcp/README.md) lets an agent watch the running system (messages, node health, thread queues, logs) and, if allowed, send commands to reproduce a problem or check a fix.
-- **Changing the library:** [CLAUDE.md](CLAUDE.md) and the skills in `.claude/skills/` ([AGENTS.md](AGENTS.md) for other agents) hold the library rules, loaded automatically in a clone.
+- **Changing the library:** [CLAUDE.md](CLAUDE.md) and the skills in `.claude/skills/` ([AGENTS.md](AGENTS.md) for other agents) hold the library rules, loaded automatically in a clone. Each library edit is checked against them, and reviewer agents check changes ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
 
 # Overview
 
@@ -519,7 +519,7 @@ Any: point-to-point, star, mesh, broadcast/multicast, or broker-based. A topolog
 Yes, through a shared native core with C# and Python wrappers. See [Cross-Language Interop](docs/INTEROP.md).
 
 **Is DelegateMQ tested?**  
-Yes: unit and stress tests with sanitizers in CI on every push, RTOS simulators and QEMU targets with real hardware interrupts, and real boards. See [Platform Support](#platform-support) for how each platform is verified.
+Yes: unit and stress tests with sanitizers in CI on every push, RTOS simulators and QEMU targets with real hardware interrupts, and real boards. See [Platform Support](#platform-support) for how each platform is verified, and [Quality & Verification](docs/QUALITY.md) for the checks and reviews every change goes through.
 
 **Is it maintained?**  
 Yes. DelegateMQ grew out of more than two decades of delegate libraries by the same author, starting with C++03 (see [History](#history)), and this repository has been in active development since 2020. Releases are versioned with a [changelog](CHANGELOG.md), and CI runs on every push.
@@ -548,6 +548,7 @@ Yes. DelegateMQ is MIT licensed: use, modify and ship it, closed source included
 | [**Tools**](tools/TOOLS.md) | Diagnostic TUI dashboards and integrations |
 | [**Comparison**](docs/COMPARISON.md) | Trade-offs against Qt, Boost, DDS, gRPC, eRPC, QP and others |
 | [**Safety Notes**](docs/SAFETY.md) | Informational MISRA-style self-assessment, not a certification |
+| [**Quality & Verification**](docs/QUALITY.md) | Rules, automatic checks, tests and AI review, and how they apply to your own port |
 
 # Projects Built on DelegateMQ
 

@@ -524,6 +524,7 @@ Bridges an application links in (`tools/bridge/`):
 - [BUILD](docs/BUILD.md) — build and configuration guide
 - [PLATFORMIO](example/platformio/PLATFORMIO.md) — PlatformIO boards (ESP32, STM32, Pico), setup, thread ports, troubleshooting
 - [SAFETY](docs/SAFETY.md) — safety and standards notes
+- [QUALITY](docs/QUALITY.md) — how the library is verified (rules, rule checks, tests, AI review) and how the same checks apply to a new port or transport
 - [COMPARISON](docs/COMPARISON.md) — technology comparison with alternatives
 - [example/cellutron/](example/cellutron/) — multi-node demo simulating a medical instrument with GUI, controller, and safety processor nodes
 - [example/pumptron/](example/pumptron/) — pump controller on a real STM32F4 (FreeRTOS) with an FTXUI console over a serial DataBus link; also runs on the FreeRTOS simulator
