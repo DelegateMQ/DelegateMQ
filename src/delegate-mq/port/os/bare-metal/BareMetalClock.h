@@ -8,6 +8,7 @@
 /// @brief dmq::Clock for bare metal: a std::chrono clock over the g_ticks counter that the
 /// application's timer interrupt increments.
 
+#include "BareMetalCriticalSection.h"
 #include <chrono>
 #include <cstdint>
 
@@ -39,28 +40,13 @@ namespace dmq::os {
             // BareMetalCriticalSection (Timer::Start(), and ProcessTimers() ->
             // CheckExpired(), possibly from the timer ISR itself), and turning
             // interrupts back on there would let the ISR run ProcessTimers()
-            // against a half-updated timer list. Same technique as
-            // BareMetalCriticalSection.
-#if defined(__riscv)
-            unsigned long prev;
-            __asm__ volatile("csrrci %0, mstatus, 0x8" : "=r"(prev) :: "memory"); // clear MIE, save old
-            uint64_t t = g_ticks;
-            __asm__ volatile("csrs mstatus, %0" :: "r"(prev & 0x8ul) : "memory"); // restore MIE only if it was set
-#elif defined(__arm__) && (defined(__GNUC__) || defined(__clang__))
-            uint32_t prev;
-            __asm__ volatile("mrs %0, primask" : "=r"(prev) :: "memory");
-            __asm__ volatile("cpsid i" ::: "memory");
-            uint64_t t = g_ticks;
-            __asm__ volatile("msr primask, %0" :: "r"(prev) : "memory");
-#elif defined(__CC_ARM) || defined(__ARMCC_VERSION)
-            uint32_t prev = __get_PRIMASK();
-            __disable_irq();
-            uint64_t t = g_ticks;
-            __set_PRIMASK(prev);
-#else
-            // Fallback: plain read (safe on platforms with atomic 64-bit loads)
-            uint64_t t = g_ticks;
-#endif
+            // against a half-updated timer list. BareMetalCriticalSection does
+            // exactly that, with the same per-compiler branches (a host build
+            // has no interrupts: a plain read).
+            BareMetalCriticalSection cs;
+            cs.lock();
+            const uint64_t t = g_ticks;
+            cs.unlock();
             return time_point(duration(static_cast<rep>(t)));
         }
     };

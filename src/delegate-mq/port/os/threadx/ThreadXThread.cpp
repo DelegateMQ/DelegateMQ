@@ -51,6 +51,29 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
     }
 }
 
+#if defined(DMQ_DATABUS_TOOLS)
+// The stats lock, skipped in tx_application_define(): a post made there (to a
+// thread created there) updates the stats, a TX_MUTEX can't be waited on then
+// (TX_WAIT_ERROR), and no thread runs to race. A wait-forever get fails only
+// on misuse (an ISR).
+// @return whether it was taken, for StatUnlock()
+static bool StatLock(TX_MUTEX& mutex)
+{
+    if (detail::IsThreadXInitializing())
+        return false;
+    const UINT st = tx_mutex_get(&mutex, TX_WAIT_FOREVER);
+    DMQ_ASSERT_TRUE(st == TX_SUCCESS);
+    (void)st;
+    return true;
+}
+
+static void StatUnlock(TX_MUTEX& mutex, bool locked)
+{
+    if (locked)
+        tx_mutex_put(&mutex);
+}
+#endif
+
 //----------------------------------------------------------------------------
 // Thread Constructor
 //----------------------------------------------------------------------------
@@ -69,7 +92,9 @@ ThreadXThread::ThreadXThread(const char* threadName, size_t maxQueueSize, FullPo
     memset(&m_startSem, 0, sizeof(m_startSem));
 
 #if defined(DMQ_DATABUS_TOOLS)
-    tx_mutex_create(&m_statMutex, const_cast<CHAR*>("StatMutex"), TX_NO_INHERIT);
+    const UINT statErr = tx_mutex_create(&m_statMutex, const_cast<CHAR*>("StatMutex"), TX_INHERIT);
+    DMQ_ASSERT_TRUE(statErr == TX_SUCCESS);
+    (void)statErr;
 #endif
 
     // Default Priority
@@ -591,10 +616,10 @@ bool ThreadXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
-    tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
+    const bool statLocked = StatLock(m_statMutex);
     if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
     if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
-    tx_mutex_put(&m_statMutex);
+    StatUnlock(m_statMutex, statLocked);
 #endif
 
     return true;
@@ -819,13 +844,13 @@ void ThreadXThread::Run()
             // Update latency stats before invoking
             const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
             {
-                tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
+                const bool statLocked = StatLock(m_statMutex);
                 m_latencyTotalWindow += latency;
                 m_latencyCountWindow++;
                 if (latency > m_latencyMaxWindow) m_latencyMaxWindow = latency;
                 if (latency > m_latencyMaxAll) m_latencyMaxAll = latency;
                 m_dispatchCountAll++;
-                tx_mutex_put(&m_statMutex);
+                StatUnlock(m_statMutex, statLocked);
             }
 #endif
 
@@ -875,12 +900,12 @@ void ThreadXThread::Run()
 #if defined(DMQ_DATABUS_TOOLS)
             const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
             {
-                tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
+                const bool statLocked = StatLock(m_statMutex);
                 m_invokeTotalWindow += invokeTime;
                 m_invokeCountWindow++;
                 if (invokeTime > m_invokeMaxWindow) m_invokeMaxWindow = invokeTime;
                 if (invokeTime > m_invokeMaxAll) m_invokeMaxAll = invokeTime;
-                tx_mutex_put(&m_statMutex);
+                StatUnlock(m_statMutex, statLocked);
             }
 #endif
         }
@@ -915,7 +940,7 @@ void ThreadXThread::Run()
 //----------------------------------------------------------------------------
 ThreadXThread::ThreadStats ThreadXThread::SnapshotStats()
 {
-    tx_mutex_get(&m_statMutex, TX_WAIT_FOREVER);
+    const bool statLocked = StatLock(m_statMutex);
     ThreadStats stats;
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;
@@ -954,7 +979,7 @@ ThreadXThread::ThreadStats ThreadXThread::SnapshotStats()
     m_invokeCountWindow = 0;
     m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
-    tx_mutex_put(&m_statMutex);
+    StatUnlock(m_statMutex, statLocked);
     return stats;
 }
 #endif

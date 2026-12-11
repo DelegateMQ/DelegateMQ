@@ -16,7 +16,7 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
    | `delegate/IThread.h`, `ISerializer.h`, `IDispatcher.h`, `port/transport/common/ITransport.h`, `ITransportMonitor.h` | Interfaces to implement for your own thread, serializer, dispatcher or transport |
    | `extras/util/Timer.h` | Where and when `ProcessTimers()` runs (step 6) |
    | `extras/allocator/xallocator.cpp` | `CHECK_ALIGNMENT`: turn on while porting to check block alignment |
-   | `port/os/threadx/ThreadXThisThread.h`, `cmsis-rtos2/CmsisRtos2ThisThread.h`, `freertos/FreeRTOSThisThread.h` | Interrupt detection for `ThisThread::GetCurrent()` on cores the port doesn't detect yet ([Current Thread](#current-thread)) |
+   | `port/os/cmsis-rtos2/CmsisRtos2ThisThread.h`, `freertos/FreeRTOSThisThread.h` | Interrupt detection for `ThisThread::GetCurrent()` on cores the port doesn't detect yet ([Current Thread](#current-thread)) |
 
 2. **Implement `dmq::IThread`** — needed for **asynchronous** delegates.
 3. **A new OS or RTOS port** (only if none of `port/os/` fits): besides the thread, a port provides `Mutex`, `RecursiveMutex`, a semaphore (`dmq::Semaphore`: wrap the RTOS's own binary semaphore, as every RTOS port does, e.g. `FreeRTOSSemaphore.h`; each async-wait call creates and destroys one, so avoid the heap and extra locks there), a clock, the message queue its thread uses, a current-thread key ([Current Thread](#current-thread)) and `CriticalSection`. Copy the closest existing port under `port/os/<os>/` and add its `DMQ_THREAD_<OS>` selection to `DelegateOpt.h` and `Port.cmake`.
@@ -672,7 +672,7 @@ Each port's `ThisThread` (`port/os/<os>/<Os>ThisThread.h`) derives its storage f
 |---|---|---|
 | stdlib, Win32, Qt, POSIX | `ThreadLocalCurrentThread` (C++ `thread_local`) | N/A |
 | FreeRTOS | `RegistryCurrentThread`, keyed by task handle | `nullptr` on ARM Cortex-M and ESP-IDF; other cores see TODOs below |
-| ThreadX | `RegistryCurrentThread`, keyed by `tx_thread_identify()` | See TODOs below |
+| ThreadX | `RegistryCurrentThread`, keyed by `tx_thread_identify()` | `nullptr` (the kernel's system state, on every ThreadX port) |
 | Zephyr | `RegistryCurrentThread`, keyed by `k_current_get()` | `nullptr` (`k_is_in_isr()`) |
 | CMSIS-RTOS2 | `RegistryCurrentThread`, keyed by `osThreadGetId()` | `nullptr` on ARM Cortex-M (IPSR); other cores see TODOs below |
 | NuttX | `RegistryCurrentThread`, keyed by `pthread_self()` | `nullptr` (`up_interrupt_context()`) |
@@ -684,7 +684,6 @@ A new RTOS port supplies a key function (nonzero and unique per thread, 0 in an 
 
 **Porting TODOs** (tagged `@TODO`):
 
-- **ThreadX** (`ThreadXThisThread.h`): in an ISR `tx_thread_identify()` returns the interrupted thread, so `GetCurrent()` returns its `IThread`. Return 0 from `ThreadXCurrentThreadKey()` in an ISR if you can detect it (e.g. IPSR on Cortex-M).
 - **CMSIS-RTOS2 on a core other than Cortex-M** (`CmsisRtos2ThisThread.h`): on Cortex-M the key is 0 in an ISR (`__get_IPSR() != 0`, through CMSIS-Core). On another core (e.g. Cortex-A), extend `detail::IsInsideCmsisRtos2Interrupt()` in `CmsisRtos2CriticalSection.h`.
 - **FreeRTOS on another non-ARM core** (`FreeRTOSThisThread.h`): ISR detection uses `xPortIsInsideInterrupt()` on Cortex-M and `xPortInIsrContext()` on ESP-IDF (ESP32 Xtensa and RISC-V). For another core (e.g. a non-ESP-IDF RISC-V port), extend `detail::IsInsideFreeRTOSInterrupt()` in `FreeRTOSCriticalSection.h`.
 

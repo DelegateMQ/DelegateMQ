@@ -30,11 +30,13 @@
 /// an ordinary host-OS thread with no real hardware interrupt to detect,
 /// so "always task context" is the correct (and only meaningful) answer
 /// there. dmq::os::detail::IsInsideFreeRTOSInterrupt() below selects
-/// between the two at compile time via the __arm__/__ARM_ARCH compiler
-/// predefines (set by arm-none-eabi-gcc, never set when GCC/Clang builds
-/// the desktop simulators for x86_64) -- no new DMQ_* build option needed,
-/// and no risk of colliding with FreeRTOS's own xPortIsInsideInterrupt()
-/// symbol, since we never redefine it under that name ourselves.
+/// between them at compile time, simulator first: a host OS (_WIN32,
+/// __linux__, __APPLE__) means a simulator, even on an ARM host (an arm64
+/// Linux or Mac also defines __ARM_ARCH, and its POSIX port has no
+/// xPortIsInsideInterrupt()); otherwise __arm__/__ARM_ARCH means a real
+/// Cortex-M port. DMQ_FREERTOS_SIMULATOR records the choice for the other
+/// sites that pick an ISR or task API. No risk of colliding with FreeRTOS's
+/// own xPortIsInsideInterrupt() symbol, since we never redefine it.
 ///
 /// ESP-IDF (ESP32 family, Xtensa and RISC-V, including Arduino-ESP32) is
 /// SMP FreeRTOS: a critical section is a spinlock (portMUX_TYPE) shared by
@@ -70,19 +72,29 @@
 
 #include "FreeRTOSHeaders.h"
 
+// A FreeRTOS simulator port on a host OS (no hardware interrupts). ESP-IDF
+// (including its Linux target) has its own branch below.
+#if !defined(ESP_PLATFORM) && (defined(_WIN32) || defined(WIN32) || defined(__linux__) || defined(__APPLE__))
+    #define DMQ_FREERTOS_SIMULATOR 1
+#endif
+
 namespace dmq::os {
 
     namespace detail {
 #if defined(ESP_PLATFORM)
         // ESP-IDF names its ISR-context check differently.
         inline BaseType_t IsInsideFreeRTOSInterrupt() { return xPortInIsrContext() ? pdTRUE : pdFALSE; }
+#elif defined(DMQ_FREERTOS_SIMULATOR)
+        // Desktop simulator port (POSIX/Win32), on any host CPU -- no real
+        // hardware interrupt to detect; always task context.
+        inline BaseType_t IsInsideFreeRTOSInterrupt() { return pdFALSE; }
 #elif defined(__arm__) || defined(__ARM_ARCH)
         // Real ARM Cortex-M FreeRTOS port -- it provides
         // xPortIsInsideInterrupt() itself; call the real thing.
         inline BaseType_t IsInsideFreeRTOSInterrupt() { return xPortIsInsideInterrupt(); }
 #else
-        // Desktop simulator port (POSIX/Win32) -- no real hardware
-        // interrupt to detect; always task context.
+        // Another architecture: no detection yet (see FreeRTOSThisThread.h),
+        // so always task context
         inline BaseType_t IsInsideFreeRTOSInterrupt() { return pdFALSE; }
 #endif
     } // namespace detail

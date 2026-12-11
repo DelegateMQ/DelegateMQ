@@ -6,7 +6,9 @@
 /// David Lafreniere, 2026.
 ///
 /// @brief Duration to struct timespec for the NuttX port's timed waits
-/// (sem_timedwait(), mq_timedsend(), nanosleep()).
+/// (sem_clockwait(), mq_timedsend(), nanosleep()). Plain C++ on <time.h>, so
+/// the desktop unit tests include it too; the semaphore waits built on it
+/// are in NuttXSemWait.h.
 ///
 /// @details Rounded up to nanoseconds, so a sub-millisecond wait isn't lost;
 /// zero or negative adds nothing; a long wait saturates instead of

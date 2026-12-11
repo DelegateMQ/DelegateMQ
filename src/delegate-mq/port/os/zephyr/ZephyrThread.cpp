@@ -53,11 +53,16 @@ ZephyrThread::ZephyrThread(const char* threadName, size_t maxQueueSize, FullPoli
     memset(&m_thread, 0, sizeof(m_thread));
 
     // Initialize exit semaphore (Initial count 0, Limit 1)
-    k_sem_init(&m_exitSem, 0, 1);
-    k_sem_init(&m_startSem, 0, 1);
+    const int errExit = k_sem_init(&m_exitSem, 0, 1);
+    DMQ_ASSERT_TRUE(errExit == 0);
+    const int errStart = k_sem_init(&m_startSem, 0, 1);
+    DMQ_ASSERT_TRUE(errStart == 0);
+    (void)errExit; (void)errStart;
 
 #if defined(DMQ_DATABUS_TOOLS)
-    k_mutex_init(&m_statMutex);
+    const int errStat = k_mutex_init(&m_statMutex);
+    DMQ_ASSERT_TRUE(errStat == 0);
+    (void)errStat;
 #endif
 }
 
@@ -192,8 +197,13 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         k_thread_start(tid);
 
         // Wait for the start handler to complete
-        if (m_startSync)
-            k_sem_take(&m_startSem, K_FOREVER);
+        if (m_startSync) {
+            // Fails only on misuse (an ISR): returning early would let the
+            // start handler run after CreateThread() returned
+            const int started = k_sem_take(&m_startSem, K_FOREVER);
+            DMQ_ASSERT_TRUE(started == 0);
+            (void)started;
+        }
 
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
 
@@ -300,7 +310,11 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
             }
 
             // Wait for thread to actually finish to avoid use-after-free of the stack.
-            k_sem_take(&m_exitSem, K_FOREVER);
+            // Fails only on misuse (an ISR): returning early would free the
+            // stack of a thread still running
+            const int exited = k_sem_take(&m_exitSem, K_FOREVER);
+            DMQ_ASSERT_TRUE(exited == 0);
+            (void)exited;
         }
 
         // k_sem_give() in Run() fires just before it returns -- taking the
@@ -318,7 +332,13 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // returned or is in the process of returning on its own, so this
         // either returns immediately or waits only as long as that natural
         // teardown takes -- there is no risk of deadlock.
-        k_thread_join(&m_thread, K_FOREVER);
+        {
+            // Fails only on misuse (a join from the thread itself, ruled out
+            // above): the stack is freed below
+            const int joined = k_thread_join(&m_thread, K_FOREVER);
+            DMQ_ASSERT_TRUE(joined == 0);
+            (void)joined;
+        }
 
         // The thread is done: its last stack reading, before the stack is freed below
         m_stackWatermark.Finish(MeasureStackFree(), [] { k_sleep(K_MSEC(1)); });
@@ -510,7 +530,7 @@ bool ZephyrThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
     {
-        k_mutex_lock(&m_statMutex, K_FOREVER);
+        { const int st = k_mutex_lock(&m_statMutex, K_FOREVER); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse (an ISR)
         if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
         if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
         k_mutex_unlock(&m_statMutex);
@@ -710,7 +730,7 @@ void ZephyrThread::Run()
                 // Update latency stats before invoking
                 const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
-                    k_mutex_lock(&m_statMutex, K_FOREVER);
+                    { const int st = k_mutex_lock(&m_statMutex, K_FOREVER); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse (an ISR)
                     m_latencyTotalWindow += latency;
                     m_latencyCountWindow++;
                     if (latency > m_latencyMaxWindow) m_latencyMaxWindow = latency;
@@ -766,7 +786,7 @@ void ZephyrThread::Run()
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
-                    k_mutex_lock(&m_statMutex, K_FOREVER);
+                    { const int st = k_mutex_lock(&m_statMutex, K_FOREVER); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse (an ISR)
                     m_invokeTotalWindow += invokeTime;
                     m_invokeCountWindow++;
                     if (invokeTime > m_invokeMaxWindow) m_invokeMaxWindow = invokeTime;
@@ -807,7 +827,7 @@ void ZephyrThread::Run()
 //----------------------------------------------------------------------------
 ZephyrThread::ThreadStats ZephyrThread::SnapshotStats()
 {
-    k_mutex_lock(&m_statMutex, K_FOREVER);
+    { const int st = k_mutex_lock(&m_statMutex, K_FOREVER); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse (an ISR)
     ThreadStats stats;
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;

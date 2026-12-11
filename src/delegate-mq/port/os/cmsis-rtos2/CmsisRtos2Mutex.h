@@ -17,9 +17,11 @@ namespace dmq::os {
     class CmsisRtos2Mutex {
     public:
         CmsisRtos2Mutex() {
-            // Explicitly define attributes as 0 (Non-Recursive)
+            // Non-recursive, with priority inheritance like the mutexes on
+            // the other RTOS ports (a low-priority holder can't block a
+            // high-priority waiter behind a medium-priority thread)
             osMutexAttr_t attr = {};
-            attr.attr_bits = 0; 
+            attr.attr_bits = osMutexPrioInherit;
             m_id = osMutexNew(&attr);
             DMQ_ASSERT_TRUE(m_id != NULL);
         }
@@ -64,7 +66,7 @@ namespace dmq::os {
     public:
         CmsisRtos2RecursiveMutex() {
             osMutexAttr_t attr = {};
-            attr.attr_bits = osMutexRecursive; 
+            attr.attr_bits = osMutexRecursive | osMutexPrioInherit;
             m_id = osMutexNew(&attr);
             DMQ_ASSERT_TRUE(m_id != NULL);
         }

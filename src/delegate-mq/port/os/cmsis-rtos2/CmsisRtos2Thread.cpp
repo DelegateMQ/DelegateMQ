@@ -54,6 +54,35 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
     }
 }
 
+#if defined(DMQ_DATABUS_TOOLS)
+// Priority inheritance, as dmq::Mutex: senders of every priority and the
+// monitor's SnapshotStats() share the stats lock
+static const osMutexAttr_t s_statMutexAttr = { "StatMutex", osMutexPrioInherit, NULL, 0U };
+
+// The stats lock, taken only once the kernel runs: RTX5 refuses
+// osMutexAcquire() before osKernelStart() (a post from main() between
+// CreateThread() and osKernelStart() updates the stats), and no other thread
+// runs yet then. Skipped too while the mutex doesn't exist (before the first
+// CreateThread(), when nothing runs on this thread). A wait-forever acquire
+// fails only on misuse (an ISR).
+// @return whether it was taken, for StatUnlock()
+static bool StatLock(osMutexId_t mutex)
+{
+    if (mutex == NULL || !KernelRunning())
+        return false;
+    const osStatus_t st = osMutexAcquire(mutex, osWaitForever);
+    DMQ_ASSERT_TRUE(st == osOK);
+    (void)st;
+    return true;
+}
+
+static void StatUnlock(osMutexId_t mutex, bool locked)
+{
+    if (locked)
+        osMutexRelease(mutex);
+}
+#endif
+
 //----------------------------------------------------------------------------
 // Thread Constructor
 //----------------------------------------------------------------------------
@@ -70,7 +99,9 @@ CmsisRtos2Thread::CmsisRtos2Thread(const char* threadName, size_t maxQueueSize, 
     m_stackSize.store(STACK_SIZE);   // what CreateThread() asks for
 
 #if defined(DMQ_DATABUS_TOOLS)
-    m_statMutex = osMutexNew(NULL);
+    // NULL before osKernelInitialize() (a Thread at file scope): created
+    // again in CreateThread() then
+    m_statMutex = osMutexNew(&s_statMutexAttr);
 #endif
 }
 
@@ -205,6 +236,20 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
                 return false;
             }
         }
+
+#if defined(DMQ_DATABUS_TOOLS)
+        // The stats mutex, if the constructor ran before osKernelInitialize()
+        // (a Thread at file scope). Kept, like the exit semaphore.
+        if (m_statMutex == NULL) {
+            m_statMutex = osMutexNew(&s_statMutexAttr);
+            if (m_statMutex == NULL) {
+                DMQ_LOG_ERR("Thread", "\'%s\' failed to create its stats mutex", THREAD_NAME.c_str());
+                m_watchdogTimeout.store(0);
+                m_startGate.OnCreateFailed();
+                return false;
+            }
+        }
+#endif
 
         // 2. Create Message Queue
         if (!m_queue.Create(m_queueSize)) {
@@ -556,10 +601,10 @@ bool CmsisRtos2Thread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
-    osMutexAcquire(m_statMutex, osWaitForever);
+    const bool statLocked = StatLock(m_statMutex);
     if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
     if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
-    osMutexRelease(m_statMutex);
+    StatUnlock(m_statMutex, statLocked);
 #endif
 
     return true;
@@ -679,8 +724,13 @@ void CmsisRtos2Thread::Run()
     // osThreadNew() returns m_thread only after this thread may already be
     // running; wait for CreateThread() so the start handler can use it.
     const bool startSync = m_startSync;
-    if (startSync)
-        osThreadFlagsWait(START_FLAG, osFlagsWaitAny, osWaitForever);
+    if (startSync) {
+        // An error result has osFlagsError set; a wait forever fails only
+        // on misuse
+        const uint32_t flags = osThreadFlagsWait(START_FLAG, osFlagsWaitAny, osWaitForever);
+        DMQ_ASSERT_TRUE((flags & osFlagsError) == 0);
+        (void)flags;
+    }
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
     // before the exit handler runs (and destroyed before exitGuard on a
@@ -775,13 +825,13 @@ void CmsisRtos2Thread::Run()
                 // Update latency stats before invoking
                 const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
-                    osMutexAcquire(m_statMutex, osWaitForever);
+                    const bool statLocked = StatLock(m_statMutex);
                     m_latencyTotalWindow += latency;
                     m_latencyCountWindow++;
                     if (latency > m_latencyMaxWindow) m_latencyMaxWindow = latency;
                     if (latency > m_latencyMaxAll) m_latencyMaxAll = latency;
                     m_dispatchCountAll++;
-                    osMutexRelease(m_statMutex);
+                    StatUnlock(m_statMutex, statLocked);
                 }
             #endif
 
@@ -831,12 +881,12 @@ void CmsisRtos2Thread::Run()
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
-                    osMutexAcquire(m_statMutex, osWaitForever);
+                    const bool statLocked = StatLock(m_statMutex);
                     m_invokeTotalWindow += invokeTime;
                     m_invokeCountWindow++;
                     if (invokeTime > m_invokeMaxWindow) m_invokeMaxWindow = invokeTime;
                     if (invokeTime > m_invokeMaxAll) m_invokeMaxAll = invokeTime;
-                    osMutexRelease(m_statMutex);
+                    StatUnlock(m_statMutex, statLocked);
                 }
 #endif
             }
@@ -900,7 +950,7 @@ uint32_t CmsisRtos2Thread::GetStackFreeMin()
 //----------------------------------------------------------------------------
 CmsisRtos2Thread::ThreadStats CmsisRtos2Thread::SnapshotStats()
 {
-    osMutexAcquire(m_statMutex, osWaitForever);
+    const bool statLocked = StatLock(m_statMutex);
     ThreadStats stats;
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;
@@ -941,7 +991,7 @@ CmsisRtos2Thread::ThreadStats CmsisRtos2Thread::SnapshotStats()
     m_invokeCountWindow = 0;
     m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
-    osMutexRelease(m_statMutex);
+    StatUnlock(m_statMutex, statLocked);
     return stats;
 }
 #endif

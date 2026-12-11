@@ -18,6 +18,21 @@ namespace dmq::os {
 using namespace dmq;
 using namespace dmq::util;
 
+// Takes a semaphore with no timeout. With INCLUDE_vTaskSuspend, portMAX_DELAY
+// waits forever, so a failure is misuse (an ISR, a bad handle) and faults;
+// without it portMAX_DELAY is finite, so it waits again until taken.
+static void TakeForever(SemaphoreHandle_t sem)
+{
+#if (INCLUDE_vTaskSuspend == 1)
+    const BaseType_t taken = xSemaphoreTake(sem, portMAX_DELAY);
+    DMQ_ASSERT_TRUE(taken == pdTRUE);
+    (void)taken;
+#else
+    while (xSemaphoreTake(sem, portMAX_DELAY) != pdTRUE) {
+    }
+#endif
+}
+
 //----------------------------------------------------------------------------
 // Thread Constructor
 //----------------------------------------------------------------------------
@@ -377,7 +392,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // m_thread is now stored: let Run() proceed to the start handler (see Run()),
         // then wait for it to complete.
         xTaskNotifyGive(m_thread);
-        xSemaphoreTake(m_startSem, portMAX_DELAY);
+        TakeForever(m_startSem);
     }
     return true;
 }
@@ -446,7 +461,8 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
             }
 
             if (m_exitSem) {
-                xSemaphoreTake(m_exitSem, portMAX_DELAY);
+                // Returning early would delete a task still running
+                TakeForever(m_exitSem);
             }
 
             // A static task doesn't delete itself (it runs on m_tcb): delete

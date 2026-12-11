@@ -25,12 +25,16 @@
 
 namespace dmq::os {
 
-    /// @brief Key for RegistryCurrentThread: the calling thread's control block.
-    /// @TODO: Return 0 inside an ISR if your target can detect it (e.g. read IPSR on
-    /// ARM Cortex-M). tx_thread_identify() returns the interrupted thread there, so
-    /// dmq::ThisThread::GetCurrent() from an ISR returns that thread's IThread
-    /// instead of nullptr. See docs/PORTING.md, "Current Thread".
+    /// @brief Key for RegistryCurrentThread: the calling thread's control
+    /// block, or 0 in an ISR (and during tx_application_define()).
+    /// tx_thread_identify() returns the interrupted thread inside an ISR, so
+    /// dmq::ThisThread::GetCurrent() from an ISR returned that thread's
+    /// IThread instead of nullptr; the kernel's system state tells them apart
+    /// (detail::ThreadXSystemState(), on every ThreadX port). See
+    /// docs/PORTING.md, "Current Thread".
     inline uintptr_t ThreadXCurrentThreadKey() {
+        if (detail::ThreadXSystemState() != 0)
+            return 0;
         return reinterpret_cast<uintptr_t>(tx_thread_identify());
     }
 

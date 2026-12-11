@@ -77,8 +77,12 @@ namespace dmq::os {
         CmsisRtos2CriticalSection() = default;
 
         void lock() {
-            m_savedPrimask = __get_PRIMASK();
+            // Saved to a local, and to the member only once masked: an ISR
+            // that takes the same instance between the read and the mask
+            // can't overwrite what unlock() restores
+            const uint32_t prev = __get_PRIMASK();
             __disable_irq();
+            m_savedPrimask = prev;
         }
 
         void unlock() {

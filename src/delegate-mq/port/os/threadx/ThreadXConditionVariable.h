@@ -54,8 +54,11 @@ namespace dmq::os {
             while (!pred())
             {
                 lock.unlock();
-                // Wait indefinitely
-                tx_semaphore_get(&m_sem, TX_WAIT_FOREVER);
+                // Wait indefinitely. Fails only on misuse (an ISR, or
+                // initialization): the loop would spin
+                const UINT st = tx_semaphore_get(&m_sem, TX_WAIT_FOREVER);
+                DMQ_ASSERT_TRUE(st == TX_SUCCESS);
+                (void)st;
                 lock.lock();
             }
         }

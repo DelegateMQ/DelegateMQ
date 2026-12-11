@@ -48,12 +48,25 @@ NuttXThread::NuttXThread(const char* threadName, size_t maxQueueSize, FullPolicy
 {
     m_priority = dmq::NUTTX_THREAD_PRIORITY; // Default SCHED_FIFO priority (typically 1-255), DMQ_NUTTX_THREAD_PRIORITY
 
-    DMQ_ASSERT_TRUE(sem_init(&m_exitSem, 0, 0) == 0);
-    DMQ_ASSERT_TRUE(sem_init(&m_goSem, 0, 0) == 0);
-    DMQ_ASSERT_TRUE(sem_init(&m_startSem, 0, 0) == 0);
+    const int errExit = sem_init(&m_exitSem, 0, 0);
+    DMQ_ASSERT_TRUE(errExit == 0);
+    const int errGo = sem_init(&m_goSem, 0, 0);
+    DMQ_ASSERT_TRUE(errGo == 0);
+    const int errStart = sem_init(&m_startSem, 0, 0);
+    DMQ_ASSERT_TRUE(errStart == 0);
+    (void)errExit; (void)errGo; (void)errStart;
+#if defined(CONFIG_PRIORITY_INHERITANCE)
+    // Signaling semaphores: no priority inheritance (NuttX 12's default
+    // already; older releases defaulted to inheritance)
+    sem_setprotocol(&m_exitSem, SEM_PRIO_NONE);
+    sem_setprotocol(&m_goSem, SEM_PRIO_NONE);
+    sem_setprotocol(&m_startSem, SEM_PRIO_NONE);
+#endif
 
 #if defined(DMQ_DATABUS_TOOLS)
-    DMQ_ASSERT_TRUE(pthread_mutex_init(&m_statMutex, nullptr) == 0);
+    const int errStat = pthread_mutex_init(&m_statMutex, nullptr);
+    DMQ_ASSERT_TRUE(errStat == 0);
+    (void)errStat;
 #endif
 }
 
@@ -182,7 +195,11 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // higher priority) thread may already be running: release Run() to the
         // start handler now, then wait for it to complete.
         sem_post(&m_goSem);
-        sem_wait(&m_startSem);
+        // Resumes after a signal (EINTR): returning early would let the start
+        // handler run after CreateThread() returned
+        const bool started = detail::NuttXSemWait(&m_startSem);
+        DMQ_ASSERT_TRUE(started);
+        (void)started;
 
         m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
 
@@ -286,8 +303,12 @@ void NuttXThread::ExitThread(ExitPolicy policy)
                 }
             }
 
-            // Wait for thread to actually finish before joining.
-            sem_wait(&m_exitSem);
+            // Wait for thread to actually finish before joining. Resumes after
+            // a signal (EINTR), which used to return before the thread had
+            // finished
+            const bool exited = detail::NuttXSemWait(&m_exitSem);
+            DMQ_ASSERT_TRUE(exited);
+            (void)exited;
         }
 
         // pthread_join() blocks until the kernel has fully torn the thread
@@ -297,7 +318,12 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         // in the deferred self-exit case: the thread has already returned or
         // is in the process of returning on its own, so this either returns
         // immediately or waits only as long as that natural teardown takes.
-        pthread_join(m_thread, nullptr);
+        // Fails only on misuse (a bad handle, or a join from the thread
+        // itself, which the self-exit path rules out): the queue below must
+        // not go while the thread may still use it
+        const int joined = pthread_join(m_thread, nullptr);
+        DMQ_ASSERT_TRUE(joined == 0);
+        (void)joined;
 
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
@@ -467,7 +493,7 @@ bool NuttXThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #if defined(DMQ_DATABUS_TOOLS)
     // Update monitoring stats
     {
-        pthread_mutex_lock(&m_statMutex);
+        { const int st = pthread_mutex_lock(&m_statMutex); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse
         if (depth > m_queueDepthMaxWindow) m_queueDepthMaxWindow = depth;
         if (depth > m_queueDepthMaxAll) m_queueDepthMaxAll = depth;
         pthread_mutex_unlock(&m_statMutex);
@@ -578,8 +604,11 @@ void NuttXThread::Run()
     ThreadExitGuard exitGuard(m_exitHandler);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
-    // Wait for CreateThread() to store m_thread (see CreateThread())
-    sem_wait(&m_goSem);
+    // Wait for CreateThread() to store m_thread (see CreateThread()), resuming
+    // after a signal (EINTR)
+    const bool released = detail::NuttXSemWait(&m_goSem);
+    DMQ_ASSERT_TRUE(released);
+    (void)released;
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
     // before the exit handler runs (and destroyed before exitGuard on a
@@ -668,7 +697,7 @@ void NuttXThread::Run()
                 // Update latency stats before invoking
                 const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
-                    pthread_mutex_lock(&m_statMutex);
+                    { const int st = pthread_mutex_lock(&m_statMutex); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse
                     m_latencyTotalWindow += latency;
                     m_latencyCountWindow++;
                     if (latency > m_latencyMaxWindow) m_latencyMaxWindow = latency;
@@ -724,7 +753,7 @@ void NuttXThread::Run()
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
-                    pthread_mutex_lock(&m_statMutex);
+                    { const int st = pthread_mutex_lock(&m_statMutex); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse
                     m_invokeTotalWindow += invokeTime;
                     m_invokeCountWindow++;
                     if (invokeTime > m_invokeMaxWindow) m_invokeMaxWindow = invokeTime;
@@ -765,7 +794,7 @@ void NuttXThread::Run()
 //----------------------------------------------------------------------------
 NuttXThread::ThreadStats NuttXThread::SnapshotStats()
 {
-    pthread_mutex_lock(&m_statMutex);
+    { const int st = pthread_mutex_lock(&m_statMutex); DMQ_ASSERT_TRUE(st == 0); (void)st; }  // Fails only on misuse
     ThreadStats stats;
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;

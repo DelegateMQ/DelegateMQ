@@ -24,13 +24,26 @@
 /// monotonic counter) since POSIX message queues live in a global,
 /// filesystem-like namespace -- two dmq::os::Thread instances must never
 /// collide on the same name. Destroy() closes and unlinks it.
+///
+/// A receive waits on a doorbell semaphore, not on the mqueue: Send() posts
+/// it after each message, Receive() takes it before each one. POSIX
+/// mq_timedreceive() takes a CLOCK_REALTIME deadline, so setting the wall
+/// clock (an RTC sync, NTP) stretched the worker's timed wait and its
+/// watchdog heartbeat stopped; sem_clockwait() on CLOCK_MONOTONIC doesn't.
+/// One consumer (the thread, or DrainAndDelete() once it has stopped), so a
+/// taken doorbell always has a message behind it. A timed Send() (a
+/// FullPolicy::TIMEOUT dispatch on a full queue) still uses
+/// mq_timedsend()'s CLOCK_REALTIME deadline: POSIX has no monotonic form.
 
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include <mqueue.h>
 #include <fcntl.h>
 #include <time.h>
-#include "NuttXTime.h"
+#include <semaphore.h>
+#include <errno.h>
+#include <limits.h>
+#include "NuttXSemWait.h"
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
@@ -65,16 +78,31 @@ public:
                       static_cast<unsigned>(getpid()),
                       static_cast<unsigned>(dmq::detail::LockedAdd<NuttXDelegateQueue>(s_counter, 1u)));
 
+        // The doorbell counts the queued messages
+        DMQ_ASSERT_TRUE(capacity <= static_cast<size_t>(SEM_VALUE_MAX));
+
         struct mq_attr attr;
         std::memset(&attr, 0, sizeof(attr));
         attr.mq_maxmsg = static_cast<long>(capacity);
         attr.mq_msgsize = static_cast<long>(sizeof(ThreadMsg*));
 
         m_mqd = mq_open(m_name, O_CREAT | O_RDWR, 0600, &attr);
-        if (m_mqd != INVALID_MQD) {
-            mq_unlink(m_name);
+        if (m_mqd == INVALID_MQD)
+            return false;
+        mq_unlink(m_name);
+        if (sem_init(&m_doorbell, 0, 0) != 0) {
+            mq_close(m_mqd);
+            m_mqd = INVALID_MQD;
+            return false;
         }
-        return m_mqd != INVALID_MQD;
+#if defined(CONFIG_PRIORITY_INHERITANCE)
+        // A signaling semaphore (posted by senders, taken by the worker):
+        // no priority inheritance, which would record the worker as a holder
+        // on every message. NuttX 12's default already; older releases
+        // defaulted to inheritance.
+        sem_setprotocol(&m_doorbell, SEM_PRIO_NONE);
+#endif
+        return true;
     }
 
     bool IsCreated() const { return m_mqd != INVALID_MQD; }
@@ -90,13 +118,25 @@ public:
         unsigned prio = highPriority ? 1u : 0u;
         const char* data = reinterpret_cast<const char*>(&msg);
 
-        if (timeout == WAIT_FOREVER)
-            return mq_send(m_mqd, data, sizeof(msg), prio) == 0;
-
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        AddDuration(ts, timeout);
-        return mq_timedsend(m_mqd, data, sizeof(msg), prio, &ts) == 0;
+        int r;
+        if (timeout == WAIT_FOREVER) {
+            // A signal (EINTR) ends the wait without sending: send again
+            while ((r = mq_send(m_mqd, data, sizeof(msg), prio)) != 0 && errno == EINTR) {
+            }
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            AddDuration(ts, timeout);
+            while ((r = mq_timedsend(m_mqd, data, sizeof(msg), prio, &ts)) != 0 && errno == EINTR) {
+            }
+        }
+        if (r != 0)
+            return false;
+        // Ring after the message is in: a taken doorbell has one behind it.
+        // Can't fail on a valid semaphore short of an overflow, which
+        // Create()'s capacity check rules out.
+        { const int rung = sem_post(&m_doorbell); DMQ_ASSERT_TRUE(rung == 0); (void)rung; }
+        return true;
     }
 
     /// Receive a message pointer, blocking up to 'timeout'. The
@@ -105,25 +145,27 @@ public:
     /// @return the message, or nullptr on timeout.
     ThreadMsg* Receive(dmq::Duration timeout)
     {
+        // Wait for the doorbell on CLOCK_MONOTONIC, resuming after a signal
+        // (see the file comment)
+        const bool rung = (timeout == WAIT_FOREVER)
+            ? detail::NuttXSemWait(&m_doorbell)
+            : detail::NuttXSemWaitFor(&m_doorbell, timeout) == 0;
+        if (!rung)
+            return nullptr;
+
+        // A message is waiting, so this doesn't block
         char buf[sizeof(ThreadMsg*)];
         unsigned prio = 0;
         ssize_t n;
-
-        if (timeout == WAIT_FOREVER) {
-            n = mq_receive(m_mqd, buf, sizeof(buf), &prio);
-        } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            AddDuration(ts, timeout);
-            n = mq_timedreceive(m_mqd, buf, sizeof(buf), &prio, &ts);
+        while ((n = mq_receive(m_mqd, buf, sizeof(buf), &prio)) < 0 && errno == EINTR) {
         }
-
-        if (n == static_cast<ssize_t>(sizeof(ThreadMsg*))) {
-            ThreadMsg* msg = nullptr;
+        // Failing here would lose a message a sender may be waiting on
+        const bool received = (n == static_cast<ssize_t>(sizeof(ThreadMsg*)));
+        DMQ_ASSERT_TRUE(received);
+        ThreadMsg* msg = nullptr;
+        if (received)
             std::memcpy(&msg, buf, sizeof(msg));
-            return msg;
-        }
-        return nullptr;
+        return msg;
     }
 
     /// Current number of messages waiting in the queue.
@@ -161,6 +203,7 @@ public:
         if (m_mqd != INVALID_MQD) {
             mq_close(m_mqd);
             mq_unlink(m_name);
+            sem_destroy(&m_doorbell);
             m_mqd = INVALID_MQD;
         }
     }
@@ -180,6 +223,7 @@ private:
     }
 
     mqd_t m_mqd = INVALID_MQD;
+    sem_t m_doorbell;               // One count per message queued (valid while m_mqd is)
     char m_name[32] = {0};
 };
 

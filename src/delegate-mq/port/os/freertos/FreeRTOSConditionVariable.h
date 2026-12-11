@@ -54,7 +54,7 @@ namespace dmq::os {
         {
             if (!m_sem) return;
 
-#if defined(_WIN32) || defined(WIN32) || defined(__linux__)
+#if defined(DMQ_FREERTOS_SIMULATOR)
             // Simulator Ports (Windows/Linux): 
             // "Interrupts" are simulated. The hardware ISR check 
             // often does not exist. Standard API is safe here.

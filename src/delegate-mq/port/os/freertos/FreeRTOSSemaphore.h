@@ -111,7 +111,7 @@ namespace dmq::os {
         bool Signal() {
             if (!m_sem)
                 return false;
-#if defined(_WIN32) || defined(WIN32) || defined(__linux__)
+#if defined(DMQ_FREERTOS_SIMULATOR)
             // Simulator ports (Windows/Linux): no hardware interrupt to detect
             return xSemaphoreGive(m_sem) == pdTRUE;
 #else
