@@ -263,6 +263,16 @@ class CheckRulesFiles(unittest.TestCase):
                                cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(p.returncode, 2, arg)
 
+    def test_header_doc(self):
+        sys.path.insert(0, str(HERE))
+        import check_rules
+        findings = []
+        check_rules.check_header_doc("x.h", "#ifndef X_H\n#define X_H\n// x.h\n#endif\n", findings)
+        self.assertEqual([f[2] for f in findings], ["header-doc"])
+        findings = []
+        check_rules.check_header_doc("x.h", "#ifndef X_H\n#define X_H\n/// @file x.h\n#endif\n", findings)
+        self.assertEqual(findings, [])
+
 
 if __name__ == "__main__":
     os.chdir(ROOT)

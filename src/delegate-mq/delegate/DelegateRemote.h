@@ -1,11 +1,10 @@
 #ifndef DMQ_DELEGATE_REMOTE_H
 #define DMQ_DELEGATE_REMOTE_H
 
-// DelegateRemote.h
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, Aug 2025.
-
-/// @file
+/// @file DelegateRemote.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, Aug 2025.
+///
 /// @brief Delegate "`Remote`" series of classes used to invoke a function remotely 
 /// (i.e. different CPU, different process, etc...). 
 /// 
@@ -670,11 +669,11 @@ public:
         return true;
     }
 
-    ///@brief Get the remote identifier.
-    // @return The remote identifier.
+    /// @brief Get the remote identifier.
+    /// @return The remote identifier.
     DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
 
-    ///@brief Set the remote identifier.
+    /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
     void SetRemoteId(DelegateRemoteId id) noexcept { m_state.SetRemoteId(id); }
 
@@ -1128,11 +1127,11 @@ public:
         return true;
     }
 
-    ///@brief Get the remote identifier.
-    // @return The remote identifier.
+    /// @brief Get the remote identifier.
+    /// @return The remote identifier.
     DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
 
-    ///@brief Set the remote identifier.
+    /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
     void SetRemoteId(DelegateRemoteId id) noexcept { m_state.SetRemoteId(id); }
 
@@ -1526,11 +1525,11 @@ public:
         return true;
     }
 
-    ///@brief Get the remote identifier.
-    // @return The remote identifier.
+    /// @brief Get the remote identifier.
+    /// @return The remote identifier.
     DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
 
-    ///@brief Set the remote identifier.
+    /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
     void SetRemoteId(DelegateRemoteId id) noexcept { m_state.SetRemoteId(id); }
 

@@ -265,12 +265,23 @@ def check_cpp_layout(rel, text, unity_text, findings):
                          "every library .cpp is listed in src/DelegateMQ.cpp"))
 
 
+def check_header_doc(rel, text, findings):
+    """Every library header opens with a Doxygen file comment (`/// @file`), so
+    the generated reference lists it and a reader sees what it's for. Raw text:
+    the other rules strip comments."""
+    if not re.search(r"(?m)^\s*///\s*@file\b", text):
+        findings.append((rel, 1, "header-doc",
+                         "a library header has a /// @file comment with a /// @brief after its "
+                         "include guard (skill dmq-library, 'Doc Comments')"))
+
+
 def main():
     if "--list" in sys.argv:
         for r in RULES:
             print(f"{r.name:18} {r.message}")
         print(f"{'cpp-guard':18} library .cpp files compile to nothing unless selected")
         print(f"{'cpp-unity':18} library .cpp files are listed in src/DelegateMQ.cpp")
+        print(f"{'header-doc':18} library headers have a /// @file comment")
         return 0
 
     with open(UNITY, encoding="utf-8") as f:
@@ -325,6 +336,8 @@ def main():
         check_bare_includes(rel, text, lib_files, findings)
         if rel.endswith(".cpp"):
             check_cpp_layout(rel, text, unity_text, findings)
+        elif rel.endswith((".h", ".hpp")):
+            check_header_doc(rel, text, findings)
 
     counts = {}
     for rel, _, rule, _ in findings:

@@ -1,6 +1,13 @@
 #ifndef DMQ_PARTICIPANT_H
 #define DMQ_PARTICIPANT_H
 
+/// @file Participant.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Participant: a remote node on the DataBus, with its transport and a remote channel per topic
+/// signature.
+
 #include "delegate-mq/delegate/DelegateRemote.h"
 #include "delegate-mq/delegate/DelegateAsync.h"
 #include "delegate-mq/delegate/DelegateOpt.h"
@@ -19,11 +26,11 @@ namespace dmq::databus {
 
 namespace detail { class ServiceLinkState; }
 
-// A Participant represents a remote node in the DataBus network.
-// It manages the transport and the remote channels for different signatures.
-//
-// LIFETIME NOTE: This class assumes that the ITransport object passed to the constructor 
-// will outlive the Participant instance.
+/// A Participant represents a remote node in the DataBus network.
+/// It manages the transport and the remote channels for different signatures.
+///
+/// LIFETIME NOTE: This class assumes that the ITransport object passed to the constructor 
+/// will outlive the Participant instance.
 class Participant {
     XALLOCATOR
     friend class DataBus;
@@ -31,15 +38,15 @@ class Participant {
 public:
     Participant(dmq::transport::ITransport& transport) : m_transport(&transport) {}
 
-    // Set a thread to serialize all outgoing sends.
-    // When set, Send() posts the channel invocation to this thread rather than
-    // executing inline on the caller's thread. This provides two benefits:
-    //   1. Thread safety: concurrent Publish() calls from multiple threads are
-    //      safe — each send is queued rather than racing on the shared stream.
-    //   2. Non-blocking callers: blocking I/O in the transport cannot stall
-    //      unrelated publishing threads.
-    // Without a send thread, concurrent calls to Send() for the same remote ID
-    // are a data race on the channel's internal stream buffer.
+    /// Set a thread to serialize all outgoing sends.
+    /// When set, Send() posts the channel invocation to this thread rather than
+    /// executing inline on the caller's thread. This provides two benefits:
+    ///   1. Thread safety: concurrent Publish() calls from multiple threads are
+    ///      safe — each send is queued rather than racing on the shared stream.
+    ///   2. Non-blocking callers: blocking I/O in the transport cannot stall
+    ///      unrelated publishing threads.
+    /// Without a send thread, concurrent calls to Send() for the same remote ID
+    /// are a data race on the channel's internal stream buffer.
     void SetSendThread(dmq::IThread* thread) { m_sendThread = thread; }
 
     /// @brief How long a received sequence number counts toward duplicate
@@ -93,7 +100,7 @@ private:
     }
 public:
 
-    // Subscribe to technical errors (serialization/dispatch) for this participant.
+    /// Subscribe to technical errors (serialization/dispatch) for this participant.
     [[nodiscard]] dmq::ScopedConnection SubscribeError(std::function<void(const dmq::xstring&, dmq::DelegateError)> func) {
         return m_errorSignal.Connect(dmq::MakeDelegate(std::move(func)));
     }
@@ -104,14 +111,14 @@ public:
         m_stopping.store(stopping, std::memory_order_release);
     }
 
-    // Process incoming data from the transport.
-    // Must not be called concurrently — m_receiveMutex serializes the transport read.
-    // Blocks for up to the transport's receive timeout when nothing arrives: for a
-    // UDP SUB socket, DMQ_UDP_SUB_RECV_TIMEOUT_MS (2 s by default). A thread that
-    // calls this between other work (from a timer, a polling loop) needs a short
-    // timeout: call the transport's SetRecvTimeout() (e.g. 1-2 ms) after Create().
-    // @return The result code from ITransport::Receive (0 on message,
-    //         ITransport::RECEIVE_NO_DATA when idle, < 0 on transport error).
+    /// Process incoming data from the transport.
+    /// Must not be called concurrently — m_receiveMutex serializes the transport read.
+    /// Blocks for up to the transport's receive timeout when nothing arrives: for a
+    /// UDP SUB socket, DMQ_UDP_SUB_RECV_TIMEOUT_MS (2 s by default). A thread that
+    /// calls this between other work (from a timer, a polling loop) needs a short
+    /// timeout: call the transport's SetRecvTimeout() (e.g. 1-2 ms) after Create().
+    /// @return The result code from ITransport::Receive (0 on message,
+    ///         ITransport::RECEIVE_NO_DATA when idle, < 0 on transport error).
     int ProcessIncoming() {
         dmq::transport::DmqHeader header;
         // Views the transport's receive buffer: valid until its next Receive(),
@@ -188,9 +195,9 @@ public:
         return result;
     }
 
-    // Send data for a topic.
-    // If a send thread was set via SetSendThread(), the channel invocation is
-    // dispatched asynchronously to that thread. Otherwise it executes inline.
+    /// Send data for a topic.
+    /// If a send thread was set via SetSendThread(), the channel invocation is
+    /// dispatched asynchronously to that thread. Otherwise it executes inline.
     template <typename T>
     bool DispatchIfInterested(const dmq::xstring& topic, const T& data, dmq::ISerializer<void(T)>* serializer) {
         std::shared_ptr<dmq::RemoteChannel<void(T)>> channel;
@@ -330,7 +337,7 @@ private:
         m_channelTypes.erase(remoteId);
     }
 
-    // Get the remote ID for a topic.
+    /// Get the remote ID for a topic.
     bool GetRemoteId(const dmq::xstring& topic, dmq::DelegateRemoteId& remoteId) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         auto it = m_topicToRemoteId.find(topic);
@@ -341,7 +348,7 @@ private:
         return false;
     }
 
-    // Get the topic name for a remote ID (error path only — linear scan is fine).
+    /// Get the topic name for a remote ID (error path only — linear scan is fine).
     bool GetTopicName(dmq::DelegateRemoteId remoteId, dmq::xstring& topic) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         for (auto& [t, id] : m_topicToRemoteId) {

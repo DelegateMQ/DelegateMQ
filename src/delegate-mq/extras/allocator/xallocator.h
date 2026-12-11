@@ -1,20 +1,25 @@
 #ifndef DMQ_XALLOCATOR_H
 #define DMQ_XALLOCATOR_H
 
+/// @file xallocator.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// @see https://github.com/endurodave/xallocator
+/// David Lafreniere, 2024.
+///
+/// @brief Fixed-block replacements for malloc, free and realloc (xmalloc, xfree, xrealloc), callable
+/// from C and C++, and the XALLOCATOR macro that routes a class's new and delete to them.
+
 #include <cstdint>
 #include <stddef.h>
 #include <atomic>
 
-// @see https://github.com/endurodave/xallocator
-// David Lafreniere
-
 #ifdef __cplusplus
 #include "delegate-mq/delegate/DelegateSelect.h"
-// Define AUTOMATIC_XALLOCATOR_INIT_DESTROY to automatically call xalloc_init() and
-// xalloc_destroy() when using xallocator in C++ projects. On embedded systems that
-// never exit, you can save 1-byte of RAM storage per translation unit by undefining
-// AUTOMATIC_XALLOCATOR_INIT_DESTROY and calling xalloc_init() manually before the OS
-// starts. 
+/// Define AUTOMATIC_XALLOCATOR_INIT_DESTROY to automatically call xalloc_init() and
+/// xalloc_destroy() when using xallocator in C++ projects. On embedded systems that
+/// never exit, you can save 1-byte of RAM storage per translation unit by undefining
+/// AUTOMATIC_XALLOCATOR_INIT_DESTROY and calling xalloc_init() manually before the OS
+/// starts. 
 #define AUTOMATIC_XALLOCATOR_INIT_DESTROY 
 #ifdef AUTOMATIC_XALLOCATOR_INIT_DESTROY
 /// If a C++ translation unit, create a static instance of XallocInitDestroy. Any C++
@@ -124,13 +129,16 @@ typedef struct
 /// copies counters under the allocator's lock.
 /// @param[out] stats room for maxPools entries; dmq::XALLOC_MAX_POOLS
 /// (DelegateOpt.h) holds every pool
+/// @param[in] maxPools the number of entries stats has room for
 /// @return the number of entries filled
 size_t xalloc_get_pool_stats(XallocPoolStats* stats, size_t maxPools);
 
 /// Print (printf), for each block size used so far, the most blocks in use at
 /// once, as DelegateMQConfig.h lines for static pools:
+/// @code
 ///   #define DMQ_XALLOCATOR_STATIC_POOLS
 ///   #define DMQ_XALLOC_POOL_64     12
+/// @endcode
 /// Run the application under its heaviest load, call this, then add headroom
 /// to the numbers and build with them: every block then comes from static
 /// memory, and the heap is never used. A full pool faults.

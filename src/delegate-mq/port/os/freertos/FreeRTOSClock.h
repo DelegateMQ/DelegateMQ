@@ -1,6 +1,13 @@
 #ifndef FREERTOS_CLOCK_H
 #define FREERTOS_CLOCK_H
 
+/// @file FreeRTOSClock.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Clock for FreeRTOS: milliseconds from the tick count (esp_timer on ESP-IDF), also from
+/// an interrupt.
+
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
 #include "delegate-mq/port/os/common/SysTickInterpolation.h"

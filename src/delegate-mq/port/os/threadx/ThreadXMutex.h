@@ -1,6 +1,12 @@
 #ifndef THREADX_MUTEX_H
 #define THREADX_MUTEX_H
 
+/// @file ThreadXMutex.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Mutex and dmq::RecursiveMutex for ThreadX, over TX_MUTEX (recursive by design).
+
 #include "tx_api.h"
 
 namespace dmq::os {

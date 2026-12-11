@@ -1,10 +1,10 @@
 #ifndef DMQ_XNEW_H
 #define DMQ_XNEW_H
 
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, 2026.
-
 /// @file xnew.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief Fixed-block pool equivalents of operator new / delete.
 ///
 /// @details

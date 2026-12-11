@@ -1,6 +1,13 @@
 #ifndef DMQ_TIMER_H
 #define DMQ_TIMER_H
 
+/// @file Timer.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2020.
+///
+/// @brief Timer: thread-safe one-shot and periodic timers whose callbacks run on the thread that calls
+/// Timer::ProcessTimers().
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/Signal.h"
 #include <atomic>

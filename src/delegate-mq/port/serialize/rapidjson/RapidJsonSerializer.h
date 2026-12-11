@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 ///
-/// Serialize callable argument data using RapidJSON for transport
+/// @brief Serialize callable argument data using RapidJSON for transport
 /// to a remote. JSON is text, so endianness doesn't apply.
 ///
 /// Each argument type provides:

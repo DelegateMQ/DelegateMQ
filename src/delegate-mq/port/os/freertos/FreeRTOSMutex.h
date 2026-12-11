@@ -1,6 +1,13 @@
 #ifndef FREERTOS_MUTEX_H
 #define FREERTOS_MUTEX_H
 
+/// @file FreeRTOSMutex.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Mutex and dmq::RecursiveMutex for FreeRTOS, over FreeRTOS mutexes (no heap with
+/// configSUPPORT_STATIC_ALLOCATION).
+
 #include "FreeRTOSHeaders.h"
 
 // With configSUPPORT_STATIC_ALLOCATION == 1 each mutex lives inside its

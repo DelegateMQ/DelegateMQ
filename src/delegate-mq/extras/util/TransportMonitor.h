@@ -1,6 +1,13 @@
 #ifndef DMQ_TRANSPORT_MONITOR_H
 #define DMQ_TRANSPORT_MONITOR_H
 
+/// @file TransportMonitor.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2025.
+///
+/// @brief TransportMonitor: tracks sent remote messages by sequence number and reports each one's ACK
+/// or timeout.
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/Signal.h"
 #include "delegate-mq/port/transport/common/ITransportMonitor.h"
@@ -68,8 +75,8 @@ public:
     }
 
     /// Add a sequence number
-    /// param[in] seqNum - the delegate message sequence number
-    /// param[in] remoteId - the remote ID
+    /// @param[in] seqNum - the delegate message sequence number
+    /// @param[in] remoteId - the remote ID
     /// @return true if added; false otherwise.
     virtual bool Add(uint16_t seqNum, dmq::DelegateRemoteId remoteId) override
     {
@@ -112,8 +119,8 @@ public:
 
     /// Remove a sequence number. Invokes SendStatusCb callback to notify 
     /// registered client of removal.
-    /// param[in] seqNum - the delegate message sequence number
-    /// param[in] remoteId - the remote ID (default 0 for backwards compatibility, but strongly recommended)
+    /// @param[in] seqNum - the delegate message sequence number
+    /// @param[in] remoteId - the remote ID (default 0 for backwards compatibility, but strongly recommended)
     virtual void Remove(uint16_t seqNum, dmq::DelegateRemoteId remoteId = 0)
     {
         bool found = false;

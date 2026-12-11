@@ -1,6 +1,12 @@
 #ifndef ZEPHYR_CLOCK_H
 #define ZEPHYR_CLOCK_H
 
+/// @file ZephyrClock.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Clock for Zephyr: milliseconds from k_uptime_get().
+
 #include <zephyr/kernel.h>
 #include <chrono>
 

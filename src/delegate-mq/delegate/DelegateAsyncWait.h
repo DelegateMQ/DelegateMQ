@@ -4,11 +4,10 @@
 #include "DelegateOpt.h"
 #ifdef DMQ_HAS_SEMAPHORE
 
-// DelegateAsyncWait.h
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, Aug 2020.
-
-/// @file
+/// @file DelegateAsyncWait.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, Aug 2020.
+///
 /// @brief Delegate "`AsyncWait`" series of classes used to invoke a function asynchronously and
 /// block waiting for completion by the target thread. 
 /// 
@@ -580,8 +579,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -1017,8 +1016,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -1371,8 +1370,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -1727,8 +1726,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority

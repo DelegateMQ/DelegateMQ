@@ -1,6 +1,12 @@
 #ifndef CMSIS_RTOS2_MUTEX_H
 #define CMSIS_RTOS2_MUTEX_H
 
+/// @file CmsisRtos2Mutex.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Mutex and dmq::RecursiveMutex for CMSIS-RTOS2, over osMutex.
+
 #include "cmsis_os2.h"
 
 namespace dmq::os {

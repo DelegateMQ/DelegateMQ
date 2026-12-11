@@ -1,6 +1,13 @@
 #ifndef ITRANSPORT_H
 #define ITRANSPORT_H
 
+/// @file ITransport.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2025.
+///
+/// @brief ITransport: the interface every DelegateMQ transport implements to send and receive message
+/// bytes.
+
 #include "DmqHeader.h"
 #include "delegate-mq/delegate/DelegateOpt.h"
 

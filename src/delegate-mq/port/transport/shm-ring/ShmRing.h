@@ -25,7 +25,7 @@
 ///   has a data cache (the H755's M7) need the region marked non-cacheable (MPU).
 ///
 /// Include DelegateOpt.h (or ShmRingTransport.h) rather than this header alone
-/// where possible; it needs only <atomic> and <cstdint>.
+/// where possible; it needs only `<atomic>` and `<cstdint>`.
 
 #include <atomic>
 #include <cstddef>

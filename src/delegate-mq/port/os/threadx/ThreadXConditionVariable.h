@@ -1,6 +1,12 @@
 #ifndef THREADX_CONDITION_VARIABLE_H
 #define THREADX_CONDITION_VARIABLE_H
 
+/// @file ThreadXConditionVariable.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::ConditionVariable for ThreadX, over a counting semaphore, with ISR-safe notify.
+
 #include "tx_api.h"
 #include <chrono>
 

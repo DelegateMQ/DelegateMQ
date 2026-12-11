@@ -1,6 +1,12 @@
 #ifndef DMQ_XSTRING_H
 #define DMQ_XSTRING_H
 
+/// @file xstring.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2024.
+///
+/// @brief xstring: std::string that allocates from the fixed-block pool (stl_allocator).
+
 #include "stl_allocator.h"
 #include <string>
 

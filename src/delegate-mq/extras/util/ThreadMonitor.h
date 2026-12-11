@@ -1,6 +1,13 @@
 #ifndef THREAD_MONITOR_H
 #define THREAD_MONITOR_H
 
+/// @file ThreadMonitor.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief ThreadMonitor: publishes each thread's queue depth, dispatch latency and stack use on the
+/// DataBus (DMQ_DATABUS_TOOLS).
+
 #include "delegate-mq/DelegateMQ.h"
 
 // ThreadMonitor publishes per-thread stats gathered by Thread::SnapshotStats(),

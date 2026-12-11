@@ -1,6 +1,12 @@
 #ifndef LINUX_MULTICAST_TRANSPORT_H
 #define LINUX_MULTICAST_TRANSPORT_H
 
+/// @file MulticastTransport.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Linux multicast UDP transport: PUB sends to a multicast group, SUB joins it.
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"

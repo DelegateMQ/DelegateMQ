@@ -1,6 +1,12 @@
 #ifndef THREAD_MONITOR_SER_H
 #define THREAD_MONITOR_SER_H
 
+/// @file ThreadMonitorSer.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Serializer for ThreadStatsPacket, the message ThreadMonitor publishes.
+
 #include "ThreadMonitor.h"
 #include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 #include <cstdio>

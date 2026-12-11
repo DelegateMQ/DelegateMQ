@@ -1,6 +1,7 @@
 #ifndef LINUX_TCP_TRANSPORT_H
 #define LINUX_TCP_TRANSPORT_H
 
+/// @file LinuxTcpTransport.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 /// 

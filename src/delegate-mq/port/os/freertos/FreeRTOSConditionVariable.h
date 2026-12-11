@@ -1,6 +1,12 @@
 #ifndef FREERTOS_CONDITION_VARIABLE_H
 #define FREERTOS_CONDITION_VARIABLE_H
 
+/// @file FreeRTOSConditionVariable.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::ConditionVariable for FreeRTOS, over a binary semaphore, with ISR-safe notify.
+
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
 #include <chrono>

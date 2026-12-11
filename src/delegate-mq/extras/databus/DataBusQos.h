@@ -1,25 +1,32 @@
 #ifndef DMQ_DATABUSQOS_H
 #define DMQ_DATABUSQOS_H
 
+/// @file DataBusQos.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief QoS: the quality-of-service settings of a DataBus topic subscription (last value cache,
+/// lifespan, minimum separation).
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include <optional>
 
 namespace dmq::databus {
 
-// Quality of Service settings for a topic subscription.
+/// Quality of Service settings for a topic subscription.
 struct QoS {
-    // If true, new subscribers receive the last published value immediately on subscribe.
+    /// If true, new subscribers receive the last published value immediately on subscribe.
     bool lastValueCache = false;
 
-    // Maximum age of a cached LVC value. If the cached value is older than this duration
-    // when a new subscriber connects, it is considered stale and not delivered.
-    // Only meaningful when lastValueCache = true.
+    /// Maximum age of a cached LVC value. If the cached value is older than this duration
+    /// when a new subscriber connects, it is considered stale and not delivered.
+    /// Only meaningful when lastValueCache = true.
     std::optional<dmq::Duration> lifespan;
 
-    // Minimum time between deliveries to this subscriber. Publishes that arrive faster
-    // than this interval are silently dropped for this subscriber only. Other subscribers
-    // with a different (or no) minSeparation are unaffected.
-    // Mutually exclusive with DataBus::SubscribeLatest().
+    /// Minimum time between deliveries to this subscriber. Publishes that arrive faster
+    /// than this interval are silently dropped for this subscriber only. Other subscribers
+    /// with a different (or no) minSeparation are unaffected.
+    /// Mutually exclusive with DataBus::SubscribeLatest().
     std::optional<dmq::Duration> minSeparation;
 };
 

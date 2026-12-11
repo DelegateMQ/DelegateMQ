@@ -2,11 +2,11 @@
 #ifndef MQTT_TRANSPORT_H
 #define MQTT_TRANSPORT_H
 
-/// @file 
+/// @file MqttTransport.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 /// 
-/// Transport callable argument data to/from a remote using MQTT library. 
+/// @brief Transport callable argument data to/from a remote using MQTT library. 
 /// https://github.com/eclipse-paho/paho.mqtt.c
 ///
 /// Carries DelegateMQ binary frames between DelegateMQ apps on one MQTT topic.

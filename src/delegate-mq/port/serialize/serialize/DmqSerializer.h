@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 ///
-/// Serialize callable argument data using serialize class for transport
+/// @brief Serialize callable argument data using serialize class for transport
 /// to a remote. Endianness correctly handled by serialize class.
 ///
 /// Errors are reported through the ByteWriter/ByteReader state (and any exception from a

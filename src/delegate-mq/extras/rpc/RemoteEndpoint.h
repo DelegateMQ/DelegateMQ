@@ -1,6 +1,13 @@
 #ifndef REMOTE_ENDPOINT_H
 #define REMOTE_ENDPOINT_H
 
+/// @file RemoteEndpoint.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2025.
+///
+/// @brief RemoteEndpoint: a remote member-function delegate bundled with its transport and
+/// serialization buffer.
+
 #include "delegate-mq/delegate/DelegateRemote.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"

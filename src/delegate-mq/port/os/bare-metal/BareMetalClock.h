@@ -1,6 +1,13 @@
 #ifndef BARE_METAL_CLOCK_H
 #define BARE_METAL_CLOCK_H
 
+/// @file BareMetalClock.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Clock for bare metal: a std::chrono clock over the g_ticks counter that the
+/// application's timer interrupt increments.
+
 #include <chrono>
 #include <cstdint>
 

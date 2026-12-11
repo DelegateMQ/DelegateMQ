@@ -1,6 +1,13 @@
 #ifndef DMQ_FAULT_H
 #define DMQ_FAULT_H
 
+/// @file Fault.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2020.
+///
+/// @brief Fault handling: DMQ_ASSERT and DMQ_ASSERT_TRUE, the FaultHandler() every library assertion
+/// ends in, and the application's fault hook.
+
 #ifdef __cplusplus
     #define DMQ_NORETURN [[noreturn]]
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

@@ -1,6 +1,12 @@
 #ifndef THREADX_CLOCK_H
 #define THREADX_CLOCK_H
 
+/// @file ThreadXClock.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Clock for ThreadX: milliseconds from the kernel tick count.
+
 #include "tx_api.h"
 #include "ThreadXCriticalSection.h"
 #include "delegate-mq/port/os/common/SysTickInterpolation.h"

@@ -1,11 +1,10 @@
 #ifndef DMQ_DELEGATE_H
 #define DMQ_DELEGATE_H
 
-// Delegate.h
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, Aug 2020.
-
-/// @file
+/// @file Delegate.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, Aug 2020.
+///
 /// @brief Delegate series of classes are used to invoke a function synchronously. 
 /// @details Delegates support binding to free functions, class instance functions, class 
 /// static function, and std::function targets. Lambda functions can be bound to a delegate 

@@ -1,6 +1,12 @@
 #ifndef ZEPHYR_MUTEX_H
 #define ZEPHYR_MUTEX_H
 
+/// @file ZephyrMutex.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Mutex and dmq::RecursiveMutex for Zephyr, over k_mutex.
+
 #include <zephyr/kernel.h>
 
 namespace dmq::os {

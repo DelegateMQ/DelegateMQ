@@ -188,11 +188,9 @@ static void check_alignment(void* ptr)
 }
 #endif
 
-/// Stored a pointer to the allocator instance within the block region. 
-///	a pointer to the client's area within the block.
+/// Stores a pointer to the allocator instance in the block's header.
 /// @param[in] block - a pointer to the raw memory block. 
 ///	@param[in] allocator - the allocator instance.
-///	@param[in] size - the client requested size of the memory block.
 /// @return	A pointer to the client's address within the raw memory block. 
 static inline void *set_block_allocator(void* block, Allocator* allocator)
 {
@@ -467,9 +465,7 @@ extern "C" void xfree(void* ptr)
 	dmq::get_mutex().unlock();
 }
 
-/// Reallocates a memory block previously allocated with xalloc.
-///	@param[in] ptr - a pointer to a block created with xalloc.
-///	@param[in] size - the client requested block size to create.
+// Reallocates a memory block previously allocated with xalloc (documented in xallocator.h).
 extern "C" void *xrealloc(void *oldMem, size_t size)
 {
 	if (oldMem == 0)

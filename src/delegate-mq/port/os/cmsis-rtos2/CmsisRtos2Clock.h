@@ -1,6 +1,12 @@
 #ifndef CMSIS_RTOS2_CLOCK_H
 #define CMSIS_RTOS2_CLOCK_H
 
+/// @file CmsisRtos2Clock.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Clock for CMSIS-RTOS2: milliseconds from the kernel tick count, at any tick rate.
+
 #include "cmsis_os2.h"
 #include "CmsisRtos2CriticalSection.h"
 #include "CmsisRtos2Ticks.h"
