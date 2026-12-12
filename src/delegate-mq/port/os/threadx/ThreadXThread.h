@@ -45,6 +45,7 @@
 #include "delegate-mq/port/os/common/DispatchGate.h"
 #include "delegate-mq/port/os/common/StackWatermark.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include "ThreadXDelegateQueue.h"
 #include "delegate-mq/extras/util/Timer.h"
 #include <tx_api.h>
@@ -108,7 +109,10 @@ public:
 
     /// Called once to create the worker thread. If watchdogTimeout value
     /// provided, the maximum watchdog interval is used. Otherwise no watchdog.
-    /// @param[in] watchdogTimeout - optional watchdog timeout.
+    /// @param[in] watchdogTimeout - optional watchdog timeout; std::nullopt or zero
+    ///   for none. Faults if negative, above dmq::os::WATCHDOG_MAX_TIMEOUT_MS, or
+    ///   shorter than DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 kernel ticks. Watching
+    ///   starts after the start handler and start gate (port/os/common/ThreadWatchdog.h).
     /// @return TRUE if thread is created (or already was). FALSE if the OS
     /// couldn't create its queue or thread (out of memory): logged, and the
     /// Thread is left as before, so CreateThread() may be called again.
@@ -254,10 +258,11 @@ public:
     }
 
     /// @brief Manually update the watchdog alive timestamp.
-    /// @details The Run() loop refreshes the timestamp automatically on every iteration.
-    /// Call this from inside long-running message handlers to prevent a false watchdog
-    /// alarm when a handler legitimately takes longer than watchdogTimeout.
-    void ThreadCheck();
+    /// @details The Run() loop refreshes the timestamp before each message and idle
+    /// handler. Call this from inside a long-running handler to prevent a false
+    /// watchdog alarm when it legitimately takes longer than watchdogTimeout (or
+    /// dmq::ThisThread::ThreadCheck() from code that doesn't know its Thread).
+    void ThreadCheck() override { m_watchdog.Beat(); }
 
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
@@ -297,9 +302,8 @@ private:
     static dmq::xmap<TX_THREAD*, ThreadXThread*>& GetInstanceRegistry();
     static dmq::RecursiveMutex& GetInstanceRegistryLock();
 
-    /// Check watchdog is expired. Called by WatchdogCheckAll().
-    /// @return true if expired, with the time since the thread was last alive in stalledFor.
-    bool WatchdogExpired(dmq::Duration& stalledFor);
+    /// Stop watchdog checks of this thread (exit, failed create).
+    void DisarmWatchdog();
 
     /// Free stack in bytes: the untouched fill pattern at the stack's low end
     uint32_t MeasureStackFree() const;
@@ -361,14 +365,8 @@ private:
     // Configurable stack size (bytes)
     static const ULONG STACK_SIZE = static_cast<ULONG>(dmq::THREADX_STACK_BYTES); // DMQ_THREADX_STACK_BYTES
 
-    // Watchdog related members, as 32-bit millisecond counts rather than
-    // std::atomic<dmq::TimePoint>/<dmq::Duration>: those are 64-bit, and a
-    // 64-bit atomic on a 32-bit Cortex-M (no 64-bit LDREX/STREX) is a libatomic
-    // call that arm-none-eabi toolchains don't provide. Milliseconds whatever
-    // dmq::Clock's unit, so the count wraps only after 49 days; elapsed time is
-    // an unsigned 32-bit difference, so wrap-safe. Same as CmsisRtos2Thread.
-    std::atomic<uint32_t> m_lastAliveTime{0};
-    std::atomic<uint32_t> m_watchdogTimeout{0};
+    // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
+    detail::ThreadWatchdog m_watchdog;
     ThreadXThread* m_watchdogNext = nullptr;
 
 #if defined(DMQ_DATABUS_TOOLS)

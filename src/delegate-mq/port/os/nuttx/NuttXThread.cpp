@@ -18,22 +18,13 @@ namespace dmq::os {
 
 using namespace dmq::util;
 
-// The watchdog's times and timeout as 32-bit millisecond counts (see
-// m_lastAliveTime in NuttXThread.h)
-static uint32_t WatchdogMs(dmq::TimePoint t)
-{
-    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count());
-}
-static uint32_t WatchdogMs(dmq::Duration d)
-{
-    // A non-zero timeout under 1 ms stays non-zero: 0 means no watchdog
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
-    return static_cast<uint32_t>(ms > 0 ? ms : (d.count() > 0 ? 1 : 0));
-}
-static dmq::Duration WatchdogDuration(uint32_t ms)
-{
-    return std::chrono::duration_cast<dmq::Duration>(std::chrono::milliseconds(ms));
-}
+// The system tick, for the shortest watchdog timeout (CONFIG_USEC_PER_TICK,
+// 10 ms by default)
+#if defined(CONFIG_USEC_PER_TICK)
+static constexpr std::chrono::microseconds NUTTX_TICK{CONFIG_USEC_PER_TICK};
+#else
+static constexpr std::chrono::microseconds NUTTX_TICK{10000};
+#endif
 
 //----------------------------------------------------------------------------
 // Thread Constructor
@@ -128,16 +119,20 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // before it reaches the gate (e.g. created before the scheduler runs)
         m_startGate.OnCreate();
         // Set before the thread exists: its loop reads the timeout before its
-        // first queue wait, and an idle thread waits forever with no timeout
-        m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
-        m_watchdogTimeout.store(WatchdogMs(watchdogTimeout.value_or(dmq::Duration(0))));
+        // first queue wait. Faults on a bad timeout (negative, too long, or under
+        // DIVISOR + 2 ticks); watched once its loop starts.
+        const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout, NUTTX_TICK);
+        {
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+            m_watchdog.Arm(watchdogMs);
+        }
         m_discard.store(false);
         m_discardedAtExit = 0;
 
         // 1. Create the message queue
         if (!m_queue.Create(m_queueSize)) {
             DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
-            m_watchdogTimeout.store(0);
+            DisarmWatchdog();
             m_startGate.OnCreateFailed();
             return false;
         }
@@ -173,7 +168,7 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             // Undo the above, so the Thread is as before and ExitThread() has
             // nothing to do (the gate is still closed: nothing was posted)
             DMQ_LOG_ERR("Thread", "failed to create thread \'%s\' (error %d)", THREAD_NAME.c_str(), rc);
-            m_watchdogTimeout.store(0);
+            DisarmWatchdog();
             m_queue.Destroy();
             m_startGate.OnCreateFailed();
             return false;
@@ -203,9 +198,7 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         DMQ_ASSERT_TRUE(started);
         (void)started;
 
-        m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
-
-        if (watchdogTimeout.has_value())
+        if (watchdogMs != 0)
         {
 
             const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
@@ -285,7 +278,7 @@ void NuttXThread::ExitThread(ExitPolicy policy)
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
             // Self-exit: this thread runs no more messages, and the object may be
             // destroyed once this handler returns. Stop watchdog checks now.
-            m_watchdogTimeout.store(0);
+            DisarmWatchdog();
             // The messages already queued will never run: cancel them now, so
             // a sender waiting on one (async-wait) isn't left waiting until the
             // deferred cleanup, which may never come. The queue itself stays.
@@ -335,7 +328,7 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
         // ExitThread() waits for it is still reported.
-        m_watchdogTimeout.store(0);
+        DisarmWatchdog();
 
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the queue once it's closed
@@ -535,41 +528,14 @@ void* NuttXThread::Process(void* arg)
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool NuttXThread::WatchdogExpired(dmq::Duration& stalledFor)
+void NuttXThread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    // The heartbeat first, then the clock: the thread stamped its heartbeat
-    // before storing it, so a clock read after loading it is never older.
-    // Read the other way round, a heartbeat stored in between (the thread on
-    // another core, or preempting this task) can be a tick newer than "now",
-    // and the unsigned difference wraps to ~49 days: a false expiry.
-    const uint32_t lastAlive = m_lastAliveTime.load();
-    const uint32_t now = WatchdogMs(Timer::GetNow());
-    const uint32_t watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout > 0)
-    {
-        const uint32_t delta = now - lastAlive;     // unsigned: wrap-safe
-        // Wrap-safe; a negative difference (a heartbeat newer than now) is alive
-        if (static_cast<int32_t>(delta) > 0 && delta > watchdogTimeout)
-        {
-            stalledFor = std::chrono::duration_cast<dmq::Duration>(std::chrono::milliseconds(delta));
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void NuttXThread::ThreadCheck()
-{
-    m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+    m_watchdog.Disarm();
 }
 
 //----------------------------------------------------------------------------
@@ -577,16 +543,19 @@ void NuttXThread::ThreadCheck()
 //----------------------------------------------------------------------------
 void NuttXThread::WatchdogCheckAll()
 {
-    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    NuttXThread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        NuttXThread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
@@ -650,7 +619,6 @@ void NuttXThread::Run()
     if (m_startGate.Enabled())
     {
         const bool opened = m_startGate.Wait(m_exit);
-        m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));   // before Passed(): no stale watchdog read
         m_startGate.Passed();
         // ExitThread() while held: run nothing. Cancel each queued message
         // (DISCARD) until the exit message. Consuming them also keeps
@@ -660,33 +628,28 @@ void NuttXThread::Run()
             m_discard.store(true);
     }
 
-    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    // The idle countdown and the watchdog start now: the start handler and the
+    // gate weren't quiet time, and aren't watched
     idle.Reset();
+    m_watchdog.LoopStarted();
 
     ThreadMsg* msg = nullptr;
     while (!selfExit)
     {
-        dmq::Duration watchdogTimeout;
-        {
-            m_lastAliveTime.store(WatchdogMs(Timer::GetNow()));
-            watchdogTimeout = WatchdogDuration(m_watchdogTimeout.load());
-        }
+        m_watchdog.Beat();
 
-        // If watchdog active, use a finite timeout so we can periodically update
-        // m_lastAliveTime while idle. If an idle handler is set, wake no later
-        // than when it is due. Otherwise, block forever to save power.
-        dmq::Duration waitOption = NuttXDelegateQueue::WAIT_FOREVER;
-        if (watchdogTimeout.count() > 0)
-        {
-            waitOption = watchdogTimeout / dmq::WATCHDOG_HEARTBEAT_DIVISOR;
-            if (waitOption <= dmq::Duration::zero())
-                waitOption = std::chrono::duration_cast<dmq::Duration>(std::chrono::milliseconds(1));
-        }
-        if (idle.Enabled())
-            waitOption = idle.WaitTime(watchdogTimeout.count() > 0 ? waitOption : dmq::Duration(-1));
+        // With a watchdog, wait at most timeout / divisor so an idle thread
+        // stamps its heartbeat; with an idle handler, no later than it is due.
+        // Otherwise block forever to save power. dmq::Duration is nanoseconds
+        // here, so the microsecond wait converts exactly.
+        const auto wait = idle.WaitTimeUs(m_watchdog.HeartbeatWait());
+        const dmq::Duration waitOption = (wait < std::chrono::microseconds::zero())
+            ? NuttXDelegateQueue::WAIT_FOREVER : std::chrono::duration_cast<dmq::Duration>(wait);
 
         // Block for a message or timeout
         msg = m_queue.Receive(waitOption);
+        // Whatever runs next (a message, the idle handler) gets the full timeout
+        m_watchdog.Beat();
         if (msg == nullptr)
         {
             // Exit requested but no exit message arrived (e.g. it could not be allocated)
@@ -792,6 +755,10 @@ void NuttXThread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // The idle handler, if starved, gets the full timeout too. Without one
+            // the loop's top stamps next, before the wait: don't read the clock twice
+            if (idle.Enabled())
+                m_watchdog.Beat();
             // A queue that never empties mustn't starve the idle handler. It may
             // exit this thread: leave without touching 'this', as after Run()
             if (!m_exit.load() && idle.RunIfStarved() && selfExit)
@@ -801,6 +768,7 @@ void NuttXThread::Run()
 
     // Run the exit handler before signalling ExitThread(), so it returns only after it
     currentScope.reset();
+    m_watchdog.Beat();   // the exit handler gets the full timeout
     exitGuard.Fire();
 
     // Clear before signalling: once ExitThread() returns, 'this' may be destroyed

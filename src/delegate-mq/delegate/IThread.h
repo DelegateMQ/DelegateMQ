@@ -41,6 +41,12 @@ public:
 	/// @brief Returns true if the calling thread is this thread.
 	/// Used to decide whether to marshal an event or execute inline.
 	virtual bool IsCurrentThread() = 0;
+
+	/// @brief Refresh this thread's watchdog heartbeat, if it has a watchdog.
+	/// Called on the thread itself, from a handler that runs long, or through
+	/// dmq::ThisThread::ThreadCheck(). The default does nothing, for an IThread
+	/// with no watchdog.
+	virtual void ThreadCheck() {}
 };
 
 /// @brief Registers `thread` as the calling thread's dmq::ThisThread::GetCurrent()

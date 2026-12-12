@@ -53,6 +53,7 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/StartGate.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include <pthread.h>
 #include <deque>
 #include <atomic>
@@ -116,7 +117,10 @@ public:
 
     /// Called once to create the worker thread. If watchdogTimeout value
     /// provided, the maximum watchdog interval is used. Otherwise no watchdog.
-    /// @param[in] watchdogTimeout - optional watchdog timeout.
+    /// @param[in] watchdogTimeout - optional watchdog timeout; std::nullopt or zero
+    ///   for none. Faults if negative, above dmq::os::WATCHDOG_MAX_TIMEOUT_MS, or
+    ///   shorter than DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 kernel ticks. Watching
+    ///   starts after the start handler and start gate (port/os/common/ThreadWatchdog.h).
     /// @return TRUE if thread is created. FALSE otherwise.
     bool CreateThread(std::optional<dmq::Duration> watchdogTimeout = std::nullopt);
 
@@ -242,10 +246,11 @@ public:
     }
 
     /// @brief Manually update the watchdog alive timestamp.
-    /// @details The Process() loop refreshes the timestamp automatically on every iteration.
-    /// Call this from inside long-running message handlers to prevent a false watchdog
-    /// alarm when a handler legitimately takes longer than watchdogTimeout.
-    void ThreadCheck();
+    /// @details The Process() loop refreshes the timestamp before each message and idle
+    /// handler. Call this from inside a long-running handler to prevent a false
+    /// watchdog alarm when it legitimately takes longer than watchdogTimeout (or
+    /// dmq::ThisThread::ThreadCheck() from code that doesn't know its Thread).
+    void ThreadCheck() override { m_watchdog.Beat(); }
 
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
@@ -268,10 +273,8 @@ private:
     /// Entry point for the thread
     void Process();
 
-    /// Check watchdog is expired. Called by WatchdogCheckAll(), which the application
-    /// calls periodically, typically from its highest-priority task. Thread-safe.
-    /// @return true if expired, with the time since the thread was last alive in stalledFor.
-    bool WatchdogExpired(dmq::Duration& stalledFor);
+    /// Stop watchdog checks of this thread (exit, failed create).
+    void DisarmWatchdog();
 
     /// Get registry head using the "Immortal" Pattern
     static PosixThread*& GetWatchdogHead();
@@ -336,9 +339,8 @@ private:
 
     std::atomic<bool> m_exit;
 
-    // Watchdog related members
-    std::atomic<dmq::TimePoint> m_lastAliveTime{dmq::TimePoint()};
-    std::atomic<dmq::Duration> m_watchdogTimeout{dmq::Duration(0)};
+    // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
+    detail::ThreadWatchdog m_watchdog;
     PosixThread* m_watchdogNext = nullptr;
 
     // Optional start gate (SetStartGate()): its state, and whether the thread is

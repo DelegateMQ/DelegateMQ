@@ -30,6 +30,14 @@ using namespace dmq::util;
 void PosixThread::MakeAbsTimeout(dmq::Duration timeout, struct timespec& ts)
 {
     clock_gettime(CLOCK_MONOTONIC, &ts);
+    // Saturated (10 years is "forever" here): a longer timeout would overflow
+    // the nanosecond count or tv_sec, and pthread_cond_timedwait() would fail
+    // at once with EINVAL, turning the wait into a spin
+    constexpr std::chrono::hours MAX_WAIT{24 * 365 * 10};
+    if (timeout > std::chrono::duration_cast<dmq::Duration>(MAX_WAIT))
+        timeout = std::chrono::duration_cast<dmq::Duration>(MAX_WAIT);
+    if (timeout < dmq::Duration::zero())
+        timeout = dmq::Duration::zero();
     long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
     ts.tv_sec += static_cast<time_t>(ns / 1000000000LL);
     ts.tv_nsec += static_cast<long>(ns % 1000000000LL);
@@ -107,9 +115,13 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // before it reaches the gate (e.g. created before the scheduler runs)
         m_startGate.OnCreate();
         // Set before the thread exists: its loop reads the timeout before its
-        // first queue wait, and an idle thread waits forever with no timeout
-        m_lastAliveTime.store(Timer::GetNow());
-        m_watchdogTimeout.store(watchdogTimeout.value_or(dmq::Duration(0)));
+        // first queue wait. Faults on a bad timeout (negative, too long, or under
+        // DIVISOR + 2 desktop ticks, 96 ms); watched once its loop starts.
+        const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout, dmq::WATCHDOG_DESKTOP_TICK);
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+            m_watchdog.Arm(watchdogMs);
+        }
         m_started = false;
 
         // Held until m_thread is stored and named. Process() takes this lock
@@ -119,7 +131,7 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         int rc = pthread_create(&m_thread, nullptr, &PosixThread::ThreadEntry, this);
         if (rc != 0) {
             pthread_mutex_unlock(&m_mutex);
-            m_watchdogTimeout.store(dmq::Duration(0));  // no thread to refresh the heartbeat
+            DisarmWatchdog();  // no thread to refresh the heartbeat
             m_startGate.OnCreateFailed();
             return false;
         }
@@ -139,10 +151,8 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             pthread_cond_wait(&m_startCv, &m_startMutex);
         pthread_mutex_unlock(&m_startMutex);
 
-        m_lastAliveTime.store(Timer::GetNow());
-
         // Caller wants a watchdog timer?
-        if (watchdogTimeout.has_value())
+        if (watchdogMs != 0)
         {
 
             // Add to watchdog registry if not already present
@@ -299,7 +309,7 @@ void PosixThread::ExitThread(ExitPolicy policy)
     // The thread has finished (or, on a self-exit, is in its last handler):
     // stop watchdog checks. Not earlier, so a thread that hangs while
     // ExitThread() waits for it is still reported.
-    m_watchdogTimeout.store(dmq::Duration(0));
+    DisarmWatchdog();
 
     pthread_mutex_lock(&m_mutex);
     m_threadCreated = false;
@@ -461,7 +471,6 @@ void PosixThread::Process()
     if (m_startGate.Enabled())
     {
         const bool opened = m_startGate.Wait(m_exit);
-        m_lastAliveTime.store(Timer::GetNow());   // before Passed(): no stale watchdog read
         m_startGate.Passed();
         if (!opened)
         {
@@ -472,16 +481,14 @@ void PosixThread::Process()
         }
     }
 
-    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    // The idle countdown and the watchdog start now: the start handler and the
+    // gate weren't quiet time, and aren't watched
     idle.Reset();
+    m_watchdog.LoopStarted();
 
     while (!selfExit)
     {
-        dmq::Duration watchdogTimeout;
-        {
-            m_lastAliveTime.store(Timer::GetNow());
-            watchdogTimeout = m_watchdogTimeout.load();
-        }
+        m_watchdog.Beat();
 
         std::shared_ptr<ThreadMsg> msg;
 
@@ -490,19 +497,19 @@ void PosixThread::Process()
         auto queueReady = [this]() { return !(m_highQueue.empty() && m_normalQueue.empty()) || m_exit.load(); };
 
         // Wait for message to be added to the queue.
-        // If watchdog active, use a finite timeout so we can periodically update
-        // m_lastAliveTime while idle. If an idle handler is set, wake no later
+        // If watchdog active, use a finite timeout so we can periodically refresh
+        // the watchdog heartbeat while idle. If an idle handler is set, wake no later
         // than when it is due. Otherwise, block forever (negative wait time).
-        dmq::Duration waitTime = idle.WaitTime(watchdogTimeout.count() > 0 ? watchdogTimeout / dmq::WATCHDOG_HEARTBEAT_DIVISOR : dmq::Duration(-1));
-        if (waitTime >= dmq::Duration::zero())
+        const auto waitTime = idle.WaitTimeUs(m_watchdog.HeartbeatWait());
+        if (waitTime >= std::chrono::microseconds::zero())
         {
             struct timespec ts;
-            MakeAbsTimeout(waitTime, ts);
+            MakeAbsTimeout(std::chrono::duration_cast<dmq::Duration>(waitTime), ts);
             while (!queueReady())
             {
                 int rc = pthread_cond_timedwait(&m_cvNotEmpty, &m_mutex, &ts);
                 if (rc == ETIMEDOUT)
-                    break; // Timeout reached, break to update m_lastAliveTime
+                    break; // Timeout reached, loop again to refresh the heartbeat
             }
         }
         else
@@ -511,8 +518,8 @@ void PosixThread::Process()
                 pthread_cond_wait(&m_cvNotEmpty, &m_mutex);
         }
 
-        // Always update alive time immediately after waking up
-        m_lastAliveTime.store(Timer::GetNow());
+        // Whatever runs next (a message, the idle handler) gets the full timeout
+        m_watchdog.Beat();
 
         // If queue still empty, either exit (if requested), run the idle handler
         // if it is due, or loop again (timeout).
@@ -617,6 +624,7 @@ void PosixThread::Process()
             case ThreadMsg::EXIT_THREAD:
             {
                 t_self_exit = nullptr;
+                m_watchdog.Beat();   // the exit handler (exitGuard) gets the full timeout
                 return;
             }
 
@@ -629,6 +637,10 @@ void PosixThread::Process()
 
         // Any message restarts the idle countdown
         idle.Restart();
+        // The idle handler, if starved, gets the full timeout too. Without one
+        // the loop's top stamps next, before the wait: don't read the clock twice
+        if (idle.Enabled())
+            m_watchdog.Beat();
         // A queue that never empties mustn't starve the idle handler (a
         // self-exit from it ends the loop at while (!selfExit))
         if (!m_exit.load())
@@ -645,50 +657,32 @@ void PosixThread::Process()
 //----------------------------------------------------------------------------
 void PosixThread::WatchdogCheckAll()
 {
-    const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    PosixThread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        PosixThread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool PosixThread::WatchdogExpired(dmq::Duration& stalledFor)
+void PosixThread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    auto now = Timer::GetNow();
-    auto lastAlive = m_lastAliveTime.load();
-    auto watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout.count() > 0)
-    {
-        auto delta = now - lastAlive;
-        if (delta > watchdogTimeout)
-        {
-            stalledFor = std::chrono::duration_cast<dmq::Duration>(delta);
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void PosixThread::ThreadCheck()
-{
-    m_lastAliveTime.store(Timer::GetNow());
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+    m_watchdog.Disarm();
 }
 
 //----------------------------------------------------------------------------

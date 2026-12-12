@@ -21,6 +21,10 @@ A post runs on the posting thread, so it can be in the middle of its queue send 
 
 `maxQueueSize` is the total across both priority lanes on every port. The two-lane queues (FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2) size each lane to the full capacity and cap the total with a counting semaphore of free slots: `Send()` takes a slot with the caller's wait, then pushes to its lane without waiting; `Receive()` and `DrainAndDelete()` give it back (the drain must, or a sender blocked on a full queue at exit never finishes).
 
+## Thread watchdog
+
+Every port uses `detail::ThreadWatchdog` (`port/os/common/ThreadWatchdog.h`); don't hand-roll heartbeat atomics in a port. `Arm()` and `Disarm()` run under the watchdog list lock (so `WatchdogCheckAll()` never pairs an old heartbeat with a re-created thread's timeout), `LoopStarted()` after the start handler and gate, `Beat()` after every queue wait and before each message, idle handler and exit handler. The queue wait is `ThreadIdleTimer::WaitTimeUs(m_watchdog.HeartbeatWait())` through the port's round-up tick conversion: rounding down (Zephyr's old `K_MSEC`) turned a short timeout into a spin. `CreateThread()` passes its kernel tick (desktop ports: `dmq::WATCHDOG_DESKTOP_TICK`, `DMQ_WATCHDOG_DESKTOP_TICK_MS`) to `WatchdogTimeoutMs()`, which faults below `DIVISOR + 2` ticks. `WatchdogCheckAll()` calls `WatchdogReport::Expired()` under the lock and `Finish()` (which may log and fault) after releasing it.
+
 ## ISR-safe locking: `dmq::CriticalSection`
 
 `dmq::Mutex` / `dmq::RecursiveMutex` are real OS mutexes on every RTOS port and **cannot be acquired or created from a hardware ISR on any of them**: mutexes carry an owning-thread concept for priority inheritance. Verified against the ThreadX source: `tx_mutex_get()` and `tx_mutex_create()` both return `TX_CALLER_ERROR` for an ISR caller, on every call.

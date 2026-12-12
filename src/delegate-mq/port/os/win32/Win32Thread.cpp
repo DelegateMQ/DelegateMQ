@@ -77,9 +77,13 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // before it reaches the gate (e.g. created before the scheduler runs)
         m_startGate.OnCreate();
         // Set before the thread exists: its loop reads the timeout before its
-        // first queue wait, and an idle thread waits forever with no timeout
-        m_lastAliveTime.store(Timer::GetNow());
-        m_watchdogTimeout.store(watchdogTimeout.value_or(dmq::Duration(0)));
+        // first queue wait. Faults on a bad timeout (negative, too long, or under
+        // DIVISOR + 2 desktop ticks, 96 ms); watched once its loop starts.
+        const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout, dmq::WATCHDOG_DESKTOP_TICK);
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+            m_watchdog.Arm(watchdogMs);
+        }
 
         // Manual-reset event for startup synchronization
         m_hStartEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
@@ -88,7 +92,7 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // runs: the start handler may call IsCurrentThread() or dispatch to it.
         m_hThread = ::CreateThread(NULL, 0, ThreadProc, this, CREATE_SUSPENDED, &m_threadId);
         if (m_hThread == NULL) {
-            m_watchdogTimeout.store(dmq::Duration(0));  // no thread to refresh the heartbeat
+            DisarmWatchdog();  // no thread to refresh the heartbeat
             m_startGate.OnCreateFailed();
             CloseHandle(m_hStartEvent);
             m_hStartEvent = NULL;
@@ -108,10 +112,8 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         CloseHandle(m_hStartEvent);
         m_hStartEvent = NULL;
 
-        m_lastAliveTime.store(Timer::GetNow());
-
         // Caller wants a watchdog timer?
-        if (watchdogTimeout.has_value())
+        if (watchdogMs != 0)
         {
 
             // Add to watchdog registry if not already present
@@ -276,7 +278,6 @@ void Win32Thread::Process()
     if (m_startGate.Enabled())
     {
         const bool opened = m_startGate.Wait(m_exit);
-        m_lastAliveTime.store(Timer::GetNow());   // before Passed(): no stale watchdog read
         m_startGate.Passed();
         if (!opened)
         {
@@ -287,47 +288,57 @@ void Win32Thread::Process()
         }
     }
 
-    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    // The idle countdown and the watchdog start now: the start handler and the
+    // gate weren't quiet time, and aren't watched
     idle.Reset();
+    m_watchdog.LoopStarted();
 
     while (!selfExit)
     {
-        dmq::Duration watchdogTimeout;
-        {
-            m_lastAliveTime.store(Timer::GetNow());
-            watchdogTimeout = m_watchdogTimeout.load();
-        }
+        m_watchdog.Beat();
 
         std::shared_ptr<ThreadMsg> msg;
 
         EnterCriticalSection(&m_cs);
 
         // Wait for message to be added to the queue.
-        // If watchdog active, use a finite timeout so we can periodically update 
-        // m_lastAliveTime while idle. If an idle handler is set, wake no later
+        // If watchdog active, use a finite timeout so we can periodically refresh
+        // the watchdog heartbeat while idle. If an idle handler is set, wake no later
         // than when it is due. Otherwise, block forever.
+        // Milliseconds rounded up, saturated below INFINITE
         DWORD dwTimeout = INFINITE;
-        if (watchdogTimeout.count() > 0)
+        const auto waitTime = idle.WaitTimeUs(m_watchdog.HeartbeatWait());
+        if (waitTime >= std::chrono::microseconds::zero())
         {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(watchdogTimeout).count();
-            dwTimeout = static_cast<DWORD>(ms / dmq::WATCHDOG_HEARTBEAT_DIVISOR);
-            if (dwTimeout == 0) dwTimeout = 1;
-        }
-        if (idle.Enabled())
-        {
-            auto untilIdle = std::chrono::ceil<std::chrono::milliseconds>(idle.WaitTime(dmq::Duration(-1))).count();
-            if (static_cast<DWORD>(untilIdle) < dwTimeout)
-                dwTimeout = static_cast<DWORD>(untilIdle);
+            const long long ms = std::chrono::ceil<std::chrono::milliseconds>(waitTime).count();
+            dwTimeout = (ms >= static_cast<long long>(INFINITE)) ? INFINITE - 1 : static_cast<DWORD>(ms);
         }
 
+        // Against a deadline: a spurious wakeup with the queue still empty waits
+        // only the time left, not dwTimeout again (the heartbeat would go stale)
+        // (dmq::Clock, not GetTickCount64(), which steps every 10-16 ms)
+        const auto start = dmq::Clock::now();
         while ((m_highQueue.empty() && m_normalQueue.empty()) && !m_exit.load())
         {
-            if (!SleepConditionVariableCS(&m_cvNotEmpty, &m_cs, dwTimeout))
+            DWORD remaining = dwTimeout;
+            if (dwTimeout != INFINITE)
+            {
+                const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    dmq::Clock::now() - start).count();
+                if (elapsed >= static_cast<long long>(dwTimeout))
+                    break;
+                remaining = static_cast<DWORD>(static_cast<long long>(dwTimeout) - elapsed);
+            }
+            if (!SleepConditionVariableCS(&m_cvNotEmpty, &m_cs, remaining))
             {
                 if (GetLastError() == ERROR_TIMEOUT)
-                    break; // Timeout reached, break inner while to update m_lastAliveTime
+                    break; // Timeout reached: loop again to stamp the heartbeat
             }
         }
+
+        // Whatever runs next (a message, the idle handler, the exit handler)
+        // gets the full timeout
+        m_watchdog.Beat();
 
         // If empty and exit is true, we should exit.
         if ((m_highQueue.empty() && m_normalQueue.empty()) && m_exit.load())
@@ -337,7 +348,7 @@ void Win32Thread::Process()
         }
 
         // If queue still empty, it means we timed out. Run the idle handler if it is
-        // due, then loop again to update m_lastAliveTime.
+        // due, then loop again to refresh the heartbeat.
         if ((m_highQueue.empty() && m_normalQueue.empty()))
         {
             LeaveCriticalSection(&m_cs);
@@ -437,6 +448,7 @@ void Win32Thread::Process()
             case ThreadMsg::EXIT_THREAD:
             {
                 t_self_exit = nullptr;
+                m_watchdog.Beat();   // the exit handler (exitGuard) gets the full timeout
                 return;
             }
 
@@ -448,6 +460,10 @@ void Win32Thread::Process()
 
         // Any message restarts the idle countdown
         idle.Restart();
+        // The idle handler, if starved, gets the full timeout too. Without one
+        // the loop's top stamps next, before the wait: don't read the clock twice
+        if (idle.Enabled())
+            m_watchdog.Beat();
         // A queue that never empties mustn't starve the idle handler (a
         // self-exit from it ends the loop at while (!selfExit))
         if (!m_exit.load())
@@ -535,7 +551,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
     // The thread has finished (or, on a self-exit, is in its last handler):
     // stop watchdog checks. Not earlier, so a thread that hangs while
     // ExitThread() waits for it is still reported.
-    m_watchdogTimeout.store(dmq::Duration(0));
+    DisarmWatchdog();
 
     m_created.store(false);
     CloseHandle(m_hThread);
@@ -577,50 +593,32 @@ void Win32Thread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 void Win32Thread::WatchdogCheckAll()
 {
-    const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    Win32Thread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        Win32Thread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool Win32Thread::WatchdogExpired(dmq::Duration& stalledFor)
+void Win32Thread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    auto now = Timer::GetNow();
-    auto lastAlive = m_lastAliveTime.load();
-    auto watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout.count() > 0)
-    {
-        auto delta = now - lastAlive;
-        if (delta > watchdogTimeout)
-        {
-            stalledFor = std::chrono::duration_cast<dmq::Duration>(delta);
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void Win32Thread::ThreadCheck()
-{
-    m_lastAliveTime.store(Timer::GetNow());
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+    m_watchdog.Disarm();
 }
 
 //----------------------------------------------------------------------------

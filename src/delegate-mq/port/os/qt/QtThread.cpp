@@ -120,6 +120,7 @@ void Worker::RunIdle()
     // was requested must not run the handler either
     if (m_exiting.load())
         return;
+    Heartbeat();   // the idle handler gets the full watchdog timeout
     m_idleHandler();
     m_idleLastRun = dmq::Clock::now();
     if (!m_exiting.load())      // the handler may have exited this thread
@@ -137,6 +138,7 @@ void Worker::StartIdleTimer(const dmq::UnicastDelegate<void()>& handler, dmq::Du
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(interval).count();
 
     m_idleTimer = new QTimer(this);
+    m_idleTimer->setTimerType(Qt::PreciseTimer);   // a coarse timer may fire 5% late
     m_idleTimer->setSingleShot(true);
     m_idleTimer->setInterval(ToTimerInterval(ms));
     connect(m_idleTimer, &QTimer::timeout, this, &Worker::RunIdle);
@@ -151,13 +153,20 @@ void Worker::StartHeartbeat(dmq::Duration interval)
     auto ms = std::chrono::ceil<std::chrono::milliseconds>(interval).count();
 
     m_heartbeatTimer = new QTimer(this);
+    m_heartbeatTimer->setTimerType(Qt::PreciseTimer);   // a coarse timer may fire 5% late
     m_heartbeatTimer->setInterval(ToTimerInterval(ms));
     // Fires only while the event loop runs, so a stuck handler stops the heartbeat
-    connect(m_heartbeatTimer, &QTimer::timeout, this, [this]() {
-        if (m_thread)
-            m_thread->ThreadCheck();
-    });
+    connect(m_heartbeatTimer, &QTimer::timeout, this, &Worker::Heartbeat);
     m_heartbeatTimer->start();
+}
+
+//----------------------------------------------------------------------------
+// Worker::Heartbeat
+//----------------------------------------------------------------------------
+void Worker::Heartbeat()
+{
+    if (m_thread)
+        m_thread->ThreadCheck();
 }
 
 //----------------------------------------------------------------------------
@@ -206,10 +215,13 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // Held from creation, so the watchdog never sees a gated thread as hung
         // before it reaches the gate (e.g. created before the scheduler runs)
         m_startGate.OnCreate();
-        // Set before the thread exists: its loop reads the timeout before its
-        // first queue wait, and an idle thread waits forever with no timeout
-        m_lastAliveTime.store(Timer::GetNow());
-        m_watchdogTimeout.store(watchdogTimeout.value_or(dmq::Duration(0)));
+        // Set before the thread exists. Faults on a bad timeout (negative, too
+        // long, or under DIVISOR + 2 desktop ticks, 96 ms); watched once its event loop starts.
+        const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout, dmq::WATCHDOG_DESKTOP_TICK);
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+            m_watchdog.Arm(watchdogMs);
+        }
         m_thread = new QThread();
         m_thread->setObjectName(QString::fromUtf8(m_threadName.c_str()));
 
@@ -246,16 +258,12 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         connect(m_thread, &QThread::started, m_worker,
             [worker, self, qt, startSem, startHandler = m_startHandler,
              idleHandler = m_idleHandler, idleInterval = m_idleInterval,
-             watchdog = m_watchdogTimeout.load(), coreMask = m_coreMask]() {
+             heartbeat = m_watchdog.HeartbeatWait(), coreMask = m_coreMask]() {
                 worker->BeginCurrentScope(self);
                 DMQ_ASSERT_TRUE(dmq::os::detail::SetCurrentThreadCoreAffinity(coreMask));
                 dmq::os::detail::StartDesktopPriority(qt->m_nativeThreadId, qt->m_priorityBand, qt->m_priorityBandSet);
                 if (startHandler)
                     startHandler();
-                if (idleHandler)
-                    worker->StartIdleTimer(idleHandler, idleInterval);
-                if (watchdog.count() > 0)
-                    worker->StartHeartbeat(watchdog / dmq::WATCHDOG_HEARTBEAT_DIVISOR);
 
                 // A start handler that exited this thread (ExitThread() on itself)
                 // leaves right after the release below: once CreateThread() returns,
@@ -270,13 +278,22 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                 if (qt->m_startGate.Enabled())
                 {
                     const bool opened = qt->m_startGate.Wait(qt->m_exiting);
-                    qt->m_lastAliveTime.store(Timer::GetNow());   // before Passed()
                     qt->m_startGate.Passed();
                     // ExitThread() while held: the event loop cancels every
                     // queued message (discard) up to the quit queued behind them
                     if (!opened)
                         worker->SetDiscard(true);
                 }
+
+                // The idle countdown and the watchdog start now, as the event
+                // loop is about to run: the start handler and the gate weren't
+                // quiet time, and aren't watched
+                if (idleHandler)
+                    worker->StartIdleTimer(idleHandler, idleInterval);
+                if (heartbeat > std::chrono::microseconds::zero())
+                    worker->StartHeartbeat(std::chrono::duration_cast<dmq::Duration>(
+                        std::chrono::ceil<std::chrono::milliseconds>(heartbeat)));
+                qt->m_watchdog.LoopStarted();
             }, Qt::DirectConnection);
 
         // Exit handler runs on the worker thread as it finishes (finished is
@@ -285,6 +302,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         connect(m_thread, &QThread::finished, m_worker,
             [worker, exitHandler = m_exitHandler]() {
                 worker->EndCurrentScope();
+                worker->Heartbeat();   // the exit handler gets the full watchdog timeout
                 if (exitHandler)
                     exitHandler();
             }, Qt::DirectConnection);
@@ -306,9 +324,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // Wait for the start handler to complete
         m_startSem.acquire();
 
-        m_lastAliveTime.store(Timer::GetNow());
-
-        if (watchdogTimeout.has_value())
+        if (watchdogMs != 0)
         {
 
             // Add to watchdog registry if not already present
@@ -337,35 +353,14 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool QtThread::WatchdogExpired(dmq::Duration& stalledFor)
+void QtThread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    auto now = Timer::GetNow();
-    auto lastAlive = m_lastAliveTime.load();
-    auto watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout.count() > 0)
-    {
-        auto delta = now - lastAlive;
-        if (delta > watchdogTimeout)
-        {
-            stalledFor = std::chrono::duration_cast<dmq::Duration>(delta);
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void QtThread::ThreadCheck()
-{
-    m_lastAliveTime.store(Timer::GetNow());
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+    m_watchdog.Disarm();
 }
 
 //----------------------------------------------------------------------------
@@ -373,16 +368,19 @@ void QtThread::ThreadCheck()
 //----------------------------------------------------------------------------
 void QtThread::WatchdogCheckAll()
 {
-    const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    QtThread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->m_threadName.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        QtThread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->m_threadName.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
@@ -476,7 +474,7 @@ void QtThread::ExitThread(ExitPolicy policy)
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
         // ExitThread() waits for it is still reported.
-        m_watchdogTimeout.store(dmq::Duration(0));
+        DisarmWatchdog();
 
         // Self-exit: the Worker outlives this call (deleted later on its own
         // thread), so null its back-pointer to this Thread. Otherwise don't

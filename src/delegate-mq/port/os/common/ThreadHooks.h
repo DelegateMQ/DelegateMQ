@@ -103,6 +103,24 @@ public:
         return wait;
     }
 
+    /// @brief WaitTime() in microseconds, the time until due rounded up: for a
+    /// queue wait bounded by ThreadWatchdog::HeartbeatWait(), which can be shorter
+    /// than dmq::Duration's unit (milliseconds on some ports).
+    /// @param[in] wait - the loop's own bound, or a negative duration for none.
+    /// @return the shorter of `wait` and the time until the idle handler is due
+    ///   (never negative when it is enabled); `wait` unchanged otherwise.
+    std::chrono::microseconds WaitTimeUs(std::chrono::microseconds wait) const
+    {
+        if (!Enabled())
+            return wait;
+        auto untilIdle = std::chrono::ceil<std::chrono::microseconds>(m_due - dmq::Clock::now());
+        if (untilIdle < std::chrono::microseconds::zero())
+            untilIdle = std::chrono::microseconds::zero();
+        if (wait < std::chrono::microseconds::zero() || untilIdle < wait)
+            return untilIdle;
+        return wait;
+    }
+
     /// @return true if the idle handler is set and its interval has elapsed.
     bool IsDue() const { return Enabled() && dmq::Clock::now() >= m_due; }
 

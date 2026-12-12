@@ -18,11 +18,6 @@ namespace dmq::os {
 using namespace dmq;
 using namespace dmq::util;
 
-// The watchdog's 32-bit form of a time or duration, in dmq::Clock units (see
-// m_lastAliveTime in CmsisRtos2Thread.h)
-static uint32_t ClockCount(dmq::TimePoint t) { return static_cast<uint32_t>(t.time_since_epoch().count()); }
-static uint32_t ClockCount(dmq::Duration d) { return static_cast<uint32_t>(d.count()); }
-
 // True once osKernelStart() has run: before it nothing can block, and a mutex
 // can't be waited on (Keil RTX5 refuses osMutexAcquire() then).
 //
@@ -219,9 +214,12 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         // before it reaches the gate (e.g. created before the scheduler runs)
         m_startGate.OnCreate();
         // Set before the thread exists: its loop reads the timeout before its
-        // first queue wait, and an idle thread waits forever with no timeout
-        m_lastAliveTime.store(ClockCount(Timer::GetNow()));
-        m_watchdogTimeout.store(ClockCount(watchdogTimeout.value_or(dmq::Duration(0))));
+        // first queue wait. Faults on a bad timeout (negative, too long, or under
+        // DIVISOR + 2 ticks); watched once its loop starts.
+        const uint32_t tickHz = CmsisRtos2TickFreq();
+        const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout,
+            std::chrono::microseconds((1000000u + tickHz - 1u) / tickHz));
+        WithRegistryLock(GetWatchdogLock(), [this, watchdogMs] { m_watchdog.Arm(watchdogMs); });
         m_discard.store(false);
         m_discardedAtExit = 0;
 
@@ -233,7 +231,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             m_exitSem = osSemaphoreNew(1, 0, NULL);
             if (m_exitSem == NULL) {
                 DMQ_LOG_ERR("Thread", "\'%s\' failed to create its exit semaphore", THREAD_NAME.c_str());
-                m_watchdogTimeout.store(0);
+                DisarmWatchdog();
                 m_startGate.OnCreateFailed();
                 return false;
             }
@@ -246,7 +244,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             m_statMutex = osMutexNew(&s_statMutexAttr);
             if (m_statMutex == NULL) {
                 DMQ_LOG_ERR("Thread", "\'%s\' failed to create its stats mutex", THREAD_NAME.c_str());
-                m_watchdogTimeout.store(0);
+                DisarmWatchdog();
                 m_startGate.OnCreateFailed();
                 return false;
             }
@@ -256,7 +254,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         // 2. Create Message Queue
         if (!m_queue.Create(m_queueSize)) {
             DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
-            m_watchdogTimeout.store(0);
+            DisarmWatchdog();
             m_startGate.OnCreateFailed();
             return false;
         }
@@ -290,7 +288,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             if (m_startSem == NULL) {
                 // Undo the queue created above, as for a failed thread create
                 DMQ_LOG_ERR("Thread", "\'%s\' failed to create its start semaphore", THREAD_NAME.c_str());
-                m_watchdogTimeout.store(0);
+                DisarmWatchdog();
                 m_queue.Destroy();
                 m_startGate.OnCreateFailed();
                 return false;
@@ -302,7 +300,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             // Undo the above, so the Thread is as before and ExitThread() has
             // nothing to do (the gate is still closed: nothing was posted)
             DMQ_LOG_ERR("Thread", "failed to create thread \'%s\' (out of memory?)", THREAD_NAME.c_str());
-            m_watchdogTimeout.store(0);
+            DisarmWatchdog();
             m_queue.Destroy();
             m_startGate.OnCreateFailed();
             return false;
@@ -329,9 +327,7 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             (void)st;
         }
 
-        m_lastAliveTime.store(ClockCount(Timer::GetNow()));
-
-        if (watchdogTimeout.has_value())
+        if (watchdogMs != 0)
         {
             // Before osKernelStart() no other thread runs, and a mutex can't be
             // waited on (Keil RTX5 refuses osMutexAcquire() then): no lock
@@ -499,7 +495,7 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
         // ExitThread() waits for it is still reported.
-        m_watchdogTimeout.store(0);
+        DisarmWatchdog();
 
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the queue once it's deleted
@@ -664,41 +660,13 @@ void CmsisRtos2Thread::Process(void* argument)
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool CmsisRtos2Thread::WatchdogExpired(dmq::Duration& stalledFor)
+void CmsisRtos2Thread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    // The heartbeat first, then the clock: the thread stamped its heartbeat
-    // before storing it, so a clock read after loading it is never older.
-    // Read the other way round, a heartbeat stored in between (the thread on
-    // another core, or preempting this task) can be a tick newer than "now",
-    // and the unsigned difference wraps to ~49 days: a false expiry.
-    const uint32_t lastAlive = m_lastAliveTime.load();
-    const uint32_t now = ClockCount(Timer::GetNow());
-    const uint32_t watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout > 0)
-    {
-        const uint32_t delta = now - lastAlive;     // unsigned: wrap-safe
-        // Wrap-safe; a negative difference (a heartbeat newer than now) is alive
-        if (static_cast<int32_t>(delta) > 0 && delta > watchdogTimeout)
-        {
-            stalledFor = dmq::Duration(delta);
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void CmsisRtos2Thread::ThreadCheck()
-{
-    m_lastAliveTime.store(ClockCount(Timer::GetNow()));
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    WithRegistryLock(GetWatchdogLock(), [this] { m_watchdog.Disarm(); });
 }
 
 //----------------------------------------------------------------------------
@@ -706,16 +674,19 @@ void CmsisRtos2Thread::ThreadCheck()
 //----------------------------------------------------------------------------
 void CmsisRtos2Thread::WatchdogCheckAll()
 {
-    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    CmsisRtos2Thread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        CmsisRtos2Thread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
@@ -782,7 +753,6 @@ void CmsisRtos2Thread::Run()
     if (m_startGate.Enabled())
     {
         const bool opened = m_startGate.Wait(m_exit);
-        m_lastAliveTime.store(ClockCount(Timer::GetNow()));   // before Passed(): no stale watchdog read
         m_startGate.Passed();
         // ExitThread() while held: run nothing. Cancel each queued message
         // (DISCARD) until the exit message. Consuming them also keeps
@@ -792,38 +762,28 @@ void CmsisRtos2Thread::Run()
             m_discard.store(true);
     }
 
-    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    // The idle countdown and the watchdog start now: the start handler and the
+    // gate weren't quiet time, and aren't watched
     idle.Reset();
+    m_watchdog.LoopStarted();
 
     ThreadMsg* msg = nullptr;
 
     while (!selfExit)
     {
-        dmq::Duration watchdogTimeout;
-        {
-            m_lastAliveTime.store(ClockCount(Timer::GetNow()));
-            watchdogTimeout = dmq::Duration(m_watchdogTimeout.load());
-        }
+        m_watchdog.Beat();
 
-        // If watchdog active, use a finite timeout so we can periodically update 
-        // m_lastAliveTime while idle. If an idle handler is set, wake no later
-        // than when it is due. Otherwise, block forever to save power.
-        uint32_t waitOption = osWaitForever;
-        if (watchdogTimeout.count() > 0)
-        {
-            // Divide in microseconds so a 1-3 ms watchdog doesn't truncate to 0;
-            // CmsisRtos2ToTicks() rounds any nonzero wait up to at least 1 tick.
-            waitOption = CmsisRtos2ToTicks(
-                std::chrono::duration_cast<std::chrono::microseconds>(watchdogTimeout) / dmq::WATCHDOG_HEARTBEAT_DIVISOR);
-        }
-        if (idle.Enabled())
-        {
-            uint32_t idleTicks = CmsisRtos2ToTicks(idle.WaitTime(dmq::Duration(-1)));
-            if (idleTicks < waitOption) waitOption = idleTicks;
-        }
+        // With a watchdog, wait at most timeout / divisor so an idle thread
+        // stamps its heartbeat; with an idle handler, no later than it is due.
+        // Otherwise block forever to save power. Rounded up and saturated.
+        const auto wait = idle.WaitTimeUs(m_watchdog.HeartbeatWait());
+        const uint32_t waitOption = (wait < std::chrono::microseconds::zero())
+            ? osWaitForever : CmsisRtos2ToTicks(wait);
 
         // Block for a message or timeout
         msg = m_queue.Receive(waitOption);
+        // Whatever runs next (a message, the idle handler) gets the full timeout
+        m_watchdog.Beat();
         if (msg == nullptr)
         {
             // Exit requested but no exit message arrived (e.g. it could not be allocated)
@@ -929,6 +889,10 @@ void CmsisRtos2Thread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // The idle handler, if starved, gets the full timeout too. Without one
+            // the loop's top stamps next, before the wait: don't read the clock twice
+            if (idle.Enabled())
+                m_watchdog.Beat();
             // A queue that never empties mustn't starve the idle handler. It may
             // exit this thread: leave without touching 'this', as after Run()
             if (!m_exit.load() && idle.RunIfStarved() && selfExit)
@@ -938,6 +902,7 @@ void CmsisRtos2Thread::Run()
 
     // Run the exit handler before signalling ExitThread(), so it returns only after it
     currentScope.reset();
+    m_watchdog.Beat();   // the exit handler gets the full timeout
     exitGuard.Fire();
 
     // Before signalling: Process() ends the thread (osThreadExit(), and the

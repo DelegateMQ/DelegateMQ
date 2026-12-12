@@ -32,7 +32,7 @@ void ThreadMonitor::Register(dmq::os::Thread* thread) {
     for (size_t i = 0; i < instance.m_threadCount; ++i) {
         if (instance.m_threads[i] == thread) return;
     }
-    if (instance.m_threadCount < dmq::MAX_WATCHDOG_THREADS)
+    if (instance.m_threadCount < dmq::MAX_MONITOR_THREADS)
         instance.m_threads[instance.m_threadCount++] = thread;
     else
         DMQ_ASSERT();
@@ -82,12 +82,12 @@ void ThreadMonitor::Disable() {
 void ThreadMonitor::MonitorLoop() {
     if (!m_enabled) return;
 
-    std::array<dmq::os::Thread::ThreadStats, dmq::MAX_WATCHDOG_THREADS> snapshots;
+    std::array<dmq::os::Thread::ThreadStats, dmq::MAX_MONITOR_THREADS> snapshots;
     size_t snapshotCount = 0;
     {
         dmq::LockGuard<dmq::Mutex> lock(m_mutex);
-        for (size_t i = 0; i < dmq::MAX_WATCHDOG_THREADS; ++i) {
-            if (i >= m_threadCount || snapshotCount >= dmq::MAX_WATCHDOG_THREADS) 
+        for (size_t i = 0; i < dmq::MAX_MONITOR_THREADS; ++i) {
+            if (i >= m_threadCount || snapshotCount >= dmq::MAX_MONITOR_THREADS) 
                 break;
 
             if (m_threads[i] != nullptr) {

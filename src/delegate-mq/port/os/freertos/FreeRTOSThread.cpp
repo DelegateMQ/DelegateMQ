@@ -206,8 +206,6 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // Held from creation, so the watchdog never sees a gated thread as hung
     // before it reaches the gate (e.g. created before the scheduler runs)
     m_startGate.OnCreate();
-    // No watchdog unless one is given below; set before the task exists
-    m_watchdogTimeout.store(0);
     m_discard.store(false);
     m_discardedAtExit = 0;
 
@@ -235,14 +233,19 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         }
     }
 
-    m_lastAliveTime.store(static_cast<uint32_t>(Timer::GetNow().time_since_epoch().count()));
-
-    if (watchdogTimeout.has_value())
+    // Faults on a bad timeout (negative, too long, or under DIVISOR + 2 ticks)
+    const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout,
+        std::chrono::microseconds((1000000u + configTICK_RATE_HZ - 1u) / configTICK_RATE_HZ));
     {
-        m_watchdogTimeout.store(static_cast<uint32_t>(watchdogTimeout.value().count()));
-
         const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-        
+        // Set before the task exists; watched once its loop starts
+        m_watchdog.Arm(watchdogMs);
+    }
+
+    if (watchdogMs != 0)
+    {
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+
         // Add to watchdog registry if not already present
         bool found = false;
         FreeRTOSThread* p = GetWatchdogHead();
@@ -276,7 +279,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         if (!m_startSem) {
             // Undo the queue and watchdog setup above, as for a failed task create
             DMQ_LOG_ERR("Thread", "\'%s\' failed to create its start semaphore", THREAD_NAME.c_str());
-            m_watchdogTimeout.store(0);
+            DisarmWatchdog();
             m_queue.Destroy();
             m_startGate.OnCreateFailed();
             return false;
@@ -384,7 +387,7 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         if (xReturn != pdPASS) {
             DMQ_LOG_ERR("Thread", "failed to create task \'%s\' (out of memory?)", THREAD_NAME.c_str());
-            m_watchdogTimeout.store(0);     // no task to refresh the heartbeat
+            DisarmWatchdog();     // no task to refresh the heartbeat
             // No task: delete the queue too, so the Thread is as before (the
             // gate is still closed, so nothing was posted to it). Left alive,
             // ExitThread() would send to it and wait forever for a task.
@@ -502,7 +505,7 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
         // ExitThread() waits for it is still reported.
-        m_watchdogTimeout.store(0);
+        DisarmWatchdog();
 
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the queue once it's deleted
@@ -677,56 +680,32 @@ void FreeRTOSThread::Process(void* instance)
 //----------------------------------------------------------------------------
 void FreeRTOSThread::WatchdogCheckAll()
 {
-    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    FreeRTOSThread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        FreeRTOSThread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool FreeRTOSThread::WatchdogExpired(dmq::Duration& stalledFor)
+void FreeRTOSThread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    // The heartbeat first, then the clock: the thread stamped its heartbeat
-    // before storing it, so a clock read after loading it is never older.
-    // Read the other way round, a heartbeat stored in between (the thread on
-    // another core, or preempting this task) can be a tick newer than "now",
-    // and the unsigned difference wraps to ~49 days: a false expiry.
-    auto lastAlive = m_lastAliveTime.load();
-    auto now = static_cast<uint32_t>(Timer::GetNow().time_since_epoch().count());
-    auto watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout > 0)
-    {
-        auto delta = now - lastAlive;
-        // Wrap-safe; a negative difference (a heartbeat newer than now) is alive
-        if (static_cast<int32_t>(delta) > 0 && delta > watchdogTimeout)
-        {
-            stalledFor = dmq::Duration(delta);
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void FreeRTOSThread::ThreadCheck()
-{
-    m_lastAliveTime.store(static_cast<uint32_t>(Timer::GetNow().time_since_epoch().count()));
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+    m_watchdog.Disarm();
 }
 
 void FreeRTOSThread::Run()
@@ -768,8 +747,6 @@ void FreeRTOSThread::Run()
     if (m_startGate.Enabled())
     {
         const bool opened = m_startGate.Wait(m_exit);
-        // Before Passed(): no stale watchdog read
-        m_lastAliveTime.store(static_cast<uint32_t>(Timer::GetNow().time_since_epoch().count()));
         m_startGate.Passed();
         // ExitThread() while held: run nothing. Cancel each queued message
         // (DISCARD) until the exit message. Consuming them also keeps
@@ -779,33 +756,26 @@ void FreeRTOSThread::Run()
             m_discard.store(true);
     }
 
-    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    // The idle countdown and the watchdog start now: the start handler and the
+    // gate weren't quiet time, and aren't watched
     idle.Reset();
+    m_watchdog.LoopStarted();
 
     ThreadMsg* msg = nullptr;
     while (!selfExit)
     {
-        m_lastAliveTime.store(static_cast<uint32_t>(Timer::GetNow().time_since_epoch().count()));
-        auto watchdogTimeout = m_watchdogTimeout.load();
+        m_watchdog.Beat();
 
-        // If watchdog active, use a finite timeout so we can periodically update 
-        // m_lastAliveTime while idle. If an idle handler is set, wake no later
-        // than when it is due. Otherwise, block forever to save power.
-        TickType_t waitTicks = portMAX_DELAY;
-        if (watchdogTimeout > 0)
-        {
-            waitTicks = pdMS_TO_TICKS(watchdogTimeout / dmq::WATCHDOG_HEARTBEAT_DIVISOR);
-            if (waitTicks == 0) waitTicks = 1;
-        }
-        if (idle.Enabled())
-        {
-            auto ms = std::chrono::ceil<std::chrono::milliseconds>(idle.WaitTime(dmq::Duration(-1))).count();
-            TickType_t idleTicks = pdMS_TO_TICKS(ms);
-            if (ms > 0 && idleTicks == 0) idleTicks = 1;
-            if (idleTicks < waitTicks) waitTicks = idleTicks;
-        }
+        // With a watchdog, wait at most timeout / divisor so an idle thread
+        // stamps its heartbeat; with an idle handler, no later than it is due.
+        // Otherwise block forever to save power. Rounded up and saturated.
+        const auto wait = idle.WaitTimeUs(m_watchdog.HeartbeatWait());
+        const TickType_t waitTicks = (wait < std::chrono::microseconds::zero())
+            ? portMAX_DELAY : FreeRTOSToTicks(wait);
 
         msg = m_queue.Receive(waitTicks);
+        // Whatever runs next (a message, the idle handler) gets the full timeout
+        m_watchdog.Beat();
         if (msg == nullptr)
         {
             // Exit requested but no exit message arrived (e.g. it could not be allocated)
@@ -913,6 +883,10 @@ void FreeRTOSThread::Run()
 
             // Any message restarts the idle countdown
             idle.Restart();
+            // The idle handler, if starved, gets the full timeout too. Without one
+            // the loop's top stamps next, before the wait: don't read the clock twice
+            if (idle.Enabled())
+                m_watchdog.Beat();
             // A queue that never empties mustn't starve the idle handler. It may
             // exit this thread: leave without touching 'this', as after Run()
             if (!m_exit.load() && idle.RunIfStarved() && selfExit)
@@ -922,6 +896,7 @@ void FreeRTOSThread::Run()
 
     // Run the exit handler before signalling ExitThread(), so it returns only after it
     currentScope.reset();
+    m_watchdog.Beat();   // the exit handler gets the full timeout
     exitGuard.Fire();
 
     // Before signalling: Process() deletes the task (and the kernel may free its

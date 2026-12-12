@@ -256,7 +256,8 @@ Defaults live in `delegate/DelegateMQConfig_Default.h`; override them in your ow
 
 - `DMQ_TIMER_STALL_TIMEOUT` (2000 ms; 0 = off) — how long a `NetworkNode`/`LinkNode` timer tick may stop arriving before the node reports `TIMER/NOT_DRIVEN` (no `ProcessTimers()` caller, or a blocked one)
 - `DMQ_MAX_TIMER_EXPIRED` (16) — timers collected per `ProcessTimers()` pass; a larger backlog is drained in further bounded passes, not by allocating
-- `DMQ_MAX_WATCHDOG_THREADS` (16) — maximum threads registered for watchdog monitoring
+- `DMQ_MAX_MONITOR_THREADS` (16) — maximum threads `ThreadMonitor` tracks (not a watchdog limit)
+- `DMQ_NETWORK_NODE_WATCHDOG_MS` / `_TICK_PERIOD_MS` / `_QUEUE_SIZE` (30000 / 10 / 100) — `NetworkNode::Start()` default receive-thread watchdog (0 = none) and poll interval, and its queue capacity
 
 ## Best Practices for Constrained Systems (STM32, ESP32, etc.)
 
@@ -390,12 +391,12 @@ dmq::os::Thread worker("Worker");
 worker.CreateThread(std::chrono::seconds(2));  // 2-second watchdog
 ```
 
-Without a timeout argument, the watchdog is disabled for that thread.
+Without a timeout argument (or with zero), the watchdog is disabled for that thread. A negative timeout, one over about 12.4 days (`dmq::os::WATCHDOG_MAX_TIMEOUT_MS`), or one shorter than `DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2` kernel ticks faults in `CreateThread()` (60 ms on a 100 Hz tick, 6 ms on a 1 kHz one; 96 ms on the desktop ports, which use a 16 ms tick, `DMQ_WATCHDOG_DESKTOP_TICK_MS`, since a desktop OS wait or schedule can run that late).
 
 ### How it works
 
-1. **Self-reporting:** The thread's `Process()` loop records `m_lastAliveTime = Timer::GetNow()` at the top of every iteration and again after waking from the queue wait. With a watchdog enabled the queue wait uses a finite timeout (`watchdogTimeout / DMQ_WATCHDOG_HEARTBEAT_DIVISOR`, default 4) so even idle threads loop frequently.
-2. **Checking:** the application calls the static `dmq::os::Thread::WatchdogCheckAll()` periodically (e.g. every 100 ms) from its own loop or task — the library does not schedule it, and `ProcessTimers()` does not call it. It reads `m_lastAliveTime` atomically for each registered thread. If `now − lastAlive > watchdogTimeout`, `WatchdogHandler(threadName)` is called.
+1. **Self-reporting:** watching starts when the thread's loop starts, after its start handler and start gate. The loop then stamps a heartbeat after every queue wait and before each message, idle handler and exit handler, so each gets the full timeout. With a watchdog enabled the queue wait is at most `watchdogTimeout / DMQ_WATCHDOG_HEARTBEAT_DIVISOR` (default 4), so even an idle thread stamps it often.
+2. **Checking:** the application calls the static `dmq::os::Thread::WatchdogCheckAll()` periodically (e.g. every 100 ms) from its own loop or task — the library does not schedule it, and `ProcessTimers()` does not call it. For each registered thread, if `now − lastHeartbeat > watchdogTimeout`, the thread is reported.
 
 ```cpp
 // Highest-priority task (FreeRTOS shown; see example/cellutron for ThreadX/stdlib)
@@ -410,7 +411,7 @@ void vWatchdogTask(void*) {
 
 ### Long-running handlers
 
-If a message handler legitimately runs longer than `watchdogTimeout`, call `ThreadCheck()` inside the handler to reset the alive timestamp:
+If a message handler legitimately runs longer than `watchdogTimeout`, call `ThreadCheck()` inside the handler to refresh the heartbeat, or `dmq::ThisThread::ThreadCheck()` from code that doesn't know its `Thread` (a blocking connect loop, a flash erase helper; it does nothing off a worker thread):
 
 ```cpp
 void MyClass::LongHandler() {
@@ -429,7 +430,8 @@ void MyClass::LongHandler() {
 | `static WatchdogCheckAll()` | Check every registered thread; call periodically from the application |
 | `dmq::os::SetWatchdogHook(fn)` | `void fn(const dmq::os::WatchdogInfo&)` (`thread`, `threadName`, `stalledFor`): called per hung thread before the fault, to capture it |
 | `dmq::util::SetFaultHook(fn)` | `void fn(const char* file, unsigned short line)`: called by the default `FaultHandler()` before it halts |
-| `ThreadCheck()` | Manually reset the alive timestamp inside a long handler |
+| `ThreadCheck()` | Refresh the heartbeat inside a long handler |
+| `dmq::ThisThread::ThreadCheck()` | The same for the calling thread (`IThread::ThreadCheck()` on `GetCurrent()`); nothing off a worker thread |
 | `ExitThread()` | Stops watchdog checks once the thread has finished (a thread that hangs while `ExitThread()` waits is still reported); it stays registered until destroyed |
 
 ### Capturing the failure (hooks)

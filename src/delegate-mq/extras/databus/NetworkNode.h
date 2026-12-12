@@ -356,9 +356,13 @@ public:
     ///
     /// @param nodeName    Human-readable name used for thread naming and logging.
     /// @param listenPort  Port this node receives all incoming traffic on.
-    /// @param watchdog    Watchdog timeout for the receive thread (0 = disabled).
-    /// @param tickPeriod  Interval between receive-loop polls.
-    /// @return true on success.
+    /// @param watchdog    Watchdog timeout for the receive thread (0 = disabled;
+    ///                    negative faults, see Thread::CreateThread()).
+    ///                    Default DMQ_NETWORK_NODE_WATCHDOG_MS.
+    /// @param tickPeriod  Interval between receive-loop polls. Default
+    ///                    DMQ_NETWORK_NODE_TICK_PERIOD_MS.
+    /// @return true on success; false if the receive thread or the receive
+    ///         port could not be opened (logged; nothing is left running).
     /// @note The node does nothing unless the application calls
     ///       dmq::util::Timer::ProcessTimers(): the receive loop, ACKs and retries
     ///       run on a Timer tick. When the tick stops arriving for
@@ -366,11 +370,30 @@ public:
     ///       TickSupervisor.h).
     bool Start(const char* nodeName,
                uint16_t listenPort,
-               dmq::Duration watchdog   = std::chrono::seconds(30),
-               dmq::Duration tickPeriod = std::chrono::milliseconds(10))
+               dmq::Duration watchdog   = std::chrono::milliseconds(dmq::NETWORK_NODE_WATCHDOG_MS),
+               dmq::Duration tickPeriod = std::chrono::milliseconds(dmq::NETWORK_NODE_TICK_PERIOD_MS))
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_running) return true;
+        StartFailure failure;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            failure = StartLocked(nodeName, listenPort, watchdog, tickPeriod);
+        }
+        // Logged with m_mutex released
+        if (failure == StartFailure::PORT)
+            DMQ_LOG_ERR("NetworkNode", "[%s] failed to open receive port %u", nodeName, static_cast<unsigned>(listenPort));
+        else if (failure == StartFailure::THREAD)
+            DMQ_LOG_ERR("NetworkNode", "[%s] failed to create the receive thread", nodeName);
+        return failure == StartFailure::NONE;
+    }
+
+private:
+    enum class StartFailure { NONE, PORT, THREAD };
+
+    /// Start() under m_mutex. A failure leaves nothing open or running.
+    StartFailure StartLocked(const char* nodeName, uint16_t listenPort,
+                             dmq::Duration watchdog, dmq::Duration tickPeriod)
+    {
+        if (m_running) return StartFailure::NONE;
 
         char threadName[64];
         snprintf(threadName, sizeof(threadName), "%s_NetworkThread", nodeName);
@@ -378,10 +401,34 @@ public:
         // Listen on all interfaces so peers on other machines can reach this node.
         // (LinuxUdpTransport binds the address it's given; the other UDP ports
         // already bind INADDR_ANY for SUB and ignore it.)
-        if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0) {
-            DMQ_LOG_ERR("NetworkNode", "[%s] failed to open receive port %u", nodeName, listenPort);
-            return false;
+        if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0)
+            return StartFailure::PORT;
+
+        // The receive thread next, before anything else needs undoing. It runs
+        // nothing until the receive timer below is connected.
+        m_thread.emplace(
+            threadName, dmq::NETWORK_NODE_QUEUE_SIZE, dmq::os::FullPolicy::FAULT, dmq::DEFAULT_DISPATCH_TIMEOUT);
+
+        if (m_coreMask != 0)
+            m_thread->SetCoreAffinity(m_coreMask);
+
+        // Report a receive tick that stops arriving (no Timer::ProcessTimers())
+        const dmq::Duration stallLimit = dmq::util::TickSupervisor::LimitFor(tickPeriod);
+        m_tickSupervisor.Arm(stallLimit, nodeName);
+        if (m_tickSupervisor.Enabled())
+            m_thread->SetIdleHandler(dmq::MakeDelegate(&m_tickSupervisor, &dmq::util::TickSupervisor::Check),
+                                     dmq::util::TickSupervisor::CheckInterval(stallLimit));
+
+        // 0 = none; a negative timeout reaches CreateThread(), which faults on it
+        std::optional<dmq::Duration> wd = (watchdog.count() != 0)
+            ? std::optional<dmq::Duration>{watchdog}
+            : std::nullopt;
+        if (!m_thread->CreateThread(wd)) {
+            m_thread.reset();
+            m_recvTransport.Close();   // no thread receives on it yet
+            return StartFailure::THREAD;
         }
+
         m_recvTransport.SetRecvTimeout(std::chrono::milliseconds(1));
         // Allow the SUB socket to send ACKs back to senders of RELIABLE messages.
         // The `else if (m_sendTransport)` gate in Receive() requires a non-null
@@ -415,35 +462,19 @@ public:
                                 *m_recvParticipant,
                                 m_inTopics[i].delivery);
 
-        m_thread.emplace(
-            threadName, 100, dmq::os::FullPolicy::FAULT, dmq::DEFAULT_DISPATCH_TIMEOUT);
-
         m_running    = true;
         m_tickPeriod = tickPeriod;
 
-        if (m_coreMask != 0)
-            m_thread->SetCoreAffinity(m_coreMask);
-
-        // Report a receive tick that stops arriving (no Timer::ProcessTimers())
-        const dmq::Duration stallLimit = dmq::util::TickSupervisor::LimitFor(tickPeriod);
-        m_tickSupervisor.Arm(stallLimit, nodeName);
-        if (m_tickSupervisor.Enabled())
-            m_thread->SetIdleHandler(dmq::MakeDelegate(&m_tickSupervisor, &dmq::util::TickSupervisor::Check),
-                                     dmq::util::TickSupervisor::CheckInterval(stallLimit));
-
-        std::optional<dmq::Duration> wd = (watchdog.count() > 0)
-            ? std::optional<dmq::Duration>{watchdog}
-            : std::nullopt;
-        m_thread->CreateThread(wd);
         m_services.SetReceiveThread(&*m_thread);
 
         m_recvConn = m_recvTimer.OnExpired.Connect(
             dmq::util::MakeTimerDelegate(this, &NetworkNode::ReceiverThread, *m_thread));
         m_recvTimer.Start(tickPeriod);
 
-        return true;
+        return StartFailure::NONE;
     }
 
+public:
     /// @brief Stop all transports and exit the receive thread.
     void Stop()
     {

@@ -74,7 +74,7 @@ private:
 
     void MonitorLoop();
 
-    std::array<dmq::os::Thread*, dmq::MAX_WATCHDOG_THREADS> m_threads{};
+    std::array<dmq::os::Thread*, dmq::MAX_MONITOR_THREADS> m_threads{};
     size_t m_threadCount = 0;
     dmq::Mutex m_mutex;
     std::optional<dmq::os::Thread> m_monitorThread;

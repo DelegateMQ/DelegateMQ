@@ -447,15 +447,23 @@ namespace dmq
     /// Override via DMQ_THREAD_DESKTOP_QUEUE_SIZE in delegatemqconfig.h.
     inline constexpr size_t THREAD_DESKTOP_QUEUE_SIZE = DMQ_THREAD_DESKTOP_QUEUE_SIZE;
 
-    /// @brief Max number of threads that can be monitored by the watchdog.
-    /// Override via DMQ_MAX_WATCHDOG_THREADS in delegatemqconfig.h.
-    inline constexpr size_t MAX_WATCHDOG_THREADS = DMQ_MAX_WATCHDOG_THREADS;
+    /// @brief Max number of threads dmq::util::ThreadMonitor tracks.
+    /// Override via DMQ_MAX_MONITOR_THREADS in delegatemqconfig.h.
+    inline constexpr size_t MAX_MONITOR_THREADS = DMQ_MAX_MONITOR_THREADS;
+    /// @brief Same as MAX_MONITOR_THREADS.
+    inline constexpr size_t MAX_WATCHDOG_THREADS = MAX_MONITOR_THREADS;
 
     /// @brief A watched thread's queue wait (and Qt's heartbeat timer) is its
     /// watchdog timeout divided by this.
     /// Override via DMQ_WATCHDOG_HEARTBEAT_DIVISOR in delegatemqconfig.h.
     inline constexpr int WATCHDOG_HEARTBEAT_DIVISOR = DMQ_WATCHDOG_HEARTBEAT_DIVISOR;
     static_assert(WATCHDOG_HEARTBEAT_DIVISOR >= 2, "DMQ_WATCHDOG_HEARTBEAT_DIVISOR must be at least 2");
+
+    /// @brief The tick the desktop ports use for the shortest watchdog timeout
+    /// (WATCHDOG_HEARTBEAT_DIVISOR + 2 ticks). RTOS ports use their kernel tick.
+    /// Override via DMQ_WATCHDOG_DESKTOP_TICK_MS in delegatemqconfig.h.
+    inline constexpr std::chrono::milliseconds WATCHDOG_DESKTOP_TICK{DMQ_WATCHDOG_DESKTOP_TICK_MS};
+    static_assert(DMQ_WATCHDOG_DESKTOP_TICK_MS >= 1, "DMQ_WATCHDOG_DESKTOP_TICK_MS must be at least 1");
 
     /// @brief Max threads registered for ThisThread::GetCurrent() at once on RTOS
     /// ports (see port/os/common/CurrentThreadStorage.h). Exceeding it faults.
@@ -501,6 +509,25 @@ namespace dmq
     inline constexpr uint32_t NETWORK_NODE_MONITOR_PERIOD_MS = DMQ_NETWORK_NODE_MONITOR_PERIOD_MS;
     static_assert(DMQ_NETWORK_NODE_MONITOR_PERIOD_MS >= 1,
                   "DMQ_NETWORK_NODE_MONITOR_PERIOD_MS must be at least 1");
+
+    /// @brief Default NetworkNode::Start() receive-thread watchdog timeout (ms); 0 = none.
+    /// Override via DMQ_NETWORK_NODE_WATCHDOG_MS in delegatemqconfig.h, or per Start() call.
+    inline constexpr uint32_t NETWORK_NODE_WATCHDOG_MS = DMQ_NETWORK_NODE_WATCHDOG_MS;
+    // On the uint32_t constant: a negative macro value wraps past the limit
+    static_assert(NETWORK_NODE_WATCHDOG_MS <= 0x3FFFFFFFu,
+                  "DMQ_NETWORK_NODE_WATCHDOG_MS must be 0 (none) to 0x3FFFFFFF (dmq::os::WATCHDOG_MAX_TIMEOUT_MS)");
+
+    /// @brief Default NetworkNode::Start() receive poll interval (ms).
+    /// Override via DMQ_NETWORK_NODE_TICK_PERIOD_MS in delegatemqconfig.h, or per Start() call.
+    inline constexpr uint32_t NETWORK_NODE_TICK_PERIOD_MS = DMQ_NETWORK_NODE_TICK_PERIOD_MS;
+    static_assert(DMQ_NETWORK_NODE_TICK_PERIOD_MS >= 1,
+                  "DMQ_NETWORK_NODE_TICK_PERIOD_MS must be at least 1");
+
+    /// @brief NetworkNode receive thread's message queue capacity (FullPolicy::FAULT).
+    /// Override via DMQ_NETWORK_NODE_QUEUE_SIZE in delegatemqconfig.h.
+    inline constexpr size_t NETWORK_NODE_QUEUE_SIZE = DMQ_NETWORK_NODE_QUEUE_SIZE;
+    static_assert(DMQ_NETWORK_NODE_QUEUE_SIZE >= 1,
+                  "DMQ_NETWORK_NODE_QUEUE_SIZE must be at least 1");
 
     /// @brief Default interval (ms) between TransportMonitor::Process() and ServiceLink
     /// timeout sweeps in LinkNode. Override via DMQ_LINK_NODE_MONITOR_PERIOD_MS in

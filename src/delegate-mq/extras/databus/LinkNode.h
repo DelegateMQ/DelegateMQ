@@ -256,6 +256,11 @@ public:
     ///       while it runs: a blocking connect (lwIP, Winsock: up to about 20 s
     ///       to an unreachable host) delays retries and request timeouts too.
     ///       Pass an empty delegate to turn reconnecting off.
+    /// @note With a watchdog (Start()), a `reopen` that can block longer than
+    ///       the watchdog timeout faults the send thread as hung: give the
+    ///       connect a shorter timeout, or call dmq::ThisThread::ThreadCheck()
+    ///       between its attempts. The send thread's heartbeat is refreshed
+    ///       before and after each call.
     void SetReconnect(dmq::UnicastDelegate<int()> reopen,
                       dmq::Duration retryInterval = std::chrono::seconds(1))
     {
@@ -268,7 +273,9 @@ public:
     /// @brief Wire the reliability stack, register with DataBus, and start link threads.
     /// @param peerName        Name of the remote peer, passed to status signals and logs.
     /// @param mode            Receive mode (INTERNAL_THREAD, INTERNAL_BLOCKING or EXTERNAL_POLL).
-    /// @param watchdog        Optional watchdog timeout for the link threads.
+    /// @param watchdog        Optional watchdog timeout for the link threads. In
+    ///                        INTERNAL_BLOCKING mode only the send thread is
+    ///                        watched: the receive thread blocks in Receive().
     /// @param recvPollPeriod  Poll interval for INTERNAL_THREAD mode (ignored in EXTERNAL_POLL).
     /// @param monitorPeriod   Interval for TransportMonitor::Process() and ServiceLink timeout sweeps.
     /// @return true if the link is running.
@@ -635,9 +642,14 @@ private:
     }
 
     /// @brief RecvMode::INTERNAL_BLOCKING: sleep in Receive() until data, until Stop().
+    /// @details The receive thread has no watchdog in this mode (Start()): this
+    /// one message never returns to the thread's queue, and Receive() may block
+    /// for as long as the peer is quiet. The heartbeat call below costs nothing
+    /// then, and refreshes a watchdog if one is ever added.
     void BlockingRecvLoop()
     {
         while (!m_stopping.load(std::memory_order_acquire)) {
+            dmq::ThisThread::ThreadCheck();
             const auto t0 = dmq::Clock::now();
             const int n = Poll();
             if (n < 0)
@@ -737,7 +749,11 @@ private:
 
         if (!up && reopen && static_cast<uint32_t>(now - m_lastReopenMs) >= m_reopenWaitMs) {
             ++m_reopenAttempts;
+            // A connect may block for a while: it gets the full watchdog
+            // timeout, and so does the rest of this pass after it
+            dmq::ThisThread::ThreadCheck();
             const int rc = reopen();
+            dmq::ThisThread::ThreadCheck();
             now = detail::LinkNowMs();
             m_lastReopenMs = now;
             if (rc == 0) {

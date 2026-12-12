@@ -154,13 +154,21 @@
 /// only if xallocator faults at runtime.
 #define DMQ_XALLOCATOR_MAX_ALLOCATORS   15
 
-/// Max number of threads that can be registered with the watchdog.
-#define DMQ_MAX_WATCHDOG_THREADS        16
+/// Max number of threads dmq::util::ThreadMonitor tracks (not a watchdog
+/// limit: every Thread's watchdog works without it).
+#define DMQ_MAX_MONITOR_THREADS         16
 
 /// A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog
 /// timeout divided by this: an idle thread refreshes its heartbeat this many
 /// times per timeout. Higher is more margin, more wakeups. At least 2.
 #define DMQ_WATCHDOG_HEARTBEAT_DIVISOR  4
+
+/// The tick the desktop ports (stdlib, Win32, POSIX, Qt) use for the shortest
+/// watchdog timeout: CreateThread() faults on one under
+/// DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 ticks (96 ms by default). A desktop OS
+/// wait can last a Windows timer period (15.6 ms), and a thread can be
+/// scheduled late by other processes. RTOS ports use their kernel tick.
+#define DMQ_WATCHDOG_DESKTOP_TICK_MS    16
 
 /// Max threads registered for dmq::ThisThread::GetCurrent() at once on RTOS ports
 /// (one per running dmq::os::Thread or custom IThread worker). Exceeding it faults.
@@ -197,6 +205,16 @@
 
 /// Interval (ms) between TransportMonitor::Process() sweeps in NetworkNode.
 #define DMQ_NETWORK_NODE_MONITOR_PERIOD_MS  100
+
+/// Default NetworkNode::Start() receive-thread watchdog timeout (ms); 0 = none.
+#define DMQ_NETWORK_NODE_WATCHDOG_MS        30000
+
+/// Default NetworkNode::Start() receive poll interval (ms).
+#define DMQ_NETWORK_NODE_TICK_PERIOD_MS     10
+
+/// NetworkNode receive thread's message queue capacity. A full queue faults
+/// (FullPolicy::FAULT).
+#define DMQ_NETWORK_NODE_QUEUE_SIZE         100
 
 /// Default interval (ms) between TransportMonitor::Process() and ServiceLink
 /// timeout sweeps in LinkNode (overridable per Start() call).

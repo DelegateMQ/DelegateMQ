@@ -237,7 +237,8 @@ private:
 /// before the thread exists, and `OnCreateFailed()` if it then can't be
 /// created; `Enabled()`/`Wait()`/`Passed()` on the thread before its loop;
 /// `Wake()` in ExitThread() after setting the exit flag, and `Leave()` on its
-/// self-exit path; `IsHeld()` in WatchdogCheck().
+/// self-exit path. The watchdog needs nothing from it: a thread isn't watched
+/// until its loop starts, after the gate (ThreadWatchdog::LoopStarted()).
 class StartGateClient
 {
 public:
@@ -293,7 +294,7 @@ public:
             m_wake->Signal();
     }
 
-    /// Held at the gate: the watchdog skips the thread.
+    /// Held at the gate (from OnCreate() until Passed()).
     bool IsHeld() const { return m_held.load(); }
 
 private:
