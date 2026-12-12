@@ -231,7 +231,7 @@ timerThread.join();         // or ExitThread()
 
 `DataBus` and `ThreadMonitor` are immortal singletons (never destroyed at process exit), so static `ScopedConnection` destructors cannot race against a destroyed `DataBus`; however, `~ThreadMonitor()` does not run at exit, so always call `ThreadMonitor::Disable()` before `main()` returns if you enabled it.
 
-If you drive `Participant::ProcessIncoming()` directly (outside `NetworkNode`), call `participant.SetStopping(true)` before closing the transport so the final interrupted `Receive()` does not report a spurious `ERR_TRANSPORT_RECEIVE`.
+If you drive `Participant::ProcessIncoming()` directly (outside `NetworkNode`), call `participant.SetStopping(true)` before closing the transport so the final interrupted `Receive()` does not report a spurious `ERR_TRANSPORT_RECEIVE`. For a `Participant` you publish through yourself (added with `DataBus::AddParticipant()`), call `participant.StopSending()` with no lock held before closing its transport: a `Publish()` racing the shutdown then sends nothing instead of writing to a closing transport.
 
 The samples follow this order. Pumptron's `System::Shutdown()` and the sender/receiver samples' `Stop()` plus `main` are good references.
 

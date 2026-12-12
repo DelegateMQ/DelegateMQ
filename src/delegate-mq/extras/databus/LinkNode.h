@@ -451,6 +451,13 @@ public:
         m_services.Detach();
         m_services.ClearRoutes();
 
+        // Publishes racing Stop() send nothing from here on (no lock held: this
+        // waits for an inline send, whose callbacks may call this node)
+        if (reliablePart)
+            reliablePart->StopSending();
+        if (unreliablePart)
+            unreliablePart->StopSending();
+
         // Remove outbound participants from DataBus before exiting m_sendThread
         // so new Publish() calls stop queueing work while the send thread drains.
         DataBus::RemoveParticipant(reliablePart);

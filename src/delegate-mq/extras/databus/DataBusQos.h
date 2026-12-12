@@ -25,7 +25,10 @@ struct QoS {
 
     /// Minimum time between deliveries to this subscriber. Publishes that arrive faster
     /// than this interval are silently dropped for this subscriber only. Other subscribers
-    /// with a different (or no) minSeparation are unaffected.
+    /// with a different (or no) minSeparation are unaffected. The first publish
+    /// always gets through; a window starts at each delivery (with
+    /// SubscribeFilter(), only at a message the predicate accepts). Rounded up
+    /// to whole milliseconds.
     /// Mutually exclusive with DataBus::SubscribeLatest().
     std::optional<dmq::Duration> minSeparation;
 };

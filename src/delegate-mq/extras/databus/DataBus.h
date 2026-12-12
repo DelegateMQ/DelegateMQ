@@ -41,6 +41,7 @@
 #include <string>
 #include <memory>
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <atomic>
 #include <type_traits>
@@ -58,19 +59,36 @@ namespace detail {
         RateLimiter(dmq::UnicastDelegate<void(const T&)> func, uint32_t minSepRep)
             : m_func(std::move(func)), m_minSepRep(minSepRep), m_lastDeliveryRep(0) {}
 
+        /// @note Load and store, not a read-modify-write (none in code built
+        /// for every port): two publishers on different threads may both get
+        /// through one window. A subscriber with a thread sees one caller.
         void Invoke(const T& data) {
             auto nowRep = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(dmq::Clock::now().time_since_epoch()).count());
             auto lastRep = m_lastDeliveryRep.load(std::memory_order_relaxed);
-            if (nowRep - lastRep >= m_minSepRep) {
+            // The first message always goes through: compared with 0, one
+            // published within minSeparation of the clock's epoch (boot, on an
+            // MCU) would be dropped
+            if (!m_delivered.load(std::memory_order_relaxed) || nowRep - lastRep >= m_minSepRep) {
                 m_lastDeliveryRep.store(nowRep, std::memory_order_relaxed);
+                m_delivered.store(true, std::memory_order_relaxed);
                 m_func(data);
             }
+        }
+
+        /// minSeparation in whole milliseconds, rounded up (a sub-millisecond
+        /// one still limits), and 0 for a negative one
+        static uint32_t ToRep(dmq::Duration minSep) {
+            const auto ms = std::chrono::ceil<std::chrono::milliseconds>(minSep).count();
+            if (ms <= 0) return 0u;
+            // Over ~49 days: the most a 32-bit millisecond window holds
+            return (static_cast<unsigned long long>(ms) > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(ms);
         }
 
     private:
         dmq::UnicastDelegate<void(const T&)> m_func;
         uint32_t m_minSepRep;
         std::atomic<uint32_t> m_lastDeliveryRep;
+        std::atomic<bool> m_delivered{ false };
     };
 
     // Helper class to implement QoS filtering without heavy lambda captures.
@@ -255,6 +273,10 @@ public:
         else
             predUD = dmq::DelegateFunction<bool(const T&)>(std::forward<P>(predicate));
 
+        // Rate limit inside the filter: a message the predicate rejects isn't
+        // a delivery, so it must not start a minSeparation window
+        ApplyRateLimit<T>(funcUD, qos);
+        qos.minSeparation.reset();
         auto filter = dmq::xmake_shared<detail::Filter<T>>(std::move(funcUD), std::move(predUD));
         // DelegateMember holds the shared_ptr strongly, so the Filter lives as long as the
         // connection. No lambda: wrapping one that captures a shared_ptr in a std::function
@@ -454,13 +476,17 @@ private:
         bool shouldFire = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            uint16_t bit = uint16_t(1u << static_cast<int>(error));
-            auto& bits = m_reportedErrors[topic];
-            if (!(bits & bit)) {
-                bits |= bit;
+            if (m_continuousErrors) {
+                // Not latched: nothing to remember, so a stream of distinct
+                // names (a participant's "UnknownRemoteId:<id>") adds no entries
                 shouldFire = true;
-            } else if (m_continuousErrors) {
-                shouldFire = true;
+            } else {
+                uint16_t bit = uint16_t(1u << static_cast<int>(error));
+                auto& bits = m_reportedErrors[topic];
+                if (!(bits & bit)) {
+                    bits |= bit;
+                    shouldFire = true;
+                }
             }
         }
         if (shouldFire) {
@@ -512,22 +538,28 @@ private:
     template <typename T>
     using SignalPtr = std::shared_ptr<dmq::Signal<void(const T&)>>;
 
+    /// Wrap `func` in a min separation rate limiter, if `qos` asks for one.
+    /// Each subscriber gets its own independent last-delivery timestamp, so
+    /// different subscribers on the same topic can have different (or no) rate
+    /// limits without affecting each other.
+    template <typename T>
+    static void ApplyRateLimit(dmq::UnicastDelegate<void(const T&)>& func, const QoS& qos) {
+        if (!qos.minSeparation.has_value())
+            return;
+        auto limiter = dmq::xmake_shared<detail::RateLimiter<T>>(
+            std::move(func), detail::RateLimiter<T>::ToRep(qos.minSeparation.value()));
+        // DelegateMember holds the shared_ptr strongly (not MakeDelegate(limiter.get(), ...),
+        // which would store a raw pointer), so the RateLimiter lives as long as the
+        // connection. No lambda/std::function, as for the Filter above.
+        func = dmq::DelegateMember<detail::RateLimiter<T>, void(const T&)>(
+            std::move(limiter), &detail::RateLimiter<T>::Invoke);
+    }
+
     template <typename T>
     [[nodiscard]] dmq::ScopedConnection InternalSubscribe(const dmq::xstring& topic, dmq::UnicastDelegate<void(const T&)> typedFunc, dmq::IThread* thread, QoS qos) {
         SignalPtr<T> signal;
 
-        // Wrap with min separation rate limiter if requested. Each subscriber gets its
-        // own independent last-delivery timestamp, so different subscribers on the same
-        // topic can have different (or no) rate limits without affecting each other.
-        if (qos.minSeparation.has_value()) {
-            auto minSepRep = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(qos.minSeparation.value()).count());
-            auto limiter = dmq::xmake_shared<detail::RateLimiter<T>>(std::move(typedFunc), minSepRep);
-            // DelegateMember holds the shared_ptr strongly (not MakeDelegate(limiter.get(), ...),
-            // which would store a raw pointer), so the RateLimiter lives as long as the
-            // connection. No lambda/std::function, as for the Filter above.
-            typedFunc = dmq::DelegateMember<detail::RateLimiter<T>, void(const T&)>(
-                std::move(limiter), &detail::RateLimiter<T>::Invoke);
-        }
+        ApplyRateLimit<T>(typedFunc, qos);
 
         T* cachedValPtr = nullptr;
         std::optional<T> cachedVal;
@@ -686,6 +718,7 @@ private:
         size_t participantSnapshotCount = 0;
         dmq::xstring strVal = "?";
         bool hasMonitor = false;
+        std::shared_ptr<void> stringifier;  // called after m_mutex is released
 
         bool typeMismatch;
         {
@@ -754,12 +787,8 @@ private:
 
                 // 3. Prepare monitor data
                 hasMonitor = HasMonitorLocked();
-                if (hasMonitor) {
-                    if (auto strf = FindStringifierLocked(topic)) {
-                        auto func = static_cast<dmq::UnicastDelegate<dmq::xstring(const T&)>*>(strf.get());
-                        strVal = (*func)(data);
-                    }
-                }
+                if (hasMonitor)
+                    stringifier = FindStringifierLocked(topic);
 
                 // 4. Get signal and remote info. Only create Signal if there is local interest.
                 signalVoid = FindSignalLocked(topic);
@@ -783,6 +812,12 @@ private:
 
         // 6. Dispatch Monitor outside lock to allow re-entry/prevent deadlocks
         if (hasMonitor) {
+            // The application's stringifier, with no lock held: it may take its
+            // own locks, or log through a handler that does
+            if (stringifier) {
+                auto func = static_cast<dmq::UnicastDelegate<dmq::xstring(const T&)>*>(stringifier.get());
+                strVal = (*func)(data);
+            }
             DispatchMonitor(topic, strVal, timestamp);
         }
 
@@ -790,8 +825,10 @@ private:
         bool handled = false;
         if (signalVoid) {
             auto signal = std::static_pointer_cast<dmq::Signal<void(const T&)>>(signalVoid);
+            // A topic's Signal stays once created: handled only while it has
+            // subscribers, so SubscribeUnhandled fires again after the last leaves
+            handled = !signal->Empty();
             (*signal)(data);
-            handled = true;
         }
 
         // 8. Remote distribution using the snapshot

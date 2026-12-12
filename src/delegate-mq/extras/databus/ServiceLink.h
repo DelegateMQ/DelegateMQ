@@ -274,11 +274,17 @@ public:
     /// false: the table is full (DMQ_SERVICE_MAX_ROUTES), or faults with faultWhenFull
     bool AddRoute(uint8_t nodeId, dmq::transport::ITransport& out, bool faultWhenFull)
     {
-        dmq::LockGuard<dmq::Mutex> lock(m_lock);
         bool genChanged = false;
-        const bool ok = AddRouteLocked(nodeId, out, faultWhenFull, genChanged);
+        bool ok = false;
+        RouteGens gens;
+        {
+            dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            ok = AddRouteLocked(nodeId, out, faultWhenFull, genChanged);
+            if (genChanged)
+                SnapshotGensLocked(gens);
+        }
         if (genChanged)
-            SyncSendGensLocked();
+            ApplySendGens(gens);
         return ok;
     }
 
@@ -349,21 +355,49 @@ private:
         return true;
     }
 
-    /// Mirror every route's gen into m_sendRouteGen. Caller holds m_lock.
-    /// Taking m_sendLock (lock order: m_lock, then m_sendLock) waits for a
-    /// send in progress on a changed route. Not on the sending thread itself
-    /// (a failure callback inside Send() removing a peer): it already holds
-    /// m_sendLock, a non-recursive mutex.
-    void SyncSendGensLocked()
+    /// Every route's gen after a change, numbered so ApplySendGens() never
+    /// replaces a newer copy with an older one
+    struct RouteGens
+    {
+        uint32_t version = 0;
+        std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> gen{};
+    };
+
+    /// Copy every route's gen, for ApplySendGens(). Caller holds m_lock.
+    void SnapshotGensLocked(RouteGens& out)
+    {
+        out.version = ++m_routesVersion;
+        for (size_t i = 0; i < m_routes.size(); ++i)
+            out.gen[i] = m_routes[i].gen;
+    }
+
+    /// Mirror the gens into m_sendRouteGen, with m_lock NOT held: m_sendLock is
+    /// held across a send, whose failure callbacks may take m_lock (removing
+    /// a peer), so it is never taken under m_lock. Waits for a send in
+    /// progress, so a changed route's transport may close once this returns.
+    /// Not on the sending thread itself (a failure callback inside Send()
+    /// removing a peer): it already holds m_sendLock, a non-recursive mutex.
+    /// Between m_lock's release and this, a request that finds a replaced
+    /// route (same slot, new transport) sees a newer gen than the copy and
+    /// completes with NO_ROUTE, reported like any other.
+    void ApplySendGens(const RouteGens& gens)
     {
         if (IsSendingOnThisThread()) {
-            for (size_t i = 0; i < m_routes.size(); ++i)
-                m_sendRouteGen[i] = m_routes[i].gen;
+            ApplySendGensSendLocked(gens);
             return;
         }
         dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
-        for (size_t i = 0; i < m_routes.size(); ++i)
-            m_sendRouteGen[i] = m_routes[i].gen;
+        ApplySendGensSendLocked(gens);
+    }
+
+    void ApplySendGensSendLocked(const RouteGens& gens)
+    {
+        // Another change applied a newer copy first: keep it (the difference
+        // is signed so the counter may wrap)
+        if (static_cast<int32_t>(gens.version - m_sendVersion) <= 0)
+            return;
+        m_sendVersion = gens.version;
+        m_sendRouteGen = gens.gen;
     }
 
 public:
@@ -541,16 +575,22 @@ public:
     /// Start receiving on in: every service registered so far, and later ones
     void Attach(Participant& in)
     {
-        dmq::LockGuard<dmq::Mutex> lock(m_lock);
-        // Attached already: Detach() first
-        DMQ_ASSERT_TRUE(m_in == nullptr);
-        m_in = &in;
-        for (auto& s : m_services)
-            if (s.used)
-                AttachInvokerLocked(s.id, s.invoker);
-        // Sends again (not after Shutdown()). Lock order: m_lock, then m_sendLock.
+        bool alive = false;
+        {
+            dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            // Attached already: Detach() first
+            DMQ_ASSERT_TRUE(m_in == nullptr);
+            m_in = &in;
+            for (auto& s : m_services)
+                if (s.used)
+                    AttachInvokerLocked(s.id, s.invoker);
+            alive = m_alive;
+        }
+        // Sends again (not after Shutdown(), which doesn't run concurrently with
+        // Attach(): it is the link's destruction). m_sendLock is never taken
+        // under m_lock (see ApplySendGens()).
         dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
-        m_sendAlive = m_alive;
+        m_sendAlive = alive;
     }
 
     /// Stop receiving (the link stops): cancel every request, wait for a
@@ -779,6 +819,7 @@ private:
         std::array<std::shared_ptr<AsyncCompletionBase>, dmq::SERVICE_MAX_PENDING> cancelled;
         size_t cancelCount = 0;
         bool removed = false;
+        RouteGens gens;
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
             std::array<dmq::transport::ITransport*, dmq::SERVICE_MAX_ROUTES> removedTransports{};
@@ -807,9 +848,9 @@ private:
                         // Still no slot: that peer stays without a route, as before; its requests fail with NO_ROUTE (reported)
                         (void)AddRouteLocked(keep[k].node, *keep[k].transport, /*faultWhenFull=*/false, genChanged);
                 }
-                // Waits for any active Send() on a removed route to finish, and
-                // invalidates only the changed slot(s).
-                SyncSendGensLocked();
+                // Invalidates only the changed slot(s), applied below with
+                // m_lock released
+                SnapshotGensLocked(gens);
                 for (auto& p : m_pending) {
                     if (p.id == 0) continue;
                     bool matchPending = clearAll;
@@ -830,6 +871,10 @@ private:
                 }
             }
         }
+        // Waits for any active Send() on a removed route to finish, so the
+        // caller may close its transport once this returns
+        if (removed)
+            ApplySendGens(gens);
         for (size_t i = 0; i < cancelCount; ++i)
             cancelled[i]->Complete(RequestStatus::NO_ROUTE, nullptr, nullptr);
         return removed;
@@ -1103,6 +1148,8 @@ private:
     bool m_sendAlive = true;                    // under m_sendLock: sends allowed
     dmq::ErrorName m_name;                      // SetName(): ErrorEvent::name of drop reports
     std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> m_sendRouteGen{}; // under m_sendLock: mirrored from m_routes[i].gen
+    uint32_t m_sendVersion = 0;                 // under m_sendLock: RouteGens::version of m_sendRouteGen
+    uint32_t m_routesVersion = 0;               // under m_lock: last RouteGens::version handed out
     std::atomic<bool> m_sending{ false };       // Send() in progress (set under m_sendLock)
     std::atomic<uintptr_t> m_sendOwner{ 0 };    // its thread (ThisThread::CurrentKey())
     size_t m_inMessage = 0;                     // OnMessage() calls in progress

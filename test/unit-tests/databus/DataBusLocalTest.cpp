@@ -125,6 +125,15 @@ int DataBusLocalTestMain() {
         unhandledTopic = "";
         dmq::databus::DataBus::Publish<float>("another/ghost", 1.0f);
         DMQ_ASSERT_TRUE(unhandledTopic == "another/ghost");
+
+        // The last subscriber leaves: unhandled fires again (the topic's
+        // Signal stays, with no subscribers)
+        sub.Disconnect();
+        unhandledTopic = "";
+        received = 0;
+        dmq::databus::DataBus::Publish<int>("ghost/topic", 7);
+        DMQ_ASSERT_TRUE(received == 0);
+        DMQ_ASSERT_TRUE(unhandledTopic == "ghost/topic");
     }
 
     std::cout << "DataBusLocalTest PASSED!" << std::endl;

@@ -189,7 +189,7 @@ Fires for (non-exhaustive):
 
 Several of these (`ERR_TYPE_MISMATCH`, `ERR_CAPACITY_EXCEEDED`) are followed by a hard fault (`DMQ_ASSERT()`) immediately after the report — the report is a last diagnostic before `FaultHandler` runs, not a chance to recover. Errors are latched per (topic, error code) — reported once unless `DataBus::EnableContinuousErrors(true)` is set. Per-participant errors reach `DataBus::SubscribeError` for every participant added via `DataBus::AddParticipant()`; for receive-only participants that are not outbound publish targets, use `DataBus::ForwardParticipantErrors(participant)` (note: this enables continuous-error mode on the participant so `DataBus` owns latching dynamically, without consuming a `MAX_PARTICIPANTS` slot).
 
-For non-error diagnosis of silent drops, `DataBus::SubscribeUnhandled` fires whenever a `Publish()` has no local subscribers and no interested remote participants (useful for catching misspelled topic strings; note it also fires when seeding an LVC topic before any subscriber connects):
+For non-error diagnosis of silent drops, `DataBus::SubscribeUnhandled` fires whenever a `Publish()` has no local subscribers and no interested remote participants (useful for catching misspelled topic strings; note it also fires when seeding an LVC topic before any subscriber connects, and again once a topic's last subscriber has disconnected):
 
 ```cpp
 auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(
