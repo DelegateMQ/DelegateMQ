@@ -565,6 +565,10 @@ namespace dmq
     /// instance via NodeReporter's constructor.
     inline constexpr size_t NODE_REPORTER_QUEUE_SIZE = DMQ_NODE_REPORTER_QUEUE_SIZE;
 
+    /// @brief Signal connections NodeReporter::Watch() can hold.
+    /// Override via DMQ_NODE_REPORTER_MAX_WATCHES in delegatemqconfig.h.
+    inline constexpr size_t NODE_REPORTER_MAX_WATCHES = DMQ_NODE_REPORTER_MAX_WATCHES;
+
     /// @brief Default NodeReporter heartbeat period.
     /// Override via DMQ_NODE_REPORTER_HEARTBEAT_MS in delegatemqconfig.h, or per
     /// instance via NodeReporter::Start().

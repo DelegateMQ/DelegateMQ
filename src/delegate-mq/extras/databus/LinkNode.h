@@ -55,7 +55,9 @@
 ///     semaphore, socket or queue (`Stm32UartTransport`, the TCP transports,
 ///     `IsoTpTransport`, `ShmRingTransport` with a signal, RPMsg). The loop owns
 ///     the thread: nothing else can be queued to `GetRecvThread()`, and it runs
-///     with no watchdog (the send thread keeps it).
+///     with no watchdog (the send thread keeps it). The transport's `Receive()`
+///     needs a finite timeout (any length): `Stop()` waits for the loop's
+///     current `Receive()` to return, and one that waits forever hangs it.
 ///   - `RecvMode::EXTERNAL_POLL` — the caller drives `Poll()` from its own
 ///     task; suited to transports whose `Receive()` blocks until an interrupt
 ///     or doorbell wakes it (e.g. `Stm32UartTransport`, `ShmRingTransport`).
@@ -336,9 +338,17 @@ public:
             m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;   // first heartbeat at once
             m_hbFailing = false;
             m_reopenAttempts = 0;
-            m_rxParticipant         = dmq::xmake_shared<Participant>(m_rxTap);
-            m_reliableParticipant   = dmq::xmake_shared<Participant>(m_reliable);
-            m_unreliableParticipant = dmq::xmake_shared<Participant>(m_transport);
+            // The link starts down and nothing marks it down again, so time
+            // the first reconnect from here: a connected transport gets a
+            // heartbeat timeout to hear the peer before it is reopened, one
+            // that isn't connected is reopened at once
+            m_lastReopenMs = detail::LinkNowMs();
+            m_reopenWaitMs = TransportConnected()
+                ? ((m_hbTimeoutMs > m_retryIntervalMs) ? m_hbTimeoutMs : m_retryIntervalMs)
+                : 0u;
+            m_rxParticipant         = detail::MakeNodeParticipant(m_rxTap);
+            m_reliableParticipant   = detail::MakeNodeParticipant(m_reliable);
+            m_unreliableParticipant = detail::MakeNodeParticipant(m_transport);
 
             m_rxErrorConn = DataBus::ForwardParticipantErrors(*m_rxParticipant);
             m_dupDroppedConn = m_rxParticipant->OnDuplicateDropped.Connect(
@@ -423,8 +433,11 @@ public:
     ///          dropped count). After Stop() returns, the link may be restarted
     ///          by re-opening GetTransport() and calling Start() again.
     /// @note With RecvMode::INTERNAL_BLOCKING, Stop() waits for the receive
-    ///       loop's current Receive() to return: up to the transport's receive
-    ///       timeout.
+    ///       loop's current Receive() to return, and with EXTERNAL_POLL for a
+    ///       Poll() in progress on another thread: up to the transport's
+    ///       receive timeout (Close() wakes some transports sooner). A
+    ///       transport whose Receive() has no timeout (waits forever for data)
+    ///       hangs Stop() on a silent link: give it a finite one.
     void Stop()
     {
         std::shared_ptr<Participant> reliablePart;
@@ -500,6 +513,20 @@ public:
         // Receive() on an EXTERNAL_POLL caller without risking lock inversion.
         m_transport.Close();
 
+        // An EXTERNAL_POLL caller's Poll() still inside (Close() above ends its
+        // Receive()) finishes before this returns: it uses this node and its
+        // transport, and the application may destroy them next. Not when
+        // Stop() runs inside that Poll() (a handler on the polling task).
+        const uintptr_t self = dmq::ThisThread::CurrentKey();
+        for (;;) {
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (m_pollsInFlight == 0 || (m_pollsInFlight == 1 && m_pollOwner == self))
+                    break;
+            }
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
+
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             m_stoppingInProgress = false;
@@ -533,8 +560,18 @@ public:
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (!m_running) return -1;
             rxParticipant = m_rxParticipant;
+            if (!rxParticipant) return -1;
+            // Stop() waits for this Poll() to return
+            ++m_pollsInFlight;
+            m_pollOwner = dmq::ThisThread::CurrentKey();
         }
-        if (!rxParticipant) return -1;
+        struct PollExit {
+            LinkNode& node;
+            ~PollExit() {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                --node.m_pollsInFlight;
+            }
+        } pollExit{ *this };
 
         static constexpr int MAX_CONSECUTIVE_RECV_ERRORS = 4;
         int n = 0;
@@ -563,6 +600,8 @@ public:
               dmq::ISerializer<void(T)>& serializer,
               Reliability rel = Reliability::UNRELIABLE)
     {
+        // Here, not later at AddPeer()/Start(): a reserved ID faults at the bad call
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(remoteId));
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         DMQ_ASSERT_TRUE(m_outCount < MaxTopics);
         DataBus::RegisterSerializer<T>(topic, serializer);
@@ -583,6 +622,8 @@ public:
                  dmq::ISerializer<void(T)>& serializer,
                  Delivery delivery = Delivery::LOCAL)
     {
+        // Here, not later at AddPeer()/Start(): a reserved ID faults at the bad call
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(remoteId));
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         DMQ_ASSERT_TRUE(m_inCount < MaxTopics);
         m_inTopics[m_inCount++] = {
@@ -750,6 +791,9 @@ private:
             if (!up) {
                 m_lastReopenMs = now;
                 m_reopenWaitMs = 0;               // first reconnect attempt at once
+                // Up again only once a new frame arrives: the 32-bit age of the
+                // last one wraps after ~24.8 days of silence and would look fresh
+                m_rxTap.ResetRx();
             }
             OnLinkStateChanged(m_peerName, up);
         }
@@ -876,6 +920,8 @@ private:
 
     bool                    m_running = false;
     bool                    m_stoppingInProgress = false;
+    int                     m_pollsInFlight = 0;         // under m_mutex: Poll() calls in progress
+    uintptr_t               m_pollOwner = 0;             // under m_mutex: the last caller's ThisThread::CurrentKey()
     mutable dmq::RecursiveMutex m_mutex;
 
     // Last: destroyed first, while the participants and transports it uses exist.

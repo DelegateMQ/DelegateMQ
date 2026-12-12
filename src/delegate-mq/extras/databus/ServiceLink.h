@@ -57,9 +57,10 @@
 /// handler needs one, or it delays everything else the link receives.
 ///
 /// **Memory:** fixed tables (dmq::SERVICE_MAX_PENDING requests in flight,
-/// SERVICE_MAX_SERVICES services, SERVICE_MAX_ROUTES routes), one
-/// dmq::Semaphore per pending slot, created with the link. A blocking request
-/// allocates nothing; an async one allocates its completion (pool).
+/// SERVICE_MAX_SERVICES services, SERVICE_MAX_ROUTES routes), and one
+/// dmq::Semaphore per pending slot, created on that slot's first blocking
+/// request and kept. A blocking request allocates nothing after that; an async
+/// one allocates its completion (pool).
 ///
 /// **Retries:** send requests and replies through a reliable transport. A
 /// retried request is dropped as a duplicate by the server's Participant, so a
@@ -403,8 +404,9 @@ private:
 public:
     void AddService(dmq::DelegateRemoteId id, dmq::TypeId reqType, dmq::TypeId repType, void* reqSer, void* repSer)
     {
-        // The ACK ID: Participant consumes it before any channel sees it
-        DMQ_ASSERT_TRUE(id != dmq::ACK_REMOTE_ID);
+        // The library's own IDs (the ACK, heartbeats, diagnostics) never
+        // reach a service
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(id));
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
         Service* free = nullptr;
         for (auto& s : m_services) {
@@ -435,6 +437,17 @@ public:
         handler->reqSer = s->reqSer;
         handler->repSer = s->repSer;
         s->handler = std::move(handler);
+    }
+
+    /// The caller is the thread that receives this link's messages: by its
+    /// IThread, or by its key for a thread without one (Detach() or a blocking
+    /// Request() from inside a handler there must not wait for that handler)
+    bool OnReceiveThreadLocked() const
+    {
+        dmq::IThread* current = dmq::ThisThread::GetCurrent();
+        if (current != nullptr && current == m_recvThread)
+            return true;
+        return m_recvKey != 0 && m_recvKey == dmq::ThisThread::CurrentKey();
     }
 
     void SetReceiveThread(dmq::IThread* thread)
@@ -488,8 +501,12 @@ public:
                 slot->completion = completion;
                 slot->readSer = b.repSer;
                 const dmq::TimePoint now = dmq::Clock::now();
-                // No deadline for "forever" (now + max would overflow)
-                slot->deadline = (timeout >= (dmq::TimePoint::max)() - now) ? (dmq::TimePoint::max)() : now + timeout;
+                // No deadline for "forever" (now + max would overflow); a
+                // timeout of zero or less times out at the next ProcessTimeouts()
+                if (timeout <= dmq::Duration::zero())
+                    slot->deadline = now;
+                else
+                    slot->deadline = (timeout >= (dmq::TimePoint::max)() - now) ? (dmq::TimePoint::max)() : now + timeout;
             }
         }
         // A failure is reported through the callback, as any other outcome
@@ -601,9 +618,9 @@ public:
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
             DetachInvokersLocked();
-            dmq::IThread* current = dmq::ThisThread::GetCurrent();
-            onReceiveThread = (current != nullptr && current == m_recvThread);
+            onReceiveThread = OnReceiveThreadLocked();
             m_recvThread = nullptr;     // the next Attach() may receive on another thread
+            m_recvKey = 0;
         }
         {
             // No send in progress once this is set, and none starts until
@@ -648,8 +665,7 @@ public:
             for (auto& s : m_services)
                 s.handler.reset();
             m_alive = false;            // no new message handled, nothing more reported
-            dmq::IThread* current = dmq::ThisThread::GetCurrent();
-            onReceiveThread = (current != nullptr && current == m_recvThread);
+            onReceiveThread = OnReceiveThreadLocked();
         }
         {
             // No send in progress once this is set, and none starts after
@@ -686,6 +702,9 @@ public:
             // The thread that receives: a blocking Request() on it would deadlock
             if (dmq::IThread* current = dmq::ThisThread::GetCurrent())
                 m_recvThread = current;
+            // Also a thread the library didn't create (an application task
+            // driving Poll()/ProcessIncoming()), which has no IThread
+            m_recvKey = dmq::ThisThread::CurrentKey();
         }
         HandleMessage(id, is);
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
@@ -965,8 +984,7 @@ private:
         // Request() with other types than AddService() registered for this ID
         DMQ_ASSERT_TRUE(s->reqType == reqType && s->repType == repType);
         if (blocking) {
-            dmq::IThread* current = dmq::ThisThread::GetCurrent();
-            if (current != nullptr && current == m_recvThread)
+            if (OnReceiveThreadLocked())
                 return RequestStatus::WOULD_DEADLOCK;
         }
         Route* r = FindRouteLocked(peer, /*forRequest=*/true);
@@ -1093,8 +1111,12 @@ private:
 
         std::shared_ptr<AsyncCompletionBase> completion;
         void* repSer = nullptr;
+        bool alive = true;
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            // A reply handled while Shutdown() runs (it waits for this
+            // message): nothing more is reported (as Drop())
+            alive = m_alive;
             Pending* p = FindPendingLocked(env.requestId);
             if (p == nullptr || p->service != id) {
                 // Its request timed out or was cancelled: dropped, counted, reported
@@ -1120,7 +1142,7 @@ private:
         }
         if (completion)
             completion->Complete(env.status, env.status == RequestStatus::OK ? &is : nullptr, repSer);
-        else {
+        else if (alive) {
             dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(RequestStatus::TIMEOUT), static_cast<int>(env.requestId), id, 0, m_name.Get());
             OnDropped(id, env.requestId, RequestStatus::TIMEOUT);
         }
@@ -1159,6 +1181,7 @@ private:
     RequestId m_nextId = 0;
     size_t m_blocked = 0;                       // callers inside Call()
     dmq::IThread* m_recvThread = nullptr;
+    uintptr_t m_recvKey = 0;                    // under m_lock: ThisThread::CurrentKey() of the last OnMessage()
     uint32_t m_dropped = 0;
 };
 
@@ -1413,10 +1436,15 @@ public:
 
     /// @brief The thread that calls the Participant's ProcessIncoming(), if
     /// known before the first message arrives (it's recorded as they do).
-    /// @note The WOULD_DEADLOCK check knows a thread through
-    /// dmq::ThisThread::GetCurrent(): a dmq::os::Thread (NetworkNode's thread,
-    /// for one). A receive loop on a raw std::thread or in main() isn't
-    /// recognized, so a blocking Request() there waits out its timeout.
+    /// @note The WOULD_DEADLOCK check knows a dmq::os::Thread (NetworkNode's
+    /// thread, for one) through dmq::ThisThread::GetCurrent(), from this call
+    /// or from the first request or reply it receives. A receive loop on a
+    /// thread the library didn't create (a raw std::thread, main(), an RTOS
+    /// task driving LinkNode::Poll()) is known only once a request or reply has
+    /// arrived on it: before that, a blocking Request() from one of its topic
+    /// handlers waits out its timeout. If the receive loop moves to another
+    /// such thread, the old one counts until a service message arrives on the
+    /// new one.
     void SetReceiveThread(dmq::IThread* thread) { m_state->SetReceiveThread(thread); }
 
     /// @brief Requests in flight.

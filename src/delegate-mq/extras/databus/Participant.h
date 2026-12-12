@@ -10,6 +10,8 @@
 
 #include "delegate-mq/delegate/DelegateRemote.h"
 #include "delegate-mq/delegate/DelegateAsync.h"
+#include "delegate-mq/delegate/Signal.h"
+#include "delegate-mq/delegate/UnicastDelegate.h"
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
@@ -21,20 +23,33 @@
 #include <cstdio>
 #include <string>
 #include <memory>
+#include <type_traits>
 
 namespace dmq::databus {
 
-namespace detail { class ServiceLinkState; }
+namespace detail {
+    class ServiceLinkState;
+    struct NodeParticipant;
+
+    /// True when F is a delegate of signature Sig (a Delegate subclass, or a
+    /// UnicastDelegate): assigned as it is, not wrapped in a DelegateFunction
+    /// (std::function) like a lambda or a function pointer.
+    template <typename Sig, typename F>
+    inline constexpr bool IsDelegateOf =
+        std::is_base_of_v<dmq::Delegate<Sig>, std::decay_t<F>> ||
+        std::is_same_v<dmq::UnicastDelegate<Sig>, std::decay_t<F>>;
+}
 
 /// A Participant represents a remote node in the DataBus network.
 /// It manages the transport and the remote channels for different signatures.
 ///
 /// LIFETIME NOTE: This class assumes that the ITransport object passed to the constructor 
 /// will outlive the Participant instance.
-class Participant {
+class Participant : public std::enable_shared_from_this<Participant> {
     XALLOCATOR
     friend class DataBus;
     friend class detail::ServiceLinkState;     // AttachInvoker()/DetachInvoker() (ServiceLink.h)
+    friend struct detail::NodeParticipant;     // MakeNodeParticipant()
 public:
     Participant(dmq::transport::ITransport& transport) : m_transport(&transport) {}
 
@@ -81,6 +96,13 @@ public:
     /// numbers from a high-rate sender do not wrap around while still in the
     /// expiry window (which would cause legitimate messages to be dropped as
     /// duplicates).
+    /// @note The history holds the last dmq::SEQ_HISTORY_SIZE
+    /// (DMQ_SEQ_HISTORY_SIZE, default 8) numbers per sender and remote ID, so a
+    /// retry is caught only if fewer than that many newer messages on the same
+    /// ID arrived since the original. With the default 2 s ACK timeout that is
+    /// about 4 msg/s per ID; above it a retry after a lost ACK can be handled
+    /// twice. Raise DMQ_SEQ_HISTORY_SIZE to at least (msg/s per ID x ACK
+    /// timeout) for reliable topics faster than that.
     void SetSeqHistoryExpiry(dmq::Duration expiry) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_seqHistoryExpiry = expiry;
@@ -97,6 +119,14 @@ public:
     /// @brief How many received messages were dropped as duplicates.
     uint32_t DuplicatesDropped() const noexcept { return m_duplicatesDropped.load(std::memory_order_relaxed); }
 
+    /// @brief True for the remote IDs the library uses itself: 0 (ACK) and
+    /// 0xFFFA-0xFFFF (link heartbeat, the diagnostic consoles' packets, and
+    /// INVALID_REMOTE_ID). AddRemoteTopic() and RegisterHandler() fault on them.
+    /// Applications should use 0x0001-0xFEFF (docs/WIRE-PROTOCOL.md).
+    static constexpr bool IsReservedRemoteId(dmq::DelegateRemoteId id) noexcept {
+        return id == dmq::ACK_REMOTE_ID || id >= 0xFFFA;
+    }
+
     /// @brief Map a topic string to a remote ID for outbound sends to this
     /// participant.
     /// @details When local `DataBus::Publish()` sends to `topic`, it is
@@ -107,7 +137,12 @@ public:
     /// @param remoteId  Wire identifier this topic is sent as. Must match the
     ///                  ID the receiving node registers via
     ///                  `DataBus::AddIncomingTopic<T>()` for the same topic.
+    ///                  Not 0 or 0xFFFA-0xFFFF, which the library uses
+    ///                  (docs/WIRE-PROTOCOL.md): faults (IsReservedRemoteId()).
     void AddRemoteTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId) {
+        // A reserved ID would be taken by the library on the receiving node
+        // (ACK, heartbeat, diagnostics) and never reach a handler
+        DMQ_ASSERT_TRUE(!IsReservedRemoteId(remoteId));
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_topicToRemoteId[topic] = remoteId;
     }
@@ -115,13 +150,23 @@ public:
     // Enable or disable continuous error mode (disables error latching).
 private:
     void EnableContinuousErrors(bool enable) {
-        m_continuousErrors = enable;
+        m_continuousErrors.store(enable);   // from DataBus, under its lock, not this one
     }
 public:
 
     /// Subscribe to technical errors (serialization/dispatch) for this participant.
-    [[nodiscard]] dmq::ScopedConnection SubscribeError(std::function<void(const dmq::xstring&, dmq::DelegateError)> func) {
-        return m_errorSignal.Connect(dmq::MakeDelegate(std::move(func)));
+    /// @param func A lambda, function pointer, member delegate or
+    ///        UnicastDelegate<void(const dmq::xstring&, dmq::DelegateError)>;
+    ///        a delegate is connected as it is (no std::function).
+    template <typename F>
+    [[nodiscard]] dmq::ScopedConnection SubscribeError(F&& func) {
+        using Sig = void(const dmq::xstring&, dmq::DelegateError);
+        dmq::UnicastDelegate<Sig> ud;
+        if constexpr (detail::IsDelegateOf<Sig, F>)
+            ud = std::forward<F>(func);
+        else
+            ud = dmq::DelegateFunction<Sig>(std::forward<F>(func));
+        return m_errorSignal.Connect(std::move(ud));
     }
 
     /// @brief Suppress spurious ERR_TRANSPORT_RECEIVE reports while shutting down
@@ -131,7 +176,10 @@ public:
     }
 
     /// Process incoming data from the transport.
-    /// Must not be called concurrently — m_receiveMutex serializes the transport read.
+    /// @note One caller at a time, and not from inside a handler it runs: the
+    /// message is read in place from the transport's receive buffer, which the
+    /// next Receive() overwrites. A second call while one is in progress faults
+    /// (DMQ_ASSERT_TRUE).
     /// Blocks for up to the transport's receive timeout when nothing arrives: for a
     /// UDP SUB socket, DMQ_UDP_SUB_RECV_TIMEOUT_MS (2 s by default). A thread that
     /// calls this between other work (from a timer, a polling loop) needs a short
@@ -145,12 +193,22 @@ public:
         // through the dispatch below
         dmq::ByteReader inputStream;
 
-        int result;
+        // One caller at a time (see the @note): a second one would overwrite the
+        // receive buffer this call is still reading. Faults instead.
         {
-            // Serialize access to the transport read
             dmq::LockGuard<dmq::Mutex> receiveLock(m_receiveMutex);
-            result = m_transport->Receive(inputStream, header);
+            DMQ_ASSERT_TRUE(!m_processing);
+            m_processing = true;
         }
+        struct ProcessingExit {
+            Participant& p;
+            ~ProcessingExit() {
+                dmq::LockGuard<dmq::Mutex> receiveLock(p.m_receiveMutex);
+                p.m_processing = false;
+            }
+        } processingExit{ *this };
+
+        const int result = m_transport->Receive(inputStream, header);
 
         if (result < 0) {
             // Genuine transport fault (bad frame, truncated datagram, socket error).
@@ -292,10 +350,12 @@ public:
     ///                    `Participant::SubscribeError`/`DataBus::SubscribeError`
     ///                    and asserts.
     /// @param remoteId    Wire identifier to handle incoming data for.
+    ///                    Not a reserved ID (IsReservedRemoteId()): faults.
     /// @param serializer  Deserializes the incoming wire bytes into a `T`.
     /// @param func        Called with each deserialized `T`.
     template <typename T>
     void RegisterHandler(dmq::DelegateRemoteId remoteId, dmq::ISerializer<void(T)>& serializer, std::function<void(T)> func) {
+        DMQ_ASSERT_TRUE(!IsReservedRemoteId(remoteId));    // never delivered: see AddRemoteTopic()
         bool typeMismatch = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -323,10 +383,12 @@ public:
     /// @tparam F          Callable type, deduced from `func`. Must be invocable
     ///                    as `void(T)`.
     /// @param remoteId    Wire identifier to handle incoming data for.
+    ///                    Not a reserved ID (IsReservedRemoteId()): faults.
     /// @param serializer  Deserializes the incoming wire bytes into a `T`.
     /// @param func        Called with each deserialized `T`.
     template <typename T, typename F, typename = std::enable_if_t<dmq::trait::is_callable<F>::value>>
     void RegisterHandler(dmq::DelegateRemoteId remoteId, dmq::ISerializer<void(T)>& serializer, F&& func) {
+        DMQ_ASSERT_TRUE(!IsReservedRemoteId(remoteId));    // never delivered: see AddRemoteTopic()
         bool typeMismatch = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -387,7 +449,23 @@ private:
 
     template <typename T>
     void AttachErrorHandler(dmq::RemoteChannel<void(T)>* channel) {
-        channel->SetErrorHandler(dmq::MakeDelegate(this, &Participant::OnChannelError));
+        // Weakly for the nodes' participants (detail::MakeNodeParticipant()):
+        // a send queued on the node's thread (AsyncSend()) holds the channel,
+        // not this, and its error must not reach a participant the node has
+        // destroyed. Others keep a raw this, as before: an application may
+        // give DataBus a non-owning shared_ptr to a participant it keeps
+        // alive, and once DataBus dropped that, a weak binding would lose
+        // every error.
+        std::shared_ptr<Participant> self;
+        if (m_ownedByNode)
+            self = weak_from_this().lock();
+        if (self) {
+            channel->SetErrorHandler(dmq::DelegateMemberSp<Participant,
+                void(dmq::DelegateRemoteId, dmq::DelegateError, dmq::DelegateErrorAux)>(
+                    std::move(self), &Participant::OnChannelError));
+        } else {
+            channel->SetErrorHandler(dmq::MakeDelegate(this, &Participant::OnChannelError));
+        }
     }
 
     // Type-instantiated but non-templated-TYPE deleter: &DeleteRemoteChannel<T> decays
@@ -455,7 +533,7 @@ private:
         bool shouldFire = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (m_continuousErrors) {
+            if (m_continuousErrors.load()) {
                 shouldFire = true;      // not latched: nothing to remember
             } else {
                 const uint16_t bit = uint16_t(1u << static_cast<int>(error));
@@ -524,10 +602,12 @@ private:
     std::atomic<bool> m_sendStopped{ false };   // StopSending()
     dmq::RecursiveMutex m_sendMutex;            // held across an inline send
     dmq::Duration m_seqHistoryExpiry = dmq::SEQ_HISTORY_EXPIRY;
-    bool m_continuousErrors = false;
+    std::atomic<bool> m_continuousErrors{ false };
+    bool m_ownedByNode = false;                 // set once, before any channel: detail::MakeNodeParticipant()
     std::atomic<bool> m_stopping{ false };
     dmq::RecursiveMutex m_mutex;
-    dmq::Mutex m_receiveMutex;
+    dmq::Mutex m_receiveMutex;                  // guards m_processing
+    bool m_processing = false;                  // a ProcessIncoming() call in progress
     dmq::xmap<dmq::xstring, dmq::DelegateRemoteId> m_topicToRemoteId;
     dmq::xmap<dmq::DelegateRemoteId, ChannelInvoker> m_channels;
     dmq::xmap<dmq::DelegateRemoteId, dmq::TypeKey> m_channelTypes;
@@ -560,10 +640,12 @@ private:
                 if (valid[i] && buffer[i] == seq) {
                     if (now - received[i] < expiry)
                         return true;
-                    // Expired: a new message reusing the number. Refresh this
-                    // slot rather than take a second one for the same number.
-                    received[i] = now;
-                    return false;
+                    // Expired: a new message reusing the number. Recorded at
+                    // the head below, as the newest entry (refreshed in place it
+                    // would keep its old position and be evicted first, and a
+                    // retry of this message would pass); one slot per number.
+                    valid[i] = false;
+                    break;
                 }
             }
             buffer[head] = seq;
@@ -576,6 +658,22 @@ private:
     dmq::xmap<uint32_t, SeqHistory> m_history;
     std::atomic<uint32_t> m_duplicatesDropped{ 0 };
 };
+
+namespace detail {
+    /// A participant a NetworkNode or LinkNode owns through a shared_ptr: its
+    /// channels' error handlers hold it weakly (Participant::AttachErrorHandler())
+    struct NodeParticipant {
+        static std::shared_ptr<Participant> Make(dmq::transport::ITransport& transport) {
+            auto p = dmq::xmake_shared<Participant>(transport);
+            p->m_ownedByNode = true;
+            return p;
+        }
+    };
+
+    inline std::shared_ptr<Participant> MakeNodeParticipant(dmq::transport::ITransport& transport) {
+        return NodeParticipant::Make(transport);
+    }
+}
 
 } // namespace dmq::databus
 

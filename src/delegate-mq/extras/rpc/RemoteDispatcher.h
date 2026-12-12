@@ -22,25 +22,7 @@
 #include <functional>
 #include <utility>
 
-#if defined(DMQ_THREAD_STDLIB)
-    #include "delegate-mq/port/os/stdlib/StdlibThread.h"
-#elif defined(DMQ_THREAD_WIN32)
-    #include "delegate-mq/port/os/win32/Win32Thread.h"
-#elif defined(DMQ_THREAD_POSIX)
-    #include "delegate-mq/port/os/posix/PosixThread.h"
-#elif defined(DMQ_THREAD_FREERTOS)
-    #include "delegate-mq/port/os/freertos/FreeRTOSThread.h"
-#elif defined(DMQ_THREAD_THREADX)
-    #include "delegate-mq/port/os/threadx/ThreadXThread.h"
-#elif defined(DMQ_THREAD_ZEPHYR)
-    #include "delegate-mq/port/os/zephyr/ZephyrThread.h"
-#elif defined(DMQ_THREAD_CMSIS_RTOS2)
-    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Thread.h"
-#elif defined(DMQ_THREAD_NUTTX)
-    #include "delegate-mq/port/os/nuttx/NuttXThread.h"
-#elif defined(DMQ_THREAD_QT)
-    #include "delegate-mq/port/os/qt/QtThread.h"
-#endif
+#include "delegate-mq/port/os/OsThread.h"
 
 namespace dmq::rpc {
 

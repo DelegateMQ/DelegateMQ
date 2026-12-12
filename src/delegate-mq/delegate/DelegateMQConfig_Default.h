@@ -170,6 +170,9 @@
     #define DMQ_MAX_CURRENT_THREADS         16
 #endif
 
+// Duplicate-detection depth per sender and remote ID: a retry is caught only if
+// fewer than this many newer messages on that ID arrived since the original
+// (~4 msg/s per ID at the default 2 s ACK timeout).
 #ifndef DMQ_SEQ_HISTORY_SIZE
     #define DMQ_SEQ_HISTORY_SIZE            8
 #endif
@@ -475,6 +478,12 @@
 // instance via NodeReporter's constructor.
 #ifndef DMQ_NODE_REPORTER_QUEUE_SIZE
     #define DMQ_NODE_REPORTER_QUEUE_SIZE      16
+#endif
+
+// Signal connections NodeReporter::Watch() can hold: a NetworkNode takes 4,
+// a TransportMonitor 3, a RetryMonitor 1. Exceeding it faults.
+#ifndef DMQ_NODE_REPORTER_MAX_WATCHES
+    #define DMQ_NODE_REPORTER_MAX_WATCHES     16
 #endif
 
 // Default NodeReporter heartbeat period (ms): how often a node sends its

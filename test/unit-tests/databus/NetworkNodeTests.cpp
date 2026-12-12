@@ -627,6 +627,26 @@ int NetworkNodeTestMain() {
         DataBus::ResetForTesting();
     }
 
+    // AddPeer(): a second peer with the same non-zero node ID is rejected
+    // (replies are routed by node ID); node ID 0 (unknown) may repeat
+    {
+        DataBus::ResetForTesting();
+        NetworkNode<NetworkNodeTestTransport> node;
+        DMQ_ASSERT_TRUE(node.Start("NodeA_Ids", 15340));
+        DMQ_ASSERT_TRUE(node.AddPeer("P1", "127.0.0.1", 15341, 7));
+        DMQ_ASSERT_TRUE(!node.AddPeer("P2", "127.0.0.1", 15342, 7));
+        DMQ_ASSERT_TRUE(node.GetPeerCount() == 1);
+        DMQ_ASSERT_TRUE(node.AddPeer("P3", "127.0.0.1", 15343, 8));
+        DMQ_ASSERT_TRUE(node.AddPeer("P4", "127.0.0.1", 15344));
+        DMQ_ASSERT_TRUE(node.AddPeer("P5", "127.0.0.1", 15345));
+        DMQ_ASSERT_TRUE(node.GetPeerCount() == 4);
+        // Free again once the first peer is removed
+        DMQ_ASSERT_TRUE(node.RemovePeer("P1"));
+        DMQ_ASSERT_TRUE(node.AddPeer("P2", "127.0.0.1", 15342, 7));
+        node.Stop();
+        DataBus::ResetForTesting();
+    }
+
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif
     return 0;

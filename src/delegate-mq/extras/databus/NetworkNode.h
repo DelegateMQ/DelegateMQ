@@ -67,26 +67,8 @@
 #include <chrono>
 #include <optional>
 
-// Select the OS thread implementation based on the build configuration.
-#if defined(DMQ_THREAD_STDLIB)
-    #include "delegate-mq/port/os/stdlib/StdlibThread.h"
-#elif defined(DMQ_THREAD_WIN32)
-    #include "delegate-mq/port/os/win32/Win32Thread.h"
-#elif defined(DMQ_THREAD_POSIX)
-    #include "delegate-mq/port/os/posix/PosixThread.h"
-#elif defined(DMQ_THREAD_FREERTOS)
-    #include "delegate-mq/port/os/freertos/FreeRTOSThread.h"
-#elif defined(DMQ_THREAD_THREADX)
-    #include "delegate-mq/port/os/threadx/ThreadXThread.h"
-#elif defined(DMQ_THREAD_ZEPHYR)
-    #include "delegate-mq/port/os/zephyr/ZephyrThread.h"
-#elif defined(DMQ_THREAD_CMSIS_RTOS2)
-    #include "delegate-mq/port/os/cmsis-rtos2/CmsisRtos2Thread.h"
-#elif defined(DMQ_THREAD_NUTTX)
-    #include "delegate-mq/port/os/nuttx/NuttXThread.h"
-#elif defined(DMQ_THREAD_QT)
-    #include "delegate-mq/port/os/qt/QtThread.h"
-#endif
+// The OS thread implementation selected by the build configuration
+#include "delegate-mq/port/os/OsThread.h"
 
 namespace dmq::databus {
 
@@ -442,7 +424,7 @@ private:
 
         // Read through m_recvTap: it drops heartbeats before the Participant
         m_recvTap.Init(&m_recvTransport, nullptr, nullptr);
-        m_recvParticipant = dmq::xmake_shared<Participant>(m_recvTap);
+        m_recvParticipant = detail::MakeNodeParticipant(m_recvTap);
         m_stopping.store(false, std::memory_order_release);
 
         // Forward receive-side errors (bad frame, deserialization failure, unknown ID)
@@ -537,6 +519,27 @@ public:
         if (m_thread)
             m_thread->ExitThread();
 
+        // A RemovePeer() on another thread finishes first: past its first lock
+        // it uses the slot (the slot's transport, which it closes) and this
+        // node, which the application may destroy once Stop() returns. Its
+        // drain of m_thread returns at once now that the thread has exited.
+        // A RemovePeer() on m_thread finished before ExitThread() returned.
+        // One on this thread is the caller (Stop() from a completion or error
+        // handler it ran): it finishes after this returns.
+        const uintptr_t self = dmq::ThisThread::CurrentKey();
+        for (;;) {
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                bool otherRemoval = false;
+                for (const auto& node : m_peers)
+                    if (node.removalOwner != 0 && node.removalOwner != self)
+                        otherRemoval = true;
+                if (!otherRemoval)
+                    break;
+            }
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
+
         // Disconnect only after ExitThread() above has drained m_thread's queue.
         // Neither m_recvTimer.Stop() nor Disconnect() stops a tick that's already
         // running, and a ProcessTimers() emit racing Stop() can still queue one.
@@ -622,7 +625,8 @@ public:
     ///                request/reply (Services()): replies to its requests are
     ///                routed by it. 0: unknown; fine while it's the only such peer.
     /// @return true if the peer transport was created and added; false if arguments
-    ///         are invalid (including a name over 47 chars), an active peer with the same name already exists, a
+    ///         are invalid (including a name over 47 chars), an active peer with the same name
+    ///         or the same non-zero nodeId already exists, a
     ///         slot removal is still draining when all other slots are full, or
     ///         the transport failed to open. Faults (DMQ_ASSERT_TRUE) if all
     ///         MaxPeers slots are active.
@@ -644,6 +648,8 @@ public:
         truncName[nameLen] = '\0';
 
         bool duplicate = false;
+        bool duplicateNodeId = false;
+        char otherName[sizeof(RemoteNode::name)]{};
         bool removingBusy = false;
         bool openFailed = false;
         {
@@ -655,6 +661,13 @@ public:
                     duplicate = true;
                     break;
                 }
+                // Replies are routed by node ID: a second peer with the same
+                // one would take the first one's service route
+                if (p.active && nodeId != 0 && p.nodeId == nodeId) {
+                    duplicateNodeId = true;
+                    std::memcpy(otherName, p.name, sizeof(otherName));
+                    break;
+                }
                 if (p.removing) {
                     hasRemoving = true;
                 } else if (!p.active && slot == nullptr) {
@@ -662,7 +675,7 @@ public:
                 }
             }
 
-            if (!duplicate) {
+            if (!duplicate && !duplicateNodeId) {
                 if (slot == nullptr) {
                     if (!hasRemoving) {
                         DMQ_ASSERT_TRUE(slot != nullptr);
@@ -710,8 +723,8 @@ public:
                         node.sendStatusConn = node.transportMonitor.OnSendStatus.Connect(
                             dmq::MakeDelegate(&node.hooks, &PeerHooks::SendStatus));
 
-                        node.reliableParticipant   = dmq::xmake_shared<Participant>(node.reliableTransport);
-                        node.unreliableParticipant = dmq::xmake_shared<Participant>(node.rawTransport);
+                        node.reliableParticipant   = detail::MakeNodeParticipant(node.reliableTransport);
+                        node.unreliableParticipant = detail::MakeNodeParticipant(node.rawTransport);
 
                         // Only while running: before Start() (or after Stop()) the
                         // thread isn't running, and StartLocked() sets it
@@ -749,6 +762,11 @@ public:
 
         if (duplicate) {
             DMQ_LOG_WRN("NetworkNode", "peer '%s' already exists", truncName);
+            return false;
+        }
+        if (duplicateNodeId) {
+            DMQ_LOG_ERR("NetworkNode", "cannot add peer '%s': node ID %u is already peer '%s'",
+                        truncName, static_cast<unsigned>(nodeId), otherName);
             return false;
         }
         if (removingBusy) {
@@ -793,6 +811,7 @@ public:
         dmq::IThread* sendThread = nullptr;
         bool wasRunning = false;
         bool onNodeThread = false;
+        const uintptr_t removalKey = dmq::ThisThread::CurrentKey();
         std::array<ServiceLink::RouteSpec, MaxPeers> keepRoutes{};
         size_t keepCount = 0;
         {
@@ -813,6 +832,9 @@ public:
                     unreliablePart = std::move(node.unreliableParticipant);
                     node.nodeId = 0;
                     wasRunning = m_running;
+                    // Stop() waits for this removal to finish, unless Stop()
+                    // runs inside it (application code it calls) on this thread
+                    node.removalOwner = removalKey;
                     if (m_thread.has_value()) {
                         onNodeThread = m_thread->IsCurrentThread();
                         if (m_running)
@@ -835,6 +857,18 @@ public:
 
         if (!peerPtr)
             return false;
+        struct RemovalExit {
+            NetworkNode& node;
+            RemoteNode& peer;
+            uintptr_t key;
+            ~RemovalExit() {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                // Only this removal's mark: the slot may have been freed,
+                // reused and marked by another thread's removal meanwhile
+                if (peer.removalOwner == key)
+                    peer.removalOwner = 0;
+            }
+        } removalExit{ *this, *peerPtr, removalKey };
 
         // Called from a send failure callback (OnDeliveryFailed,
         // OnPeerCapExceeded) inside a ServiceLink send: that send is still on
@@ -893,6 +927,8 @@ public:
               dmq::ISerializer<void(T)>& serializer,
               Reliability rel = Reliability::UNRELIABLE)
     {
+        // Here, not later at AddPeer()/Start(): a reserved ID faults at the bad call
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(remoteId));
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         DMQ_ASSERT_TRUE(m_outCount < MaxTopics);
         DataBus::RegisterSerializer<T>(topic, serializer);
@@ -925,6 +961,8 @@ public:
                  dmq::ISerializer<void(T)>& serializer,
                  Delivery delivery = Delivery::LOCAL)
     {
+        // Here, not later at AddPeer()/Start(): a reserved ID faults at the bad call
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(remoteId));
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         DMQ_ASSERT_TRUE(m_inCount < MaxTopics);
 
@@ -1109,6 +1147,10 @@ private:
                 // Signed age: an ACK stamped after nowMs was read is fresh
                 const int32_t age = static_cast<int32_t>(nowMs - peer.lastAckMs);
                 const bool up = peer.heard && age <= static_cast<int32_t>(m_hbTimeoutMs);
+                // Up again only after a new ACK: the 32-bit age wraps after
+                // ~24.8 days of silence and would look fresh
+                if (!up)
+                    peer.heard = false;
                 if (up != peer.up) {
                     peer.up = up;
                     std::memcpy(events[eventCount].name, peer.name, sizeof(peer.name));
@@ -1209,10 +1251,11 @@ private:
         std::shared_ptr<Participant> unreliableParticipant;  // xmake_shared on construction
         bool active = false;
         bool removing = false;              // true while RemovePeer() drains outside m_mutex
+        uintptr_t removalOwner = 0;         // under m_mutex: the thread (CurrentKey()) in RemovePeer() for this slot
         bool deferredCleanup = false;       // true when RemovePeer() on m_thread deferred cleanup
         uint8_t nodeId = 0;                 // AddPeer(); routes replies to its requests
         bool up = false;                    // SetHeartbeat(): acknowledged within the timeout
-        bool heard = false;                 // an ACK arrived since AddPeer()
+        bool heard = false;                 // an ACK arrived since AddPeer() or since the peer went down
         uint32_t lastAckMs = 0;             // detail::LinkNowMs() of the last ACK
         bool hbFailing = false;             // the last heartbeat send failed (reported once)
         bool ackRecvFailing = false;        // the ACK socket's Receive() is failing (reported once)

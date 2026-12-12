@@ -183,7 +183,7 @@ public:
     template <typename T, typename F>
     [[nodiscard]] static dmq::ScopedConnection Subscribe(const dmq::xstring& topic, F&& func, dmq::IThread* thread = nullptr, QoS qos = {}) {
         dmq::UnicastDelegate<void(const T&)> typedFunc;
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const T&)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<void(const T&), F>)
             typedFunc = std::forward<F>(func);  // pre-formed delegate — direct assignment, no std::function
         else
             typedFunc = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));  // bridge callable → const T& signature
@@ -218,7 +218,7 @@ public:
     template <typename T, typename F>
     [[nodiscard]] static dmq::ScopedConnection SubscribeLatest(const dmq::xstring& topic, F&& func, dmq::IThread& thread, QoS qos = {}) {
         dmq::UnicastDelegate<void(const T&)> typedFunc;
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const T&)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<void(const T&), F>)
             typedFunc = std::forward<F>(func);
         else
             typedFunc = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));
@@ -262,13 +262,13 @@ public:
     template <typename T, typename F, typename P>
     [[nodiscard]] static dmq::ScopedConnection SubscribeFilter(const dmq::xstring& topic, F&& func, P&& predicate, dmq::IThread* thread = nullptr, QoS qos = {}) {
         dmq::UnicastDelegate<void(const T&)> funcUD;
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const T&)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<void(const T&), F>)
             funcUD = std::forward<F>(func);
         else
             funcUD = dmq::DelegateFunction<void(const T&)>(std::forward<F>(func));
 
         dmq::UnicastDelegate<bool(const T&)> predUD;
-        if constexpr (std::is_base_of_v<dmq::Delegate<bool(const T&)>, std::decay_t<P>>)
+        if constexpr (detail::IsDelegateOf<bool(const T&), P>)
             predUD = std::forward<P>(predicate);
         else
             predUD = dmq::DelegateFunction<bool(const T&)>(std::forward<P>(predicate));
@@ -346,9 +346,7 @@ public:
     // use AddRelayTopic instead.
     template <typename T>
     static void AddIncomingTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId, Participant& participant, dmq::ISerializer<void(T)>& serializer) {
-        participant.RegisterHandler(remoteId, serializer, [topic](const T& data) {
-            PublishLocal(topic, data);
-        });
+        participant.RegisterHandler(remoteId, serializer, Republisher<T, false>{ topic });
     }
 
     // Register an incoming remote topic and re-publish received data to ALL local subscribers
@@ -366,16 +364,30 @@ public:
     // create an infinite relay loop. Use AddIncomingTopic instead for subscriber-only nodes.
     template <typename T>
     static void AddRelayTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId, Participant& participant, dmq::ISerializer<void(T)>& serializer) {
-        participant.RegisterHandler(remoteId, serializer, [topic](const T& data) {
-            Publish(topic, data);
-        });
+        participant.RegisterHandler(remoteId, serializer, Republisher<T, true>{ topic });
     }
 
+private:
+    /// The incoming-topic handler of AddIncomingTopic() (relay false) and
+    /// AddRelayTopic() (true): a named callable, not a capturing lambda. Bound
+    /// into the channel's std::function once, at registration (RemoteChannel::Bind).
+    template <typename T, bool Relay>
+    struct Republisher {
+        dmq::xstring topic;
+        void operator()(const T& data) const {
+            if constexpr (Relay)
+                Publish(topic, data);
+            else
+                PublishLocal(topic, data);
+        }
+    };
+
+public:
     // Register a stringifier for a topic to enable spying/logging.
     template <typename T, typename F>
     static void RegisterStringifier(const dmq::xstring& topic, F&& func) {
         dmq::UnicastDelegate<dmq::xstring(const T&)> ud;
-        if constexpr (std::is_base_of_v<dmq::Delegate<dmq::xstring(const T&)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<dmq::xstring(const T&), F>)
             ud = std::forward<F>(func);
         else
             ud = dmq::DelegateFunction<dmq::xstring(const T&)>(std::forward<F>(func));
@@ -395,7 +407,7 @@ public:
         DMQ_ASSERT_TRUE(thread || priority == dmq::Priority::NORMAL);
 
         dmq::UnicastDelegate<void(const SpyPacket&)> ud;
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const SpyPacket&)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<void(const SpyPacket&), F>)
             ud = std::forward<F>(func);
         else
             ud = dmq::DelegateFunction<void(const SpyPacket&)>(std::forward<F>(func));
@@ -417,7 +429,7 @@ public:
     template <typename F>
     [[nodiscard]] static dmq::ScopedConnection SubscribeUnhandled(F&& func) {
         dmq::UnicastDelegate<void(const dmq::xstring&)> ud;
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const dmq::xstring&)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<void(const dmq::xstring&), F>)
             ud = std::forward<F>(func);
         else
             ud = dmq::DelegateFunction<void(const dmq::xstring&)>(std::forward<F>(func));
@@ -428,7 +440,7 @@ public:
     template <typename F>
     [[nodiscard]] static dmq::ScopedConnection SubscribeError(F&& func) {
         dmq::UnicastDelegate<void(const dmq::xstring&, dmq::DelegateError)> ud;
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const dmq::xstring&, dmq::DelegateError)>, std::decay_t<F>>)
+        if constexpr (detail::IsDelegateOf<void(const dmq::xstring&, dmq::DelegateError), F>)
             ud = std::forward<F>(func);
         else
             ud = dmq::DelegateFunction<void(const dmq::xstring&, dmq::DelegateError)>(std::forward<F>(func));
@@ -478,9 +490,11 @@ private:
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (m_continuousErrors) {
                 // Not latched: nothing to remember, so a stream of distinct
-                // names (a participant's "UnknownRemoteId:<id>") adds no entries
+                // topics adds no entries
                 shouldFire = true;
             } else {
+                static_assert(static_cast<int>(dmq::DelegateError::ERR_MESSAGE_TOO_LARGE) < 16,
+                              "error latch bits are a uint16_t");
                 uint16_t bit = uint16_t(1u << static_cast<int>(error));
                 auto& bits = m_reportedErrors[topic];
                 if (!(bits & bit)) {
@@ -879,9 +893,15 @@ private:
             dmq::MakeDelegate(this, &DataBus::InternalReportLatchedError));
 
         bool capacityExceeded = false;
+        bool alreadyAdded = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (m_participantCount >= dmq::MAX_PARTICIPANTS) {
+            for (size_t i = 0; i < m_participantCount; ++i)
+                if (m_participants[i] == participant)
+                    alreadyAdded = true;
+            if (alreadyAdded) {
+                // Once is enough: a second entry would send every publish twice
+            } else if (m_participantCount >= dmq::MAX_PARTICIPANTS) {
                 capacityExceeded = true;
             } else {
                 m_participantErrorConnections[m_participantCount] = std::move(conn);
@@ -896,6 +916,8 @@ private:
             DMQ_ASSERT();
             return;
         }
+        if (alreadyAdded)
+            DMQ_LOG_WRN("DataBus", "AddParticipant(): participant already added, ignored");
     }
 
     template <typename T>
@@ -924,8 +946,11 @@ private:
                 // Use shared_ptr with custom deleter and stl_allocator.
                 // Allocate function object from fixed-block pool using xnew.
                 using DelegateType = dmq::UnicastDelegate<dmq::xstring(const T&)>;
+                DelegateType* stringifier = dmq::xnew<DelegateType>(std::move(func));
+                if (stringifier == nullptr)
+                    BAD_ALLOC();    // xnew returns nullptr when the pool is out of blocks
                 m_stringifiers[topic] = std::shared_ptr<void>(
-                    dmq::xnew<DelegateType>(std::move(func)),
+                    stringifier,
                     [](void* ptr) { dmq::xdelete(static_cast<DelegateType*>(ptr)); },
                     ::dmq::stl_allocator<void>()
                 );
@@ -955,6 +980,7 @@ private:
         m_unhandledSignal.Clear();
         m_errorSignal.Clear();
         m_reportedErrors.clear();
+        m_continuousErrors = false;     // back to the default, latched
     }
 
     // Type-instantiated but non-templated-TYPE deleter: &DeleteSignal<T> decays to the

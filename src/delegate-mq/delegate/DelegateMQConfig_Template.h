@@ -175,8 +175,11 @@
 /// Unused on desktop ports, which use thread_local storage.
 #define DMQ_MAX_CURRENT_THREADS         16
 
-/// Duplicate-detection ring buffer depth per remote Participant.
-/// Larger values catch more out-of-order duplicates; reduce on RAM-constrained targets.
+/// Duplicate-detection ring buffer depth per remote Participant, per sender and
+/// remote ID. A retry is caught only if fewer than this many newer messages on
+/// that ID arrived since the original: keep it >= msg/s per reliable ID x the
+/// ACK timeout (default 8: ~4 msg/s at a 2 s timeout). Reduce on RAM-constrained
+/// targets with slow topics.
 #define DMQ_SEQ_HISTORY_SIZE            8
 
 /// How long (ms) a received sequence number counts toward duplicate detection.
@@ -245,6 +248,10 @@
 /// dropped (counted, reported by NodeReporter::OnDropped). Override per
 /// instance via NodeReporter's constructor.
 #define DMQ_NODE_REPORTER_QUEUE_SIZE      16
+
+/// Signal connections NodeReporter::Watch() can hold: a NetworkNode takes 4,
+/// a TransportMonitor 3, a RetryMonitor 1. Exceeding it faults.
+#define DMQ_NODE_REPORTER_MAX_WATCHES     16
 
 /// Default NodeReporter heartbeat period (ms): how often a node sends its
 /// heartbeat and health counters to dmq-monitor. Override per instance via

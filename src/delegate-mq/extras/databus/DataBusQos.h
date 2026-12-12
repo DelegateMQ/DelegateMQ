@@ -16,6 +16,10 @@ namespace dmq::databus {
 /// Quality of Service settings for a topic subscription.
 struct QoS {
     /// If true, new subscribers receive the last published value immediately on subscribe.
+    /// Once one subscriber asks for it, the topic keeps caching for as long as
+    /// the bus lives (until DataBus::ResetForTesting()), with or without
+    /// subscribers: a later subscriber gets the last value published, however
+    /// old, unless `lifespan` says it is stale.
     bool lastValueCache = false;
 
     /// Maximum age of a cached LVC value. If the cached value is older than this duration

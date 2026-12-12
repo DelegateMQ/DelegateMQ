@@ -71,6 +71,8 @@ enum class DelegateError {
     ERR_TRANSPORT_RECEIVE = 9,  // Transport-level receive failure (bad frame, socket error)
     ERR_CAPACITY_EXCEEDED = 10, // A fixed-size capacity limit was reached (e.g. MAX_PARTICIPANTS)
     ERR_MESSAGE_TOO_LARGE = 11  // The serialized arguments exceed MAX_MESSAGE_SIZE (DMQ_MAX_MESSAGE_SIZE)
+    // Keep every value below 16: DataBus and Participant latch errors as bits
+    // of a uint16_t (static_assert in DataBus.h on the last one)
 };
 
 typedef int DelegateErrorAux;

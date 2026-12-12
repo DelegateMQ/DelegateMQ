@@ -40,6 +40,7 @@
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/databus/DataBus.h"
 #include "delegate-mq/extras/databus/SpyPacket.h"
+#include "delegate-mq/port/os/OsThread.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
@@ -83,13 +84,16 @@ public:
     ///       blocks) for longer than the timeout is a hung thread, handled like
     ///       any other: Thread::WatchdogCheckAll() faults. Leave it off if a
     ///       diagnostic must never stop the system.
-    /// @return false if the thread could not be created.
+    /// @return false if the thread could not be created, or a Stop() is
+    ///         still running on another thread.
     bool Start(dmq::transport::ITransport& transport, const char* nodeId,
                std::optional<dmq::Duration> watchdog = std::nullopt)
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_running)
             return true;
+        if (m_stopping)
+            return false;   // its thread is still exiting
         m_transport = &transport;
         m_nodeId = nodeId ? nodeId : "";
         if (!m_thread.CreateThread(watchdog))
@@ -99,18 +103,37 @@ public:
         return true;
     }
 
-    /// @brief Stop sending: unsubscribe and exit the thread (queued packets
-    ///        are discarded). Start() may be called again afterwards.
+    /// @brief Stop sending: unsubscribe and exit the thread, which first sends
+    ///        the packets already queued (ExitPolicy::DRAIN); packets reported
+    ///        after this call are dropped and counted. Start() may be called
+    ///        again afterwards.
     void Stop()
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (!m_running)
+        bool otherStop = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_stopping) {
+                otherStop = true;
+            } else {
+                if (!m_running)
+                    return;
+                // First, so a Report() after this point drops instead of dispatching
+                // to a thread that is exiting (Report() takes m_mutex too)
+                m_running = false;
+                m_stopping = true;
+                m_monitorConn.Disconnect();
+            }
+        }
+        if (otherStop) {
+            WaitForOtherStop();
             return;
-        // First, so a Report() after this point drops instead of dispatching
-        // to a thread that is exiting (Report() takes m_mutex too)
-        m_running = false;
-        m_monitorConn.Disconnect();
+        }
+        // Outside m_mutex: the thread may be in a drop's error handler
+        // (dmq::ReportError()), which must not wait on a Report() or Start()
+        // blocked on m_mutex while this waits for the thread
         m_thread.ExitThread();
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        m_stopping = false;
     }
 
     /// @brief Send one message that isn't DataBus traffic, e.g. a log line
@@ -156,6 +179,23 @@ public:
     dmq::Signal<void(uint32_t)> OnDropped;
 
 private:
+    // Another thread's Stop() is waiting for the thread to exit: return once
+    // it has, so the caller (a destructor) may free what the thread uses. Not
+    // on the reporter's own thread, which that Stop() is waiting for.
+    void WaitForOtherStop()
+    {
+        if (m_thread.IsCurrentThread())
+            return;
+        for (;;) {
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (!m_stopping)
+                    return;
+            }
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
     // Bridge thread: add the node name, serialize, send as one message
     void OnPacket(const SpyPacket& packet)
     {
@@ -198,6 +238,7 @@ private:
     std::atomic<uint32_t> m_sent{0};
     std::atomic<uint32_t> m_dropped{0};
     std::atomic<bool> m_running{false};    // under m_mutex; also read by Report()
+    bool m_stopping = false;               // under m_mutex: Stop() waiting for the thread to exit
     dmq::RecursiveMutex m_mutex;
 };
 

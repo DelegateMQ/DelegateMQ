@@ -101,6 +101,11 @@ int DataBusRemoteTestMain() {
         DataBus::Publish<int>("local/topic", 2);
         DMQ_ASSERT_TRUE(localReceived == true);
         DMQ_ASSERT_TRUE(countingTransport.sendCount == 1);
+
+        // The same participant added again is ignored (logged): still one send
+        DataBus::AddParticipant(participant);
+        DataBus::Publish<int>("local/topic", 3);
+        DMQ_ASSERT_TRUE(countingTransport.sendCount == 2);
     }
 
     // 3. AddIncomingTopic vs AddRelayTopic
