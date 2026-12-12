@@ -6,6 +6,8 @@
 /// David Lafreniere, 2026.
 ///
 /// @brief dmq::Mutex and dmq::RecursiveMutex for ThreadX, over TX_MUTEX (recursive by design).
+/// So dmq::Mutex is recursive on this port, unlike on FreeRTOS, CMSIS-RTOS2 (except on Zephyr),
+/// NuttX and desktop: don't rely on it.
 
 #include "tx_api.h"
 

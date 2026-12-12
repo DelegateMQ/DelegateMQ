@@ -85,8 +85,10 @@ namespace dmq::os {
                     lock.unlock();
 
                 // Wait indefinitely
-                BaseType_t ret = xSemaphoreTake(m_sem, portMAX_DELAY);
+                const BaseType_t ret = FreeRTOSWaitForever(
+                    [this](TickType_t t) { return xSemaphoreTake(m_sem, t); });
                 DMQ_ASSERT_TRUE(ret == pdTRUE);
+                (void)ret;
 
                 if (!lock.owns_lock())
                     lock.lock();

@@ -59,8 +59,14 @@
     #define DMQ_NUTTX_STACK_BYTES           8192
 #endif
 
-// Default dmq::os::Thread priority on the RTOS ports whose default is a plain number
-// (SetThreadPriority() overrides per thread).
+// Default dmq::os::Thread priority on the RTOS ports (SetThreadPriority() overrides
+// per thread).
+#ifndef DMQ_FREERTOS_THREAD_PRIORITY
+    #define DMQ_FREERTOS_THREAD_PRIORITY    -1      // -1: configMAX_PRIORITIES - 2
+#endif
+#ifndef DMQ_CMSIS_RTOS2_THREAD_PRIORITY
+    #define DMQ_CMSIS_RTOS2_THREAD_PRIORITY 24      // osPriorityNormal
+#endif
 #ifndef DMQ_THREADX_THREAD_PRIORITY
     #define DMQ_THREADX_THREAD_PRIORITY     10      // 0 = highest
 #endif

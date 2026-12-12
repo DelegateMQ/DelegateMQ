@@ -18,19 +18,25 @@ namespace dmq::os {
 using namespace dmq;
 using namespace dmq::util;
 
-// Takes a semaphore with no timeout. With INCLUDE_vTaskSuspend, portMAX_DELAY
-// waits forever, so a failure is misuse (an ISR, a bad handle) and faults;
-// without it portMAX_DELAY is finite, so it waits again until taken.
+// Kernel functions the port calls on every build. FreeRTOS compiles them only
+// when FreeRTOSConfig.h asks, so say which setting is missing here rather than
+// fail to link.
+#if !((defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+      (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1)))
+#error "DelegateMQ FreeRTOS port: set INCLUDE_xTaskGetSchedulerState to 1 in FreeRTOSConfig.h (xTaskGetSchedulerState())"
+#endif
+#if !defined(INCLUDE_vTaskDelete) || (INCLUDE_vTaskDelete != 1)
+#error "DelegateMQ FreeRTOS port: set INCLUDE_vTaskDelete to 1 in FreeRTOSConfig.h (a Thread's task is deleted when it exits)"
+#endif
+
+// Takes a semaphore with no timeout (FreeRTOSWaitForever(): portMAX_DELAY is
+// finite without INCLUDE_vTaskSuspend). A failure is misuse (an ISR, a bad
+// handle) and faults.
 static void TakeForever(SemaphoreHandle_t sem)
 {
-#if (INCLUDE_vTaskSuspend == 1)
-    const BaseType_t taken = xSemaphoreTake(sem, portMAX_DELAY);
+    const BaseType_t taken = FreeRTOSWaitForever([sem](TickType_t t) { return xSemaphoreTake(sem, t); });
     DMQ_ASSERT_TRUE(taken == pdTRUE);
     (void)taken;
-#else
-    while (xSemaphoreTake(sem, portMAX_DELAY) != pdTRUE) {
-    }
-#endif
 }
 
 //----------------------------------------------------------------------------
@@ -44,14 +50,19 @@ FreeRTOSThread::FreeRTOSThread(const char* threadName, size_t maxQueueSize, Full
     , m_exit(false)
 {
     m_queueSize = (maxQueueSize == 0) ? DEFAULT_QUEUE_SIZE : maxQueueSize;
+    if constexpr (dmq::FREERTOS_THREAD_PRIORITY >= 0) {
+        // DMQ_FREERTOS_THREAD_PRIORITY; checked against configMAX_PRIORITIES in CreateThread()
+        m_priority = dmq::FREERTOS_THREAD_PRIORITY;
+    } else {
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable: 6326)
 #endif
-    m_priority = configMAX_PRIORITIES > 2 ? configMAX_PRIORITIES - 2 : tskIDLE_PRIORITY + 1;
+        m_priority = configMAX_PRIORITIES > 2 ? configMAX_PRIORITIES - 2 : tskIDLE_PRIORITY + 1;
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+    }
 }
 
 //----------------------------------------------------------------------------
@@ -293,7 +304,15 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             coreId++;
     }
 #elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1) && defined(configUSE_CORE_AFFINITY) && (configUSE_CORE_AFFINITY == 1)
+    // Only cores that exist: a mask naming none of them would leave a task
+    // that never runs, and CreateThread() waiting for it forever
+    const uint32_t allCores = (configNUMBER_OF_CORES >= 32) ? 0xFFFFFFFFu : ((1u << configNUMBER_OF_CORES) - 1u);
+    DMQ_ASSERT_TRUE((m_coreMask & ~allCores) == 0);
     const UBaseType_t affinity = (m_coreMask == 0) ? tskNO_AFFINITY : static_cast<UBaseType_t>(m_coreMask);
+#elif defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1)
+    // SMP without configUSE_CORE_AFFINITY: every task may run on any core, so
+    // a mask can't be honored. Set configUSE_CORE_AFFINITY to 1 to use one.
+    DMQ_ASSERT_TRUE(m_coreMask == 0);
 #else
     // One core: only a mask that includes it
     DMQ_ASSERT_TRUE(m_coreMask == 0 || (m_coreMask & 1u) != 0);
@@ -387,6 +406,8 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     // Posts are accepted from here on: before the start handler, which may post
     // to this thread
     m_gate.Open();
+    // SetThreadPriority() may change the task's priority from here on
+    m_priorityGate.Open();
 
     if (m_startSync) {
         // m_thread is now stored: let Run() proceed to the start handler (see Run()),
@@ -421,6 +442,11 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
         m_gate.Close();
 
+        // No more priority changes to the task, and none still in progress
+        // once the task can end (SetThreadPriority() never blocks, so this is short)
+        m_priorityGate.Close();
+        m_priorityGate.WaitIdle([] { vTaskDelay(1); });
+
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
         m_exit.store(true);
@@ -454,10 +480,12 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
             if (msg) {
                 // Block until message is sent. This ensures the thread WILL receive it.
                 // If the thread is deadlocked, we hang here, which is better than
-                // hanging at the semaphore after dropping the message.
-                if (!m_queue.Send(msg, /*highPriority=*/false, portMAX_DELAY)) {
-                    delete msg;
-                }
+                // hanging at the semaphore after dropping the message. Repeated:
+                // portMAX_DELAY is finite without INCLUDE_vTaskSuspend.
+                const BaseType_t sent = FreeRTOSWaitForever([this, msg](TickType_t t) {
+                    return m_queue.Send(msg, /*highPriority=*/false, t) ? pdTRUE : pdFALSE; });
+                DMQ_ASSERT_TRUE(sent == pdTRUE);   // only on misuse: the exit wait below would hang
+                (void)sent;
             }
 
             if (m_exitSem) {
@@ -494,7 +522,13 @@ TaskHandle_t FreeRTOSThread::GetThreadId() { return m_thread; }
 TaskHandle_t FreeRTOSThread::GetCurrentThreadId() { return xTaskGetCurrentTaskHandle(); }
 bool FreeRTOSThread::IsCurrentThread()
 {
-    return GetThreadId() == GetCurrentThreadId();
+    // Never from an interrupt (the current task there is the one it
+    // interrupted), and never for a thread that isn't running: before the
+    // scheduler starts the "current task" may be null too, or another task
+    if (detail::IsInsideFreeRTOSInterrupt() != pdFALSE)
+        return false;
+    const TaskHandle_t task = m_thread.load();
+    return task != nullptr && task == GetCurrentThreadId();
 }
 
 //----------------------------------------------------------------------------
@@ -521,10 +555,19 @@ bool FreeRTOSThread::SetThreadPriority(int priority) {
             THREAD_NAME.c_str(), priority, static_cast<int>(configMAX_PRIORITIES) - 1);
         return false;
     }
-    m_priority = priority;
-    if (m_thread) {
-        vTaskPrioritySet(m_thread, static_cast<UBaseType_t>(m_priority));
+    // The running task too, inside the priority gate: ExitThread() closes it
+    // and waits for this before the task can end, so the handle stays valid
+    if (m_priorityGate.Enter()) {
+#if defined(INCLUDE_vTaskPrioritySet) && (INCLUDE_vTaskPrioritySet == 1)
+        vTaskPrioritySet(m_thread.load(), static_cast<UBaseType_t>(priority));
+#else
+        // A running task's priority can't change: set INCLUDE_vTaskPrioritySet
+        // to 1 in FreeRTOSConfig.h (before CreateThread() needs nothing)
+        DMQ_ASSERT();
+#endif
+        m_priorityGate.Leave();
     }
+    m_priority = priority;
     return true;
 }
 
@@ -700,7 +743,7 @@ void FreeRTOSThread::Run()
     // running; wait for CreateThread() so the start handler can use it.
     const bool startSync = m_startSync;
     if (startSync)
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        (void)FreeRTOSWaitForever([](TickType_t t) { return ulTaskNotifyTake(pdTRUE, t) != 0 ? pdTRUE : pdFALSE; });
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
     // before the exit handler runs (and destroyed before exitGuard on a
@@ -735,6 +778,9 @@ void FreeRTOSThread::Run()
         if (!opened)
             m_discard.store(true);
     }
+
+    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    idle.Reset();
 
     ThreadMsg* msg = nullptr;
     while (!selfExit)

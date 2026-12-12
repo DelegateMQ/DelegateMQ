@@ -190,6 +190,8 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         m_created.store(true);
         // Posts are accepted from here on
         m_gate.Open();
+        // SetThreadPriority() may change the thread's priority from here on
+        m_priorityGate.Open();
 
         // pthread_create() stores m_thread only after the (SCHED_FIFO, possibly
         // higher priority) thread may already be running: release Run() to the
@@ -243,6 +245,11 @@ void NuttXThread::ExitThread(ExitPolicy policy)
     {
         // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
         m_gate.Close();
+
+        // No more priority changes, and none in progress once the thread can
+        // end (SetThreadPriority() never blocks, so this is short)
+        m_priorityGate.Close();
+        m_priorityGate.WaitIdle([] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); });
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -353,12 +360,23 @@ void NuttXThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 bool NuttXThread::SetThreadPriority(int priority)
 {
-    // m_priority changes only once the kernel accepts the value:
-    // GetThreadPriority() and a later CreateThread() must not see a rejected one
-    if (m_created.load()) {
+    // Checked here, not only by the kernel: before CreateThread() a bad value
+    // would be stored and fault there instead
+    if (priority < sched_get_priority_min(SCHED_FIFO) || priority > sched_get_priority_max(SCHED_FIFO)) {
+        DMQ_LOG_WRN("NuttXThread", "%s: priority %d out of range %d-%d", THREAD_NAME.c_str(),
+            priority, sched_get_priority_min(SCHED_FIFO), sched_get_priority_max(SCHED_FIFO));
+        return false;
+    }
+    // The running thread too, inside the priority gate: ExitThread() closes
+    // it and waits for this before the thread is joined (its id may be
+    // reused after). m_priority changes only once the kernel accepts the
+    // value: GetThreadPriority() and a later CreateThread() must not see a
+    // rejected one.
+    if (m_priorityGate.Enter()) {
         struct sched_param sp;
         sp.sched_priority = priority;
         const int err = pthread_setschedparam(m_thread, SCHED_FIFO, &sp);
+        m_priorityGate.Leave();
         if (err != 0) {
             DMQ_LOG_WRN("NuttXThread", "%s: priority %d rejected (error %d)",
                 THREAD_NAME.c_str(), priority, err);
@@ -641,6 +659,9 @@ void NuttXThread::Run()
         if (!opened)
             m_discard.store(true);
     }
+
+    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    idle.Reset();
 
     ThreadMsg* msg = nullptr;
     while (!selfExit)

@@ -35,12 +35,16 @@
 /// ZephyrDelegateQueue's two-k_msgq + k_poll design -- same shape, RTOS-native
 /// primitives.
 ///
-/// Each lane is sized to the full requested 'capacity' (like
-/// ZephyrDelegateQueue), so worst-case combined depth is 2x capacity rather
-/// than exactly capacity -- this doubles queue memory relative to the old
-/// single-queue design. The semaphore's max count is sized to match (2x
-/// capacity) so a Send() that already found room in its lane can never fail
-/// to give the semaphore.
+/// 'capacity' is the total across both lanes, as on every other port: a
+/// second counting semaphore holds the free slots (initial count 'capacity').
+/// Send() takes a slot first, with the caller's wait, then pushes to its lane
+/// without waiting; Receive() and DrainAndDelete() give the slot back. Each
+/// lane is still sized to the full 'capacity' (either lane may hold every
+/// message), so lane memory is 2x capacity pointers, but the combined depth
+/// never exceeds 'capacity'. The doorbell's max count is 2x capacity: a drain
+/// at exit may race senders between their push and their give, leaving a
+/// stale count. A give that still fails then (more than 'capacity' senders
+/// racing the drain) is harmless: the queue is deleted, or never read again.
 ///
 /// Isolates the native xQueueCreate/xQueueSendToBack/xQueueReceive/
 /// vQueueDelete/xSemaphoreCreateCounting calls behind a small type so
@@ -53,7 +57,7 @@
 /// @note Requires configUSE_COUNTING_SEMAPHORES == 1 in the application's
 /// FreeRTOSConfig.h (needed for xSemaphoreCreateCounting).
 ///
-/// Memory: with configSUPPORT_STATIC_ALLOCATION == 1 the three control blocks
+/// Memory: with configSUPPORT_STATIC_ALLOCATION == 1 the four control blocks
 /// live inside this object, and SetStorage() supplies the lanes' storage
 /// (MemSize(capacity) bytes), so Create() takes nothing from the FreeRTOS
 /// heap. Without SetStorage() the lanes' storage comes from the heap
@@ -93,13 +97,13 @@ public:
     }
 
     /// Create the underlying URGENT and NORMAL queues, each with room for
-    /// 'capacity' pointers, plus the counting semaphore doorbell (max count
-    /// 2 * capacity, matching the combined capacity of both lanes).
+    /// 'capacity' pointers, the free-slot semaphore (count 'capacity': the
+    /// total across both lanes) and the doorbell (max count 2 * capacity).
     /// @return true on success, false if any FreeRTOS object could not be
     /// created (OOM).
     bool Create(size_t capacity)
     {
-        if (m_highQueue && m_normalQueue && m_countSem)
+        if (IsCreated())
             return true;
 
         const UBaseType_t cap = static_cast<UBaseType_t>(capacity);
@@ -134,34 +138,44 @@ public:
             m_countSem = xSemaphoreCreateCounting(cap * 2, 0);
 #endif
         }
+        if (!m_spaceSem) {
+#if (configSUPPORT_STATIC_ALLOCATION == 1)
+            m_spaceSem = xSemaphoreCreateCountingStatic(cap, cap, &m_spaceBuf);
+#else
+            m_spaceSem = xSemaphoreCreateCounting(cap, cap);
+#endif
+        }
 
-        if (!m_highQueue || !m_normalQueue || !m_countSem) {
+        if (!IsCreated()) {
             Destroy();
             return false;
         }
         return true;
     }
 
-    bool IsCreated() const { return m_highQueue != nullptr && m_normalQueue != nullptr && m_countSem != nullptr; }
+    bool IsCreated() const
+    {
+        return m_highQueue != nullptr && m_normalQueue != nullptr && m_countSem != nullptr && m_spaceSem != nullptr;
+    }
 
     /// Send a message pointer. 'highPriority' routes to the URGENT lane, which
     /// Receive() always drains first; otherwise the NORMAL lane. Both lanes
     /// are always pushed to the BACK -- see the file-level comment for why
     /// "send to front" must never be reintroduced here. 'waitTicks' is 0 for
     /// non-blocking, portMAX_DELAY to block forever, or a finite tick count
-    /// for a bounded wait; it applies only to the queue push (each lane has
-    /// its own independent capacity -- there is no combined-depth wait across
-    /// both). Giving the doorbell semaphore never blocks and cannot fail: its
-    /// max count (2 * capacity) matches the combined lane capacity, so a
-    /// Send() that already found room in its lane always has room in the
-    /// semaphore's count too.
-    /// @return true if the message was enqueued.
+    /// for a bounded wait, for a free slot (the capacity is the total of both
+    /// lanes). With a slot taken, the lane push can't fail: each lane holds
+    /// 'capacity'. Giving the doorbell never blocks.
+    /// @return true if the message was enqueued, false if no slot freed in time.
     bool Send(ThreadMsg* msg, bool highPriority, TickType_t waitTicks)
     {
-        QueueHandle_t q = highPriority ? m_highQueue : m_normalQueue;
-        if (xQueueSendToBack(q, &msg, waitTicks) != pdPASS)
+        if (xSemaphoreTake(m_spaceSem, waitTicks) != pdPASS)
             return false;
-        xSemaphoreGive(m_countSem);
+        QueueHandle_t q = highPriority ? m_highQueue : m_normalQueue;
+        const BaseType_t sent = xQueueSendToBack(q, &msg, 0);
+        DMQ_ASSERT_TRUE(sent == pdPASS);   // a slot was free, so the lane had room
+        (void)sent;
+        (void)xSemaphoreGive(m_countSem);  // full only racing an exit drain, harmless: see the file comment
         return true;
     }
 
@@ -178,11 +192,12 @@ public:
             return nullptr; // timed out waiting for either lane
 
         ThreadMsg* msg = nullptr;
-        if (xQueueReceive(m_highQueue, &msg, 0) == pdPASS)
+        if (xQueueReceive(m_highQueue, &msg, 0) == pdPASS ||
+            xQueueReceive(m_normalQueue, &msg, 0) == pdPASS) {
+            (void)xSemaphoreGive(m_spaceSem);   // its slot is free again
             return msg;
-        if (xQueueReceive(m_normalQueue, &msg, 0) == pdPASS)
-            return msg;
-        return nullptr;
+        }
+        return nullptr;   // a stale doorbell count after a drain at exit
     }
 
     /// Combined number of messages waiting across both lanes.
@@ -204,12 +219,16 @@ public:
     {
         size_t discarded = 0;
         ThreadMsg* msg = nullptr;
+        // Each slot freed lets a sender blocked on a full queue finish (see
+        // DispatchGate::DrainIdle())
         while (xQueueReceive(m_highQueue, &msg, 0) == pdPASS) {
+            (void)xSemaphoreGive(m_spaceSem);
             if (CancelThreadMsg(*msg))  // Release a sender blocked on it
                 ++discarded;
             delete msg;
         }
         while (xQueueReceive(m_normalQueue, &msg, 0) == pdPASS) {
+            (void)xSemaphoreGive(m_spaceSem);
             if (CancelThreadMsg(*msg))  // Release a sender blocked on it
                 ++discarded;
             delete msg;
@@ -231,18 +250,24 @@ public:
             vSemaphoreDelete(m_countSem);
             m_countSem = nullptr;
         }
+        if (m_spaceSem) {
+            vSemaphoreDelete(m_spaceSem);
+            m_spaceSem = nullptr;
+        }
     }
 
 private:
     QueueHandle_t m_highQueue = nullptr;
     QueueHandle_t m_normalQueue = nullptr;
-    SemaphoreHandle_t m_countSem = nullptr;
+    SemaphoreHandle_t m_countSem = nullptr;   // doorbell: messages waiting
+    SemaphoreHandle_t m_spaceSem = nullptr;   // free slots, both lanes together
     uint8_t* m_storage = nullptr;      // SetStorage(): both lanes, or nullptr (heap)
     size_t m_storageBytes = 0;
 #if (configSUPPORT_STATIC_ALLOCATION == 1)
     StaticQueue_t m_highBuf;           // control blocks, in this object
     StaticQueue_t m_normalBuf;
     StaticSemaphore_t m_semBuf;
+    StaticSemaphore_t m_spaceBuf;
 #endif
 };
 

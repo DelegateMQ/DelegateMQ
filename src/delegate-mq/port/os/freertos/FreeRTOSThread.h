@@ -119,7 +119,8 @@ public:
     /// Thread is left as before, so CreateThread() may be called again.
     bool CreateThread(std::optional<dmq::Duration> watchdogTimeout = std::nullopt);
 
-    /// Returns true if the thread is created
+    /// @return true from CreateThread() until ExitThread() (from any thread,
+    /// this one too) has finished with it
     bool IsThreadCreated() const { return m_thread != nullptr; }
 
     /// Shut down the worker thread.
@@ -168,11 +169,16 @@ public:
     bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
 
     /// Set the FreeRTOS Task Priority.
-    /// Can be called before or after CreateThread().
+    /// Can be called before or after CreateThread(); after it needs
+    /// INCLUDE_vTaskPrioritySet in FreeRTOSConfig.h, and faults without it.
     /// @param priority FreeRTOS priority level (0 to configMAX_PRIORITIES-1)
     /// @return false if priority is out of range (FreeRTOS would clamp it to
     /// configMAX_PRIORITIES-1); nothing is changed then.
     bool SetThreadPriority(int priority);
+
+    /// The task's priority: the last one SetThreadPriority() accepted, or the
+    /// default (DMQ_FREERTOS_THREAD_PRIORITY)
+    int GetThreadPriority() const { return m_priority; }
 
     /// Optional: Provide a static buffer for the task stack to avoid Heap usage.
     /// The task's control block is then in this object (xTaskCreateStatic()).
@@ -407,6 +413,10 @@ private:
     // Closed while the thread isn't running: DispatchDelegate() refuses posts,
     // and ExitThread() waits out the ones in progress before deleting the queue
     detail::DispatchGate m_gate;
+    // Open while SetThreadPriority() may change the running task's priority:
+    // ExitThread() closes it, and waits for a change in progress, before the
+    // task can end and its handle go stale
+    detail::DispatchGate m_priorityGate;
     FreeRTOSThread* m_watchdogNext = nullptr;
 
 #if defined(DMQ_DATABUS_TOOLS)

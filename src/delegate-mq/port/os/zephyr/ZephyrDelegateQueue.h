@@ -19,9 +19,12 @@
 /// two-deque model) and Receive() always drains the high-priority queue
 /// first.
 ///
-/// This doubles queue memory relative to a single-k_msgq design (each lane
-/// gets its own 'capacity'-sized buffer, so worst-case combined depth is
-/// 2x capacity rather than exactly capacity) and Receive() uses k_poll() to
+/// 'capacity' is the total across both lanes, as on every other port: a
+/// k_sem holds the free slots (initial count 'capacity'). Send() takes a slot
+/// first, with the caller's wait, then puts to its lane with K_NO_WAIT;
+/// Receive() and DrainAndDelete() give the slot back. Each lane still gets a
+/// 'capacity'-sized buffer (either lane may hold every message), doubling
+/// lane memory relative to a single-k_msgq design, and Receive() uses k_poll() to
 /// block efficiently on whichever queue gets data first, rather than a
 /// single native blocking receive. This class owns no policy decisions of
 /// its own (FullPolicy, timeout computation, and stats stay in Thread.cpp)
@@ -41,6 +44,7 @@ public:
     {
         memset(&m_highMsgq, 0, sizeof(m_highMsgq));
         memset(&m_normalMsgq, 0, sizeof(m_normalMsgq));
+        memset(&m_space, 0, sizeof(m_space));
     }
     ~ZephyrDelegateQueue() { Destroy(); }
 
@@ -70,6 +74,11 @@ public:
         m_normalBuffer.reset(normalBuf);
         k_msgq_init(&m_normalMsgq, m_normalBuffer.get(), MSG_SIZE, capacity);
 
+        // Free slots, both lanes together. Fails only on bad arguments.
+        const int err = k_sem_init(&m_space, static_cast<unsigned int>(capacity), static_cast<unsigned int>(capacity));
+        DMQ_ASSERT_TRUE(err == 0);
+        (void)err;
+
         m_created = true;
         return true;
     }
@@ -79,14 +88,19 @@ public:
     /// Send a message. 'highPriority' routes to the high-priority queue,
     /// which Receive() always drains first; otherwise the normal queue.
     /// 'waitOption' is K_NO_WAIT for non-blocking, K_FOREVER to block
-    /// forever, or a finite k_timeout_t for a bounded wait -- applied only
-    /// to the one queue the message is routed to (each lane has its own
-    /// independent capacity; there is no combined-depth wait across both).
-    /// @return true if the message was enqueued.
+    /// forever, or a finite k_timeout_t for a bounded wait, for a free slot
+    /// (the capacity is the total of both lanes). With a slot taken, the lane
+    /// put can't fail: each lane holds 'capacity'.
+    /// @return true if the message was enqueued, false if no slot freed in time.
     bool Send(ThreadMsg* msg, bool highPriority, k_timeout_t waitOption)
     {
+        if (k_sem_take(&m_space, waitOption) != 0)
+            return false;
         struct k_msgq* q = highPriority ? &m_highMsgq : &m_normalMsgq;
-        return k_msgq_put(q, &msg, waitOption) == 0;
+        const int err = k_msgq_put(q, &msg, K_NO_WAIT);
+        DMQ_ASSERT_TRUE(err == 0);   // a slot was free, so the lane had room
+        (void)err;
+        return true;
     }
 
     /// Receive a message pointer, blocking up to 'waitOption'. The
@@ -100,9 +114,7 @@ public:
         ThreadMsg* msg = nullptr;
 
         // Fast path: don't pay for k_poll() if something is already pending.
-        if (k_msgq_get(&m_highMsgq, &msg, K_NO_WAIT) == 0)
-            return msg;
-        if (k_msgq_get(&m_normalMsgq, &msg, K_NO_WAIT) == 0)
+        if (TryGet(msg))
             return msg;
 
         if (K_TIMEOUT_EQ(waitOption, K_NO_WAIT))
@@ -117,9 +129,7 @@ public:
 
         // k_poll only signals readiness; re-check high first so an URGENT
         // message still jumps the FIFO even if NORMAL became ready too.
-        if (k_msgq_get(&m_highMsgq, &msg, K_NO_WAIT) == 0)
-            return msg;
-        if (k_msgq_get(&m_normalMsgq, &msg, K_NO_WAIT) == 0)
+        if (TryGet(msg))
             return msg;
         return nullptr;
     }
@@ -143,12 +153,9 @@ public:
     {
         size_t discarded = 0;
         ThreadMsg* msg = nullptr;
-        while (k_msgq_get(&m_highMsgq, &msg, K_NO_WAIT) == 0) {
-            if (CancelThreadMsg(*msg))  // Release a sender blocked on it
-                ++discarded;
-            delete msg;
-        }
-        while (k_msgq_get(&m_normalMsgq, &msg, K_NO_WAIT) == 0) {
+        // Each slot freed (TryGet()) lets a sender blocked on a full queue
+        // finish (see DispatchGate::DrainIdle())
+        while (TryGet(msg)) {
             if (CancelThreadMsg(*msg))  // Release a sender blocked on it
                 ++discarded;
             delete msg;
@@ -164,12 +171,23 @@ public:
     }
 
 private:
+    /// Take a message without waiting, URGENT lane first, and free its slot
+    bool TryGet(ThreadMsg*& msg)
+    {
+        if (k_msgq_get(&m_highMsgq, &msg, K_NO_WAIT) != 0 &&
+            k_msgq_get(&m_normalMsgq, &msg, K_NO_WAIT) != 0)
+            return false;
+        k_sem_give(&m_space);
+        return true;
+    }
+
     using ZephyrDeleter = void(*)(void*);
 
     static const size_t MSG_SIZE = sizeof(ThreadMsg*);
 
     struct k_msgq m_highMsgq;
     struct k_msgq m_normalMsgq;
+    struct k_sem m_space;   // free slots, both lanes together
 
     // Dynamically allocated queue buffers, freed via k_free.
     std::unique_ptr<char, ZephyrDeleter> m_highBuffer{nullptr, k_free};

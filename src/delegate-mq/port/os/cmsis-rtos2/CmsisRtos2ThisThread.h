@@ -17,7 +17,6 @@
 /// delay call is implemented exactly once.
 
 #include "cmsis_os2.h"
-#include "CmsisRtos2Mutex.h"
 #include "CmsisRtos2CriticalSection.h"
 #include "CmsisRtos2Ticks.h"
 #include "CmsisRtos2Clock.h"

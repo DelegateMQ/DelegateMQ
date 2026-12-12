@@ -81,10 +81,14 @@
 /// this: HighResClock then has tick resolution. See SysTickInterpolation.h.
 // #define DMQ_NO_SYSTICK_INTERPOLATION
 
-/// Default dmq::os::Thread priority on the RTOS ports whose default is a plain
-/// number. SetThreadPriority() overrides it per thread. ThreadX: 0 is highest.
-/// Zephyr: passed to K_PRIO_PREEMPT(). NuttX: SCHED_FIFO priority. (FreeRTOS and
-/// CMSIS-RTOS2 derive their defaults from configMAX_PRIORITIES / osPriorityNormal.)
+/// Default dmq::os::Thread priority on the RTOS ports. SetThreadPriority()
+/// overrides it per thread. FreeRTOS: 0 to configMAX_PRIORITIES - 1, higher is
+/// more urgent; -1 (the default) is configMAX_PRIORITIES - 2, near the top
+/// (23 on ESP-IDF, level with its WiFi task). CMSIS-RTOS2: an osPriority_t
+/// value, 24 is osPriorityNormal. ThreadX: 0 is highest. Zephyr: passed to
+/// K_PRIO_PREEMPT(). NuttX: SCHED_FIFO priority.
+#define DMQ_FREERTOS_THREAD_PRIORITY    -1
+#define DMQ_CMSIS_RTOS2_THREAD_PRIORITY 24
 #define DMQ_THREADX_THREAD_PRIORITY     10
 #define DMQ_ZEPHYR_THREAD_PRIORITY      5
 #define DMQ_NUTTX_THREAD_PRIORITY       100

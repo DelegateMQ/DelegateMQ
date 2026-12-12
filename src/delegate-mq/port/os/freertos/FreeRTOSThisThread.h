@@ -17,7 +17,6 @@
 /// call is implemented exactly once.
 
 #include "FreeRTOSHeaders.h"
-#include "FreeRTOSMutex.h"
 #include "FreeRTOSCriticalSection.h"
 #include "FreeRTOSClock.h"
 #include "FreeRTOSTicks.h"

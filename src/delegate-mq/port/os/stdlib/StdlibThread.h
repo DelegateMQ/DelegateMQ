@@ -115,6 +115,14 @@ public:
     ///   handler (a self-exit), queued messages are always discarded.
     void ExitThread(ExitPolicy policy = ExitPolicy::DRAIN);
 
+    /// @return true from CreateThread() until ExitThread() (from any thread,
+    /// this one too) has finished with it
+    bool IsThreadCreated()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_thread.has_value();
+    }
+
     /// Get the ID of this thread instance
     std::thread::id GetThreadId();
 

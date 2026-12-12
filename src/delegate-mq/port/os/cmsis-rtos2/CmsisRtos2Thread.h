@@ -65,6 +65,7 @@ using ExitPolicy = dmq::ExitPolicy;
 
 class CmsisRtos2Thread : public dmq::IThread
 {
+    XALLOCATOR
 public:
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Statistics captured for thread monitoring.
@@ -120,6 +121,10 @@ public:
     ///   handler (a self-exit), queued messages are always discarded.
     void ExitThread(ExitPolicy policy = ExitPolicy::DRAIN);
 
+    /// @return true from CreateThread() until ExitThread() (from any thread,
+    /// this one too) has finished with it
+    bool IsThreadCreated() const { return m_thread.load() != NULL; }
+
     osThreadId_t GetThreadId();
     static osThreadId_t GetCurrentThreadId();
 
@@ -137,11 +142,13 @@ public:
 
     /// Set the thread priority.
     /// Can be called before or after CreateThread().
-    /// @return false if the running thread's priority couldn't be changed
-    /// (the OS rejected it). Before CreateThread() it is stored and returns true.
+    /// @return false if priority is outside osPriorityLow to
+    /// osPriorityRealtime7, or the running thread's priority couldn't be
+    /// changed (the OS rejected it); nothing is changed then.
     bool SetThreadPriority(osPriority_t priority);
 
-    /// Get current priority
+    /// The thread's priority: the last one SetThreadPriority() accepted, or the
+    /// default (DMQ_CMSIS_RTOS2_THREAD_PRIORITY)
     osPriority_t GetThreadPriority();
 
     dmq::xstring GetThreadName() { return THREAD_NAME; }
@@ -230,11 +237,11 @@ public:
     ///   osThreadAttr_t::affinity_mask; a kernel without SMP may ignore it.
     /// - Older API: only a mask that includes core 0.
     /// Any other mask faults (DMQ_ASSERT) in CreateThread().
-    void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(m_thread == NULL); m_coreMask = coreMask; }
+    void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_coreMask = coreMask; }
     uint32_t GetCoreAffinity() const { return m_coreMask; }
 
-    void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_startHandler = handler; }
-    void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_startHandler = std::move(handler); }
+    void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startHandler = handler; }
+    void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startHandler = std::move(handler); }
 
     /// @brief Optional: hold this thread at `gate` once it is created, until
     /// `gate->Open()`. Pass nullptr (the default) to start at once.
@@ -243,7 +250,7 @@ public:
     /// the gate opens. Use one gate for a group of threads so they all start
     /// together after setup. See port/os/common/StartGate.h. Must be called while
     /// the thread is not running; calling it on a running thread faults.
-    void SetStartGate(StartGate* gate) { DMQ_ASSERT_TRUE(m_thread == NULL); m_startGate.Set(gate); }
+    void SetStartGate(StartGate* gate) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startGate.Set(gate); }
 
     /// @brief Register a handler invoked on the worker thread after it processes
     /// its last message, as the thread exits. Use it to undo SetStartHandler() setup.
@@ -252,8 +259,8 @@ public:
     /// ExitThread() from another thread returns after it completes. If the thread
     /// exits itself (ExitThread() from a handler on this thread), it runs after the
     /// owning CmsisRtos2Thread may already be destroyed, so it must not touch that object.
-    void SetExitHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_exitHandler = handler; }
-    void SetExitHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_exitHandler = std::move(handler); }
+    void SetExitHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_exitHandler = handler; }
+    void SetExitHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_exitHandler = std::move(handler); }
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
@@ -269,14 +276,14 @@ public:
     ///                       Defaults to dmq::THREAD_IDLE_INTERVAL (DMQ_THREAD_IDLE_INTERVAL).
     void SetIdleHandler(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval = dmq::THREAD_IDLE_INTERVAL)
     {
-        DMQ_ASSERT_TRUE(m_thread == NULL);
+        DMQ_ASSERT_TRUE(!IsThreadCreated());
         DMQ_ASSERT_TRUE(interval > dmq::Duration::zero());
         m_idleHandler = handler;
         m_idleInterval = interval;
     }
     void SetIdleHandler(dmq::UnicastDelegate<void()>&& handler, dmq::Duration interval = dmq::THREAD_IDLE_INTERVAL)
     {
-        DMQ_ASSERT_TRUE(m_thread == NULL);
+        DMQ_ASSERT_TRUE(!IsThreadCreated());
         DMQ_ASSERT_TRUE(interval > dmq::Duration::zero());
         m_idleHandler = std::move(handler);
         m_idleInterval = interval;
@@ -372,6 +379,10 @@ private:
     // Closed while the thread isn't running: DispatchDelegate() refuses posts,
     // and ExitThread() waits out the ones in progress before deleting the queue
     detail::DispatchGate m_gate;
+    // Open while SetThreadPriority() may change the running thread's priority:
+    // ExitThread() closes it, and waits for a change in progress, before the
+    // thread can end
+    detail::DispatchGate m_priorityGate;
     std::atomic<bool> m_discard = false; // ExitPolicy::DISCARD: cancel queued messages instead of invoking
     uint32_t m_discardedAtExit = 0;      // Messages Run() canceled under m_discard; written by the thread, reported by ExitThread()
     bool* m_selfExitPtr = nullptr;

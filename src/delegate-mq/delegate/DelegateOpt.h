@@ -395,11 +395,15 @@ namespace dmq
     /// Never a real size, and never 0, which would read as an overflow.
     inline constexpr uint32_t STACK_UNKNOWN = 0xFFFFFFFFu;
 
-    /// @brief Default dmq::os::Thread priority on the ThreadX, Zephyr (passed to
-    /// K_PRIO_PREEMPT()) and NuttX (SCHED_FIFO) ports. SetThreadPriority()
-    /// overrides it per thread.
-    /// Override via DMQ_THREADX_THREAD_PRIORITY, DMQ_ZEPHYR_THREAD_PRIORITY and
+    /// @brief Default dmq::os::Thread priority on the RTOS ports: FreeRTOS (-1:
+    /// configMAX_PRIORITIES - 2), CMSIS-RTOS2 (an osPriority_t value), ThreadX,
+    /// Zephyr (passed to K_PRIO_PREEMPT()) and NuttX (SCHED_FIFO).
+    /// SetThreadPriority() overrides it per thread.
+    /// Override via DMQ_FREERTOS_THREAD_PRIORITY, DMQ_CMSIS_RTOS2_THREAD_PRIORITY,
+    /// DMQ_THREADX_THREAD_PRIORITY, DMQ_ZEPHYR_THREAD_PRIORITY and
     /// DMQ_NUTTX_THREAD_PRIORITY in delegatemqconfig.h.
+    inline constexpr int FREERTOS_THREAD_PRIORITY = DMQ_FREERTOS_THREAD_PRIORITY;
+    inline constexpr int CMSIS_RTOS2_THREAD_PRIORITY = DMQ_CMSIS_RTOS2_THREAD_PRIORITY;
     inline constexpr int THREADX_THREAD_PRIORITY = DMQ_THREADX_THREAD_PRIORITY;
     inline constexpr int ZEPHYR_THREAD_PRIORITY = DMQ_ZEPHYR_THREAD_PRIORITY;
     inline constexpr int NUTTX_THREAD_PRIORITY = DMQ_NUTTX_THREAD_PRIORITY;
@@ -670,6 +674,10 @@ namespace dmq
         "DMQ_CAN_RX_SLOTS must be a power of 2, at least 2");
 
     // --- MUTEX / LOCK SELECTION ---
+    // dmq::Mutex is recursive on ThreadX and Zephyr, CMSIS-RTOS2 on Zephyr
+    // included (the kernel mutex always is), and not on the other ports or
+    // kernels: code that locks it twice on one thread
+    // works there and deadlocks elsewhere. Relock only a dmq::RecursiveMutex.
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     // Windows / Linux / macOS / Qt / POSIX
     using Mutex = std::mutex;

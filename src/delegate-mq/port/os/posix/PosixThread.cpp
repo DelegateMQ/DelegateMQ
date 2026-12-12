@@ -472,6 +472,9 @@ void PosixThread::Process()
         }
     }
 
+    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    idle.Reset();
+
     while (!selfExit)
     {
         dmq::Duration watchdogTimeout;

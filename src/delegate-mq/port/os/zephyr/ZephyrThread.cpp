@@ -193,6 +193,8 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // Posts are accepted from here on: before the start handler, which may
         // post to this thread
         m_gate.Open();
+        // SetThreadPriority() may change the thread's priority from here on
+        m_priorityGate.Open();
 
         k_thread_start(tid);
 
@@ -247,6 +249,11 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
     {
         // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
         m_gate.Close();
+
+        // No more priority changes, and none in progress once the thread can
+        // end (SetThreadPriority() never blocks, so this is short)
+        m_priorityGate.Close();
+        m_priorityGate.WaitIdle([] { k_sleep(K_MSEC(1)); });
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -382,10 +389,13 @@ bool ZephyrThread::SetThreadPriority(int priority)
             static_cast<int>(K_LOWEST_APPLICATION_THREAD_PRIO));
         return false;
     }
-    m_priority = priority;
-    if (m_stackMemory) {
-        k_thread_priority_set(&m_thread, m_priority);
+    // The running thread too, inside the priority gate: ExitThread() closes it
+    // and waits for this before the thread can end
+    if (m_priorityGate.Enter()) {
+        k_thread_priority_set(&m_thread, priority);
+        m_priorityGate.Leave();
     }
+    m_priority = priority;
     return true;
 }
 
@@ -427,6 +437,10 @@ k_tid_t ZephyrThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool ZephyrThread::IsCurrentThread()
 {
+    // Never from an interrupt: k_current_get() returns the thread it
+    // interrupted there. Never for a thread that isn't created.
+    if (k_is_in_isr() || !m_stackMemory)
+        return false;
     return GetThreadId() == GetCurrentThreadId();
 }
 
@@ -676,6 +690,9 @@ void ZephyrThread::Run()
         if (!opened)
             m_discard.store(true);
     }
+
+    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    idle.Reset();
 
     ThreadMsg* msg = nullptr;
     while (!selfExit)

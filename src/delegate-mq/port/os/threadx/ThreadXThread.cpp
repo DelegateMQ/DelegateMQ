@@ -268,6 +268,8 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // Posts are accepted from here on: before the start handler, which may
         // post to this thread
         m_gate.Open();
+        // SetThreadPriority() may change the thread's priority from here on
+        m_priorityGate.Open();
 
         tx_thread_resume(&m_thread);
 
@@ -312,12 +314,21 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 //----------------------------------------------------------------------------
 bool ThreadXThread::SetThreadPriority(UINT priority)
 {
-    // If the thread is already running, update it live. m_priority changes
-    // only once the kernel accepts the value: GetThreadPriority() and a later
-    // CreateThread() must not see a rejected one.
-    if (m_thread.tx_thread_id != 0) {
+    // Checked here, not only by the kernel: before CreateThread() a bad value
+    // would be stored and fault there instead
+    if (priority >= TX_MAX_PRIORITIES) {
+        DMQ_LOG_WRN("ThreadXThread", "%s: priority %u out of range 0-%u",
+            THREAD_NAME.c_str(), static_cast<unsigned>(priority), static_cast<unsigned>(TX_MAX_PRIORITIES) - 1u);
+        return false;
+    }
+    // If the thread is running, update it live, inside the priority gate:
+    // ExitThread() closes it and waits for this before deleting the control
+    // block. m_priority changes only once the kernel accepts the value:
+    // GetThreadPriority() and a later CreateThread() must not see a rejected one.
+    if (m_priorityGate.Enter()) {
         UINT oldPriority;
         const UINT status = tx_thread_priority_change(&m_thread, priority, &oldPriority);
+        m_priorityGate.Leave();
         if (status != TX_SUCCESS) {
             DMQ_LOG_WRN("ThreadXThread", "%s: priority %u rejected (status %u)",
                 THREAD_NAME.c_str(), static_cast<unsigned>(priority), static_cast<unsigned>(status));
@@ -367,6 +378,11 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
 
         // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
         m_gate.Close();
+
+        // No more priority changes, and none in progress once the control
+        // block can be deleted (SetThreadPriority() never blocks, so this is short)
+        m_priorityGate.Close();
+        m_priorityGate.WaitIdle([] { tx_thread_sleep(1); });
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -530,6 +546,10 @@ TX_THREAD* ThreadXThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool ThreadXThread::IsCurrentThread()
 {
+    // Never from an interrupt: tx_thread_identify() returns the thread it
+    // interrupted there. Never for a thread that isn't created.
+    if (detail::IsInsideThreadXInterrupt() || m_thread.tx_thread_id == 0)
+        return false;
     return GetThreadId() == GetCurrentThreadId();
 }
 
@@ -781,6 +801,9 @@ void ThreadXThread::Run()
             m_discard.store(true);
     }
 
+    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    idle.Reset();
+
     ThreadMsg* msg = nullptr;
     while (!selfExit)
     {
@@ -980,6 +1003,10 @@ ThreadXThread::ThreadStats ThreadXThread::SnapshotStats()
     m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
     StatUnlock(m_statMutex, statLocked);
+
+    // Outside the stats lock, as on the other ports
+    stats.stack_size = GetStackSize();
+    stats.stack_free_min = GetStackFreeMin();
     return stats;
 }
 #endif

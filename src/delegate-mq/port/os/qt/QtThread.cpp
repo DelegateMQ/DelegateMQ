@@ -21,11 +21,6 @@ namespace dmq::os {
 using namespace dmq;
 using namespace dmq::util;
 
-// Define DMQ_ASSERT_TRUE if not already defined
-#ifndef DMQ_ASSERT_TRUE
-#define DMQ_ASSERT_TRUE(x) Q_ASSERT(x)
-#endif
-
 // QTimer takes an int millisecond interval: at least 1, clamped so a very long
 // interval (over ~24 days) doesn't overflow
 static int ToTimerInterval(long long ms)

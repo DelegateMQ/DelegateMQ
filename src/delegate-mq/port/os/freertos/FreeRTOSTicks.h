@@ -30,6 +30,30 @@ namespace dmq::os {
             d, configTICK_RATE_HZ, static_cast<uint64_t>(portMAX_DELAY) - 1u));
     }
 
+    /// @brief Run a kernel wait with no timeout: wait(portMAX_DELAY), until it
+    /// returns pdTRUE.
+    /// @details portMAX_DELAY waits forever only with INCLUDE_vTaskSuspend == 1;
+    /// without it, it is the longest finite wait (65535 ticks with 16-bit
+    /// ticks: about a minute at 1 kHz), so the wait is repeated. With it, a
+    /// failure is misuse (an ISR, a bad handle) and returned to the caller,
+    /// which asserts on it.
+    /// @param wait called with the tick count, returns the kernel's result
+    ///   (e.g. a lambda around xSemaphoreTake(), called here, never stored)
+    /// @return pdTRUE once taken (or the failure, with INCLUDE_vTaskSuspend)
+    template <class Wait>
+    BaseType_t FreeRTOSWaitForever(Wait&& wait)
+    {
+#if (INCLUDE_vTaskSuspend == 1)
+        return wait(portMAX_DELAY);
+#else
+        BaseType_t ret;
+        do {
+            ret = wait(portMAX_DELAY);
+        } while (ret != pdTRUE);
+        return ret;
+#endif
+    }
+
 } // namespace dmq::os
 
 #endif // FREERTOS_TICKS_H

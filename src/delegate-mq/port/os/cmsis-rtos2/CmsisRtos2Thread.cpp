@@ -95,7 +95,9 @@ CmsisRtos2Thread::CmsisRtos2Thread(const char* threadName, size_t maxQueueSize, 
     , m_exit(false)
 {
     // Default Priority
-    m_priority = osPriorityNormal;
+    m_priority = static_cast<osPriority_t>(dmq::CMSIS_RTOS2_THREAD_PRIORITY); // DMQ_CMSIS_RTOS2_THREAD_PRIORITY
+    // A bad DMQ_CMSIS_RTOS2_THREAD_PRIORITY faults here, not as a failed osThreadNew()
+    DMQ_ASSERT_TRUE(m_priority >= osPriorityLow && m_priority <= osPriorityRealtime7);
     m_stackSize.store(STACK_SIZE);   // what CreateThread() asks for
 
 #if defined(DMQ_DATABUS_TOOLS)
@@ -310,6 +312,8 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
         // once START_FLAG is set below, or when the kernel starts), which may
         // post to this thread
         m_gate.Open();
+        // SetThreadPriority() may change the thread's priority from here on
+        m_priorityGate.Open();
         // The stack the kernel actually gave the thread, which the free-stack
         // readings are relative to (Zephyr's layer may give more than asked)
         const uint32_t actualSize = osThreadGetStackSize(m_thread.load());
@@ -363,11 +367,22 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
 //----------------------------------------------------------------------------
 bool CmsisRtos2Thread::SetThreadPriority(osPriority_t priority)
 {
-    // If the thread is already running, update it live. m_priority changes
-    // only once the kernel accepts the value: GetThreadPriority() and a later
-    // CreateThread() must not see a rejected one.
-    if (m_thread != NULL) {
-        const osStatus_t status = osThreadSetPriority(m_thread, priority);
+    // Checked here, not only by the kernel: before CreateThread() a bad value
+    // would be stored and fault there instead. osPriorityIdle is the kernel's
+    // idle thread's, osPriorityISR its deferred-interrupt thread's.
+    if (priority < osPriorityLow || priority > osPriorityRealtime7) {
+        DMQ_LOG_WRN("CmsisRtos2Thread", "%s: priority %d out of range %d-%d",
+            THREAD_NAME.c_str(), static_cast<int>(priority), static_cast<int>(osPriorityLow),
+            static_cast<int>(osPriorityRealtime7));
+        return false;
+    }
+    // If the thread is running, update it live, inside the priority gate:
+    // ExitThread() closes it and waits for this before the thread can end.
+    // m_priority changes only once the kernel accepts the value:
+    // GetThreadPriority() and a later CreateThread() must not see a rejected one.
+    if (m_priorityGate.Enter()) {
+        const osStatus_t status = osThreadSetPriority(m_thread.load(), priority);
+        m_priorityGate.Leave();
         if (status != osOK) {
             DMQ_LOG_WRN("CmsisRtos2Thread", "%s: priority %d rejected (osStatus %d)",
                 THREAD_NAME.c_str(), static_cast<int>(priority), static_cast<int>(status));
@@ -423,6 +438,11 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
     {
         // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
         m_gate.Close();
+
+        // No more priority changes, and none in progress once the thread can
+        // end (SetThreadPriority() never blocks, so this is short)
+        m_priorityGate.Close();
+        m_priorityGate.WaitIdle([] { osDelay(1); });
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -517,7 +537,12 @@ osThreadId_t CmsisRtos2Thread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool CmsisRtos2Thread::IsCurrentThread()
 {
-    return GetThreadId() == GetCurrentThreadId();
+    // Never from an interrupt (osThreadGetId() is NULL there, or the thread
+    // it interrupted), and never for a thread that isn't running
+    if (detail::IsInsideCmsisRtos2Interrupt())
+        return false;
+    const osThreadId_t thread = m_thread.load();
+    return thread != NULL && thread == GetCurrentThreadId();
 }
 
 //----------------------------------------------------------------------------
@@ -627,8 +652,10 @@ void CmsisRtos2Thread::Process(void* argument)
             // it from another thread. The Thread outlives this: its destructor
             // waits for the flag (and faults if run on this thread).
             thread->m_threadParked.store(true);
+            // osDelay() takes a finite tick count: osWaitForever isn't defined
+            // for it, and a kernel that rejects it at once would spin here
             for (;;)
-                osDelay(osWaitForever);
+                osDelay(0x7FFFFFFFu);
         }
     }
 
@@ -764,6 +791,9 @@ void CmsisRtos2Thread::Run()
         if (!opened)
             m_discard.store(true);
     }
+
+    // The idle countdown starts now: the start handler and the gate weren't quiet time
+    idle.Reset();
 
     ThreadMsg* msg = nullptr;
 

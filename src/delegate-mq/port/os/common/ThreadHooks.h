@@ -40,9 +40,13 @@ public:
     /// loop signals ExitThread() that it has finished. Runs it at most once.
     void Fire()
     {
-        if (!m_fired && m_handler)
-            m_handler();
+        // Marked first: a handler that throws must not run again from the
+        // destructor as the stack unwinds
+        if (m_fired)
+            return;
         m_fired = true;
+        if (m_handler)
+            m_handler();
     }
 
 private:
@@ -69,6 +73,15 @@ public:
     ThreadIdleTimer(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval)
         : m_handler(handler), m_interval(interval), m_due(dmq::Clock::now() + interval),
           m_lastRun(dmq::Clock::now()) {}
+
+    /// @brief Start the countdown from now: call once the loop is ready to take
+    /// messages, after its start handler and start gate. The time spent there
+    /// isn't quiet time, so the handler isn't due (or starved) at once.
+    void Reset()
+    {
+        m_lastRun = dmq::Clock::now();
+        m_due = m_lastRun + m_interval;
+    }
 
     /// @return true if an idle handler is set.
     bool Enabled() const { return static_cast<bool>(m_handler); }

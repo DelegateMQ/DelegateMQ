@@ -127,6 +127,10 @@ public:
     ///   handler (a self-exit), queued messages are always discarded.
     void ExitThread(ExitPolicy policy = ExitPolicy::DRAIN);
 
+    /// @return true from CreateThread() until ExitThread() (from any thread,
+    /// this one too) has finished with it
+    bool IsThreadCreated() const { return m_threadCreated.load(); }
+
     /// Get the ID of this thread instance
     pthread_t GetThreadId();
 

@@ -92,7 +92,8 @@ namespace dmq::os {
             if (!m_sem)
                 return false;
             if (timeout == (std::chrono::duration<Rep, Period>::max)())
-                return xSemaphoreTake(m_sem, portMAX_DELAY) == pdTRUE;
+                return FreeRTOSWaitForever(
+                    [this](TickType_t t) { return xSemaphoreTake(m_sem, t); }) == pdTRUE;
             // Zero or negative: one non-blocking try
             uint64_t ticks = detail::DurationToTicks(timeout, configTICK_RATE_HZ, UINT64_MAX);
             constexpr uint64_t MAX_STEP = static_cast<uint64_t>(portMAX_DELAY) - 1u;
