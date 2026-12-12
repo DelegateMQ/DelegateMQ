@@ -545,6 +545,7 @@ Yes. DelegateMQ is MIT licensed: use, modify and ship it, closed source included
 | [**Design Details**](docs/DETAILS.md) | Deep technical architecture |
 | [**Porting Guide**](docs/PORTING.md) | OS & Hardware abstraction |
 | [**Interop**](docs/INTEROP.md) | Calling DelegateMQ from C# and Python |
+| [**Wire Protocol**](docs/WIRE-PROTOCOL.md) | The bytes on the wire, for implementing a peer in another language |
 | [**Tools**](tools/TOOLS.md) | Diagnostic TUI dashboards and integrations |
 | [**Comparison**](docs/COMPARISON.md) | Trade-offs against Qt, Boost, DDS, gRPC, eRPC, QP and others |
 | [**Safety Notes**](docs/SAFETY.md) | Informational MISRA-style self-assessment, not a certification |

@@ -13,7 +13,7 @@
 ///
 /// | Bytes | Field |
 /// | :--- | :--- |
-/// | 10 | DmqHeader: marker 0xAA 0x55, id, sequence number, version, payload length |
+/// | 10 | DmqHeader: marker 0xAA 0x55, node ID, version, id, sequence number, payload length |
 /// | length | payload |
 /// | 2 | CRC-16 (dmq::util::Crc16CalcBlock, seed 0xFFFF) over header and payload |
 ///
