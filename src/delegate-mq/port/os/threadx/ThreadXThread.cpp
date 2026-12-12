@@ -34,6 +34,26 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
     }
 }
 
+// Waits until ThreadX marks `thread` finished: it returned from its entry
+// function (TX_COMPLETED) or was terminated (TX_TERMINATED). TX_COMPLETED means
+// it is off its core, on SMP too: _tx_thread_shell_entry() sets it under the SMP
+// protection and keeps that (via _tx_thread_preempt_disable) until
+// _tx_thread_system_return() has switched the core away from the thread, and
+// tx_thread_info_get() takes the protection, so it can't see TX_COMPLETED any
+// earlier. TX_TERMINATED carries no such guarantee on SMP (a terminate from
+// another core returns before the thread's core switches away); it's accepted
+// because this port never terminates a thread before this wait, only an
+// application calling tx_thread_terminate() on it could.
+static void WaitUntilFinished(TX_THREAD* thread)
+{
+    UINT state = TX_READY;
+    while (tx_thread_info_get(thread, nullptr, &state, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, nullptr) == TX_SUCCESS
+           && state != TX_COMPLETED && state != TX_TERMINATED) {
+        tx_thread_sleep(1);
+    }
+}
+
 #if defined(DMQ_DATABUS_TOOLS)
 // The stats lock, skipped in tx_application_define(): a post made there (to a
 // thread created there) updates the stats, a TX_MUTEX can't be waited on then
@@ -427,12 +447,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // from Run() on its own, possibly still running its exit handler.
             // Wait until ThreadX marks it finished before terminating/deleting
             // it below
-            UINT state = TX_READY;
-            while (tx_thread_info_get(&m_thread, nullptr, &state, nullptr, nullptr, nullptr,
-                                      nullptr, nullptr, nullptr) == TX_SUCCESS
-                   && state != TX_COMPLETED && state != TX_TERMINATED) {
-                tx_thread_sleep(1);
-            }
+            WaitUntilFinished(&m_thread);
         } else {
             // Send exit message
             ThreadMsg* msg = new (std::nothrow) ThreadMsg(ThreadMsg::EXIT_THREAD);
@@ -451,6 +466,16 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             const UINT st = tx_semaphore_get(&m_exitSem, TX_WAIT_FOREVER);
             DMQ_ASSERT_TRUE(st == TX_SUCCESS);
             (void)st;
+#if defined(TX_THREAD_SMP_MAX_CORES)
+            // SMP: Run() has posted the semaphore but may still be running on
+            // another core, returning to ThreadX. tx_thread_terminate() there
+            // would suspend it from here while it suspends itself in
+            // _tx_thread_shell_entry() (unlinking it twice from the ready list),
+            // and returns before that core switches away, so the control block
+            // and stack would be freed under it. Let it finish first. On a single
+            // core it isn't running while this thread is: terminating it is safe.
+            WaitUntilFinished(&m_thread);
+#endif
         }
 
         // Force terminate if still running (safety net)
