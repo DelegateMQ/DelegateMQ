@@ -16,6 +16,7 @@ Identical test suite to `os/freertos-bare-metal`, on a different RTOS port — s
 6.  **RTOS Timers**: Integrating DelegateMQ's `Timer` with a ThreadX software timer.
 7.  **FullPolicy Stress Tests**: `DelegateThreadsTests()` (Test 9) exercises `dmq::FullPolicy` (DROP/TIMEOUT/FAULT/default/unlimited-queue) behavior — see Known Limitation below for what's currently disabled here.
 8.  **PacedDispatch & TimerDelegate**: `TimerDelegateTests()` (Test 10) covers `dmq::util::PacedDispatch`'s at-most-one-in-flight gating logic and `dmq::util::TimerDelegate` dispatching to a real `dmq::os::Thread`, including a `dmq::util::Timer` wired straight to a `TimerDelegate` and driven by this sample's own periodic system timer. Unaffected by the Known Limitation below — it only ever has one worker thread alive.
+9.  **Application stack and queue memory**: Test 11 runs a thread on a static stack and queue (`Thread::SetStackMem()`, `SetQueueMem()`): create/exit cycles on the same memory, self-exits finished before it is reused, and destroyed threads' memory reused by new ones. One worker thread at a time.
 
 ## Prerequisites
 

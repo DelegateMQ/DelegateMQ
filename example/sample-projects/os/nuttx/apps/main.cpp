@@ -110,6 +110,26 @@ public:
 // --------------------------------------------------------------------------
 // TEST LOGIC
 // --------------------------------------------------------------------------
+// --------------------------------------------------------------------------
+// APPLICATION STACK AND QUEUE MEMORY (Test 11)
+// --------------------------------------------------------------------------
+// The stack only: the queue is a POSIX message queue, from the kernel's pool
+static constexpr size_t STATIC_QUEUE = 16;
+alignas(16) static uint8_t s_staticStack[8192];
+static std::atomic<uint32_t> s_staticCalls{0};
+static Thread* s_staticSelfExit = nullptr;
+static void StaticTarget(int) { s_staticCalls++; }
+static void StaticExitSelf() { s_staticSelfExit->ExitThread(); }
+
+static void StaticSleep() { usleep(5000); }
+
+static bool WaitStaticCalls(uint32_t expect)
+{
+    for (int t = 0; t < 400 && s_staticCalls.load() < expect; t++)
+        StaticSleep();
+    return s_staticCalls.load() >= expect;
+}
+
 void ExecuteAllTests() {
     setvbuf(stdout, NULL, _IONBF, 0);
     usleep(100000);
@@ -217,6 +237,68 @@ void ExecuteAllTests() {
     // --- TEST 10: PacedDispatch & TimerDelegate Tests ---
     printf("\n[Test 10] PacedDispatch & TimerDelegate Tests:\n");
     PortableTests::TimerDelegateTests(TestOptions());
+
+    // --- TEST 11: Application stack memory (SetStackMem()) ---
+    // A thread on the application's memory: calls run, ExitThread()/
+    // CreateThread() reuse it, a thread that exited itself is finished before
+    // its memory is reused, and a destroyed thread's memory serves the next one.
+    printf("\n[Test 11] Application stack memory (SetStackMem()):\n");
+    {
+        s_staticCalls = 0;
+        {
+            Thread worker("StaticWorker", STATIC_QUEUE);
+            worker.SetStackMem(s_staticStack, sizeof(s_staticStack));
+            DMQ_ASSERT_TRUE(worker.GetStackSize() == sizeof(s_staticStack));
+            auto async = MakeDelegate(&StaticTarget, worker);
+            auto asyncWait = MakeDelegate(+[](int v) { return v * 2; }, worker, WAIT_INFINITE);
+
+            for (uint32_t cycle = 1; cycle <= 4; cycle++) {
+                DMQ_ASSERT_TRUE(worker.CreateThread());
+                for (int i = 0; i < 10; i++)
+                    async(i);
+                auto ret = asyncWait.AsyncInvoke(21);
+                DMQ_ASSERT_TRUE(ret.has_value() && ret.value() == 42);
+                DMQ_ASSERT_TRUE(WaitStaticCalls(cycle * 10));
+                worker.ExitThread();
+            }
+            printf("  -> 4 create/exit cycles on one stack: %u calls\n",
+                   static_cast<unsigned>(s_staticCalls.load()));
+
+            // Exits itself from its own callback: the next CreateThread()
+            // finishes that exit before reusing the memory
+            s_staticSelfExit = &worker;
+            for (int cycle = 0; cycle < 3; cycle++) {
+                DMQ_ASSERT_TRUE(worker.CreateThread());
+                const uint32_t before = s_staticCalls.load();
+                async(1);
+                DMQ_ASSERT_TRUE(WaitStaticCalls(before + 1));
+                MakeDelegate(&StaticExitSelf, worker)();
+                for (int t = 0; t < 100 && worker.IsThreadCreated(); t++)
+                    StaticSleep();
+                DMQ_ASSERT_TRUE(!worker.IsThreadCreated());
+            }
+            printf("  -> 3 self-exits, each finished before the memory was reused\n");
+
+            // SetStackMem() finishes the last self-exit too; nullptr goes back
+            // to a heap stack
+            worker.SetStackMem(nullptr, 0);
+            DMQ_ASSERT_TRUE(worker.GetStackSize() == dmq::NUTTX_STACK_BYTES);
+            worker.SetStackMem(s_staticStack, sizeof(s_staticStack));
+            DMQ_ASSERT_TRUE(worker.CreateThread());
+            // Destroyed while running: the destructor exits it
+        }
+
+        // A destroyed thread's memory, reused by a new Thread
+        for (int n = 0; n < 2; n++) {
+            Thread worker("StaticReuse", STATIC_QUEUE);
+            worker.SetStackMem(s_staticStack, sizeof(s_staticStack));
+            DMQ_ASSERT_TRUE(worker.CreateThread());
+            const uint32_t before = s_staticCalls.load();
+            MakeDelegate(&StaticTarget, worker)(1);
+            DMQ_ASSERT_TRUE(WaitStaticCalls(before + 1));
+        }
+        printf("  -> 2 threads destroyed and their memory reused\n");
+    }
 
     printf("\n=========================================\n");
     printf("           ALL TESTS PASSED              \n");

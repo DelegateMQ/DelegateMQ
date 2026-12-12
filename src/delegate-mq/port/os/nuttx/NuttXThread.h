@@ -149,8 +149,8 @@ public:
     /// Get current queue size
     size_t GetQueueSize();
 
-    /// The thread's stack size in bytes (DMQ_NUTTX_STACK_BYTES).
-    uint32_t GetStackSize() const { return static_cast<uint32_t>(STACK_SIZE); }
+    /// The thread's stack size in bytes: DMQ_NUTTX_STACK_BYTES, or SetStackMem()'s.
+    uint32_t GetStackSize() const { return m_stackBytes.load(); }
 
     /// The least free stack the thread has had: not measured on NuttX yet
     /// (it would need CONFIG_STACK_COLORATION and the kernel's TCB), so always
@@ -160,6 +160,24 @@ public:
     /// Sleep for a duration.
     /// @param[in] timeout - the duration to sleep.
     static void Sleep(dmq::Duration timeout);
+
+    /// Optional: the thread's stack from the application instead of the
+    /// kernel's heap (pthread_attr_setstack()). Call before CreateThread();
+    /// nullptr goes back to a kernel-allocated stack of DMQ_NUTTX_STACK_BYTES.
+    /// The message queue has no such option: it is a POSIX message queue, whose
+    /// messages come from the kernel's pool (CONFIG_PREALLOC_MQ_MSGS).
+    /// @code
+    /// alignas(16) static uint8_t workerStack[4096];
+    /// worker.SetStackMem(workerStack, sizeof(workerStack));
+    /// @endcode
+    /// @param stack the stack, aligned at least to alignof(std::max_align_t)
+    ///        and as the architecture needs (STACK_ALIGNMENT; 16 bytes is
+    ///        safe; with CONFIG_TLS_ALIGNED, TLS_STACK_ALIGN, which
+    ///        up_use_stack() asserts), outliving the thread: free to reuse once
+    ///        ExitThread() returns (after a self-exit, once a later
+    ///        ExitThread(), CreateThread() or SetStackMem() returns)
+    /// @param stackSizeBytes its size in bytes, at least PTHREAD_STACK_MIN
+    void SetStackMem(void* stack, size_t stackSizeBytes);
 
     virtual bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg) override;
 
@@ -321,6 +339,10 @@ private:
     // the Zephyr/CMSIS-RTOS2 ports which must k_aligned_alloc()/k_free() it
     // manually.
     static const size_t STACK_SIZE = dmq::NUTTX_STACK_BYTES; // DMQ_NUTTX_STACK_BYTES
+    // SetStackMem(): the application's stack, or nullptr (the kernel's)
+    void* m_stackMem = nullptr;
+    size_t m_stackMemSize = 0;
+    std::atomic<uint32_t> m_stackBytes{static_cast<uint32_t>(dmq::NUTTX_STACK_BYTES)};   // GetStackSize()
 
     // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
     detail::ThreadWatchdog m_watchdog;

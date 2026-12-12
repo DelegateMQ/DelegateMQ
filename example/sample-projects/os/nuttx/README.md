@@ -6,7 +6,7 @@ Unlike every other sample here, this isn't a CMake project — NuttX has its own
 
 ## What this verifies
 
-`NuttXThread`, `NuttXMutex`, `NuttXSemaphore`, `NuttXDelegateQueue`, `NuttXClock`, `NuttXThisThread`, and `NuttXCriticalSection` are all genuinely exercised by the full 10-test suite (identical to `os/zephyr`/`os/cmsis-rtos2`):
+`NuttXThread`, `NuttXMutex`, `NuttXSemaphore`, `NuttXDelegateQueue`, `NuttXClock`, `NuttXThisThread`, and `NuttXCriticalSection` are all genuinely exercised by the full 11-test suite (identical to `os/zephyr`/`os/cmsis-rtos2`):
 
 * Tests 1-6: `UnicastDelegate`/`MulticastDelegate`/`Signal`/`MulticastDelegateSafe` (no threading yet).
 * Test 7: cross-thread async dispatch to a real `pthread_create`'d worker (`NuttXThread`).
@@ -78,7 +78,7 @@ timeout 15 ./nuttx
 
 NuttX's `sim` behaves like a persistent OS, not a one-shot test binary — the init task (this sample's `dmq_test_main`) finishing doesn't power off the simulated system, the same way a real embedded target wouldn't reboot itself just because one application task returned. Run it under `timeout` (or Ctrl+C) and look for the `ALL TESTS PASSED` banner; the process not exiting on its own afterward is expected, not a hang.
 
-**Expected output** (abbreviated — full output includes all 10 tests):
+**Expected output** (abbreviated — full output includes all 11 tests):
 
 ```txt
 =========================================
@@ -102,6 +102,11 @@ FreeTests() complete!
 [Test 10] PacedDispatch & TimerDelegate Tests:
 ...
 TimerDelegateTests() complete!
+
+[Test 11] Application stack memory (SetStackMem()):
+  -> 4 create/exit cycles on one stack: 40 calls
+  -> 3 self-exits, each finished before the memory was reused
+  -> 2 threads destroyed and their memory reused
 
 =========================================
            ALL TESTS PASSED

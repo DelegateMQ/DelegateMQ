@@ -75,7 +75,7 @@ ZephyrThread::~ZephyrThread()
     // immediately instead of corrupting memory. To stop a thread from inside
     // its own callback, call ExitThread() and delete the object from another
     // thread.
-    if (m_stackMemory && k_current_get() == &m_thread)
+    if (m_stackBase != nullptr && k_current_get() == &m_thread)
         DMQ_ASSERT();
 
     ExitThread();
@@ -108,18 +108,24 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         ExitThread();
     }
 
-    // Check if thread is already created (dummy check on stack ptr)
-    if (!m_stackMemory)
+    // Check if thread is already created
+    if (m_stackBase == nullptr)
     {
+        // SetStackMem(): the application's stack, nothing allocated. Otherwise:
         // CRITICAL: Stacks must be aligned to Z_KERNEL_STACK_OBJ_ALIGN for MPU/Arch reasons.
         // We use k_aligned_alloc instead of new char[].
         // K_THREAD_STACK_LEN calculates the correct size including guard pages/metadata.
         // Allocated first, so a failure (BAD_ALLOC() may throw) leaves nothing
         // half set up.
-        const size_t stackBytes = K_THREAD_STACK_LEN(STACK_SIZE);
-        char* stackBuf = static_cast<char*>(k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes));
-        if (!stackBuf)
-            BAD_ALLOC();
+        char* stackBuf = nullptr;
+        size_t stackSize = m_stackMemSize;
+        if (m_stackMem == nullptr) {
+            const size_t stackBytes = K_THREAD_STACK_LEN(STACK_SIZE);
+            stackBuf = static_cast<char*>(k_aligned_alloc(Z_KERNEL_STACK_OBJ_ALIGN, stackBytes));
+            if (!stackBuf)
+                BAD_ALLOC();
+            stackSize = STACK_SIZE;
+        }
 
         // Reset from a previous ExitThread(), so the thread can be created again
         m_exit.store(false);
@@ -138,14 +144,16 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // 1. Create Message Queues
         if (!m_queue.Create(m_queueSize)) {
             DMQ_LOG_ERR("Thread", "\'%s\' failed to create its queue", THREAD_NAME.c_str());
-            k_free(stackBuf);
+            k_free(stackBuf);   // null with SetStackMem(): nothing
             DisarmWatchdog();
             m_startGate.OnCreateFailed();
             return false;
         }
 
         // 2. Create Thread
-        m_stackMemory.reset(stackBuf); // Ownership passed to unique_ptr
+        m_stackMemory.reset(stackBuf); // Ownership passed to unique_ptr (null with SetStackMem())
+        k_thread_stack_t* const stackBase = (stackBuf != nullptr) ? reinterpret_cast<k_thread_stack_t*>(stackBuf) : m_stackMem;
+        m_stackBytes.store(static_cast<uint32_t>(stackSize));
 
         // Called from a thread, CreateThread() waits for the start handler.
         // Pre-kernel or from an ISR it cannot block; the start handler then runs
@@ -165,8 +173,8 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // its start handler (which may exit it, or query GetStackFreeMin()) sees
         // them, and nothing here touches a thread that already ended
         k_tid_t tid = k_thread_create(&m_thread,
-                                      reinterpret_cast<k_thread_stack_t*>(m_stackMemory.get()),
-                                      STACK_SIZE,
+                                      stackBase,
+                                      stackSize,
                                       &ZephyrThread::Process,
                                       this, NULL, NULL,
                                       m_priority,
@@ -174,6 +182,10 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                                       K_FOREVER);
 
         DMQ_ASSERT_TRUE(tid != nullptr);
+        // Created (not started): the "created" sentinel, set only now so a
+        // fault above (thrown without DMQ_ASSERTS) doesn't leave a thread that
+        // looks created (ExitThread() would wait on it forever)
+        m_stackBase = stackBase;
         m_stackWatermark.Start();   // GetStackFreeMin() may query the thread now
 
         // Optional: Set thread name for debug
@@ -242,7 +254,7 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
     // It blocks (the exit message, the join) and frees the stack: never from an ISR
     DMQ_ASSERT_TRUE(!k_is_in_isr());
 
-    if (m_stackMemory)
+    if (m_stackBase != nullptr)
     {
         // No new posts: DispatchDelegate() reports NOT_RUNNING from here on
         m_gate.Close();
@@ -362,8 +374,9 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
 
         // Reset buffer to mark as exited. This prevents a double-entry deadlock:
         // ~Thread() calls ExitThread() unconditionally, so if ExitThread() was already
-        // called explicitly, the second call must be a no-op (m_stackMemory is null).
+        // called explicitly, the second call must be a no-op (m_stackBase is null).
         m_stackMemory.reset();
+        m_stackBase = nullptr;
 
         // Allow this object to be reused for a fresh CreateThread()/Run() cycle.
         m_selfExited.store(false);
@@ -436,7 +449,7 @@ bool ZephyrThread::IsCurrentThread()
 {
     // Never from an interrupt: k_current_get() returns the thread it
     // interrupted there. Never for a thread that isn't created.
-    if (k_is_in_isr() || !m_stackMemory)
+    if (k_is_in_isr() || m_stackBase == nullptr)
         return false;
     return GetThreadId() == GetCurrentThreadId();
 }
@@ -473,6 +486,49 @@ size_t ZephyrThread::GetQueueSize()
     return depth;
 }
 
+//----------------------------------------------------------------------------
+// SetStackMem
+//----------------------------------------------------------------------------
+void ZephyrThread::SetStackMem(k_thread_stack_t* stack, size_t stackSizeBytes)
+{
+    // A thread that exited itself still runs on the current stack until a
+    // later ExitThread() joins it: finish that first, so the application can
+    // reuse the old stack once this returns. Not from the thread itself.
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(k_current_get() != &m_thread);
+        ExitThread();
+    }
+    // Not created, nor exited itself since the check above
+    DMQ_ASSERT_TRUE(m_stackBase == nullptr);
+    DMQ_ASSERT_TRUE(stack == nullptr || stackSizeBytes > 0);
+    // k_thread_create() checks this only with __ASSERT (often compiled out)
+    DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(stack) % Z_KERNEL_STACK_OBJ_ALIGN == 0);
+    m_stackMem = stack;
+    m_stackMemSize = (stack != nullptr) ? stackSizeBytes : 0;
+    m_stackBytes.store(static_cast<uint32_t>((stack != nullptr) ? stackSizeBytes : STACK_SIZE));
+}
+
+//----------------------------------------------------------------------------
+// SetQueueMem
+//----------------------------------------------------------------------------
+void ZephyrThread::SetQueueMem(void* queueBuffer, size_t bytes)
+{
+    // As SetStackMem(): finish a self-exit, which still owns the queue
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(k_current_get() != &m_thread);
+        ExitThread();
+    }
+    // Not created, nor exited itself since the check above
+    DMQ_ASSERT_TRUE(m_stackBase == nullptr);
+    // Checked against the queue size here too, not only in CreateThread(),
+    // so a wrong size faults where it was given
+    DMQ_ASSERT_TRUE(queueBuffer == nullptr || bytes >= QueueMemSize(m_queueSize));
+    m_queue.SetStorage(queueBuffer, bytes);
+}
+
+//----------------------------------------------------------------------------
+// Sleep
+//----------------------------------------------------------------------------
 void ZephyrThread::Sleep(dmq::Duration timeout) {
     dmq::ThisThread::sleep_for(timeout);
 }

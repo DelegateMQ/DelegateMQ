@@ -76,7 +76,7 @@ Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build opt
 | `dmq::Init()` | Optional, idempotent startup initializer that eagerly constructs all enabled library singletons and internal locks (`xallocator`, `Timer`, `IsrDelegates`, `Thread`, `DataBus`, `ThreadMonitor`) after RTOS kernel init | Always (`DelegateMQ.h`) |
 | `DMQ_ALLOCATOR` (`xallocator`, `XALLOCATOR`, `xmap`, `xlist`, `xstring`, `xmake_shared`) | Fixed-block pool allocator replacing system heap for all library containers and messages; eliminates fragmentation | Opt-in (`-DDMQ_ALLOCATOR=ON`) |
 | `DMQ_XALLOCATOR_STATIC_POOLS` + `DMQ_XALLOC_POOL_*` | Places every allocator pool in static `.bss` (zero heap calls after startup; size pools with `xalloc_print_pool_config()`) | With `DMQ_ALLOCATOR` |
-| `Thread::SetStackMem()` / `SetQueueMem()` | Static task stacks and queues (FreeRTOS / CMSIS-RTOS2; allows `configSUPPORT_DYNAMIC_ALLOCATION = 0`) | FreeRTOS, CMSIS-RTOS2 |
+| `Thread::SetStackMem()` / `SetQueueMem()` | A thread's stack and queue from the application, not the heap (on FreeRTOS, allows `configSUPPORT_DYNAMIC_ALLOCATION = 0`) | FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr; NuttX `SetStackMem()` only |
 | `DMQ_ASSERTS`, `DMQ_ASSERT_TRUE()`, `BAD_ALLOC()` | Routes hard faults and OOM through `FaultHandler()` instead of C++ exceptions (auto-enabled under `-fno-exceptions`) | Opt-in / automatic without exceptions |
 | `SetFaultHook()` / `DMQ_CUSTOM_FAULT_HANDLER` | Capture crash/assert context (e.g., core dump to backup RAM) or replace the default fault handler | Always |
 | `DMQ_NO_RTTI` | Automatic when built with `-fno-rtti` / `/GR-`; uses pointer-identity `dmq::TypeKey` instead of `typeid` | Automatic |

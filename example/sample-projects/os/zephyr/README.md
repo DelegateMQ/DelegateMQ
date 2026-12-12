@@ -16,6 +16,7 @@ Identical test suite to `os/freertos-bare-metal`/`os/freertos`/`os/threadx` — 
 6.  **RTOS Timers**: Integrating DelegateMQ's `Timer` with a Zephyr `k_timer`.
 7.  **FullPolicy Stress Tests**: `DelegateThreadsTests()` (Test 9) exercises two concurrently active worker threads, `dmq::FullPolicy` (DROP/TIMEOUT/FAULT/default) behavior, and repeated cross-thread `AsyncInvoke()` calls. Unlike `os/threadx`, every sub-test here runs and passes — Zephyr's port has no equivalent of the ThreadX Linux/GNU kernel deadlock that forces `os/threadx` to skip its two-worker-thread tests.
 8.  **PacedDispatch & TimerDelegate**: `TimerDelegateTests()` (Test 10) covers `dmq::util::PacedDispatch`'s at-most-one-in-flight gating logic and `dmq::util::TimerDelegate` dispatching to a real `dmq::os::Thread`, including a `dmq::util::Timer` wired straight to a `TimerDelegate` and driven by this sample's own periodic `k_timer`.
+9.  **Application stack and queue memory**: Test 11 runs a thread on a `K_THREAD_STACK_DEFINE()` stack and a static queue (`Thread::SetStackMem()`, `SetQueueMem()`): create/exit cycles on the same memory, self-exits finished before it is reused, and destroyed threads' memory reused by new ones.
 
 ## Prerequisites
 

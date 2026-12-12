@@ -57,6 +57,7 @@
 #include <memory>
 #include <new>
 #include <cstring>
+#include <cstdint>
 
 namespace dmq::os {
 
@@ -74,6 +75,23 @@ public:
 
     ThreadXDelegateQueue(const ThreadXDelegateQueue&) = delete;
     ThreadXDelegateQueue& operator=(const ThreadXDelegateQueue&) = delete;
+
+    /// ULONGs one message (a ThreadMsg*) takes in a ThreadX queue
+    static constexpr UINT MSG_SIZE_WORDS = static_cast<UINT>((sizeof(ThreadMsg*) + sizeof(ULONG) - 1) / sizeof(ULONG));
+
+    /// Bytes of lane storage SetStorage() needs for 'capacity' messages per lane
+    static constexpr size_t MemSize(size_t capacity) { return 2 * capacity * MSG_SIZE_WORDS * sizeof(ULONG); }
+
+    /// Use 'storage' (at least MemSize(capacity) bytes, ULONG aligned, outliving
+    /// this object) for both lanes instead of the heap. Call before Create();
+    /// nullptr goes back to the heap.
+    void SetStorage(void* storage, size_t bytes)
+    {
+        DMQ_ASSERT_TRUE(!IsCreated());
+        DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(storage) % alignof(ULONG) == 0);
+        m_storage = static_cast<ULONG*>(storage);
+        m_storageBytes = (storage != nullptr) ? bytes : 0;
+    }
 
     /// Create the underlying URGENT and NORMAL queues, each with room for
     /// 'capacity' pointers, the counting semaphore doorbell (initial count 0)
@@ -94,27 +112,38 @@ public:
 
         // ThreadX queues store "words" (ULONGs). We're passing a pointer
         // (ThreadMsg*), so round up to enough words to hold one.
-        UINT msgSizeWords = (sizeof(ThreadMsg*) + sizeof(ULONG) - 1) / sizeof(ULONG);
-        ULONG queueMemSizeWords = static_cast<ULONG>(capacity) * msgSizeWords;
+        const UINT msgSizeWords = MSG_SIZE_WORDS;
+        const ULONG queueMemSizeWords = static_cast<ULONG>(capacity) * msgSizeWords;
 
-        // Queue buffers use new (std::nothrow) for the same reason as the thread
-        // stack (see ThreadXThread::CreateThread()): ThreadX needs caller-supplied
-        // memory, and multi-KB buffers don't belong in the fixed-block allocator.
-        //
         // On any failure below, Destroy() deletes whatever was already created
         // and frees the buffers, so a later Create() never re-creates a live
         // queue or frees memory a live queue still uses.
-        m_highQueueMemory.reset(new (std::nothrow) ULONG[queueMemSizeWords]);
-        m_normalQueueMemory.reset(new (std::nothrow) ULONG[queueMemSizeWords]);
-        if (!m_highQueueMemory || !m_normalQueueMemory) {
-            Destroy();
-            return false;
+        ULONG* highMem = nullptr;
+        ULONG* normalMem = nullptr;
+        if (m_storage != nullptr) {
+            // SetStorage(): the application's buffer, split between the lanes
+            DMQ_ASSERT_TRUE(m_storageBytes >= MemSize(capacity));
+            highMem = m_storage;
+            normalMem = m_storage + queueMemSizeWords;
+        } else {
+            // Queue buffers use new (std::nothrow) for the same reason as the
+            // thread stack (see ThreadXThread::CreateThread()): ThreadX needs
+            // caller-supplied memory, and multi-KB buffers don't belong in the
+            // fixed-block allocator.
+            m_highQueueMemory.reset(new (std::nothrow) ULONG[queueMemSizeWords]);
+            m_normalQueueMemory.reset(new (std::nothrow) ULONG[queueMemSizeWords]);
+            if (!m_highQueueMemory || !m_normalQueueMemory) {
+                Destroy();
+                return false;
+            }
+            highMem = m_highQueueMemory.get();
+            normalMem = m_normalQueueMemory.get();
         }
 
         UINT ret = tx_queue_create(&m_highQueue,
                                     const_cast<CHAR*>(name),
                                     msgSizeWords,
-                                    m_highQueueMemory.get(),
+                                    highMem,
                                     queueMemSizeWords * sizeof(ULONG));
         if (ret != TX_SUCCESS) {
             Destroy();
@@ -124,7 +153,7 @@ public:
         ret = tx_queue_create(&m_normalQueue,
                                const_cast<CHAR*>(name),
                                msgSizeWords,
-                               m_normalQueueMemory.get(),
+                               normalMem,
                                queueMemSizeWords * sizeof(ULONG));
         if (ret != TX_SUCCESS) {
             Destroy();
@@ -273,6 +302,8 @@ private:
     TX_SEMAPHORE m_spaceSem;   // free slots, both lanes together
     std::unique_ptr<ULONG[]> m_highQueueMemory;
     std::unique_ptr<ULONG[]> m_normalQueueMemory;
+    ULONG* m_storage = nullptr;       // SetStorage(): the application's buffer, or nullptr
+    size_t m_storageBytes = 0;
 };
 
 } // namespace dmq::os

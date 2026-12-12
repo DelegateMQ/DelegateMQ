@@ -115,7 +115,7 @@ public:
 
     /// @return true from CreateThread() until the thread exits: ExitThread()
     /// from another thread, or from this one (a self-exit)
-    bool IsThreadCreated() const { return m_stackMemory != nullptr && !m_selfExited.load(); }
+    bool IsThreadCreated() const { return m_stackBase != nullptr && !m_selfExited.load(); }
 
     // Note: k_tid_t is a struct k_thread* in Zephyr
     k_tid_t GetThreadId();
@@ -149,8 +149,8 @@ public:
     /// Get current queue size
     size_t GetQueueSize();
 
-    /// The thread's stack size in bytes (DMQ_ZEPHYR_STACK_BYTES).
-    uint32_t GetStackSize() const { return static_cast<uint32_t>(STACK_SIZE); }
+    /// The thread's stack size in bytes: DMQ_ZEPHYR_STACK_BYTES, or SetStackMem()'s.
+    uint32_t GetStackSize() const { return m_stackBytes.load(); }
 
     /// The least free stack the thread has had, in bytes (its high-water mark):
     /// how close it came to overflowing. Callable from any thread, also after the
@@ -162,6 +162,43 @@ public:
     /// Sleep for a duration.
     /// @param[in] timeout - the duration to sleep.
     static void Sleep(dmq::Duration timeout);
+
+    /// Optional: the thread's stack from the application instead of the heap
+    /// (k_aligned_alloc()). Call before CreateThread(); nullptr goes back to a
+    /// heap stack of DMQ_ZEPHYR_STACK_BYTES. With SetQueueMem() as well,
+    /// CreateThread() takes nothing from the heap.
+    /// @code
+    /// K_THREAD_STACK_DEFINE(workerStack, 2048);
+    /// worker.SetStackMem(workerStack, K_THREAD_STACK_SIZEOF(workerStack));
+    /// @endcode
+    /// @param stack the stack, defined with K_THREAD_STACK_DEFINE() (its
+    ///        alignment and guard), outliving the thread: free to reuse once
+    ///        ExitThread() returns (after a self-exit, once a later
+    ///        ExitThread(), CreateThread() or SetStackMem() returns)
+    /// @param stackSizeBytes K_THREAD_STACK_SIZEOF() of it
+    void SetStackMem(k_thread_stack_t* stack, size_t stackSizeBytes);
+
+    /// Bytes SetQueueMem() needs for a queue of maxQueueSize messages (the
+    /// constructor's; 0 is dmq::DEFAULT_QUEUE_SIZE, as there): two lanes of one
+    /// pointer per message.
+    static constexpr size_t QueueMemSize(size_t maxQueueSize = 0)
+    {
+        return ZephyrDelegateQueue::MemSize(maxQueueSize == 0 ? dmq::DEFAULT_QUEUE_SIZE : maxQueueSize);
+    }
+
+    /// Optional: the message queue's storage from the application instead of
+    /// the heap. Call before CreateThread(); nullptr goes back to the heap.
+    /// @code
+    /// alignas(void*) static uint8_t queueMem[dmq::os::Thread::QueueMemSize(16)];
+    /// dmq::os::Thread worker("Worker", 16);
+    /// worker.SetQueueMem(queueMem, sizeof(queueMem));
+    /// @endcode
+    /// @param queueBuffer at least QueueMemSize(maxQueueSize) bytes, pointer
+    ///        aligned, outliving the thread
+    ///        (after a self-exit the queue stays on it until a later
+    ///        ExitThread(), CreateThread(), SetStackMem() or SetQueueMem() returns)
+    /// @param bytes its size; split evenly between the two lanes
+    void SetQueueMem(void* queueBuffer, size_t bytes);
 
     virtual bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg) override;
 
@@ -326,9 +363,15 @@ private:
     using ZephyrDeleter = void(*)(void*);
 
     // Dynamically allocated stack, managed by unique_ptr but allocated via
-    // k_aligned_alloc and freed via k_free. Also doubles as the
-    // "is thread created" sentinel checked throughout this class.
+    // k_aligned_alloc and freed via k_free; null with SetStackMem()
     std::unique_ptr<char, ZephyrDeleter> m_stackMemory{nullptr, k_free};
+    // The running thread's stack (m_stackMemory or SetStackMem()'s): the
+    // "is thread created" sentinel checked throughout this class
+    k_thread_stack_t* m_stackBase = nullptr;
+    // SetStackMem(): the application's stack, or nullptr
+    k_thread_stack_t* m_stackMem = nullptr;
+    size_t m_stackMemSize = 0;
+    std::atomic<uint32_t> m_stackBytes{static_cast<uint32_t>(dmq::ZEPHYR_STACK_BYTES)};   // GetStackSize()
     detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()
 
     // Stack size in bytes

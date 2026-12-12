@@ -11,6 +11,10 @@
 #include <cstdio>
 #include <stdexcept>
 #include <cstring> // for memset
+#include <limits.h> // PTHREAD_STACK_MIN
+#include <sched.h>  // sched_getparam()
+#include <cstddef>  // std::max_align_t
+#include <cstdint>
 #include <nuttx/arch.h>  // up_interrupt_context()
 #include <new>
 
@@ -140,9 +144,17 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // 2. Create the pthread
         pthread_attr_t attr;
         DMQ_ASSERT_TRUE(pthread_attr_init(&attr) == 0);
-        // EINVAL: STACK_SIZE below PTHREAD_STACK_MIN (the thread would get
-        // the default stack instead of the one asked for)
-        DMQ_ASSERT_TRUE(pthread_attr_setstacksize(&attr, STACK_SIZE) == 0);
+        if (m_stackMem != nullptr) {
+            // SetStackMem(): the application's stack. EINVAL: smaller than
+            // PTHREAD_STACK_MIN
+            const int err = pthread_attr_setstack(&attr, m_stackMem, m_stackMemSize);
+            DMQ_ASSERT_TRUE(err == 0);
+            (void)err;
+        } else {
+            // EINVAL: STACK_SIZE below PTHREAD_STACK_MIN (the thread would get
+            // the default stack instead of the one asked for)
+            DMQ_ASSERT_TRUE(pthread_attr_setstacksize(&attr, STACK_SIZE) == 0);
+        }
 
         struct sched_param sp;
         sp.sched_priority = m_priority;
@@ -311,10 +323,8 @@ void NuttXThread::ExitThread(ExitPolicy policy)
             (void)exited;
         }
 
-        // pthread_join() blocks until the kernel has fully torn the thread
-        // down, the race-free way to wait for that -- sem_wait() above only
-        // proves Run() is about to return, not that the kernel has finished
-        // unlinking it from scheduler structures. It is also the right call
+        // pthread_join() waits for the thread to leave Run() -- sem_wait()
+        // above only proves Run() is about to return. It is also the right call
         // in the deferred self-exit case: the thread has already returned or
         // is in the process of returning on its own, so this either returns
         // immediately or waits only as long as that natural teardown takes.
@@ -324,6 +334,21 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         const int joined = pthread_join(m_thread, nullptr);
         DMQ_ASSERT_TRUE(joined == 0);
         (void)joined;
+
+        // NuttX wakes the joiner before the thread has finished exiting:
+        // nx_pthread_exit() completes the join, then runs nxtask_exithook()
+        // and up_exit() on the thread's own stack. A kernel stack is freed
+        // only after that, but SetStackMem()'s may be reused as soon as this
+        // returns: wait until the kernel has released the thread (its pid,
+        // released in up_exit() just before the last context switch). No
+        // timeout: the thread has already returned and only runs the kernel's
+        // exit path, which doesn't block, so the pid always goes (NuttX hands
+        // out pids in increasing order: one is reused only after a wrap).
+        if (m_stackMem != nullptr) {
+            struct sched_param param;
+            while (sched_getparam(static_cast<pid_t>(m_thread), &param) == 0)
+                dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
 
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
@@ -436,6 +461,31 @@ size_t NuttXThread::GetQueueSize()
     return depth;
 }
 
+//----------------------------------------------------------------------------
+// SetStackMem
+//----------------------------------------------------------------------------
+void NuttXThread::SetStackMem(void* stack, size_t stackSizeBytes)
+{
+    // A thread that exited itself still runs on the current stack until a
+    // later ExitThread() joins it: finish that first, so the application can
+    // reuse the old stack once this returns. Not from the thread itself.
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(!pthread_equal(pthread_self(), m_thread));
+        ExitThread();
+    }
+    // Not created, nor exited itself since the check above
+    DMQ_ASSERT_TRUE(!m_created.load());
+    DMQ_ASSERT_TRUE(stack == nullptr || stackSizeBytes >= static_cast<size_t>(PTHREAD_STACK_MIN));
+    // up_use_stack() would otherwise trim the misaligned ends off silently
+    DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(stack) % alignof(std::max_align_t) == 0);
+    m_stackMem = stack;
+    m_stackMemSize = (stack != nullptr) ? stackSizeBytes : 0;
+    m_stackBytes.store(static_cast<uint32_t>((stack != nullptr) ? stackSizeBytes : STACK_SIZE));
+}
+
+//----------------------------------------------------------------------------
+// Sleep
+//----------------------------------------------------------------------------
 void NuttXThread::Sleep(dmq::Duration timeout) {
     dmq::ThisThread::sleep_for(timeout);
 }

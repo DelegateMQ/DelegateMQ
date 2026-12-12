@@ -73,6 +73,7 @@ ThreadXThread::ThreadXThread(const char* threadName, size_t maxQueueSize, FullPo
     memset(&m_thread, 0, sizeof(m_thread));
     memset(&m_exitSem, 0, sizeof(m_exitSem));
     memset(&m_startSem, 0, sizeof(m_startSem));
+    m_stackBytes.store(static_cast<uint32_t>((STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG) * sizeof(ULONG)));
 
 #if defined(DMQ_DATABUS_TOOLS)
     const UINT statErr = tx_mutex_create(&m_statMutex, const_cast<CHAR*>("StatMutex"), TX_INHERIT);
@@ -156,11 +157,20 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // objects and has a limited number of size classes
         // (DMQ_XALLOCATOR_MAX_ALLOCATORS), so multi-KB buffers would exhaust it,
         // and a ThreadX byte pool would require the application to create one.
-        // Freed by ExitThread()/the destructor. Stack must be ULONG aligned.
-        const ULONG stackSizeWords = (STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG);
-        m_stackMemory.reset(new (std::nothrow) ULONG[stackSizeWords]);
-        if (!m_stackMemory)
-            BAD_ALLOC();
+        // Freed by the next CreateThread() or SetStackMem(), or the destructor
+        // (ExitThread() keeps it). Stack must be ULONG aligned.
+        // SetStackMem(): the application's stack instead, nothing allocated.
+        void* stackStart = m_stackMem;
+        ULONG stackBytes = m_stackMemSize;
+        if (stackStart == nullptr) {
+            const ULONG stackSizeWords = (STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG);
+            m_stackMemory.reset(new (std::nothrow) ULONG[stackSizeWords]);
+            if (!m_stackMemory)
+                BAD_ALLOC();
+            stackStart = m_stackMemory.get();
+            stackBytes = stackSizeWords * sizeof(ULONG);
+        }
+        m_stackBytes.store(static_cast<uint32_t>(stackBytes));
 
         // Reset from a previous ExitThread(), so the thread can be created again
         m_exit.store(false);
@@ -207,8 +217,8 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
                                const_cast<CHAR*>(THREAD_NAME.c_str()),
                                &ThreadXThread::Process,
                                0, // Unused: see GetInstanceRegistry()
-                               m_stackMemory.get(),
-                               stackSizeWords * sizeof(ULONG),
+                               stackStart,
+                               stackBytes,
                                m_priority,
                                m_priority,
                                TX_NO_TIME_SLICE,
@@ -550,6 +560,53 @@ size_t ThreadXThread::GetQueueSize()
     return depth;
 }
 
+//----------------------------------------------------------------------------
+// SetStackMem
+//----------------------------------------------------------------------------
+void ThreadXThread::SetStackMem(void* stackBuffer, uint32_t stackSizeBytes)
+{
+    // A thread that exited itself still runs on the current stack until a
+    // later ExitThread() deletes it: finish that first, so the application can
+    // reuse the old stack once this returns. Not from the thread itself.
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(tx_thread_identify() != &m_thread);
+        ExitThread();
+    }
+    // Not created, nor exited itself since the check above
+    DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0);
+    DMQ_ASSERT_TRUE(stackBuffer == nullptr || stackSizeBytes >= TX_MINIMUM_STACK);
+    DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(stackBuffer) % alignof(ULONG) == 0);
+    // A heap stack from an earlier CreateThread() isn't needed any more
+    if (stackBuffer != nullptr)
+        m_stackMemory.reset();
+    m_stackMem = stackBuffer;
+    m_stackMemSize = (stackBuffer != nullptr) ? stackSizeBytes : 0;
+    m_stackBytes.store((stackBuffer != nullptr)
+        ? stackSizeBytes
+        : static_cast<uint32_t>((STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG) * sizeof(ULONG)));
+}
+
+//----------------------------------------------------------------------------
+// SetQueueMem
+//----------------------------------------------------------------------------
+void ThreadXThread::SetQueueMem(void* queueBuffer, size_t bytes)
+{
+    // As SetStackMem(): finish a self-exit, which still owns the queue
+    if (m_selfExited.load()) {
+        DMQ_ASSERT_TRUE(tx_thread_identify() != &m_thread);
+        ExitThread();
+    }
+    // Not created, nor exited itself since the check above
+    DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0);
+    // Checked against the queue size here too, not only in CreateThread(),
+    // so a wrong size faults where it was given
+    DMQ_ASSERT_TRUE(queueBuffer == nullptr || bytes >= QueueMemSize(m_queueSize));
+    m_queue.SetStorage(queueBuffer, bytes);
+}
+
+//----------------------------------------------------------------------------
+// Sleep
+//----------------------------------------------------------------------------
 void ThreadXThread::Sleep(dmq::Duration timeout) {
     dmq::ThisThread::sleep_for(timeout);
 }

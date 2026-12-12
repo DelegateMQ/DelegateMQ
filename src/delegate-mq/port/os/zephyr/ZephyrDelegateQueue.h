@@ -34,6 +34,7 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include <memory>
 #include <cstring>
+#include <cstdint>
 
 namespace dmq::os {
 
@@ -51,6 +52,20 @@ public:
     ZephyrDelegateQueue(const ZephyrDelegateQueue&) = delete;
     ZephyrDelegateQueue& operator=(const ZephyrDelegateQueue&) = delete;
 
+    /// Bytes of lane storage SetStorage() needs for 'capacity' messages per lane
+    static constexpr size_t MemSize(size_t capacity) { return 2 * capacity * sizeof(ThreadMsg*); }
+
+    /// Use 'storage' (at least MemSize(capacity) bytes, pointer aligned,
+    /// outliving this object) for both lanes instead of the heap. Call before
+    /// Create(); nullptr goes back to the heap.
+    void SetStorage(void* storage, size_t bytes)
+    {
+        DMQ_ASSERT_TRUE(!m_created);
+        DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(storage) % alignof(void*) == 0);
+        m_storage = static_cast<char*>(storage);
+        m_storageBytes = (storage != nullptr) ? bytes : 0;
+    }
+
     /// Create both queues, each sized to hold up to 'capacity' pointers.
     /// @return true on success, false if either buffer allocation failed.
     bool Create(size_t capacity)
@@ -60,19 +75,27 @@ public:
 
         size_t bufBytes = MSG_SIZE * capacity;
 
-        char* highBuf = static_cast<char*>(k_aligned_alloc(sizeof(void*), bufBytes));
-        if (!highBuf)
-            return false;
-        m_highBuffer.reset(highBuf);
-        k_msgq_init(&m_highMsgq, m_highBuffer.get(), MSG_SIZE, capacity);
-
-        char* normalBuf = static_cast<char*>(k_aligned_alloc(sizeof(void*), bufBytes));
-        if (!normalBuf) {
-            m_highBuffer.reset();
-            return false;
+        char* highBuf = nullptr;
+        char* normalBuf = nullptr;
+        if (m_storage != nullptr) {
+            // SetStorage(): the application's buffer, split between the lanes
+            DMQ_ASSERT_TRUE(m_storageBytes >= MemSize(capacity));
+            highBuf = m_storage;
+            normalBuf = m_storage + bufBytes;
+        } else {
+            highBuf = static_cast<char*>(k_aligned_alloc(sizeof(void*), bufBytes));
+            if (!highBuf)
+                return false;
+            m_highBuffer.reset(highBuf);
+            normalBuf = static_cast<char*>(k_aligned_alloc(sizeof(void*), bufBytes));
+            if (!normalBuf) {
+                m_highBuffer.reset();
+                return false;
+            }
+            m_normalBuffer.reset(normalBuf);
         }
-        m_normalBuffer.reset(normalBuf);
-        k_msgq_init(&m_normalMsgq, m_normalBuffer.get(), MSG_SIZE, capacity);
+        k_msgq_init(&m_highMsgq, highBuf, MSG_SIZE, capacity);
+        k_msgq_init(&m_normalMsgq, normalBuf, MSG_SIZE, capacity);
 
         // Free slots, both lanes together. Fails only on bad arguments.
         const int err = k_sem_init(&m_space, static_cast<unsigned int>(capacity), static_cast<unsigned int>(capacity));
@@ -194,6 +217,8 @@ private:
     std::unique_ptr<char, ZephyrDeleter> m_normalBuffer{nullptr, k_free};
 
     bool m_created = false;
+    char* m_storage = nullptr;        // SetStorage(): the application's buffer, or nullptr
+    size_t m_storageBytes = 0;
 };
 
 } // namespace dmq::os
