@@ -44,8 +44,10 @@ READ_GIT = re.compile(
 CHECK_RULES = re.compile(PY + r" scripts/check_rules\.py( --list| src/delegate-mq/[\w./-]+( src/delegate-mq/[\w./-]+)*)?")
 # Writes only a git object, never a file, the index or a ref.
 SNAPSHOT = re.compile(PY + r" scripts/review_snapshot\.py( --range)?")
-# Picks the review model: reads git, writes nothing. A range only (never an option, never --hook).
-REVIEW_MODEL = re.compile(PY + r" scripts/review_model\.py( [\w~][\w./~-]*\.\.\.?[\w~][\w./~-]*)?")
+# Picks the review model: reads git and review_models.json, writes nothing. A range or
+# --role <role> only (never --hook, never --check-agy, which runs agy).
+REVIEW_MODEL = re.compile(PY + r" scripts/review_model\.py( [\w~][\w./~-]*\.\.\.?[\w~][\w./~-]*"
+                          r"| --role (usual|critical|runner))?")
 # Reads agy's quota (`agy usage --json`), writes nothing. A model name and --critical only.
 QUOTA = re.compile(PY + r" scripts/review_quota\.py [\w.-]+( --critical)?")
 # The command in .claude/skills/agy-review/SKILL.md, on one line. The prompt may hold anything
@@ -62,7 +64,7 @@ MESSAGE = (
     "Blocked: review agents are read-only. Allowed, on one line, with no pipes, redirection or "
     "$(...): git status/diff/log/show/rev-parse/ls-files, git branch --show-current/--list, "
     "python scripts/check_rules.py [src/delegate-mq/<file>...], "
-    "python scripts/review_snapshot.py [--range], python scripts/review_model.py <base>...<id>{agy}. "
+    "python scripts/review_snapshot.py [--range], python scripts/review_model.py <base>...<id> or --role <role>{agy}. "
     "Use Read, Grep and Glob for everything else."
 )
 
