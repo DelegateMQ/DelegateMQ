@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   windows-msvc:
-    name: Windows (MSVC)
+    name: Stress tests (Windows, MSVC)
     runs-on: windows-2022
     timeout-minutes: 20
 

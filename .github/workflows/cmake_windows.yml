@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build:
+    name: MSVC tests (Windows, Release)
     runs-on: windows-2022  # Explicitly use Windows 2022 to match Visual Studio 2022
 
     steps:

@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build:
+    name: GCC tests and coverage (Ubuntu)
     runs-on: ubuntu-latest  # Use Ubuntu environment for the build
 
     steps:

@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build:
+    name: Clang tests (Ubuntu)
     runs-on: ubuntu-latest  # Use Ubuntu environment for the build
 
     steps:

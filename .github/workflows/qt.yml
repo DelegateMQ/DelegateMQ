@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   build:
+    name: Qt port (Ubuntu)
     runs-on: ubuntu-latest
 
     defaults:
