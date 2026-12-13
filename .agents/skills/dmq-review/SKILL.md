@@ -17,7 +17,8 @@ as a read-only second reviewer. Both use the same checklist, `.claude/agents/dmq
 
 "Review" means read and report. Fix nothing, and build or run nothing beyond
 `scripts/check_rules.py`, unless the person asks. The same skills also double-check a
-**proposal or plan** before work starts (section 6).
+**proposal or plan** before work starts (section 6). When the other agent is out of quota, the
+calling agent's own reviewer does the cross-check, and the report says so (section 7).
 
 ## 1. Snapshot and scope
 
@@ -62,7 +63,8 @@ Instructions alone are not enough, so each path is enforced:
 - **Claude subagents** inherit the parent's permission mode, which may skip every check, so
   `dmq-reviewer` and `agy-reviewer` carry a PreToolUse hook, `scripts/review_bash_guard.py`,
   that lets only exact read-only commands through (read-only git, `check_rules.py` without
-  `--write-baseline`, the two review scripts, the agy command), checking each argument as the
+  `--write-baseline`, the two review scripts, and for `agy-reviewer` the quota check and the agy
+  command), checking each argument as the
   shell will pass it, and refuses any path outside the repository. It blocks on any failure of
   its own. `python scripts/test_agent_scripts.py` tests it, and the agy settings.
 - **Read-only, nearly:** `git status` refreshes the index under `index.lock`, so a review running
@@ -172,3 +174,53 @@ Claude double-check it" in agy.
 4. **The caller writes `.reviews/<topic>-resolved.md`**: the final plan and what happened to each
    point. Work continues from it once the person agrees. A resolved plan worth keeping goes
    into the right doc or skill.
+
+## 7. When the other agent is out of quota
+
+The review still happens: the calling agent's own reviewer does it, and the report says so.
+Never fall back silently, and fix nothing before the person answers (section 3).
+
+**Detecting it.**
+
+- **Claude Code → agy:** before the run, `python scripts/review_quota.py <model>`, with
+  `--critical` when `review_model.py` prints `critical`. It reads `agy usage --json` and prints
+  `ok ...`, `low <group>: <window> <pct> (resets <time>)` or `unknown: <reason>`. `low` (under
+  10% of the 5-hour or the weekly limit, 20% for a critical change) means fall back; `unknown`
+  means run agy anyway. A run that fails with a quota or rate-limit error also means fall back.
+  The `agy-reviewer` agent does both checks itself and returns `QUOTA: ...` instead of findings:
+  it can't start another agent, so the parent session falls back.
+- **agy → Claude Code:** Claude Code has no usage command outside an interactive session
+  (`/usage`), so `claude-review` finds out by trying: `is_error: true` with a usage-limit or
+  rate-limit message in `result` means fall back.
+- Any other failure is "the review did not finish", never "no findings", and not a reason to
+  fall back. The error texts aren't known yet: the first time one is seen, copy it into the
+  skill (`agy-review` section 3, `claude-review` section 3) so the match can be exact.
+
+**The fallback.**
+
+- **In Claude Code:** the `dmq-reviewer` agent on the critical model (section 5), same range,
+  same prompt. If `dmq-reviewer` already reviewed that range in this review (the two often run
+  together), don't run it again: the cross-check is skipped.
+- **In agy:** run the headless review command of skill `agy-review` section 2 (same range,
+  same prompt, the critical model when `review_model.py` says so). Claude ran out, not Gemini,
+  so it has quota; `--sandbox` and `review-settings.json` keep it read-only, and a fresh session
+  doesn't see the author's conversation. Don't review in the authoring session itself: nothing
+  enforces read-only there.
+- Triage and report as sections 3 and 4.
+
+**The notice** is the report's first line, before the count line: which reviewer and model ran,
+why, and when the quota resets, so the person can ask for the cross-check again then. When the
+reset time isn't known (a quota error during the run, or Claude Code's limit), say so: "reset
+time unknown; `agy usage` shows it" for agy, "`/usage` shows it" for Claude Code.
+
+> agy has 4% of its 5-hour quota left (resets 18:16Z): reviewed by Claude (<model>) instead. Same
+> model family as the author, so a less independent check.
+
+> agy has 4% of its 5-hour quota left (resets 18:16Z): cross-check skipped, `dmq-reviewer`
+> already reviewed this range.
+
+> Claude Code hit its usage limit (reset time unknown; `/usage` shows it): reviewed by agy
+> (<model>) instead, in a separate sandboxed session. Same model as the author, so a less
+> independent check.
+
+To check quota by hand: `agy usage` in a terminal; `/usage` in an interactive Claude Code session.

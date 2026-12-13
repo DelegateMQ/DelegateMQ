@@ -76,6 +76,11 @@ Replace `<base>` and `<id>` (commit ids) everywhere.
 - Take `result` (the review) and `session_id` (for follow-ups).
 - If `permission_denials` is not empty, a command was refused: note it, or run again with a
   narrower prompt.
+- **A usage limit:** `is_error: true` (or a non-zero exit) with a usage-limit or rate-limit
+  message. Claude Code has no usage command outside an interactive session, so this is how you
+  find out. Don't retry; run agy's own headless review of the range instead and put the notice
+  first, as `dmq-review` section 7 says. The exact message isn't known yet: the first time you see it, copy it here.
+  Any other failure is "the review did not finish", never "no findings".
 
 Follow-up: the same command with `--resume "<session_id>"` and a new prompt ("I fixed findings 1
 and 3: review the new snapshot <new id> ..." or "Finding 2 says X, but <file:line> shows Y. Do you
