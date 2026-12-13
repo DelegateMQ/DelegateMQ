@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Application guide
+    url: https://github.com/DelegateMQ/DelegateMQ/blob/master/docs/APP-GUIDE.md
+    about: How to use DelegateMQ correctly, its pitfalls and a checklist. Read it before filing a bug.

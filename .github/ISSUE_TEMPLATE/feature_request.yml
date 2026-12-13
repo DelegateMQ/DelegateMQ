@@ -1,0 +1,28 @@
+name: Feature request
+description: A new port, transport, feature or API change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The application problem, not only the proposed solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The API, port or behavior you'd like, and any alternatives you considered.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: "e.g. Zephyr on nRF52840, Linux desktop"
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: Anything that limits the solution (no heap, flash size, no exceptions, C++ standard, ISR use).
