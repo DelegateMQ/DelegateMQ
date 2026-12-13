@@ -256,6 +256,21 @@ int ServiceLinkTestMain() {
         }
         DMQ_ASSERT_TRUE(client.link->GetPendingCount() == 0);
 
+        // A timeout of zero, or a negative one, times out at the next sweep
+        // with no reply
+        ResetResults();
+        id = client.link->RequestAsync<int, int>(SQUARE_ID, 6, 0ms, MakeDelegate(&OnResult, callbackThread));
+        DMQ_ASSERT_TRUE(id != 0);
+        id = client.link->RequestAsync<int, int>(SQUARE_ID, 6, -10ms, MakeDelegate(&OnResult, callbackThread));
+        DMQ_ASSERT_TRUE(id != 0);
+        DMQ_ASSERT_TRUE(WaitResults(2));
+        {
+            std::lock_guard<std::mutex> lock(g_resultMutex);
+            DMQ_ASSERT_TRUE(g_results[0].status == RequestStatus::TIMEOUT);
+            DMQ_ASSERT_TRUE(g_results[1].status == RequestStatus::TIMEOUT);
+        }
+        DMQ_ASSERT_TRUE(client.link->GetPendingCount() == 0);
+
         // A failure at once comes through the callback too
         ResetResults();
         id = client.link->RequestAsync<int, int>(UNKNOWN_ID, 1, 1s, MakeDelegate(&OnResult, callbackThread));

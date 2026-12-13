@@ -325,8 +325,8 @@ int NodeReporterTestMain() {
     // 5. Stop() while the reporter's thread is busy: Start() returns false
     //    until the thread has exited, a second Stop() waits for the first, and
     //    Stop() waits with its lock released, so a drop handler on the
-    //    reporter's thread that calls Watch() or Start() returns instead of
-    //    deadlocking
+    //    reporter's thread that calls Watch(), Start() or Stop() returns
+    //    instead of deadlocking
     {
         DataBus::ResetForTesting();
         ReporterCaptureTransport transport;
@@ -336,12 +336,15 @@ int NodeReporterTestMain() {
         NodeReporter reporter;
         std::atomic<bool> handlerRan{false};
         std::atomic<bool> handlerStart{true};
+        std::atomic<bool> handlerStopped{false};
         auto conn = reporter.OnDropped.Connect(dmq::MakeDelegate(std::function<void(uint32_t)>(
             [&](uint32_t) {
                 if (handlerRan.exchange(true))
                     return;   // the first drop is enough
                 reporter.Watch(monitor);   // takes the reporter's lock
                 handlerStart = reporter.Start(transport, "FromHandler", "10.0.0.5", "", HEARTBEAT);
+                reporter.Stop();   // a second Stop() on the thread the first waits for: returns at once
+                handlerStopped = true;
             })));
         DMQ_ASSERT_TRUE(reporter.Start(transport, "NodeE", "10.0.0.5", "", HEARTBEAT));
         DMQ_ASSERT_TRUE(transport.WaitForEntered());   // a heartbeat's send, held
@@ -372,6 +375,7 @@ int NodeReporterTestMain() {
         stopper2.join();
         DMQ_ASSERT_TRUE(handlerRan);
         DMQ_ASSERT_TRUE(!handlerStart);              // refused, not deadlocked
+        DMQ_ASSERT_TRUE(handlerStopped);
         DMQ_ASSERT_TRUE(reporter.GetDropped() >= 1);
 
         // Usable again
