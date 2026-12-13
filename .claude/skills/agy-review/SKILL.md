@@ -8,7 +8,9 @@ description: Delegate a read-only DelegateMQ code review, or a double-check of a
 Delegate an independent, read-only code review to `agy` (Antigravity CLI) and report the
 findings back in this session. For a proposal or plan instead of code, use section 6.
 
-> Use this skill from **Claude Code** only. Inside agy, use `claude-review` instead.
+> Use this skill from **Claude Code** only. Inside agy, use `claude-review` instead; agy uses
+> only this skill's section 2 command, as its fallback when Claude Code is out of quota
+> (`dmq-review` section 7).
 
 The process (scope, triage, models, report format) is in skill `dmq-review`: read it first.
 
@@ -23,6 +25,11 @@ The process (scope, triage, models, report format) is in skill `dmq-review`: rea
   the repository is public, but a stray local file (credentials, a board capture) may not be.
 - The checklist is `.claude/agents/dmq-reviewer.md`, plus `CLAUDE.md` and the skills it names
   for the areas the diff touches.
+- **Quota:** pick the model (section 2), then `python scripts/review_quota.py <model>`, with
+  `--critical` for a critical change. `ok` or `unknown`: run agy. `low ...`: don't run agy;
+  fall back to `dmq-reviewer` on the critical model, with the notice (`dmq-review` section 7).
+  With the `agy-reviewer` agent, the agent runs this check and returns `QUOTA: ...` instead of
+  findings; the session that started it falls back.
 
 ## 2. Run `agy` headlessly
 
@@ -87,6 +94,11 @@ lost, which is why the prompt lists what may run. `agy` does not accept `$schema
 
 - `status == "SUCCESS"` with an **empty `response`** means a command was denied and the review
   did not finish: check `denied_actions`, tighten the prompt, run again.
+- **A quota or rate-limit failure** (a status other than `SUCCESS`, or an error, that mentions
+  quota, a limit or exhaustion): don't retry; fall back as `dmq-review` section 7 says (the
+  `agy-reviewer` agent returns `QUOTA: ...` instead). The
+  exact output isn't known yet: the first time you see it, copy it here. Any other failure is
+  "the review did not finish", never "no findings".
 - Keep `conversation_id` for follow-ups.
 
 ## 4. Follow-up

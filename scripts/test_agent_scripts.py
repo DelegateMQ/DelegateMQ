@@ -1,6 +1,7 @@
 """
 Tests for the AI-agent scripts: review_bash_guard.py (what a review agent may run),
-review_model.py (which changes are critical) and agent_check.py (the after-edit hook).
+review_model.py (which changes are critical), review_quota.py (agy's quota before a cross-check)
+and agent_check.py (the after-edit hook).
 Standard library only; CI runs it in rules.yml. See skill dmq-review.
 
 Usage:
@@ -20,6 +21,7 @@ sys.path.insert(0, str(HERE))
 import agent_check  # noqa: E402
 import review_bash_guard as guard  # noqa: E402
 import review_model  # noqa: E402
+import review_quota  # noqa: E402
 
 AGY = ('agy --model gemini-4-neon-high --sandbox --settings '
        '".claude/skills/agy-review/review-settings.json" --output-format json '
@@ -99,6 +101,18 @@ class BashGuard(unittest.TestCase):
         self.assertFalse(guard.allowed(AGY.replace("review-settings.json", "other.json"), agy=True))
         self.assertFalse(guard.allowed(AGY[:-1] + ' $(touch x)"', agy=True))
         self.assertFalse(guard.allowed(AGY + " > out.json", agy=True))
+
+    def test_quota_check_only_for_agy_reviewer(self):
+        for cmd in ("python scripts/review_quota.py gemini-4-neon-high",
+                    "python3 scripts/review_quota.py gemini-4-neon-xhigh --critical"):
+            self.assertTrue(guard.allowed(cmd, agy=True), cmd)
+            self.assertFalse(guard.allowed(cmd), cmd)
+        for cmd in ("python scripts/review_quota.py",
+                    "python scripts/review_quota.py gemini-4-neon-high --other",
+                    "python scripts/review_quota.py ../x",
+                    "python scripts/review_quota.py gemini; rm x",
+                    "python scripts/review_quota.py gemini > x"):
+            self.assertFalse(guard.allowed(cmd, agy=True), cmd)
 
     def test_hook_blocks_on_bad_input(self):
         for stdin in ("not json", json.dumps({"tool_input": {}}),
@@ -203,6 +217,73 @@ class ReviewModel(unittest.TestCase):
         p = subprocess.run([sys.executable, str(HERE / "review_model.py"), "--hook"], input=stdin,
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0)
+
+
+def agy_usage(gemini_5h=0.94, gemini_weekly=0.98):
+    """`agy usage --json` as agy 2026-12 prints it (trimmed)."""
+    return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": gemini_weekly,
+             "reset_time": "2026-12-20T13:07:33Z"},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": gemini_5h,
+             "reset_time": "2026-12-13T18:16:38Z"}]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}]}]}}}
+
+
+class ReviewQuota(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(review_quota.assess(agy_usage(), "gemini-4-neon-high"),
+                         "ok Gemini Models: weekly 98%, 5h 94%")
+
+    def test_low_names_the_window_and_reset(self):
+        r = review_quota.assess(agy_usage(gemini_5h=0.04), "gemini-4-neon-high")
+        self.assertEqual(r, "low Gemini Models: 5h 4% (resets 2026-12-13T18:16:38Z)")
+
+    def test_critical_threshold_is_higher(self):
+        usage = agy_usage(gemini_weekly=0.15)
+        self.assertTrue(review_quota.assess(usage, "gemini-4-neon-high").startswith("ok "))
+        self.assertTrue(review_quota.assess(usage, "gemini-4-neon-xhigh", critical=True).startswith("low "))
+
+    def test_model_picks_the_group(self):
+        usage = agy_usage(gemini_5h=0.01)
+        self.assertTrue(review_quota.assess(usage, "claude-opus-5-5").startswith("ok Claude and GPT"))
+
+    def test_unreadable_is_unknown(self):
+        for usage, model in (({}, "gemini-4-neon-high"), ({"command": None}, "gemini-4-neon-high"),
+                             (agy_usage(), "llama-4"),
+                             ({"command": {"data": {"groups": []}}}, "gemini-4-neon-high"),
+                             ({"command": {"data": {"groups": [{"name": "Gemini Models"}]}}}, "gemini-4-neon-high")):
+            self.assertTrue(review_quota.assess(usage, model).startswith("unknown: "), (usage, model))
+
+    def main_line(self, usage):
+        import contextlib
+        import io
+        from unittest import mock
+        out = io.StringIO()
+        with mock.patch.object(review_quota, "read_usage", return_value=usage), \
+                contextlib.redirect_stdout(out):
+            code = review_quota.main(["gemini-4-neon-high"])
+        return code, out.getvalue().strip()
+
+    def test_any_output_shape_prints_unknown_never_a_traceback(self):
+        for usage in ({"command": {"data": {"groups": None}}},
+                      {"command": {"data": {"groups": ["x"]}}},
+                      {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": ["x"]}]}}},
+                      ["not", "a", "dict"], "agy not found on PATH"):
+            code, line = self.main_line(usage)
+            self.assertEqual(code, 0, usage)
+            self.assertTrue(line.startswith("unknown: "), (usage, line))
+
+    def test_agy_missing_or_inside_the_repository_is_not_run(self):
+        from unittest import mock
+        with mock.patch("shutil.which", return_value=None):
+            self.assertEqual(review_quota.read_usage(), "agy not found on PATH")
+        with mock.patch("shutil.which", return_value=str(ROOT / "agy.cmd")), \
+                mock.patch("subprocess.run") as run:
+            self.assertTrue(review_quota.read_usage().startswith("refusing to run "))
+            run.assert_not_called()
 
 
 class AgentCheck(unittest.TestCase):

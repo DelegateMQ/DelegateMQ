@@ -44,6 +44,7 @@ Changes are also reviewed by two coding agents from different vendors, Claude (A
 - **Read-only, enforced.** The reviewer reads a frozen snapshot of the change and can run only read-only commands. Hooks and settings enforce this, not instructions, and CI tests the guard.
 - **Harder review for riskier code.** A change to an OS port, the allocators, timers, ISR helpers or the configuration headers gets the stronger model.
 - **Findings are checked, not applied.** Each finding is checked against the code, marked valid, invalid or a decision, and API or design decisions go to the maintainer.
+- **No silent gaps when a quota runs out.** Before asking Gemini, the review checks its remaining quota (`agy usage --json`, through `scripts/review_quota.py`). When it's low, or either agent fails on a usage limit, the calling agent's own reviewer does the review instead, and the report's first line says so and when the quota resets, so the cross-check can be asked for again. To check by hand: `agy usage` in a terminal, `/usage` in an interactive Claude Code session.
 
 This review adds to the tests; it replaces none of them. The process is in the [`dmq-review`](../.claude/skills/dmq-review/SKILL.md) skill.
 

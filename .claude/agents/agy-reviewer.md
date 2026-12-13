@@ -28,10 +28,25 @@ prompt to pass, how read-only is enforced, and how to read the JSON result.
   `.reviews/<topic>-proposal.md` and saves the reply (you cannot write files); skip the snapshot.
 - Model: as the skill says: `gemini-4-neon-high`, or `gemini-4-neon-xhigh` when
   `python scripts/review_model.py <range>` prints `critical`; a model the task names wins.
+- Quota, before the `agy` command: `python scripts/review_quota.py <model>`, adding
+  `--critical` when `review_model.py` printed `critical`. `ok` or `unknown`: run the review.
+  `low`: don't run it. When `agy` fails with a quota or rate-limit error, don't retry. Either
+  way, don't fall back or write a notice yourself: return the marker below. Where the skill
+  says "fall back", that is the parent session's step.
 
 ## Output
 
-Return:
+When quota stopped the review (`low`, or a quota error from the run), return only this, first
+line exactly:
+
+```
+QUOTA: <review_quota.py's line after "low ", or the error text from the run>
+```
+
+plus the range you would have reviewed. The parent session falls back to its own reviewer
+(skill `dmq-review`, "When the other agent is out of quota"); you can't start it yourself.
+
+Otherwise return:
 
 - `conversation_id`, so the parent session can resume `agy` for follow-ups;
 - agy's findings as it gave them (numbered, severity, confidence, `file:line`, decisions with
