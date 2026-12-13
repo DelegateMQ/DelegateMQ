@@ -26,8 +26,9 @@ prompt to pass, how read-only is enforced, and how to read the JSON result.
 - If the task narrows the scope (files, commits), put that in the `-p` prompt.
 - For a proposal or plan instead of code, follow the skill's proposal mode: the caller writes
   `.reviews/<topic>-proposal.md` and saves the reply (you cannot write files); skip the snapshot.
-- Model: as the skill says: `gemini-4-neon-high`, or `gemini-4-neon-xhigh` when
-  `python scripts/review_model.py <range>` prints `critical`; a model the task names wins.
+- Model: the `agy=` name that `python scripts/review_model.py <range>` prints (first line
+  `usual: ...` or `critical: ...`); for a proposal, `python scripts/review_model.py --role
+  critical`. A model the task names wins.
 - Quota, before the `agy` command: `python scripts/review_quota.py <model>`, adding
   `--critical` when `review_model.py` printed `critical`. `ok` or `unknown`: run the review.
   `low`: don't run it. When `agy` fails with a quota or rate-limit error, don't retry. Either

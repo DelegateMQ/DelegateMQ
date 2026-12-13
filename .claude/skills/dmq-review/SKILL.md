@@ -135,25 +135,38 @@ Example (made up):
 
 Each side reviews with the other vendor's model, so the two do not share the same blind spots.
 
-| Reviewer | Usual | Critical change | Set in |
-|---|---|---|---|
-| `dmq-reviewer` (Claude subagent) | `sonnet` | `opus` | agent header; the caller passes `model: opus`, and a hook makes sure of it |
-| `claude-review` (agy runs `claude -p`) | `sonnet` | `opus` | `--model` in the skill |
-| `agy-review` (Claude runs `agy -p`) | `gemini-4-neon-high` | `gemini-4-neon-xhigh` | `--model` in the skill |
-| `agy-reviewer` (Claude subagent) | `haiku` | `haiku` | agent header: it only runs agy and passes the reply back |
+Models are named by **role**, and the names live in one file, `scripts/review_models.json`:
+`usual` and `critical` for each vendor, and `runner` for the Claude agent that only runs agy.
+`python scripts/review_model.py <base>...<id>` prints the role and its models, for example
+`critical: claude=<model> agy=<model>` and a `files:` line, or `usual: claude=<model> agy=<model>`.
+`python scripts/review_model.py --role <role>` prints one role's line without looking at git:
+the critical model for a usual change (a deeper review, the quota fallback) or for a plan.
+Skills and docs say "the critical model", never a name; a test fails when a name appears
+outside the table.
+
+| Reviewer | Model | Set in |
+|---|---|---|
+| `dmq-reviewer` (Claude subagent) | `claude` usual, or critical | agent header (usual); the caller passes the critical one, and a hook makes sure of it |
+| `claude-review` (agy runs `claude -p`) | `claude` usual, or critical | `--model` in the command |
+| `agy-review` (Claude runs `agy -p`) | `agy` usual, or critical | `--model` in the command |
+| `agy-reviewer` (Claude subagent) | `claude` runner | agent header: it only runs agy and passes the reply back |
+
+Agent headers can't read a file, so they hold the name itself; a test checks that each matches
+the table. Claude names are Claude Code tier aliases, which follow new versions; agy names are
+exact ids that go stale. When agy rejects a name, or `python scripts/review_model.py --check-agy`
+prints `stale`, change the table (and nothing else).
 
 **Critical** means the change touches code where a missed bug compiles on the desktop and
 faults, deadlocks or corrupts memory on an MCU (`port/os/`, `port/fault/`, the allocators,
 timers, ISR helpers, `DelegateOpt.h`, `DelegateSelect.h`, the config headers, the atomics and
 locks in `delegate/`), or the review tooling and hooks. The list lives in one place, `CRITICAL`
-in `scripts/review_model.py`; to decide, run `python scripts/review_model.py <base>...<id>`
-(it prints `critical: <files>` or `usual`).
+in `scripts/review_model.py`; to decide, run `python scripts/review_model.py <base>...<id>`.
 
 In Claude Code a hook (`scripts/review_model.py --hook`) stops a `dmq-reviewer` subagent that
-would start on a smaller model when the change since the upstream is critical; start it again
-with `opus`. When the person named another model, keep it and write `model: the person's choice`
-in the prompt. A model named in the request always wins. Gemini names are exact and change:
-when `agy models` no longer lists one, update this table and the skills.
+would start on a smaller model when the change it will review is critical: the range named in
+its prompt, or with none, the change since the upstream. Start it again
+with the critical model its message names. When the person named another model, keep it and
+write `model: the person's choice` in the prompt. A model named in the request always wins.
 
 ## 6. Proposals: double-check a plan before the work
 
@@ -198,7 +211,8 @@ Never fall back silently, and fix nothing before the person answers (section 3).
 
 **The fallback.**
 
-- **In Claude Code:** the `dmq-reviewer` agent on the critical model (section 5), same range,
+- **In Claude Code:** the `dmq-reviewer` agent on the critical model (`python scripts/review_model.py --role critical`,
+  even when the change is usual), same range,
   same prompt. If `dmq-reviewer` already reviewed that range in this review (the two often run
   together), don't run it again: the cross-check is skipped.
 - **In agy:** run the headless review command of skill `agy-review` section 2 (same range,

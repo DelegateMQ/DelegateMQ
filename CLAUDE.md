@@ -21,7 +21,7 @@ The detailed rules are in skills (`.claude/skills/`). Load the matching one befo
 
 The hooks and the agents in `.claude/agents/` load only when this repository is the session's root. If your working directory is another project (this file was loaded because you opened a file under a DelegateMQ submodule or dependency), they are not active: tell the developer once, run `python <this repository>/scripts/check_rules.py <file>` yourself after each library edit, and for a review suggest opening a session in this folder ([docs/QUALITY.md](docs/QUALITY.md#5-extending-it-yourself)).
 
-`.claude/settings.json` and `.agents/hooks.json` run `scripts/agent_check.py` after every file edit: an edited library file gets `scripts/check_rules.py`, and its new findings come back in place of the edit's result. Fix them (or add a `// dmq-allow: <rule> (reason)` comment when the exception is real). A Claude Code hook (`scripts/review_model.py --hook`) also makes `dmq-reviewer` start on `opus` when the change touches RTOS-critical code or the review tooling. New agent types in `.claude/agents/` load only when a session starts.
+`.claude/settings.json` and `.agents/hooks.json` run `scripts/agent_check.py` after every file edit: an edited library file gets `scripts/check_rules.py`, and its new findings come back in place of the edit's result. Fix them (or add a `// dmq-allow: <rule> (reason)` comment when the exception is real). A Claude Code hook (`scripts/review_model.py --hook`) also makes `dmq-reviewer` start on the critical model (`scripts/review_models.json`) when the change touches RTOS-critical code or the review tooling. New agent types in `.claude/agents/` load only when a session starts.
 
 ## Library rules, one line each
 

@@ -27,7 +27,8 @@ The process (scope, triage, models, report format) is in skill `dmq-review`: rea
   for the areas the diff touches.
 - **Quota:** pick the model (section 2), then `python scripts/review_quota.py <model>`, with
   `--critical` for a critical change. `ok` or `unknown`: run agy. `low ...`: don't run agy;
-  fall back to `dmq-reviewer` on the critical model, with the notice (`dmq-review` section 7).
+  fall back to `dmq-reviewer` on the critical model (`python scripts/review_model.py --role critical` names it, even for
+  a usual change), with the notice (`dmq-review` section 7).
   With the `agy-reviewer` agent, the agent runs this check and returns `QUOTA: ...` instead of
   findings; the session that started it falls back.
 
@@ -36,17 +37,17 @@ The process (scope, triage, models, report format) is in skill `dmq-review`: rea
 From the repository root, on **one line** (the agent hook matches it exactly):
 
 ```bash
-agy --model gemini-4-neon-high --sandbox --settings ".claude/skills/agy-review/review-settings.json" --output-format json --print-timeout 10m -p "Read .claude/agents/dmq-reviewer.md and CLAUDE.md and review as they say. Review the range <base>...<id>: the change is git diff <base>...<id>, and read changed files with git show <id>:<path>, not from the working tree. Do not run review_snapshot.py. The only commands you may run are git status, git diff, git log, git show, git rev-parse, git ls-files, git branch --show-current and python scripts/check_rules.py with optional src/delegate-mq/ file arguments: anything else ends the review. Use no quotes, pipes or redirection in commands. Use your file tools to read anything else."
+agy --model <model> --sandbox --settings ".claude/skills/agy-review/review-settings.json" --output-format json --print-timeout 10m -p "Read .claude/agents/dmq-reviewer.md and CLAUDE.md and review as they say. Review the range <base>...<id>: the change is git diff <base>...<id>, and read changed files with git show <id>:<path>, not from the working tree. Do not run review_snapshot.py. The only commands you may run are git status, git diff, git log, git show, git rev-parse, git ls-files, git branch --show-current and python scripts/check_rules.py with optional src/delegate-mq/ file arguments: anything else ends the review. Use no quotes, pipes or redirection in commands. Use your file tools to read anything else."
 ```
 
-Replace `<base>` and `<id>` (both commit ids) everywhere.
+Replace `<model>` (below), `<base>` and `<id>` (both commit ids) everywhere.
 
 - **Do not pass `--mode plan`**: headless, it writes a plan file and stops waiting for approval.
 - **Pass the prompt with `-p "..."`**, not over stdin. No `"`, `$`, backtick or backslash inside it.
-- **Model:** `gemini-4-neon-high` by default. Use `gemini-4-neon-xhigh` when
-  `python scripts/review_model.py <base>...<id>` prints `critical` (`dmq-review` section 5).
-  A model the person names wins. xhigh can take over 10 minutes on a large change: run it in
-  the background with `--print-timeout 25m`.
+- **Model:** the `agy=` name that `python scripts/review_model.py <base>...<id>` prints, for
+  the `usual` or `critical` role (`dmq-review` section 5). A model the person names wins. The
+  critical model can take over 10 minutes on a large change: run it in the background with
+  `--print-timeout 25m`.
 
 ### How read-only is enforced
 
@@ -106,7 +107,7 @@ lost, which is why the prompt lists what may run. `agy` does not accept `$schema
 Resume the same conversation with `-r`, same flags, on one line:
 
 ```bash
-agy -r "<conversation_id>" --model gemini-4-neon-high --sandbox --settings ".claude/skills/agy-review/review-settings.json" --output-format json --print-timeout 10m -p "I fixed findings 1 and 3: review the new snapshot <new id> (git diff <old id> <new id> shows what changed) and confirm whether any blockers remain."
+agy -r "<conversation_id>" --model <model> --sandbox --settings ".claude/skills/agy-review/review-settings.json" --output-format json --print-timeout 10m -p "I fixed findings 1 and 3: review the new snapshot <new id> (git diff <old id> <new id> shows what changed) and confirm whether any blockers remain."
 ```
 
 To challenge a finding: "Finding 2 says X, but <file:line> in <id> shows Y. Do you agree?"
@@ -122,7 +123,8 @@ Ask each decision with the AskUserQuestion tool. Fix nothing until the person sa
 The process is in `dmq-review` section 6.
 
 1. **Write the proposal** to `.reviews/<topic>-proposal.md`, standing alone.
-2. **Run agy** with the command of section 2 and this prompt:
+2. **Run agy** with the command of section 2, the critical `agy=` model (`python scripts/review_model.py --role critical`: a
+   plan has no range, and it comes before larger work), and this prompt:
    ```
    Read .reviews/<topic>-proposal.md, CLAUDE.md and AGENTS.md. Double-check the proposal against this repository: read the docs and code it relies on and verify its claims. For each numbered point say agree, disagree or partly, with evidence (file:line) and confidence. Then list what is missing or risky, mark judgment calls as decisions with two or three options, and end with a verdict: go, go with changes, or rethink. Do not rewrite the plan. The only commands you may run are git status, git diff, git log, git show, git rev-parse, git ls-files and git branch --show-current: anything else ends the review. Use no quotes, pipes or redirection in commands. Use your file tools to read anything else.
    ```

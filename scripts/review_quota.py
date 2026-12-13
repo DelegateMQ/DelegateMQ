@@ -77,17 +77,28 @@ def assess(usage: dict, model: str, critical: bool = False) -> str:
     return f"ok {name}: " + ", ".join(windows)
 
 
-def read_usage() -> dict | str:
-    """The parsed `agy usage --json` object, or the reason it couldn't be read."""
+def find_agy() -> tuple[Path | None, str]:
+    """agy's path, or None and the reason. Never one inside the repository or the current
+    directory: Windows searches the current directory first, so a planted agy.cmd would run.
+    review_model.py --check-agy uses it too."""
     agy = shutil.which("agy")
     if not agy:
-        return "agy not found on PATH"
+        return None, "agy not found on PATH"
     exe = Path(agy).resolve()
     if exe.parent == Path.cwd().resolve() or exe.is_relative_to(ROOT):
-        return f"refusing to run {exe}: inside the repository or the current directory"
+        return None, f"refusing to run {exe}: inside the repository or the current directory"
+    return exe, ""
+
+
+def read_usage() -> dict | str:
+    """The parsed `agy usage --json` object, or the reason it couldn't be read."""
+    exe, why = find_agy()
+    if exe is None:
+        return why
     try:
         p = subprocess.run([str(exe), "usage", "--json"], capture_output=True, text=True,
-                           timeout=60, stdin=subprocess.DEVNULL)
+                           encoding="utf-8", errors="replace", timeout=60,
+                           stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"agy usage failed: {e}"
     if p.returncode != 0:

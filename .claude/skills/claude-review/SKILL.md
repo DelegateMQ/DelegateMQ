@@ -30,7 +30,7 @@ From the repository root, with stdin closed (avoids a 3-second stdin wait).
 $null | claude `
   --agent dmq-reviewer `
   -p "Review the range <base>...<id>: git diff <base>...<id>, and git show <id>:<path> for changed files." `
-  --model sonnet `
+  --model <model> `
   --permission-mode dontAsk `
   --tools "Read,Grep,Glob,Bash" `
   --allowedTools "Read,Grep,Glob,Bash(git status),Bash(git status *),Bash(git diff *),Bash(git log),Bash(git log *),Bash(git show *),Bash(git branch --show-current),Bash(git branch --list),Bash(git rev-parse *),Bash(git ls-files),Bash(git ls-files *),Bash(python scripts/check_rules.py),Bash(python scripts/check_rules.py *),Bash(python3 scripts/check_rules.py),Bash(python3 scripts/check_rules.py *)" `
@@ -44,7 +44,7 @@ $null | claude `
 claude \
   --agent dmq-reviewer \
   -p "Review the range <base>...<id>: git diff <base>...<id>, and git show <id>:<path> for changed files." \
-  --model sonnet \
+  --model <model> \
   --permission-mode dontAsk \
   --tools "Read,Grep,Glob,Bash" \
   --allowedTools "Read,Grep,Glob,Bash(git status),Bash(git status *),Bash(git diff *),Bash(git log),Bash(git log *),Bash(git show *),Bash(git branch --show-current),Bash(git branch --list),Bash(git rev-parse *),Bash(git ls-files),Bash(git ls-files *),Bash(python scripts/check_rules.py),Bash(python scripts/check_rules.py *),Bash(python3 scripts/check_rules.py),Bash(python3 scripts/check_rules.py *)" \
@@ -52,7 +52,7 @@ claude \
   --output-format json < /dev/null
 ```
 
-Replace `<base>` and `<id>` (commit ids) everywhere.
+Replace `<model>` (below), `<base>` and `<id>` (commit ids) everywhere.
 
 - **Read-only:** `--tools` removes Edit and Write entirely; `dontAsk` with `--allowedTools`
   permits only read-only git and `check_rules.py`, and denies anything else without asking.
@@ -61,9 +61,9 @@ Replace `<base>` and `<id>` (commit ids) everywhere.
   (`scripts/review_bash_guard.py`) applies too (tested 2026-12-11: `claude --agent dmq-reviewer
   -p` blocked `git status @x`), and it also blocks what the patterns can't see: quoted options
   and paths outside the repository (`git diff` with such a path reads it without `--no-index`).
-- **Model:** `sonnet` by default; `--model opus` when `python scripts/review_model.py
-  <base>...<id>` prints `critical` (`dmq-review` section 5) or the person asks for a deeper
-  review. A model the person names wins.
+- **Model:** the `claude=` name that `python scripts/review_model.py <base>...<id>` prints
+  (`dmq-review` section 5). When the person asks for a deeper review of a usual change, take
+  the critical one from `python scripts/review_model.py --role critical`. A model the person names wins.
 
 ## 3. Parse the JSON result
 
@@ -99,6 +99,8 @@ As `dmq-review` section 6: write `.reviews/<topic>-proposal.md`, run the command
 with these changes, save the reply to `.reviews/<topic>-claude.md`, triage, then write
 `.reviews/<topic>-resolved.md`.
 
+- The critical `claude=` model (`python scripts/review_model.py --role critical`): a plan has no range, and it comes before
+  larger work.
 - No `--agent` (the reviewer checklist is for code), so no guard hook either: give it no shell
   at all, `--tools "Read,Grep,Glob"` and `--allowedTools "Read,Grep,Glob"`, and drop
   `--disallowedTools`. A proposal check reads files; it doesn't need git.

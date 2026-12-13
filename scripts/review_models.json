@@ -1,0 +1,5 @@
+{
+  "_comment": "The one place review model names live (skill dmq-review, section 5). Roles: usual and critical reviews; runner = the agent that only runs agy and passes its reply back. Claude names are Claude Code tier aliases (they follow new versions); agy names are exact ids from `agy models` (python scripts/review_model.py --check-agy).",
+  "claude": { "usual": "sonnet", "critical": "opus", "runner": "haiku" },
+  "agy": { "usual": "gemini-4-neon-high", "critical": "gemini-4-neon-xhigh" }
+}
