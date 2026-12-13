@@ -1,11 +1,10 @@
 #ifndef DMQ_DELEGATE_MQ_H
 #define DMQ_DELEGATE_MQ_H
 
-// Delegate.h
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, 2025.
-
 /// @file DelegateMQ.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2025.
+///
 /// @brief A single-include header for the complete DelegateMQ library functionality.
 ///
 /// @details

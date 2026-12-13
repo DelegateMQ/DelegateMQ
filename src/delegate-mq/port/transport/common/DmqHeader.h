@@ -1,9 +1,12 @@
 #ifndef DMQ_HEADER_H
 #define DMQ_HEADER_H
 
-/// @file
+/// @file DmqHeader.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
+///
+/// @brief DmqHeader: the 10-byte header in front of every remote delegate message, and its
+/// encoding on the wire.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include <atomic>

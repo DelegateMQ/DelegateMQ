@@ -469,6 +469,8 @@ public:
     /// @note The object size is backfilled with os.seekp() after writing.
     /// @param[in] os - the byte writer
     /// @param[in] t_ - the object to write
+    /// @param[in] prependType - true to write a type tag before the value, which
+    /// read() checks; false when the caller writes it (e.g. a container's size)
     /// @return The byte writer
     dmq::ByteWriter& write(dmq::ByteWriter& os, I* t_)
     {
@@ -642,6 +644,8 @@ public:
     /// Read an object from a byte reader.
     /// @param[in] is - the byte reader
     /// @param[in] t_ - the object to read into
+    /// @param[in] readPrependedType - true to read and check the type tag that
+    /// write() put before the value; false when the caller already handled it
     /// @return The byte reader
     template<typename T>
     dmq::ByteReader& read(dmq::ByteReader& is, T& t_, bool readPrependedType = true)
@@ -747,6 +751,8 @@ public:
     /// Write an object to a byte writer.
     /// @param[in] os - the byte writer
     /// @param[in] t_ - the object to write
+    /// @param[in] prependType - true to write a type tag before the value, which
+    /// read() checks; false when the caller writes it (e.g. a container's size)
     /// @return The byte writer
     template<typename T>
     dmq::ByteWriter& write(dmq::ByteWriter& os, T& t_, bool prependType = true)

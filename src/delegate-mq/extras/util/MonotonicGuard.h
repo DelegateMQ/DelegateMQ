@@ -1,6 +1,13 @@
 #ifndef MONOTONIC_GUARD_H
 #define MONOTONIC_GUARD_H
 
+/// @file MonotonicGuard.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief MonotonicGuard: rejects out-of-order or stale messages by sequence number, across counter
+/// rollover.
+
 #include <cstdint>
 #include <type_traits>
 

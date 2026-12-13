@@ -237,6 +237,22 @@ int DataBusQosTestMain() {
             DMQ_ASSERT_TRUE(deliveryCount == 2);
         }
 
+        // 4b2. A message the filter rejects doesn't start a minSeparation window
+        {
+            int deliveryCount = 0;
+            QoS qos;
+            qos.minSeparation = std::chrono::milliseconds(100);
+            auto conn = DataBus::SubscribeFilter<int>("filtered/rate", [&](int) {
+                deliveryCount++;
+            }, [](int v) { return v > 0; }, nullptr, qos);
+
+            DataBus::Publish<int>("filtered/rate", -1); // rejected by the filter
+            DataBus::Publish<int>("filtered/rate", 1);  // passes: nothing delivered yet
+            DMQ_ASSERT_TRUE(deliveryCount == 1);
+            DataBus::Publish<int>("filtered/rate", 2);  // dropped, too soon
+            DMQ_ASSERT_TRUE(deliveryCount == 1);
+        }
+
         // 4c. Each subscriber has an independent rate limit
         {
             DataBus::ResetForTesting();

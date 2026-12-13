@@ -57,9 +57,10 @@
 /// handler needs one, or it delays everything else the link receives.
 ///
 /// **Memory:** fixed tables (dmq::SERVICE_MAX_PENDING requests in flight,
-/// SERVICE_MAX_SERVICES services, SERVICE_MAX_ROUTES routes), one
-/// dmq::Semaphore per pending slot, created with the link. A blocking request
-/// allocates nothing; an async one allocates its completion (pool).
+/// SERVICE_MAX_SERVICES services, SERVICE_MAX_ROUTES routes), and one
+/// dmq::Semaphore per pending slot, created on that slot's first blocking
+/// request and kept. A blocking request allocates nothing after that; an async
+/// one allocates its completion (pool).
 ///
 /// **Retries:** send requests and replies through a reliable transport. A
 /// retried request is dropped as a duplicate by the server's Participant, so a
@@ -274,11 +275,17 @@ public:
     /// false: the table is full (DMQ_SERVICE_MAX_ROUTES), or faults with faultWhenFull
     bool AddRoute(uint8_t nodeId, dmq::transport::ITransport& out, bool faultWhenFull)
     {
-        dmq::LockGuard<dmq::Mutex> lock(m_lock);
         bool genChanged = false;
-        const bool ok = AddRouteLocked(nodeId, out, faultWhenFull, genChanged);
+        bool ok = false;
+        RouteGens gens;
+        {
+            dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            ok = AddRouteLocked(nodeId, out, faultWhenFull, genChanged);
+            if (genChanged)
+                SnapshotGensLocked(gens);
+        }
         if (genChanged)
-            SyncSendGensLocked();
+            ApplySendGens(gens);
         return ok;
     }
 
@@ -349,28 +356,57 @@ private:
         return true;
     }
 
-    /// Mirror every route's gen into m_sendRouteGen. Caller holds m_lock.
-    /// Taking m_sendLock (lock order: m_lock, then m_sendLock) waits for a
-    /// send in progress on a changed route. Not on the sending thread itself
-    /// (a failure callback inside Send() removing a peer): it already holds
-    /// m_sendLock, a non-recursive mutex.
-    void SyncSendGensLocked()
+    /// Every route's gen after a change, numbered so ApplySendGens() never
+    /// replaces a newer copy with an older one
+    struct RouteGens
+    {
+        uint32_t version = 0;
+        std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> gen{};
+    };
+
+    /// Copy every route's gen, for ApplySendGens(). Caller holds m_lock.
+    void SnapshotGensLocked(RouteGens& out)
+    {
+        out.version = ++m_routesVersion;
+        for (size_t i = 0; i < m_routes.size(); ++i)
+            out.gen[i] = m_routes[i].gen;
+    }
+
+    /// Mirror the gens into m_sendRouteGen, with m_lock NOT held: m_sendLock is
+    /// held across a send, whose failure callbacks may take m_lock (removing
+    /// a peer), so it is never taken under m_lock. Waits for a send in
+    /// progress, so a changed route's transport may close once this returns.
+    /// Not on the sending thread itself (a failure callback inside Send()
+    /// removing a peer): it already holds m_sendLock, a non-recursive mutex.
+    /// Between m_lock's release and this, a request that finds a replaced
+    /// route (same slot, new transport) sees a newer gen than the copy and
+    /// completes with NO_ROUTE, reported like any other.
+    void ApplySendGens(const RouteGens& gens)
     {
         if (IsSendingOnThisThread()) {
-            for (size_t i = 0; i < m_routes.size(); ++i)
-                m_sendRouteGen[i] = m_routes[i].gen;
+            ApplySendGensSendLocked(gens);
             return;
         }
         dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
-        for (size_t i = 0; i < m_routes.size(); ++i)
-            m_sendRouteGen[i] = m_routes[i].gen;
+        ApplySendGensSendLocked(gens);
+    }
+
+    void ApplySendGensSendLocked(const RouteGens& gens)
+    {
+        // Another change applied a newer copy first: keep it (the difference
+        // is signed so the counter may wrap)
+        if (static_cast<int32_t>(gens.version - m_sendVersion) <= 0)
+            return;
+        m_sendVersion = gens.version;
+        m_sendRouteGen = gens.gen;
     }
 
 public:
     void AddService(dmq::DelegateRemoteId id, dmq::TypeId reqType, dmq::TypeId repType, void* reqSer, void* repSer)
     {
-        // The ACK ID: Participant consumes it before any channel sees it
-        DMQ_ASSERT_TRUE(id != dmq::ACK_REMOTE_ID);
+        // The library's own IDs (the ACK, heartbeats, diagnostics) never
+        // reach a service
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(id));
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
         Service* free = nullptr;
         for (auto& s : m_services) {
@@ -401,6 +437,17 @@ public:
         handler->reqSer = s->reqSer;
         handler->repSer = s->repSer;
         s->handler = std::move(handler);
+    }
+
+    /// The caller is the thread that receives this link's messages: by its
+    /// IThread, or by its key for a thread without one (Detach() or a blocking
+    /// Request() from inside a handler there must not wait for that handler)
+    bool OnReceiveThreadLocked() const
+    {
+        dmq::IThread* current = dmq::ThisThread::GetCurrent();
+        if (current != nullptr && current == m_recvThread)
+            return true;
+        return m_recvKey != 0 && m_recvKey == dmq::ThisThread::CurrentKey();
     }
 
     void SetReceiveThread(dmq::IThread* thread)
@@ -454,8 +501,12 @@ public:
                 slot->completion = completion;
                 slot->readSer = b.repSer;
                 const dmq::TimePoint now = dmq::Clock::now();
-                // No deadline for "forever" (now + max would overflow)
-                slot->deadline = (timeout >= (dmq::TimePoint::max)() - now) ? (dmq::TimePoint::max)() : now + timeout;
+                // No deadline for "forever" (now + max would overflow); a
+                // timeout of zero or less times out at the next ProcessTimeouts()
+                if (timeout <= dmq::Duration::zero())
+                    slot->deadline = now;
+                else
+                    slot->deadline = (timeout >= (dmq::TimePoint::max)() - now) ? (dmq::TimePoint::max)() : now + timeout;
             }
         }
         // A failure is reported through the callback, as any other outcome
@@ -541,16 +592,22 @@ public:
     /// Start receiving on in: every service registered so far, and later ones
     void Attach(Participant& in)
     {
-        dmq::LockGuard<dmq::Mutex> lock(m_lock);
-        // Attached already: Detach() first
-        DMQ_ASSERT_TRUE(m_in == nullptr);
-        m_in = &in;
-        for (auto& s : m_services)
-            if (s.used)
-                AttachInvokerLocked(s.id, s.invoker);
-        // Sends again (not after Shutdown()). Lock order: m_lock, then m_sendLock.
+        bool alive = false;
+        {
+            dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            // Attached already: Detach() first
+            DMQ_ASSERT_TRUE(m_in == nullptr);
+            m_in = &in;
+            for (auto& s : m_services)
+                if (s.used)
+                    AttachInvokerLocked(s.id, s.invoker);
+            alive = m_alive;
+        }
+        // Sends again (not after Shutdown(), which doesn't run concurrently with
+        // Attach(): it is the link's destruction). m_sendLock is never taken
+        // under m_lock (see ApplySendGens()).
         dmq::LockGuard<dmq::Mutex> sendLock(m_sendLock);
-        m_sendAlive = m_alive;
+        m_sendAlive = alive;
     }
 
     /// Stop receiving (the link stops): cancel every request, wait for a
@@ -561,9 +618,9 @@ public:
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
             DetachInvokersLocked();
-            dmq::IThread* current = dmq::ThisThread::GetCurrent();
-            onReceiveThread = (current != nullptr && current == m_recvThread);
+            onReceiveThread = OnReceiveThreadLocked();
             m_recvThread = nullptr;     // the next Attach() may receive on another thread
+            m_recvKey = 0;
         }
         {
             // No send in progress once this is set, and none starts until
@@ -608,8 +665,7 @@ public:
             for (auto& s : m_services)
                 s.handler.reset();
             m_alive = false;            // no new message handled, nothing more reported
-            dmq::IThread* current = dmq::ThisThread::GetCurrent();
-            onReceiveThread = (current != nullptr && current == m_recvThread);
+            onReceiveThread = OnReceiveThreadLocked();
         }
         {
             // No send in progress once this is set, and none starts after
@@ -646,6 +702,9 @@ public:
             // The thread that receives: a blocking Request() on it would deadlock
             if (dmq::IThread* current = dmq::ThisThread::GetCurrent())
                 m_recvThread = current;
+            // Also a thread the library didn't create (an application task
+            // driving Poll()/ProcessIncoming()), which has no IThread
+            m_recvKey = dmq::ThisThread::CurrentKey();
         }
         HandleMessage(id, is);
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
@@ -779,6 +838,7 @@ private:
         std::array<std::shared_ptr<AsyncCompletionBase>, dmq::SERVICE_MAX_PENDING> cancelled;
         size_t cancelCount = 0;
         bool removed = false;
+        RouteGens gens;
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
             std::array<dmq::transport::ITransport*, dmq::SERVICE_MAX_ROUTES> removedTransports{};
@@ -807,9 +867,9 @@ private:
                         // Still no slot: that peer stays without a route, as before; its requests fail with NO_ROUTE (reported)
                         (void)AddRouteLocked(keep[k].node, *keep[k].transport, /*faultWhenFull=*/false, genChanged);
                 }
-                // Waits for any active Send() on a removed route to finish, and
-                // invalidates only the changed slot(s).
-                SyncSendGensLocked();
+                // Invalidates only the changed slot(s), applied below with
+                // m_lock released
+                SnapshotGensLocked(gens);
                 for (auto& p : m_pending) {
                     if (p.id == 0) continue;
                     bool matchPending = clearAll;
@@ -830,6 +890,10 @@ private:
                 }
             }
         }
+        // Waits for any active Send() on a removed route to finish, so the
+        // caller may close its transport once this returns
+        if (removed)
+            ApplySendGens(gens);
         for (size_t i = 0; i < cancelCount; ++i)
             cancelled[i]->Complete(RequestStatus::NO_ROUTE, nullptr, nullptr);
         return removed;
@@ -920,8 +984,7 @@ private:
         // Request() with other types than AddService() registered for this ID
         DMQ_ASSERT_TRUE(s->reqType == reqType && s->repType == repType);
         if (blocking) {
-            dmq::IThread* current = dmq::ThisThread::GetCurrent();
-            if (current != nullptr && current == m_recvThread)
+            if (OnReceiveThreadLocked())
                 return RequestStatus::WOULD_DEADLOCK;
         }
         Route* r = FindRouteLocked(peer, /*forRequest=*/true);
@@ -1048,8 +1111,12 @@ private:
 
         std::shared_ptr<AsyncCompletionBase> completion;
         void* repSer = nullptr;
+        bool alive = true;
         {
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
+            // A reply handled while Shutdown() runs (it waits for this
+            // message): nothing more is reported (as Drop())
+            alive = m_alive;
             Pending* p = FindPendingLocked(env.requestId);
             if (p == nullptr || p->service != id) {
                 // Its request timed out or was cancelled: dropped, counted, reported
@@ -1075,7 +1142,7 @@ private:
         }
         if (completion)
             completion->Complete(env.status, env.status == RequestStatus::OK ? &is : nullptr, repSer);
-        else {
+        else if (alive) {
             dmq::ReportError(dmq::ErrorSource::SERVICE, static_cast<int>(RequestStatus::TIMEOUT), static_cast<int>(env.requestId), id, 0, m_name.Get());
             OnDropped(id, env.requestId, RequestStatus::TIMEOUT);
         }
@@ -1103,6 +1170,8 @@ private:
     bool m_sendAlive = true;                    // under m_sendLock: sends allowed
     dmq::ErrorName m_name;                      // SetName(): ErrorEvent::name of drop reports
     std::array<uint32_t, dmq::SERVICE_MAX_ROUTES> m_sendRouteGen{}; // under m_sendLock: mirrored from m_routes[i].gen
+    uint32_t m_sendVersion = 0;                 // under m_sendLock: RouteGens::version of m_sendRouteGen
+    uint32_t m_routesVersion = 0;               // under m_lock: last RouteGens::version handed out
     std::atomic<bool> m_sending{ false };       // Send() in progress (set under m_sendLock)
     std::atomic<uintptr_t> m_sendOwner{ 0 };    // its thread (ThisThread::CurrentKey())
     size_t m_inMessage = 0;                     // OnMessage() calls in progress
@@ -1112,6 +1181,7 @@ private:
     RequestId m_nextId = 0;
     size_t m_blocked = 0;                       // callers inside Call()
     dmq::IThread* m_recvThread = nullptr;
+    uintptr_t m_recvKey = 0;                    // under m_lock: ThisThread::CurrentKey() of the last OnMessage()
     uint32_t m_dropped = 0;
 };
 
@@ -1294,6 +1364,7 @@ public:
 
     /// @brief Serve a registered service: each request's handler result goes
     /// back to the requester. Replaces an earlier handler.
+    /// @param id the service's remote ID, as given to AddService()
     /// @param handler returns the reply (OK) or a status, e.g. REJECTED
     /// @param handlerThread where the handler runs; nullptr: on the receive thread
     /// @note With a handler thread whose queue drops when full
@@ -1365,10 +1436,15 @@ public:
 
     /// @brief The thread that calls the Participant's ProcessIncoming(), if
     /// known before the first message arrives (it's recorded as they do).
-    /// @note The WOULD_DEADLOCK check knows a thread through
-    /// dmq::ThisThread::GetCurrent(): a dmq::os::Thread (NetworkNode's thread,
-    /// for one). A receive loop on a raw std::thread or in main() isn't
-    /// recognized, so a blocking Request() there waits out its timeout.
+    /// @note The WOULD_DEADLOCK check knows a dmq::os::Thread (NetworkNode's
+    /// thread, for one) through dmq::ThisThread::GetCurrent(), from this call
+    /// or from the first request or reply it receives. A receive loop on a
+    /// thread the library didn't create (a raw std::thread, main(), an RTOS
+    /// task driving LinkNode::Poll()) is known only once a request or reply has
+    /// arrived on it: before that, a blocking Request() from one of its topic
+    /// handlers waits out its timeout. If the receive loop moves to another
+    /// such thread, the old one counts until a service message arrives on the
+    /// new one.
     void SetReceiveThread(dmq::IThread* thread) { m_state->SetReceiveThread(thread); }
 
     /// @brief Requests in flight.

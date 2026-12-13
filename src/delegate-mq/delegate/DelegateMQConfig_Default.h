@@ -59,8 +59,14 @@
     #define DMQ_NUTTX_STACK_BYTES           8192
 #endif
 
-// Default dmq::os::Thread priority on the RTOS ports whose default is a plain number
-// (SetThreadPriority() overrides per thread).
+// Default dmq::os::Thread priority on the RTOS ports (SetThreadPriority() overrides
+// per thread).
+#ifndef DMQ_FREERTOS_THREAD_PRIORITY
+    #define DMQ_FREERTOS_THREAD_PRIORITY    -1      // -1: configMAX_PRIORITIES - 2
+#endif
+#ifndef DMQ_CMSIS_RTOS2_THREAD_PRIORITY
+    #define DMQ_CMSIS_RTOS2_THREAD_PRIORITY 24      // osPriorityNormal
+#endif
 #ifndef DMQ_THREADX_THREAD_PRIORITY
     #define DMQ_THREADX_THREAD_PRIORITY     10      // 0 = highest
 #endif
@@ -136,8 +142,13 @@
     #define DMQ_THREAD_DESKTOP_QUEUE_SIZE   1000
 #endif
 
-#ifndef DMQ_MAX_WATCHDOG_THREADS
-    #define DMQ_MAX_WATCHDOG_THREADS        16
+// Max threads ThreadMonitor tracks.
+#ifndef DMQ_MAX_MONITOR_THREADS
+    #if defined(DMQ_MAX_WATCHDOG_THREADS)
+        #define DMQ_MAX_MONITOR_THREADS     DMQ_MAX_WATCHDOG_THREADS
+    #else
+        #define DMQ_MAX_MONITOR_THREADS     16
+    #endif
 #endif
 
 // A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog timeout
@@ -147,12 +158,21 @@
     #define DMQ_WATCHDOG_HEARTBEAT_DIVISOR  4
 #endif
 
+// The tick the desktop ports (stdlib, Win32, POSIX, Qt) use for the shortest
+// watchdog timeout, DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 ticks (96 ms by default).
+#ifndef DMQ_WATCHDOG_DESKTOP_TICK_MS
+    #define DMQ_WATCHDOG_DESKTOP_TICK_MS    16
+#endif
+
 // Max threads registered for dmq::ThisThread::GetCurrent() at once on RTOS ports
 // (one per running dmq::os::Thread or custom IThread worker). Exceeding it faults.
 #ifndef DMQ_MAX_CURRENT_THREADS
     #define DMQ_MAX_CURRENT_THREADS         16
 #endif
 
+// Duplicate-detection depth per sender and remote ID: a retry is caught only if
+// fewer than this many newer messages on that ID arrived since the original
+// (~4 msg/s per ID at the default 2 s ACK timeout).
 #ifndef DMQ_SEQ_HISTORY_SIZE
     #define DMQ_SEQ_HISTORY_SIZE            8
 #endif
@@ -402,6 +422,21 @@
     #define DMQ_NETWORK_NODE_MONITOR_PERIOD_MS  100
 #endif
 
+// Default NetworkNode::Start() receive-thread watchdog timeout (ms); 0 = none.
+#ifndef DMQ_NETWORK_NODE_WATCHDOG_MS
+    #define DMQ_NETWORK_NODE_WATCHDOG_MS        30000
+#endif
+
+// Default NetworkNode::Start() receive poll interval (ms).
+#ifndef DMQ_NETWORK_NODE_TICK_PERIOD_MS
+    #define DMQ_NETWORK_NODE_TICK_PERIOD_MS     10
+#endif
+
+// NetworkNode receive thread's message queue capacity (FullPolicy::FAULT).
+#ifndef DMQ_NETWORK_NODE_QUEUE_SIZE
+    #define DMQ_NETWORK_NODE_QUEUE_SIZE         100
+#endif
+
 // Default interval (ms) between TransportMonitor::Process() and ServiceLink
 // timeout sweeps in LinkNode (overridable per Start() call).
 #ifndef DMQ_LINK_NODE_MONITOR_PERIOD_MS
@@ -443,6 +478,12 @@
 // instance via NodeReporter's constructor.
 #ifndef DMQ_NODE_REPORTER_QUEUE_SIZE
     #define DMQ_NODE_REPORTER_QUEUE_SIZE      16
+#endif
+
+// Signal connections NodeReporter::Watch() can hold: a NetworkNode takes 4,
+// a TransportMonitor 3, a RetryMonitor 1. Exceeding it faults.
+#ifndef DMQ_NODE_REPORTER_MAX_WATCHES
+    #define DMQ_NODE_REPORTER_MAX_WATCHES     16
 #endif
 
 // Default NodeReporter heartbeat period (ms): how often a node sends its

@@ -139,6 +139,7 @@ The samples bind async delegates with a raw `this` (`MakeDelegate(this, &X::F, m
 
 ## Known Constraints and Gotchas
 
+- Duplicate detection keeps the last `DMQ_SEQ_HISTORY_SIZE` (8) sequence numbers per sender and remote ID: a retry is caught only if fewer newer messages on that ID arrived since the original (~4 msg/s per ID at the 2 s ACK timeout). Faster reliable topics need `DMQ_SEQ_HISTORY_SIZE` >= msg/s x ACK timeout, or a retry can be handled twice.
 - `NetworkNode` and `LinkNode` run on `Timer` ticks: with nothing calling `Timer::ProcessTimers()` they receive, ACK and retry nothing. They report `TIMER/NOT_DRIVEN` (and log an error) after `DMQ_TIMER_STALL_TIMEOUT` (2 s). The check is the node thread's idle handler: `LinkNode::Start()` replaces one set on `GetSendThread()`.
 - `dmq::WAIT_INFINITE` waits 1000 hours: a blocking call to a stuck or exited thread hangs the caller with no error. Prefer a timeout sized to the work and handle the failure (`AsyncInvoke()` returns an empty `std::optional`; a timed-out call is abandoned, not run later).
 - `RemoteDispatcher::Stop()` sends what is already queued on its network thread (up to `DMQ_STOP_FLUSH_TIMEOUT`, 2 s) but doesn't wait for ACKs: when the peer must confirm a final message, send it with `RemoteInvokeWait()` before `Stop()`.
@@ -149,11 +150,12 @@ The samples bind async delegates with a raw `this` (`MakeDelegate(this, &X::F, m
 - A queued async call to an object bound by raw `this` runs even after the object is destroyed: bind runtime objects with `std::shared_ptr`, and exit the thread before destroying what it calls.
 - A UDP SUB socket's `Receive()` waits up to 2 s (`DMQ_UDP_SUB_RECV_TIMEOUT_MS`) when idle; a thread that polls it between other work needs `SetRecvTimeout()` of a few ms.
 - TCP transports drop the connection when a started frame stalls too long (no resync point). MCU TCP transports allow `DMQ_TCP_FRAME_TIMEOUT_MS` (2 s) regardless of `SetRecvTimeout()`; on `Win32TcpTransport`/`LinuxTcpTransport`, `SetRecvTimeout()` is that bound, so keep the 2 s default (a Wi-Fi peer can pause 100+ ms). A NetX TCP server accepts connections only while `Receive()` is polled, and is 1:1: a peer that connects replaces the connected one (`GetTakeoverCount()`). A Zephyr TCP server needs `CONFIG_ZVFS_OPEN_MAX` >= 1 + `DMQ_TCP_MAX_CLIENTS` + the app's descriptors (default 4 is too few).
-- `LinkNode` link supervision: `OnLinkStateChanged(peer, up)`, `IsLinkUp()`, `SetHeartbeat(interval, timeout)` (detects a silent peer on any transport; enable on both ends; heartbeat id 0xFFFA) and `SetReconnect(reopen, retryInterval)` (re-runs `Create()` while down; for the connecting side). `NetworkNode` peer supervision: `SetHeartbeat(interval, timeout)`, `OnPeerStateChanged(peer, up)`, `IsPeerUp(name)` (per peer, from ACKs; enable on every node; a pulled cable or dead peer shows up within the timeout). `LinkNode` threads default to `ThreadPriority::NORMAL`, below a typical network stack's tasks. `RecvMode::INTERNAL_BLOCKING` makes the receive thread sleep in `Receive()` (event-driven, no 5 ms timer; no watchdog on that thread). `Stm32UartTransport::CreateDma()` receives by circular DMA with idle-line events (one interrupt per burst; forward `HAL_UARTEx_RxEventCallback` to `OnRxEvent()`), and sends by DMA when `hdmatx` is linked.
+- `LinkNode` link supervision: `OnLinkStateChanged(peer, up)`, `IsLinkUp()`, `SetHeartbeat(interval, timeout)` (detects a silent peer on any transport; enable on both ends; heartbeat id 0xFFFA) and `SetReconnect(reopen, retryInterval)` (re-runs `Create()` while down; for the connecting side). `NetworkNode` peer supervision: `SetHeartbeat(interval, timeout)`, `OnPeerStateChanged(peer, up)`, `IsPeerUp(name)` (per peer, from ACKs; enable on every node; a pulled cable or dead peer shows up within the timeout). `LinkNode` threads default to `ThreadPriority::NORMAL`, below a typical network stack's tasks. `RecvMode::INTERNAL_BLOCKING` makes the receive thread sleep in `Receive()` (event-driven, no 5 ms timer; no watchdog on that thread; needs a finite transport receive timeout, since `Stop()` waits for the current `Receive()`). `Stm32UartTransport::CreateDma()` receives by circular DMA with idle-line events (one interrupt per burst; forward `HAL_UARTEx_RxEventCallback` to `OnRxEvent()`), and sends by DMA when `hdmatx` is linked.
 - `Participant` drops a sequence number it saw recently from the same sender (retries). A restarted sender reuses numbers: set `SetSeqHistoryExpiry()` to the sender's retry window and watch `OnDuplicateDropped`.
+- `dmq::Mutex` is recursive on ThreadX and Zephyr only, CMSIS-RTOS2 on Zephyr included (their kernel mutexes always are): a relock that works there deadlocks on FreeRTOS, other CMSIS-RTOS2 kernels, NuttX and desktop. Use `dmq::RecursiveMutex` to relock.
 - On ESP-IDF, FreeRTOS stack sizes (`DMQ_FREERTOS_STACK_WORDS`, `SetStackMem()`) are bytes, not words.
 - `ServiceLink::Request()` blocks: on the link's receive thread it returns `WOULD_DEADLOCK`; on a GUI or watchdog-monitored thread use `RequestAsync()`. A slow `Serve()` handler needs its own thread. A request re-sent after `TIMEOUT` runs the handler again: make commands set a state, not toggle one.
-- No FreeRTOS heap (`configSUPPORT_DYNAMIC_ALLOCATION = 0`): give every `Thread` `SetStackMem(stack, words)` and `SetQueueMem(buf, sizeof(buf))` with `uint8_t buf[Thread::QueueMemSize(maxQueueSize)]` before `CreateThread()`, or it faults. CMSIS-RTOS2 has the same two calls (stack in bytes). A thread on a static stack is ended by `ExitThread()` from another thread; deleting its `Thread` from its own callback faults. With `configSUPPORT_STATIC_ALLOCATION`, FreeRTOS mutexes live inside their objects: re-measure static xallocator pools.
+- No FreeRTOS heap (`configSUPPORT_DYNAMIC_ALLOCATION = 0`): give every `Thread` `SetStackMem(stack, words)` and `SetQueueMem(buf, sizeof(buf))` with `uint8_t buf[Thread::QueueMemSize(maxQueueSize)]` before `CreateThread()`, or it faults. CMSIS-RTOS2, ThreadX and Zephyr have the same two calls (stack in bytes; Zephyr's from `K_THREAD_STACK_DEFINE()`), NuttX `SetStackMem()` only. A thread on a static stack is ended by `ExitThread()` from another thread; deleting its `Thread` from its own callback faults. With `configSUPPORT_STATIC_ALLOCATION`, FreeRTOS mutexes live inside their objects: re-measure static xallocator pools.
 - One `std::cout`/`std::stringstream` in MCU firmware links all of iostreams (~160-200 KB of flash); use `printf`/`snprintf`.
 - Remote messages over `DMQ_MAX_MESSAGE_SIZE` (65535; 4096 with `DMQ_ALLOCATOR`) fail with `ERR_MESSAGE_TOO_LARGE`.
 - Shared memory (`ShmRingTransport`, `Stm32HsemSignal`, and the Win32/Linux process versions; not included by `DelegateMQ.h`, include its header): side A's `Create()` initializes the region and empties the rings, so create side A first (side B's `Create()` fails until then; retry) and never restart side A while side B runs. Both sides need the same `DMQ_SHM_SLOT_COUNT` / `DMQ_SHM_MAX_PAYLOAD`. `Send()` never blocks: a full ring or a payload over the slot size fails, reported as `ERR_DISPATCH` with a `ShmRingError` aux code (`SHM_ERR_RING_FULL`, `SHM_ERR_TOO_LARGE`, ...). With an `IShmSignal` (e.g. header-only `Stm32HsemSignal` for STM32H7 dual-core, OS-agnostic via `dmq::Semaphore`, app forwards `HSEMx_IRQHandler` + `HAL_HSEM_FreeCallback` to `OnFreeFromIsr()`, hardware-verified on NUCLEO-H755ZI-Q), `Receive()` blocks up to `DMQ_SHM_RECV_TIMEOUT_MS` (100 ms): set `SetRecvTimeout(0)` when polling, and always inside a FreeRTOS simulator task. On Cortex-M7/M4 AMP MCUs, place the control block in shared SRAM (`NOLOAD`) and mark it non-cacheable in the M7 MPU before enabling D-cache.
@@ -255,7 +257,8 @@ Defaults live in `delegate/DelegateMQConfig_Default.h`; override them in your ow
 
 - `DMQ_TIMER_STALL_TIMEOUT` (2000 ms; 0 = off) — how long a `NetworkNode`/`LinkNode` timer tick may stop arriving before the node reports `TIMER/NOT_DRIVEN` (no `ProcessTimers()` caller, or a blocked one)
 - `DMQ_MAX_TIMER_EXPIRED` (16) — timers collected per `ProcessTimers()` pass; a larger backlog is drained in further bounded passes, not by allocating
-- `DMQ_MAX_WATCHDOG_THREADS` (16) — maximum threads registered for watchdog monitoring
+- `DMQ_MAX_MONITOR_THREADS` (16) — maximum threads `ThreadMonitor` tracks (not a watchdog limit)
+- `DMQ_NETWORK_NODE_WATCHDOG_MS` / `_TICK_PERIOD_MS` / `_QUEUE_SIZE` (30000 / 10 / 100) — `NetworkNode::Start()` default receive-thread watchdog (0 = none) and poll interval, and its queue capacity
 
 ## Best Practices for Constrained Systems (STM32, ESP32, etc.)
 
@@ -389,12 +392,12 @@ dmq::os::Thread worker("Worker");
 worker.CreateThread(std::chrono::seconds(2));  // 2-second watchdog
 ```
 
-Without a timeout argument, the watchdog is disabled for that thread.
+Without a timeout argument (or with zero), the watchdog is disabled for that thread. A negative timeout, one over about 12.4 days (`dmq::os::WATCHDOG_MAX_TIMEOUT_MS`), or one shorter than `DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2` kernel ticks faults in `CreateThread()` (60 ms on a 100 Hz tick, 6 ms on a 1 kHz one; 96 ms on the desktop ports, which use a 16 ms tick, `DMQ_WATCHDOG_DESKTOP_TICK_MS`, since a desktop OS wait or schedule can run that late).
 
 ### How it works
 
-1. **Self-reporting:** The thread's `Process()` loop records `m_lastAliveTime = Timer::GetNow()` at the top of every iteration and again after waking from the queue wait. With a watchdog enabled the queue wait uses a finite timeout (`watchdogTimeout / DMQ_WATCHDOG_HEARTBEAT_DIVISOR`, default 4) so even idle threads loop frequently.
-2. **Checking:** the application calls the static `dmq::os::Thread::WatchdogCheckAll()` periodically (e.g. every 100 ms) from its own loop or task — the library does not schedule it, and `ProcessTimers()` does not call it. It reads `m_lastAliveTime` atomically for each registered thread. If `now − lastAlive > watchdogTimeout`, `WatchdogHandler(threadName)` is called.
+1. **Self-reporting:** watching starts when the thread's loop starts, after its start handler and start gate. The loop then stamps a heartbeat after every queue wait and before each message, idle handler and exit handler, so each gets the full timeout. With a watchdog enabled the queue wait is at most `watchdogTimeout / DMQ_WATCHDOG_HEARTBEAT_DIVISOR` (default 4), so even an idle thread stamps it often.
+2. **Checking:** the application calls the static `dmq::os::Thread::WatchdogCheckAll()` periodically (e.g. every 100 ms) from its own loop or task — the library does not schedule it, and `ProcessTimers()` does not call it. For each registered thread, if `now − lastHeartbeat > watchdogTimeout`, the thread is reported.
 
 ```cpp
 // Highest-priority task (FreeRTOS shown; see example/cellutron for ThreadX/stdlib)
@@ -409,7 +412,7 @@ void vWatchdogTask(void*) {
 
 ### Long-running handlers
 
-If a message handler legitimately runs longer than `watchdogTimeout`, call `ThreadCheck()` inside the handler to reset the alive timestamp:
+If a message handler legitimately runs longer than `watchdogTimeout`, call `ThreadCheck()` inside the handler to refresh the heartbeat, or `dmq::ThisThread::ThreadCheck()` from code that doesn't know its `Thread` (a blocking connect loop, a flash erase helper; it does nothing off a worker thread):
 
 ```cpp
 void MyClass::LongHandler() {
@@ -428,7 +431,8 @@ void MyClass::LongHandler() {
 | `static WatchdogCheckAll()` | Check every registered thread; call periodically from the application |
 | `dmq::os::SetWatchdogHook(fn)` | `void fn(const dmq::os::WatchdogInfo&)` (`thread`, `threadName`, `stalledFor`): called per hung thread before the fault, to capture it |
 | `dmq::util::SetFaultHook(fn)` | `void fn(const char* file, unsigned short line)`: called by the default `FaultHandler()` before it halts |
-| `ThreadCheck()` | Manually reset the alive timestamp inside a long handler |
+| `ThreadCheck()` | Refresh the heartbeat inside a long handler |
+| `dmq::ThisThread::ThreadCheck()` | The same for the calling thread (`IThread::ThreadCheck()` on `GetCurrent()`); nothing off a worker thread |
 | `ExitThread()` | Stops watchdog checks once the thread has finished (a thread that hangs while `ExitThread()` waits is still reported); it stays registered until destroyed |
 
 ### Capturing the failure (hooks)
@@ -524,6 +528,7 @@ Bridges an application links in (`tools/bridge/`):
 - [BUILD](docs/BUILD.md) — build and configuration guide
 - [PLATFORMIO](example/platformio/PLATFORMIO.md) — PlatformIO boards (ESP32, STM32, Pico), setup, thread ports, troubleshooting
 - [SAFETY](docs/SAFETY.md) — safety and standards notes
+- [QUALITY](docs/QUALITY.md) — how the library is verified (rules, rule checks, tests, AI review) and how the same checks apply to a new port or transport
 - [COMPARISON](docs/COMPARISON.md) — technology comparison with alternatives
 - [example/cellutron/](example/cellutron/) — multi-node demo simulating a medical instrument with GUI, controller, and safety processor nodes
 - [example/pumptron/](example/pumptron/) — pump controller on a real STM32F4 (FreeRTOS) with an FTXUI console over a serial DataBus link; also runs on the FreeRTOS simulator

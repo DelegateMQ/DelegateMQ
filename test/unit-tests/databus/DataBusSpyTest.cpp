@@ -293,9 +293,13 @@ int DataBusSpyTestMain() {
             +[](uint32_t total) { DMQ_LOG_WRN("Spy", "%u dropped", static_cast<unsigned>(total)); }));
         SpyLogSink::Attach(idle);
         const uint32_t skippedBefore = SpyLogSink::GetSkipped();
+        // With no error handler set, the drop's dmq::ReportError() logs the
+        // process's first unhandled error (Error.h), inside the sink too: one
+        // more skipped line when this is the first (this suite run alone)
+        const uint32_t firstUnhandledLog = (dmq::GetErrorUnhandledCount() == 0) ? 1u : 0u;
         DMQ_LOG_ERR("Pump", "nobody listening");
         DMQ_ASSERT_TRUE(idle.GetDropped() == 1);
-        DMQ_ASSERT_TRUE(SpyLogSink::GetSkipped() == skippedBefore + 1);
+        DMQ_ASSERT_TRUE(SpyLogSink::GetSkipped() == skippedBefore + 1 + firstUnhandledLog);
 
         // Attach() with the sink's own handler as next keeps the current next
         // (chaining to itself would recurse forever)

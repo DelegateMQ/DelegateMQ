@@ -42,8 +42,10 @@
 #include "delegate-mq/delegate/UnicastDelegate.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/DispatchGate.h"
 #include "delegate-mq/port/os/common/StackWatermark.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include "ThreadXDelegateQueue.h"
 #include "delegate-mq/extras/util/Timer.h"
 #include <tx_api.h>
@@ -54,8 +56,6 @@
 
 namespace dmq::os {
 
-using namespace dmq::util;
-
 /// @brief Policy applied when the thread message queue is full. See dmq::FullPolicy
 /// in DelegateOpt.h for the canonical definition, shared by every dmq::os::Thread port.
 using FullPolicy = dmq::FullPolicy;
@@ -63,11 +63,9 @@ using FullPolicy = dmq::FullPolicy;
 /// @brief What ExitThread() does with queued messages. See dmq::ExitPolicy in DelegateOpt.h.
 using ExitPolicy = dmq::ExitPolicy;
 
-// Comparator for priority (ThreadX priority is 0 to N-1, where 0 is highest)
-// This is used for the priority queue if we had one, but ThreadX uses tx_queue_send/tx_queue_front_send.
-
 class ThreadXThread : public dmq::IThread
 {
+    XALLOCATOR
 public:
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Statistics captured for thread monitoring.
@@ -111,8 +109,13 @@ public:
 
     /// Called once to create the worker thread. If watchdogTimeout value
     /// provided, the maximum watchdog interval is used. Otherwise no watchdog.
-    /// @param[in] watchdogTimeout - optional watchdog timeout.
-    /// @return TRUE if thread is created. FALSE otherwise.
+    /// @param[in] watchdogTimeout - optional watchdog timeout; std::nullopt or zero
+    ///   for none. Faults if negative, above dmq::os::WATCHDOG_MAX_TIMEOUT_MS, or
+    ///   shorter than DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 kernel ticks. Watching
+    ///   starts after the start handler and start gate (port/os/common/ThreadWatchdog.h).
+    /// @return TRUE if thread is created (or already was). FALSE if the OS
+    /// couldn't create its queue or thread (out of memory): logged, and the
+    /// Thread is left as before, so CreateThread() may be called again.
     bool CreateThread(std::optional<dmq::Duration> watchdogTimeout = std::nullopt);
 
     /// Shut down the worker thread.
@@ -121,6 +124,10 @@ public:
     ///   the rest (see dmq::ExitPolicy). Called from the thread's own message
     ///   handler (a self-exit), queued messages are always discarded.
     void ExitThread(ExitPolicy policy = ExitPolicy::DRAIN);
+
+    /// @return true from CreateThread() until the thread exits: ExitThread()
+    /// from another thread, or from this one (a self-exit)
+    bool IsThreadCreated() const { return m_thread.tx_thread_id != 0 && !m_selfExited.load(); }
 
     /// Get the ID of this thread instance
     TX_THREAD* GetThreadId();
@@ -140,13 +147,15 @@ public:
     /// @return true
     bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
 
-    /// Set the ThreadX Priority (0 = Highest). 
+    /// Set the ThreadX Priority (0 = Highest).
     /// Can be called before or after CreateThread().
-    /// @return false if the running thread's priority couldn't be changed
-    /// (the OS rejected it). Before CreateThread() it is stored and returns true.
+    /// @return false if priority is TX_MAX_PRIORITIES or more, or the running
+    /// thread's priority couldn't be changed (the OS rejected it); nothing is
+    /// changed then.
     bool SetThreadPriority(UINT priority);
 
-    /// Get current priority
+    /// The thread's priority: the last one SetThreadPriority() accepted, or the
+    /// default (DMQ_THREADX_THREAD_PRIORITY)
     UINT GetThreadPriority();
 
     /// Get thread name
@@ -155,12 +164,9 @@ public:
     /// Get current queue size
     size_t GetQueueSize();
 
-    /// The thread's stack size in bytes (DMQ_THREADX_STACK_BYTES, rounded up to
-    /// a whole ULONG).
-    uint32_t GetStackSize() const
-    {
-        return static_cast<uint32_t>((STACK_SIZE + sizeof(ULONG) - 1) / sizeof(ULONG) * sizeof(ULONG));
-    }
+    /// The thread's stack size in bytes: DMQ_THREADX_STACK_BYTES rounded up to a
+    /// whole ULONG, or SetStackMem()'s size.
+    uint32_t GetStackSize() const { return m_stackBytes.load(); }
 
     /// The least free stack the thread has had, in bytes (its high-water mark):
     /// how close it came to overflowing. Callable from any thread, also after the
@@ -173,6 +179,42 @@ public:
     /// @param[in] timeout - the duration to sleep.
     static void Sleep(dmq::Duration timeout);
 
+    /// Optional: the thread's stack from the application instead of the heap.
+    /// Call before CreateThread(); nullptr goes back to a heap stack of
+    /// DMQ_THREADX_STACK_BYTES. With SetQueueMem() as well, CreateThread() takes
+    /// nothing from the heap.
+    /// @code
+    /// static ULONG stack[1024 / sizeof(ULONG)];
+    /// worker.SetStackMem(stack, sizeof(stack));
+    /// @endcode
+    /// @param stackBuffer the stack, ULONG aligned, outliving the thread: free
+    ///        to reuse once ExitThread() returns (after a self-exit, once a
+    ///        later ExitThread(), CreateThread() or SetStackMem() returns)
+    /// @param stackSizeBytes its size in bytes, at least TX_MINIMUM_STACK
+    void SetStackMem(void* stackBuffer, uint32_t stackSizeBytes);
+
+    /// Bytes SetQueueMem() needs for a queue of maxQueueSize messages (the
+    /// constructor's; 0 is dmq::DEFAULT_QUEUE_SIZE, as there): two lanes of
+    /// one ULONG-rounded pointer per message.
+    static constexpr size_t QueueMemSize(size_t maxQueueSize = 0)
+    {
+        return ThreadXDelegateQueue::MemSize(maxQueueSize == 0 ? dmq::DEFAULT_QUEUE_SIZE : maxQueueSize);
+    }
+
+    /// Optional: the message queue's storage from the application instead of
+    /// the heap. Call before CreateThread(); nullptr goes back to the heap.
+    /// @code
+    /// static ULONG queueMem[dmq::os::Thread::QueueMemSize(16) / sizeof(ULONG)];
+    /// dmq::os::Thread worker("Worker", 16);
+    /// worker.SetQueueMem(queueMem, sizeof(queueMem));
+    /// @endcode
+    /// @param queueBuffer at least QueueMemSize(maxQueueSize) bytes, ULONG
+    ///        aligned, outliving the thread
+    ///        (after a self-exit the queue stays on it until a later
+    ///        ExitThread(), CreateThread(), SetStackMem() or SetQueueMem() returns)
+    /// @param bytes its size; split evenly between the two lanes
+    void SetQueueMem(void* queueBuffer, size_t bytes);
+
     // IThread Interface Implementation
     virtual bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg) override;
 
@@ -184,23 +226,23 @@ public:
     void SetDroppedHandler(const dmq::UnicastDelegate<void(size_t)>& handler) { m_droppedHandler = handler; }
     void SetDroppedHandler(dmq::UnicastDelegate<void(size_t)>&& handler) { m_droppedHandler = std::move(handler); }
 
-    /// @brief Register a handler invoked on the worker thread before it processes
-    /// any message. Use it for per-thread setup (COM, a language runtime attach,
-    /// thread-local state, affinity). CreateThread() returns only after it completes.
-    /// @details Must be called while the thread is not running (before CreateThread(),
-    /// or after ExitThread()); calling it on a running thread faults. It runs again
-    /// on each CreateThread(). Messages dispatched meanwhile are queued, not lost.
     /// Run the thread only on the cores in coreMask: bit 0 = core 0, bit 1 = core 1,
     /// ... 0 (the default) = any core. Call before CreateThread().
     /// - ThreadX SMP (TX_THREAD_SMP_MAX_CORES): tx_thread_smp_core_exclude() with
     ///   the other cores, before the thread first runs.
     /// - Single core: only a mask that includes core 0.
     /// Any other mask faults (DMQ_ASSERT) in CreateThread().
-    void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0); m_coreMask = coreMask; }
+    void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_coreMask = coreMask; }
     uint32_t GetCoreAffinity() const { return m_coreMask; }
 
-    void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0); m_startHandler = handler; }
-    void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0); m_startHandler = std::move(handler); }
+    /// @brief Register a handler invoked on the worker thread before it processes
+    /// any message. Use it for per-thread setup (COM, a language runtime attach,
+    /// thread-local state, affinity). CreateThread() returns only after it completes.
+    /// @details Must be called while the thread is not running (before CreateThread(),
+    /// or after ExitThread()); calling it on a running thread faults. It runs again
+    /// on each CreateThread(). Messages dispatched meanwhile are queued, not lost.
+    void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startHandler = handler; }
+    void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startHandler = std::move(handler); }
 
     /// @brief Optional: hold this thread at `gate` once it is created, until
     /// `gate->Open()`. Pass nullptr (the default) to start at once.
@@ -209,7 +251,7 @@ public:
     /// the gate opens. Use one gate for a group of threads so they all start
     /// together after setup. See port/os/common/StartGate.h. Must be called while
     /// the thread is not running; calling it on a running thread faults.
-    void SetStartGate(StartGate* gate) { DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0); m_startGate.Set(gate); }
+    void SetStartGate(StartGate* gate) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startGate.Set(gate); }
 
     /// @brief Register a handler invoked on the worker thread after it processes
     /// its last message, as the thread exits. Use it to undo SetStartHandler() setup.
@@ -218,8 +260,8 @@ public:
     /// ExitThread() from another thread returns after it completes. If the thread
     /// exits itself (ExitThread() from a handler on this thread), it runs after the
     /// owning ThreadXThread may already be destroyed, so it must not touch that object.
-    void SetExitHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0); m_exitHandler = handler; }
-    void SetExitHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0); m_exitHandler = std::move(handler); }
+    void SetExitHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_exitHandler = handler; }
+    void SetExitHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_exitHandler = std::move(handler); }
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
@@ -235,24 +277,25 @@ public:
     ///                       Defaults to dmq::THREAD_IDLE_INTERVAL (DMQ_THREAD_IDLE_INTERVAL).
     void SetIdleHandler(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval = dmq::THREAD_IDLE_INTERVAL)
     {
-        DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0);
+        DMQ_ASSERT_TRUE(!IsThreadCreated());
         DMQ_ASSERT_TRUE(interval > dmq::Duration::zero());
         m_idleHandler = handler;
         m_idleInterval = interval;
     }
     void SetIdleHandler(dmq::UnicastDelegate<void()>&& handler, dmq::Duration interval = dmq::THREAD_IDLE_INTERVAL)
     {
-        DMQ_ASSERT_TRUE(m_thread.tx_thread_id == 0);
+        DMQ_ASSERT_TRUE(!IsThreadCreated());
         DMQ_ASSERT_TRUE(interval > dmq::Duration::zero());
         m_idleHandler = std::move(handler);
         m_idleInterval = interval;
     }
 
     /// @brief Manually update the watchdog alive timestamp.
-    /// @details The Run() loop refreshes the timestamp automatically on every iteration.
-    /// Call this from inside long-running message handlers to prevent a false watchdog
-    /// alarm when a handler legitimately takes longer than watchdogTimeout.
-    void ThreadCheck();
+    /// @details The Run() loop refreshes the timestamp before each message and idle
+    /// handler. Call this from inside a long-running handler to prevent a false
+    /// watchdog alarm when it legitimately takes longer than watchdogTimeout (or
+    /// dmq::ThisThread::ThreadCheck() from code that doesn't know its Thread).
+    void ThreadCheck() override { m_watchdog.Beat(); }
 
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
@@ -292,9 +335,8 @@ private:
     static dmq::xmap<TX_THREAD*, ThreadXThread*>& GetInstanceRegistry();
     static dmq::RecursiveMutex& GetInstanceRegistryLock();
 
-    /// Check watchdog is expired. Called by WatchdogCheckAll().
-    /// @return true if expired, with the time since the thread was last alive in stalledFor.
-    bool WatchdogExpired(dmq::Duration& stalledFor);
+    /// Stop watchdog checks of this thread (exit, failed create).
+    void DisarmWatchdog();
 
     /// Free stack in bytes: the untouched fill pattern at the stack's low end
     uint32_t MeasureStackFree() const;
@@ -333,6 +375,13 @@ private:
     // Optional start gate (SetStartGate()): its state, and whether the thread is
     // held at it (the watchdog doesn't report a thread waiting by design)
     StartGateClient m_startGate;
+    // Closed while the thread isn't running: DispatchDelegate() refuses posts,
+    // and ExitThread() waits out the ones in progress before deleting the queue
+    detail::DispatchGate m_gate;
+    // Open while SetThreadPriority() may change the running thread's priority:
+    // ExitThread() closes it, and waits for a change in progress, before the
+    // control block is deleted
+    detail::DispatchGate m_priorityGate;
     std::atomic<bool> m_discard = false; // ExitPolicy::DISCARD: cancel queued messages instead of invoking
     uint32_t m_discardedAtExit = 0;      // Messages Run() canceled under m_discard; written by the thread, reported by ExitThread()
     bool* m_selfExitPtr = nullptr;
@@ -344,19 +393,17 @@ private:
     // Stack memory required by ThreadX (Managed by RAII)
     // Using ULONG[] ensures correct alignment for the ThreadX stack
     std::unique_ptr<ULONG[]> m_stackMemory;
+    // SetStackMem(): the application's stack, or nullptr (m_stackMemory)
+    void* m_stackMem = nullptr;
+    uint32_t m_stackMemSize = 0;
+    std::atomic<uint32_t> m_stackBytes{0};     // GetStackSize()
     detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()
 
     // Configurable stack size (bytes)
     static const ULONG STACK_SIZE = static_cast<ULONG>(dmq::THREADX_STACK_BYTES); // DMQ_THREADX_STACK_BYTES
 
-    // Watchdog related members, as 32-bit millisecond counts rather than
-    // std::atomic<dmq::TimePoint>/<dmq::Duration>: those are 64-bit, and a
-    // 64-bit atomic on a 32-bit Cortex-M (no 64-bit LDREX/STREX) is a libatomic
-    // call that arm-none-eabi toolchains don't provide. Milliseconds whatever
-    // dmq::Clock's unit, so the count wraps only after 49 days; elapsed time is
-    // an unsigned 32-bit difference, so wrap-safe. Same as CmsisRtos2Thread.
-    std::atomic<uint32_t> m_lastAliveTime{0};
-    std::atomic<uint32_t> m_watchdogTimeout{0};
+    // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
+    detail::ThreadWatchdog m_watchdog;
     ThreadXThread* m_watchdogNext = nullptr;
 
 #if defined(DMQ_DATABUS_TOOLS)

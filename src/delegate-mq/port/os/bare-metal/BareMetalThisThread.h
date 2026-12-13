@@ -17,6 +17,7 @@
 /// CPU to; hardware ISRs preempt regardless of this call.
 
 #include "BareMetalClock.h"
+#include "delegate-mq/port/os/common/TickConversion.h"
 #include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
@@ -25,9 +26,19 @@ namespace dmq::os {
     struct BareMetalThisThread : NoCurrentThread {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            auto start = BareMetalClock::now();
-            while (BareMetalClock::now() - start < ms) {
+            if (d <= std::chrono::duration<Rep, Period>::zero())
+                return;
+            // Rounded up to the clock's tick (a sub-millisecond wait used to
+            // truncate to none). Waits until MORE than that has passed: the
+            // start reading may be late in its tick, so an elapsed count equal
+            // to the wait could be up to one tick short.
+            // Saturated first: ceil() of a huge coarse duration (seconds::max())
+            // would overflow and wrap negative
+            const auto wait = (d > dmq::os::detail::Hours64(2000000))
+                ? std::chrono::duration_cast<BareMetalClock::duration>(dmq::os::detail::Hours64(2000000))
+                : std::chrono::ceil<BareMetalClock::duration>(d);
+            const auto start = BareMetalClock::now();
+            while (BareMetalClock::now() - start <= wait) {
                 // Busy-wait: no scheduler to yield to on bare metal.
             }
         }

@@ -1,6 +1,14 @@
 #ifndef ZEPHYR_MUTEX_H
 #define ZEPHYR_MUTEX_H
 
+/// @file ZephyrMutex.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Mutex and dmq::RecursiveMutex for Zephyr, over k_mutex.
+/// k_mutex is always recursive, so dmq::Mutex is too on this port, unlike on
+/// FreeRTOS, CMSIS-RTOS2 (except on Zephyr), NuttX and desktop: don't rely on it.
+
 #include <zephyr/kernel.h>
 
 namespace dmq::os {

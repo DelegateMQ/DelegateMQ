@@ -1,11 +1,11 @@
 #ifndef WIN32_PIPE_TRANSPORT_H
 #define WIN32_PIPE_TRANSPORT_H
 
-/// @file 
+/// @file Win32PipeTransport.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 /// 
-/// Transport callable argument data to/from a remote using Win32 data pipe. 
+/// @brief Transport callable argument data to/from a remote using Win32 data pipe. 
 
 #if !defined(_WIN32) && !defined(_WIN64)
     #error This code must be compiled as a Win32 or Win64 application.

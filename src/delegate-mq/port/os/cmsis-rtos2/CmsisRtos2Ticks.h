@@ -19,6 +19,7 @@
 /// the chrono duration type instead, like CmsisRtos2Semaphore::Wait().
 
 #include "cmsis_os2.h"
+#include "delegate-mq/port/os/common/TickConversion.h"
 #include <chrono>
 #include <cstdint>
 
@@ -30,30 +31,27 @@ namespace dmq::os {
         return freq != 0 ? freq : 1000u;
     }
 
+    /// The longest finite timeout in ticks. Zephyr's CMSIS layer hands it to
+    /// a 32-bit k_ticks_t without CONFIG_TIMEOUT_64BIT, where the kernel's
+    /// own rounding could wrap a value near 2^32 into K_FOREVER.
+#if defined(__ZEPHYR__) && !defined(CONFIG_TIMEOUT_64BIT)
+    inline constexpr uint64_t CMSIS_RTOS2_MAX_TIMEOUT_TICKS = 0x7FFFFFFFu;
+#else
+    inline constexpr uint64_t CMSIS_RTOS2_MAX_TIMEOUT_TICKS = static_cast<uint64_t>(osWaitForever) - 1u;
+#endif
+
     /// @brief Convert a duration to a CMSIS-RTOS2 timeout in kernel ticks.
     /// @details Rounds up, so a nonzero timeout never becomes 0 (a non-blocking
-    /// call) and never waits less than asked. duration::max() maps to
-    /// osWaitForever; a zero or negative duration maps to 0. A finite timeout
-    /// too long for 32 bits saturates just below osWaitForever.
+    /// call). duration::max() maps to osWaitForever; a zero or negative
+    /// duration maps to 0. A finite timeout too long saturates at
+    /// CMSIS_RTOS2_MAX_TIMEOUT_TICKS.
     template<typename Rep, typename Period>
     uint32_t CmsisRtos2ToTicks(const std::chrono::duration<Rep, Period>& d) noexcept {
-        using DurationT = std::chrono::duration<Rep, Period>;
-        if (d == DurationT::max())
+        // (max)(): a function-like max macro (windows.h, Arduino.h) can't expand
+        if (d == (std::chrono::duration<Rep, Period>::max)())
             return osWaitForever;
-        if (d <= DurationT::zero())
-            return 0;
-        constexpr uint64_t maxFinite = static_cast<uint64_t>(osWaitForever) - 1u;
-        // Saturate before converting to microseconds, which would overflow
-        // int64 for a huge finite seconds/hours value. 2,000,000 hours is more
-        // than 2^32 ticks at any tick rate of 1 Hz or above.
-        if (d > std::chrono::hours(2000000))
-            return static_cast<uint32_t>(maxFinite);
-        const auto us = std::chrono::ceil<std::chrono::microseconds>(d).count();
-        const uint64_t freq = CmsisRtos2TickFreq();
-        if (static_cast<uint64_t>(us) > (UINT64_MAX - 999999u) / freq)
-            return static_cast<uint32_t>(maxFinite);
-        const uint64_t ticks = (static_cast<uint64_t>(us) * freq + 999999u) / 1000000u;
-        return static_cast<uint32_t>(ticks > maxFinite ? maxFinite : ticks);
+        return static_cast<uint32_t>(detail::DurationToTicks(
+            d, CmsisRtos2TickFreq(), CMSIS_RTOS2_MAX_TIMEOUT_TICKS));
     }
 
     /// @brief Convert a kernel tick count to milliseconds.

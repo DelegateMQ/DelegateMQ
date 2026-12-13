@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 ///
-/// Serialize callable argument data using MessagePack library for transport
+/// @brief Serialize callable argument data using MessagePack library for transport
 /// to a remote. Endianness correctly handled by MessagePack library.
 ///
 /// MessagePack reports errors by throwing (e.g. msgpack::type_error); the

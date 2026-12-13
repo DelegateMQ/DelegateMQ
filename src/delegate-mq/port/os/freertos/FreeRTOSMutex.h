@@ -1,7 +1,15 @@
 #ifndef FREERTOS_MUTEX_H
 #define FREERTOS_MUTEX_H
 
+/// @file FreeRTOSMutex.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Mutex and dmq::RecursiveMutex for FreeRTOS, over FreeRTOS mutexes (no heap with
+/// configSUPPORT_STATIC_ALLOCATION).
+
 #include "FreeRTOSHeaders.h"
+#include "FreeRTOSTicks.h"
 
 // With configSUPPORT_STATIC_ALLOCATION == 1 each mutex lives inside its
 // object (xSemaphoreCreate[Recursive]MutexStatic()), so it takes no heap and
@@ -33,8 +41,10 @@ namespace dmq::os {
 
         void lock() {
             if (m_handle) {
-                BaseType_t ret = xSemaphoreTake(m_handle, portMAX_DELAY);
+                const BaseType_t ret = FreeRTOSWaitForever(
+                    [this](TickType_t t) { return xSemaphoreTake(m_handle, t); });
                 DMQ_ASSERT_TRUE(ret == pdTRUE);
+                (void)ret;
             }
         }
 
@@ -86,8 +96,10 @@ namespace dmq::os {
 
         void lock() {
             if (m_handle) {
-                BaseType_t ret = xSemaphoreTakeRecursive(m_handle, portMAX_DELAY);
+                const BaseType_t ret = FreeRTOSWaitForever(
+                    [this](TickType_t t) { return xSemaphoreTakeRecursive(m_handle, t); });
                 DMQ_ASSERT_TRUE(ret == pdTRUE);
+                (void)ret;
             }
         }
 

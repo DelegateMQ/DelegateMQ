@@ -1,6 +1,12 @@
 #ifndef WIN32_MULTICAST_TRANSPORT_H
 #define WIN32_MULTICAST_TRANSPORT_H
 
+/// @file MulticastTransport.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Win32 multicast UDP transport: PUB sends to a multicast group, SUB joins it.
+
 #if !defined(_WIN32) && !defined(_WIN64)
 #error This code must be compiled as a Win32 or Win64 application.
 #endif

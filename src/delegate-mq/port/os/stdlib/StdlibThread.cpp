@@ -79,9 +79,29 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // before it reaches the gate (e.g. created before the scheduler runs)
         m_startGate.OnCreate();
         // Set before the thread exists: its loop reads the timeout before its
-        // first queue wait, and an idle thread waits forever with no timeout
-        m_lastAliveTime.store(Timer::GetNow());
-        m_watchdogTimeout.store(watchdogTimeout.value_or(dmq::Duration(0)));
+        // first queue wait. Faults on a bad timeout (negative, too long, or under
+        // DIVISOR + 2 desktop ticks, 96 ms); watched once its loop starts.
+        const uint32_t watchdogMs = detail::WatchdogTimeoutMs(watchdogTimeout, dmq::WATCHDOG_DESKTOP_TICK);
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+            m_watchdog.Arm(watchdogMs);
+        }
+
+        // If std::thread's constructor throws (no thread created), leave the
+        // Thread as before: no watchdog, the start gate released
+        struct CreateUndo
+        {
+            StdlibThread& self;
+            bool done = false;
+            ~CreateUndo()
+            {
+                if (!done)
+                {
+                    self.DisarmWatchdog();
+                    self.m_startGate.OnCreateFailed();
+                }
+            }
+        } undo{ *this };
 
         {
             // Held until m_thread is fully constructed and named. Process() takes
@@ -93,14 +113,13 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             auto handle = m_thread->native_handle();
             SetThreadName(handle, THREAD_NAME);
         }
+        undo.done = true;
 
         // Wait for the thread to run the start handler and enter its loop
         m_threadStartFuture->get();
 
-        m_lastAliveTime.store(Timer::GetNow());
-
         // Caller wants a watchdog timer?
-        if (watchdogTimeout.has_value())
+        if (watchdogMs != 0)
         {
 
             // Add to watchdog registry if not already present
@@ -213,7 +232,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         return;
 
     // Create a new ThreadMsg
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_EXIT_THREAD, nullptr);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::EXIT_THREAD, nullptr);
 
     // Messages taken off the queues without being invoked; canceled outside the lock
     decltype(m_highQueue) discardedHigh;
@@ -274,7 +293,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
     // The thread has finished (or, on a self-exit, is in its last handler):
     // stop watchdog checks. Not earlier, so a thread that hangs while
     // ExitThread() waits for it is still reported.
-    m_watchdogTimeout.store(dmq::Duration(0));
+    DisarmWatchdog();
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -304,10 +323,15 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         return false;
     }
 
-    if (!m_thread.has_value())
-        throw std::invalid_argument("Thread pointer is null");
-
     std::unique_lock<std::mutex> lk(m_mutex);
+
+    // Under m_mutex: CreateThread() and ExitThread() set m_thread under it.
+    // Not created yet: reported as on the other ports.
+    if (!m_thread.has_value()) {
+        lk.unlock();
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // [BACK PRESSURE / DROP / FAULT / TIMEOUT LOGIC]
     if (MAX_QUEUE_SIZE > 0 && (m_highQueue.size() + m_normalQueue.size()) >= MAX_QUEUE_SIZE)
@@ -349,7 +373,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
     }
 
     // If using XALLOCATOR explicit operator new required. See xallocator.h.
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_DISPATCH_DELEGATE, msg);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
 #if defined(DMQ_DATABUS_TOOLS)
     threadMsg->SetEnqueueTime(dmq::HighResClock::now());
 #endif
@@ -391,50 +415,32 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 //----------------------------------------------------------------------------
 void StdlibThread::WatchdogCheckAll()
 {
-    const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());
-    // Report every expired thread to the watchdog hook, then fault once
+    // Report every expired thread to the watchdog hook under the lock, then
+    // fault once after releasing it (WatchdogHandler() logs)
     dmq::os::detail::WatchdogReport report;
-    StdlibThread* p = GetWatchdogHead();
-    while (p != nullptr)
     {
-        dmq::Duration stalledFor{};
-        if (p->WatchdogExpired(stalledFor))
-            report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
-        p = p->m_watchdogNext;
+        const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+        StdlibThread* p = GetWatchdogHead();
+        while (p != nullptr)
+        {
+            dmq::Duration stalledFor{};
+            if (p->m_watchdog.Expired(stalledFor))
+                report.Expired(*p, p->THREAD_NAME.c_str(), stalledFor);
+            p = p->m_watchdogNext;
+        }
     }
     report.Finish();
 }
 
 //----------------------------------------------------------------------------
-// WatchdogCheck
+// DisarmWatchdog
 //----------------------------------------------------------------------------
-bool StdlibThread::WatchdogExpired(dmq::Duration& stalledFor)
+void StdlibThread::DisarmWatchdog()
 {
-    if (m_startGate.IsHeld())
-        return false;     // held at its start gate by design, not hung
-
-    auto now = Timer::GetNow();
-    auto lastAlive = m_lastAliveTime.load();
-    auto watchdogTimeout = m_watchdogTimeout.load();
-
-    if (watchdogTimeout.count() > 0)
-    {
-        auto delta = now - lastAlive;
-        if (delta > watchdogTimeout)
-        {
-            stalledFor = std::chrono::duration_cast<dmq::Duration>(delta);
-            return true;
-        }
-    }
-    return false;
-}
-
-//----------------------------------------------------------------------------
-// ThreadCheck
-//----------------------------------------------------------------------------
-void StdlibThread::ThreadCheck()
-{
-    m_lastAliveTime.store(Timer::GetNow());
+    // Under the lock, so a WatchdogCheckAll() in progress never pairs the old
+    // heartbeat with a new timeout (a thread created again)
+    const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());
+    m_watchdog.Disarm();
 }
 
 //----------------------------------------------------------------------------
@@ -501,7 +507,6 @@ void StdlibThread::Process()
     if (m_startGate.Enabled())
     {
         const bool opened = m_startGate.Wait(m_exit);
-        m_lastAliveTime.store(Timer::GetNow());   // before Passed(): no stale watchdog read
         m_startGate.Passed();
         if (!opened)
         {
@@ -512,32 +517,33 @@ void StdlibThread::Process()
         }
     }
 
+    // The idle countdown and the watchdog start now: the start handler and the
+    // gate weren't quiet time, and aren't watched
+    idle.Reset();
+    m_watchdog.LoopStarted();
+
     while (!selfExit)
     {
-        dmq::Duration watchdogTimeout;
-        {
-            m_lastAliveTime.store(Timer::GetNow());
-            watchdogTimeout = m_watchdogTimeout.load();
-        }
+        m_watchdog.Beat();
 
         std::shared_ptr<ThreadMsg> msg;
         {
             std::unique_lock<std::mutex> lk(m_mutex);
 
             // Wait for message to be added to the queue.
-            // If watchdog active, use a finite timeout so we can periodically update
-            // m_lastAliveTime while idle. If an idle handler is set, wake no later
+            // If watchdog active, use a finite timeout so we can periodically refresh
+            // the watchdog heartbeat while idle. If an idle handler is set, wake no later
             // than when it is due. Otherwise, block forever.
             auto predicate = [this]() { return !(m_highQueue.empty() && m_normalQueue.empty()) || m_exit.load(); };
             // Wake up frequently to ensure heartbeat is updated while idle (negative = forever)
-            dmq::Duration waitTime = idle.WaitTime(watchdogTimeout.count() > 0 ? watchdogTimeout / dmq::WATCHDOG_HEARTBEAT_DIVISOR : dmq::Duration(-1));
-            if (waitTime >= dmq::Duration::zero())
+            const auto waitTime = idle.WaitTimeUs(m_watchdog.HeartbeatWait());
+            if (waitTime >= std::chrono::microseconds::zero())
                 m_cv.wait_for(lk, waitTime, predicate);
             else
                 m_cv.wait(lk, predicate);
 
-            // Always update alive time immediately after waking up
-            m_lastAliveTime.store(Timer::GetNow());
+            // Whatever runs next (a message, the idle handler) gets the full timeout
+            m_watchdog.Beat();
 
             // If empty and exit is true, we should exit.
             if ((m_highQueue.empty() && m_normalQueue.empty()))
@@ -574,7 +580,7 @@ void StdlibThread::Process()
 
         switch (msg->GetId())
         {
-            case MSG_DISPATCH_DELEGATE:
+            case ThreadMsg::DISPATCH_DELEGATE:
             {
 #if defined(DMQ_DATABUS_TOOLS)
                 // Update latency stats before invoking
@@ -644,9 +650,10 @@ void StdlibThread::Process()
                 break;
             }
 
-            case MSG_EXIT_THREAD:
+            case ThreadMsg::EXIT_THREAD:
             {
                 t_self_exit = nullptr;
+                m_watchdog.Beat();   // the exit handler (exitGuard) gets the full timeout
                 return;
             }
 
@@ -657,6 +664,10 @@ void StdlibThread::Process()
 
         // Any message restarts the idle countdown
         idle.Restart();
+        // The idle handler, if starved, gets the full timeout too. Without one
+        // the loop's top stamps next, before the wait: don't read the clock twice
+        if (idle.Enabled())
+            m_watchdog.Beat();
         // A queue that never empties mustn't starve the idle handler (a
         // self-exit from it ends the loop at while (!selfExit))
         if (!m_exit.load())

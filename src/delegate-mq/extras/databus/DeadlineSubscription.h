@@ -16,15 +16,17 @@
 /// **How it works:**
 /// A `Timer` is started at construction time. Every incoming message resets the
 /// timer. If the timer fires before the next message arrives, the `onMissed`
-/// callback is invoked. Both the data handler and the deadline callback are
+/// callback is invoked, and again every `deadline` for as long as the topic
+/// stays silent. Both the data handler and the deadline callback are
 /// dispatched to the same optional worker thread.
 ///
 /// **Lifetime:**
 /// The object is non-copyable and non-movable. All resources — the DataBus
 /// connection, the timer expiry connection, and the timer itself — are released
-/// automatically when the object is destroyed. Members are destroyed in reverse
-/// declaration order, so the DataBus connection disconnects before the timer is
-/// torn down.
+/// automatically when the object is destroyed: the DataBus connection first,
+/// then the timer is stopped before its expiry connection is removed (on bare
+/// metal with `Timer::ProcessTimers()` in an interrupt, `Timer.h` requires a
+/// timer stopped before its `OnExpired` subscribers change).
 ///
 /// When a `thread` argument is supplied, stop or join that thread before
 /// destroying this object. `ScopedConnection` prevents new callbacks from being
@@ -48,7 +50,7 @@
 ///
 /// **Usage:**
 /// @code
-/// dmq::DeadlineSubscription<SensorData> m_watch{
+/// dmq::databus::DeadlineSubscription<SensorData> m_watch{
 ///     "sensor/temp",
 ///     std::chrono::milliseconds(500),
 ///     [](const SensorData& d) { /* handle data */ },
@@ -91,12 +93,12 @@ public:
         dmq::IThread* thread = nullptr)
         : m_deadline(deadline)
     {
-        if constexpr (std::is_base_of_v<dmq::Delegate<void(const T&)>, std::decay_t<H>>)
+        if constexpr (detail::IsDelegateOf<void(const T&), H>)
             m_handler = std::forward<H>(handler);
         else
             m_handler = dmq::DelegateFunction<void(const T&)>(std::forward<H>(handler));
 
-        if constexpr (std::is_base_of_v<dmq::Delegate<void()>, std::decay_t<M>>)
+        if constexpr (detail::IsDelegateOf<void(), M>)
             m_onMissed = std::forward<M>(onMissed);
         else
             m_onMissed = dmq::DelegateFunction<void()>(std::forward<M>(onMissed));
@@ -124,7 +126,15 @@ public:
         m_conn = DataBus::Subscribe<T>(topic, dmq::MakeDelegate(this, &DeadlineSubscription::OnDataReceived), thread);
     }
 
-    ~DeadlineSubscription() = default;
+    /// The data connection first (no more timer resets), then the timer is
+    /// stopped before its expiry connection is removed: with
+    /// Timer::ProcessTimers() in an interrupt (bare metal), a running timer's
+    /// OnExpired list must not change (Timer.h)
+    ~DeadlineSubscription() {
+        m_conn.Disconnect();
+        m_timer.Stop();
+        m_timerConn.Disconnect();
+    }
 
     DeadlineSubscription(const DeadlineSubscription&) = delete;
     DeadlineSubscription& operator=(const DeadlineSubscription&) = delete;
@@ -141,10 +151,9 @@ private:
         m_onMissed();
     }
 
-    // Declaration order controls destruction order (reverse).
-    // m_conn disconnects first (no more timer resets via the data lambda),
-    // then m_timerConn disconnects (onMissed removed from timer signal),
-    // then m_timer destructs (removed from global timer list).
+    // The destructor disconnects m_conn, stops m_timer and disconnects
+    // m_timerConn in that order; m_timer then destructs (removed from the
+    // global timer list).
     dmq::Duration m_deadline;
     dmq::UnicastDelegate<void(const T&)> m_handler;
     dmq::UnicastDelegate<void()> m_onMissed;

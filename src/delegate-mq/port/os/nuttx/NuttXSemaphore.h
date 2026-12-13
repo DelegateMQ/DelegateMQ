@@ -28,9 +28,10 @@
 /// it seamlessly at the call site, since dmq::Duration is itself a
 /// std::chrono::duration specialization.
 ///
-/// @note sem_timedwait() takes an ABSOLUTE CLOCK_REALTIME deadline, not a
-/// relative duration -- this computes that deadline from clock_gettime()
-/// plus the caller's relative timeout, the standard POSIX idiom.
+/// @note A timed Wait() uses sem_clockwait() with an absolute
+/// CLOCK_MONOTONIC deadline (detail::NuttXSemWaitFor() in NuttXSemWait.h), not
+/// sem_timedwait()'s CLOCK_REALTIME one, so setting the wall clock doesn't
+/// stretch or cut a wait.
 
 #include <nuttx/arch.h>
 #include <nuttx/irq.h>
@@ -38,6 +39,8 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <time.h>
+#include <errno.h>
+#include "NuttXSemWait.h"
 #include <chrono>
 #include <cstdint>
 
@@ -71,26 +74,21 @@ namespace dmq::os {
         template<typename Rep, typename Period>
         bool Wait(const std::chrono::duration<Rep, Period>& timeout) {
             using DurationT = std::chrono::duration<Rep, Period>;
-            if (timeout == DurationT::max()) {
-                return sem_wait(&m_sem) == 0;
-            }
+            // Resumes after a signal (EINTR), which used to return false
+            if (timeout == (DurationT::max)())
+                return detail::NuttXSemWait(&m_sem);
 
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
-            ts.tv_sec += static_cast<time_t>(ns / 1000000000LL);
-            ts.tv_nsec += static_cast<long>(ns % 1000000000LL);
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_nsec -= 1000000000L;
-                ts.tv_sec += 1;
-            }
-            return sem_timedwait(&m_sem, &ts) == 0;
+            // On CLOCK_MONOTONIC (setting the wall clock doesn't stretch it),
+            // rounded up, in steps of NUTTX_MAX_WAIT_STEP_NS (NuttX turns the
+            // deadline back into 32-bit ticks without CONFIG_SYSTEM_TIME64),
+            // resuming after a signal. Zero or negative: one non-blocking try.
+            return detail::NuttXSemWaitFor(&m_sem, timeout) == 0;
         }
 
         /// Called to signal a semaphore.
         /// @return false if the count was already at max (unchanged). sem_t
         /// has no ceiling, so the check and the sem_post() run with
-        /// interrupts masked (up_irq_save(), as NuttXCriticalSection): no
+        /// interrupts masked (enter_critical_section(), as NuttXCriticalSection): no
         /// thread or ISR can signal in between, so the count never passes max.
         /// From a thread, the scheduler is locked too, so a waiter sem_post()
         /// wakes runs after interrupts are back on, not inside the masked span.
@@ -98,12 +96,14 @@ namespace dmq::os {
             const bool inIsr = up_interrupt_context();
             if (!inIsr)
                 sched_lock();
-            const irqstate_t flags = up_irq_save();
+            // enter_critical_section(), not up_irq_save(): under CONFIG_SMP it
+            // also holds the global lock, so another CPU can't signal in between
+            const irqstate_t flags = enter_critical_section();
             int val = 0;
             bool ok = false;
             if (!(sem_getvalue(&m_sem, &val) == 0 && val >= m_max))
                 ok = sem_post(&m_sem) == 0;
-            up_irq_restore(flags);
+            leave_critical_section(flags);
             if (!inIsr)
                 sched_unlock();
             return ok;

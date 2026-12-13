@@ -166,6 +166,22 @@ Embedded ports follow every rule: `port/transport/stm32-uart/`, `arm-lwip-*/`, `
 
 `tools/` (consoles, bridges, Wireshark dissector) is desktop-only and may use `std::` primitives. Code that must run on an MCU belongs in a port or `extras/`.
 
+## Doc Comments
+
+Doxygen style: `///` lines with `@` commands (`@brief`, `@param[in]`, `@return`, `@tparam`, `@note`), `///<` after a member. Not `/** */`, and not a plain `//` comment above a declaration it documents (Doxygen skips it). A plain `//` is for notes about the implementation.
+
+Every library header opens with this block after its include guard (`check_rules.py` rule `header-doc` checks the `@file` line):
+
+```cpp
+/// @file Name.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief What the header provides, in a sentence or two.
+```
+
+`@TODO` marks the places a port author fills in (`PORTING.md` tells them to search for it); leave those.
+
 ## Arduino Compatibility
 
 Arduino cores `#define` common names (`HIGH`, `LOW`, `INPUT`, `OUTPUT`, `abs`, `min`, `max`, `round`, ...). Don't use them as identifiers in public headers (hence `dmq::Priority::URGENT`, not `HIGH`). Check a new public name against `Arduino.h`.

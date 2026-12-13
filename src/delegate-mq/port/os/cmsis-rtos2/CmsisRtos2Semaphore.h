@@ -29,7 +29,8 @@
 /// std::chrono::duration specialization.
 ///
 /// @note osSemaphoreAcquire()'s timeout is in kernel ticks; Wait() converts
-/// with CmsisRtos2ToTicks() (CmsisRtos2Ticks.h), so any tick rate works.
+/// with detail::DurationToTicks() and waits in steps of
+/// CMSIS_RTOS2_MAX_TIMEOUT_TICKS (CmsisRtos2Ticks.h), so any tick rate works.
 
 #include "cmsis_os2.h"
 #include "CmsisRtos2Ticks.h"
@@ -60,12 +61,28 @@ namespace dmq::os {
         }
 
         /// Called to wait on a semaphore to be signaled.
-        /// @param[in] timeout - semaphore timeout
+        /// @param[in] timeout - semaphore timeout; duration::max() waits
+        /// forever. One longer than the kernel's longest finite wait
+        /// (dmq::WAIT_INFINITE at a fast tick) waits in steps, in full.
         /// @return Return true if semaphore signaled, false if timeout occurred.
         template<typename Rep, typename Period>
         bool Wait(const std::chrono::duration<Rep, Period>& timeout) {
             if (!m_id) return false;
-            return osSemaphoreAcquire(m_id, CmsisRtos2ToTicks(timeout)) == osOK;
+            if (timeout == (std::chrono::duration<Rep, Period>::max)())
+                return osSemaphoreAcquire(m_id, osWaitForever) == osOK;
+            // Zero or negative: one non-blocking try
+            uint64_t ticks = detail::DurationToTicks(timeout, CmsisRtos2TickFreq(), UINT64_MAX);
+            for (;;) {
+                const uint64_t step = ticks > CMSIS_RTOS2_MAX_TIMEOUT_TICKS ? CMSIS_RTOS2_MAX_TIMEOUT_TICKS : ticks;
+                const osStatus_t status = osSemaphoreAcquire(m_id, static_cast<uint32_t>(step));
+                // Only a timeout goes on to the next step (a zero-tick try
+                // that finds no token returns osErrorResource)
+                if (status != osErrorTimeout)
+                    return status == osOK;
+                ticks -= step;
+                if (ticks == 0)
+                    return false;
+            }
         }
 
         /// Called to signal a semaphore.

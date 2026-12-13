@@ -12,18 +12,19 @@
 
 Write a function call once, then choose where it runs: on the calling thread, on a worker thread, or on another processor over a link such as serial, Ethernet, Wi-Fi, CAN, SPI or shared memory. DelegateMQ does the queuing, argument copying and message packing in between, so callbacks, inter-thread messages and inter-processor communication share one type-safe API.
 
+- **Use only what you need.** Callbacks and signals alone, header-only, or add threads, timers, remote calls and publish/subscribe as the design grows.
+- **Built for MCUs.** Runs heap-free, without exceptions or dependencies. A complete Cortex-M0 app with delegates, signals and timers [measures](example/sample-projects/bare-metal/qemu/README.md#code-size) 21 KB flash and under 1 KB static RAM.
 - **Same call, any thread or CPU.** Move a handler to another thread or processor without touching the calling code.
-- **Less code.** One line per cross-thread or cross-processor call. Measured: the same app hand-coded took 2.4x the lines of code, and the ratio grows with each DelegateMQ feature used, such as heartbeats, multiple peers or error reporting.
-- **Embedded code on the PC.** Build and test most of a design on Windows or Linux, without hardware.
-- **Portable.** Bare metal to desktop, every major RTOS, any transport, any serializer.
-- **Built for MCUs.** Runs heap-free, without exceptions or dependencies. Under 20 KB flash and 1 KB RAM on a Cortex-M0.
+- **Less code.** One line per cross-thread or cross-processor call. [Measured](example/sample-projects/patterns/code-size/README.md): the same app hand-coded took 2.4x the lines of code.
+- **Portable, testable on a PC.** One API over threads, queues, locks and links, from bare metal to every major RTOS and the desktop, with any transport or serializer: build and test most of a design on Windows or Linux before the hardware exists.
 - **Works with coding agents.** Agents write code by the library's rules, and debug by watching the live system.
+- **AI peer-reviewed.** Rule checks on every edit, and two AI agents (e.g. Claude and Gemini) review each other's changes. See [Quality](docs/QUALITY.md).
 
-A C++17 library with a header-only core plus optional components: **delegates and signals** (sync, async, blocking or fire-and-forget), **remote calls (RPC)** between processes and processors, and **DataBus**, DDS-style publish/subscribe with quality-of-service options. Unit-tested, full source, MIT license.
+C++17, unit-tested, MIT license. Delegates and signals can be sync, async, blocking or fire-and-forget; publish/subscribe is the **DataBus**.
 
 ## A Quick Tour
 
-A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and invoked later. DelegateMQ lets you invoke it right here or on another thread without changing the calling code:
+The whole API in one example. A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and called later:
 
 ```cpp
 #include "delegate-mq/DelegateMQ.h"
@@ -77,14 +78,14 @@ int main()
 }
 ```
 
-The same call can run in four places. Only where the delegate is created changes:
+The same call can run in four places. Only how it is created changes:
 
 | The call runs... | Create it with |
 | :--- | :--- |
 | here, now | `MakeDelegate(&f)` |
 | on another thread | `MakeDelegate(&f, thread)` |
 | on another thread, waiting for the result | `MakeDelegate(&f, thread, timeout)` |
-| in another process or on another processor | `MakeDelegate(&f, id, channel)` |
+| in another process or on another processor | `RemoteChannel<Sig>(transport, serializer, id)` |
 
 For a one-page map of every class, port, tool, and configuration macro in the library, see the [**Library Reference**](docs/REFERENCE.md). To pick an OS port, transport, and serializer for your system, see [**Choosing a Configuration**](docs/CHOOSING.md).
 
@@ -96,20 +97,19 @@ What DelegateMQ adds over a callback, signal/slot, or messaging library:
 | --- | --- |
 | Targeted thread dispatch | Each handler names its thread; the library queues the call, so code always runs in the right thread context. |
 | Safe with object lifetimes | Bound through `std::shared_ptr`, an async call to an object destroyed in the meantime is skipped, never run through a dangling pointer. |
-| Interrupt to thread | An ISR posts a call that runs later on any thread: no heap, mutex or blocking in the ISR. |
 | Application owns every thread | The core library creates no hidden threads, so scheduling, stacks and watchdogs stay under your control. |
-| Portable worker threads | One `dmq::os::Thread` on every OS: priority queue, queue-full and shutdown policies, watchdog and hooks built in. |
 | Reliable delivery built in | Acknowledgments, retries, duplicate filtering and delivery-failure signals: the hardest parts of a link to get right by hand. See [Hand-Coded Infrastructure](docs/COMPARISON.md#hand-coded-infrastructure). |
-| Tested infrastructure | Unit and stress tests with sanitizers, every RTOS port, QEMU targets and real boards, on every change. See [Platform Support](#platform-support). |
 
 Typical uses:
 
-- Async callback between a subsystem and the UI
-- Blocking call into a worker thread with a timeout, returning its result
+- Async notifications between subsystems: sensor, control and comms tasks on an RTOS, or a backend and its UI
 - Handing interrupt data (button, DMA, CAN frame) to a worker thread
+- Blocking call into a worker thread with a timeout, returning its result
 - Thread-safe wrapper around a non-thread-safe library (database, HTTP client, file system)
 - Data distribution between threads and CPUs over Ethernet, serial, or both
-- C# or Python tools commanding and monitoring an embedded device
+- Messages between the two cores of a dual-core MCU over shared memory
+- Developing and testing firmware logic on a PC before the hardware is ready
+- C# or Python tools commanding and monitoring a networked device
 - Bridging device data to MQTT as JSON, for dashboards and IoT platforms
 
 # Getting Started
@@ -120,7 +120,7 @@ Build and run it in a few commands, on the desktop or on a microcontroller board
 
 ### Desktop (Windows, Linux)
 
-Clone and build the main delegate application. No third-party libraries needed.
+Clone and build the test app, which runs the unit tests and the samples in `example/sample-code`. No third-party libraries needed.
 
 ```shell
 git clone https://github.com/DelegateMQ/DelegateMQ.git
@@ -142,12 +142,12 @@ build\delegate_app\Debug\delegate_app.exe
 To build and run all the example projects as well, run `build_all.py` from the repository root. It fetches the third-party libraries into `external/`, builds them, then builds and runs every sample and reports pass/fail. Requires Python 3 and Git.
 
 ```shell
-python3 build_all.py            # --from N resumes at step N
+python3 build_all.py
 ```
 
 ### Microcontroller (PlatformIO)
 
-From the clone above, build the example sketch for a board, flash it and watch the serial output. For another board (ESP32, STM32, Raspberry Pi Pico), use its environment from the sketch's `platformio.ini`; `native` runs it on the desktop.
+With [PlatformIO](https://platformio.org/install) installed, from the clone above, build the example sketch for a board, flash it and watch the serial output. For another board (ESP32, STM32, Raspberry Pi Pico), use its environment from the sketch's `platformio.ini`; `native` runs it on the desktop.
 
 ```shell
 cd example/platformio/async-delegates
@@ -156,36 +156,46 @@ pio run -e esp32dev -t upload -t monitor
 
 ## Adding DelegateMQ to Your Project
 
-- **CMake:** `FetchContent` or `add_subdirectory()`, then `target_link_libraries(app PRIVATE DelegateMQ::DelegateMQ)`. Options such as `DMQ_THREAD` are set in CMake. See [With CMake](docs/BUILD.md#with-cmake).
-- **Without CMake (Keil, IAR, STM32CubeIDE, Makefiles):** add `src` to the include path (code includes `"delegate-mq/DelegateMQ.h"`), put your options in a `DelegateMQConfig.h`, and compile either `src/DelegateMQ.cpp` or every `.cpp` in `src/delegate-mq`. See [Without CMake](docs/BUILD.md#without-cmake).
-- **PlatformIO:** add `lib_deps = endurodave/DelegateMQ@^4.0.0`, enable C++17, and put `DelegateMQConfig.h` in `include/`. See [PlatformIO](example/platformio/PLATFORMIO.md).
+**What you have to configure:** nothing on Windows or Linux. On an MCU, one define for the OS port (`DMQ_THREAD_FREERTOS`, ...), plus a transport and serializer for remote calls. Every other `DMQ_*` option has a working default. MCU settings: [Embedded Build Profile](docs/CHOOSING.md#embedded-build-profile).
+
+| Build system | Add DelegateMQ | Options go in | Details |
+| :--- | :--- | :--- | :--- |
+| CMake | `FetchContent` or `add_subdirectory()`, link `DelegateMQ::DelegateMQ` | CMake variables | [With CMake](docs/BUILD.md#with-cmake) |
+| Keil, IAR, STM32CubeIDE, Makefiles | `src` on the include path, compile `src/DelegateMQ.cpp` | `DelegateMQConfig.h` | [Without CMake](docs/BUILD.md#without-cmake) |
+| PlatformIO | `lib_deps = endurodave/DelegateMQ@^4.0.0`, C++17 | `include/DelegateMQConfig.h` | [PlatformIO](example/platformio/PLATFORMIO.md) |
 
 ## Coding Agents
 
-- **Claude Code plugin:** `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ` adds a skill that applies the [Application Guide](docs/APP-GUIDE.md) rules when Claude writes code that uses DelegateMQ.
-- **Docs in one file:** [llms.txt](https://delegatemq.github.io/DelegateMQ/llms.txt) (index) and [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (full API and usage docs) for any agent or chat.
-- **Live debugging (MCP):** [dmq-mcp](tools/mcp/README.md) shows an agent DataBus traffic, node health, thread queues and logs from the running system, with a `diagnose` summary. Started with `--allow-commands`, it can also send commands through `MqttBridge` to reproduce a problem or check a fix.
-- **Changing the library:** [CLAUDE.md](CLAUDE.md) and the skills in `.claude/skills/` (other agents: [AGENTS.md](AGENTS.md)) hold the library rules; Claude Code loads them in a clone.
+- **Writing apps:** one skill, [`SKILL.md`](plugins/delegatemq/skills/delegatemq/SKILL.md), holds the [Application Guide](docs/APP-GUIDE.md) rules. Claude Code: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`. agy: copy the skill folder to `.agents/skills/`. Others (Codex, Cursor, Copilot, ...): point your `AGENTS.md` at it.
+- **Chat:** attach [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (all docs in one file).
+- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client.
+- **Changing the library:** [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md) and their skills load automatically in a clone ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
 
 # Overview
 
-DelegateMQ builds everything on one primitive, the delegate: the same delegate that fires a local callback can also dispatch onto a worker thread or a remote processor.
+Everything is built on one primitive, the delegate: the same delegate can run a local callback, a call on a worker thread, or a call on a remote processor.
 
-The OS, transport, and serializer sit behind small pure-virtual interfaces, so underlying technologies swap without changing application logic. DelegateMQ's implementations of those interfaces for each supported OS, transport and serializer form the **DelegateMQ Abstraction Layer** (`src/delegate-mq/port`); only the platform beneath it (OS kernels, network stacks, third-party libraries) is external:
+The OS, transport and serializer sit behind small interfaces, so any of them can change without touching application code. The implementations form the **DelegateMQ Abstraction Layer** (`src/delegate-mq/port`):
 
 <img src="docs/images/LayerDiagram.svg" alt="DelegateMQ Layer Diagram"><br>
 *DelegateMQ Layer Diagram*
 
 ## Delegates
 
-A synchronous delegate (`MakeDelegate(&f)`) calls its target right away, on the calling thread, and needs no OS. An asynchronous delegate runs the call on a thread you choose, with no locking or queue code of your own: fire-and-forget (`MakeDelegate(&f, thread)`, shown in the [Quick Tour](#a-quick-tour)), or blocking until the result comes back, with an optional timeout:
+- **Synchronous** `MakeDelegate(&f)`: runs now, on the calling thread. Needs no OS.
+- **Asynchronous** `MakeDelegate(&f, thread)`: queued to `thread`; the caller continues.
+- **Blocking** `MakeDelegate(&f, thread, timeout)`: queued to `thread`; the caller waits for the return value.
+
+The library does the queuing and argument copying; you write no locks or queues.
+
+A blocking call. On timeout it returns empty, and the call is skipped if it hasn't started:
 
 ```cpp
-// size_t MsgOut(const std::string&) runs on 'thread'; the caller waits up to 1 s for its result
+// size_t MsgOut(const std::string&) runs on 'thread'; the caller waits up to 1 s
 auto asyncWait = dmq::MakeDelegate(&MsgOut, thread, std::chrono::seconds(1));
-auto retVal = asyncWait.AsyncInvoke("Hello");
-if (retVal.has_value())   // completed within 1 second?
-    size_t size = retVal.value();   // MsgOut's return value
+auto retVal = asyncWait.AsyncInvoke("Hello");   // std::optional<size_t>: empty if it didn't complete
+if (retVal)
+    printf("MsgOut returned %zu\n", *retVal);
 ```
 
 ### Passing Arguments
@@ -206,7 +216,7 @@ The two kinds of asynchronous call treat arguments in opposite ways:
 
 Each argument gets its own rule, for any number and mix of arguments. By comparison, `std::thread` and `std::async` copy a pointer argument as just the pointer, so the new thread reads the caller's data, which may already be gone, and they can't run a call on a thread you choose. 
 
-Multiple asynchronous delegates can also be stored in a `dmq::MulticastDelegateSafe` container and invoked as a group — a common pattern for completion callbacks, where each registered callback executes on its own target thread:
+Multiple asynchronous delegates can also be stored in a `dmq::MulticastDelegateSafe` container and invoked as a group, each on its own target thread. For new code, prefer [`dmq::Signal`](#signal--slot): it is the same thread-safe multicast call, plus scoped connections. The multicast containers are the lower-level building block:
 
 ```cpp
 // Asynchronous Callback Pattern (broadcast to all registered callbacks)
@@ -273,7 +283,7 @@ Threads can also start together behind a [start gate](docs/PORTING.md#start-gate
 
 ## Signal / Slot
 
-`dmq::Signal<Sig>` is a thread-safe multicast signal. Emit it like a function call; each connected slot receives the call independently. DelegateMQ signals support both synchronous and asynchronous dispatch, meaning slots can be executed in the caller's context or automatically queued onto a target worker thread chosen at connect time. `Connect()` returns a `dmq::ScopedConnection` that auto-disconnects when it goes out of scope — no manual unsubscribe needed.
+`dmq::Signal<Sig>` is a thread-safe multicast call: emit it like a function, and every connected slot runs. Each slot runs on the calling thread or on its own thread, chosen at connect time. `Connect()` returns a `dmq::ScopedConnection` that disconnects when destroyed, so there is no manual unsubscribe.
 
 The signal is a plain class member (no `shared_ptr` or heap needed); the subscriber stores its connection:
 
@@ -298,7 +308,9 @@ private:
 
 ## Timers
 
-`dmq::util::Timer` provides periodic and one-shot callbacks. `OnExpired` is a `dmq::Signal`, so a slot connects the same way as above and can be dispatched onto any worker thread. 
+`dmq::util::Timer` provides periodic and one-shot callbacks. `OnExpired` is a `dmq::Signal`, so a slot connects the same way as above and can be dispatched onto any worker thread.
+
+Timers fire only when the application calls `Timer::ProcessTimers()`, since the library starts no timer thread of its own.
 
 ```cpp
 dmq::util::Timer heartbeat;
@@ -307,7 +319,7 @@ auto conn = heartbeat.OnExpired.Connect(dmq::MakeDelegate([] { /* ... */ }, thre
 heartbeat.Start(std::chrono::milliseconds(1000));          // periodic
 // heartbeat.Start(std::chrono::milliseconds(500), true);  // one-shot
 
-dmq::util::Timer::ProcessTimers();   // call periodically: main loop or RTOS task (an ISR only on bare metal)
+dmq::util::Timer::ProcessTimers();   // from a main loop or RTOS task (an ISR only on bare metal)
 ```
 
 For a timeout, retry or debounce, `dmq::util::OneShotTimer` does it in one member.
@@ -345,7 +357,7 @@ auto msg = dmq::xmake_shared<SensorMsg>();         // object and control block f
 
 `dmq::xset`, `dmq::xqueue`, and others are also available. 
 
-# DataBus (DDS Lite)
+## DataBus (DDS Lite)
 
 `dmq::databus::DataBus` is a type-safe, topic-based publish/subscribe system (similar to a lightweight DDS or MQTT) built on DelegateMQ delegates. It works across local threads and remote network nodes alike. Each subscriber specifies the thread that receives its data, so delivery always lands in the correct thread context with no manual queuing or synchronization.
 
@@ -361,9 +373,9 @@ qos.lastValueCache = true;   // a new subscriber gets the last published value i
 auto conn = dmq::databus::DataBus::Subscribe<int>("status", [](int s) { /* ... */ }, &workerThread, qos);
 ```
 
-# Remote Delegates
+## Remote Delegates
 
-Remote delegates send a function call to another process or processor. The call's arguments are serialized and sent over a transport, and the receiver's handler runs as an ordinary function call. Both sides share a message ID.
+A remote delegate (`dmq::RemoteChannel`) sends a function call to another process or processor. The call's arguments are serialized and sent over a transport, and the receiver's handler runs as an ordinary function call. Both sides share a message ID.
 
 ```cpp
 constexpr dmq::DelegateRemoteId TEMPERATURE_ID = 1;
@@ -373,14 +385,18 @@ void OnTemperature(float t) { std::cout << "Temp: " << t << "\n"; }
 // --- Receiver: bind a handler to the ID ---
 dmq::RemoteChannel<void(float)> rx(transport, serializer);
 rx.Bind(OnTemperature, TEMPERATURE_ID);
+
+dmq::rpc::RemoteDispatcher dispatcher;   // owns the receive thread
+dispatcher.Attach(transport, transport); // send and receive transport
 dispatcher.RegisterEndpoint(TEMPERATURE_ID, rx);
+dispatcher.Start();
 
 // --- Sender: invoke the channel ---
 dmq::RemoteChannel<void(float)> tx(transport, serializer, TEMPERATURE_ID);
 tx(25.5f);  // serialized, sent, and runs OnTemperature() on the receiver
 ```
 
-# Error Handling
+## Error Handling
 
 DelegateMQ separates **hard faults** (programming or capacity errors that must stop the system) from **recoverable errors** (runtime conditions the application can handle and continue).
 
@@ -461,7 +477,7 @@ Each platform below states how it has been verified. The OS port is selected wit
 | :--- | :--- | :--- | :--- |
 | Windows (MSVC) | `STDLIB`, `WIN32` | CI: build and unit tests. Test suite: every desktop sample, the `WIN32` port | [test/](test/main.cpp), [os/win32](example/sample-projects/os/win32/README.md) |
 | Linux (GCC, Clang) | `STDLIB`, `POSIX` | CI: build, unit tests, sanitizers, stress tests. Test suite: every desktop sample, the `POSIX` port, unit tests on big-endian s390x, 32-bit Arm and 64-bit Arm (AArch64) under QEMU | [test/](test/main.cpp), [os/posix](example/sample-projects/os/posix/README.md) |
-| FreeRTOS | `FREERTOS` | CI: Cortex-M4 compile. Test suite: POSIX and Win32 simulators; Cortex-M3 under QEMU with a hardware interrupt; ESP32 (dual-core Xtensa, ESP-IDF) under QEMU with a hardware interrupt. Boards: STM32F4 Discovery, NUCLEO-H755ZI-Q (both cores), ESP32-S3-DevKitC-1 (ESP-IDF, both cores) | [os/freertos](example/sample-projects/os/freertos/README.md), [os/freertos-bare-metal](example/sample-projects/os/freertos-bare-metal/README.md), [os/freertos-esp32](example/sample-projects/os/freertos-esp32/README.md), [boards/stm32-freertos](example/sample-projects/boards/stm32-freertos/README.md), [boards/stm32h755-nucleo](example/sample-projects/boards/stm32h755-nucleo/README.md), [boards/esp32s3-devkitc](example/sample-projects/boards/esp32s3-devkitc/README.md), [pumptron](example/pumptron/PUMPTRON.md), [cellutron](example/cellutron/CELLUTRON.md) |
+| FreeRTOS | `FREERTOS` | CI: Cortex-M4 compile. Test suite: POSIX and Win32 simulators; Cortex-M3 under QEMU with a hardware interrupt; ESP32 (dual-core Xtensa, ESP-IDF) under QEMU with a hardware interrupt. Boards: STM32F4 Discovery, NUCLEO-H755ZI-Q (both cores), ESP32-S3-DevKitC-1 (ESP-IDF, both cores) | [os/freertos](example/sample-projects/os/freertos/README.md), [boards](example/sample-projects/boards/README.md), [pumptron](example/pumptron/PUMPTRON.md), [more](example/sample-projects/README.md) |
 | ESP32, ESP32-C3, ESP32-S3, STM32F4 Discovery (Arduino) | `FREERTOS` | CI: PlatformIO build. Board: STM32F4 Discovery | [platformio](example/platformio/PLATFORMIO.md) |
 | ThreadX | `THREADX` | CI: Cortex-M4 compile. Test suite: Linux simulator, with NetX Duo networking | [os/threadx](example/sample-projects/os/threadx/README.md), [transport/netx-udp](example/sample-projects/transport/netx-udp/README.md) |
 | CMSIS-RTOS2 | `CMSIS_RTOS2` | CI: Cortex-M4 compile. Test suite: Zephyr `native_sim`; Cortex-M3 under QEMU with a hardware interrupt | [os/cmsis-rtos2](example/sample-projects/os/cmsis-rtos2/README.md) |
@@ -471,6 +487,8 @@ Each platform below states how it has been verified. The OS port is selected wit
 | Bare metal: Cortex-M, RISC-V | `NONE` | CI: Cortex-M0 compile (no atomics or `__cxa_guard_*`). Test suite: Cortex-M0, M3, M4, M33 and RISC-V (RV32) under QEMU, with hardware timer interrupts | [bare-metal/qemu](example/sample-projects/bare-metal/qemu/README.md) |
 | STM32 Nucleo, RP2040 (Arduino) | `NONE` (synchronous only) | CI: PlatformIO build | [platformio](example/platformio/PLATFORMIO.md) |
 | Desktop via PlatformIO | `STDLIB` | CI: PlatformIO build and run | [platformio](example/platformio/PLATFORMIO.md) |
+
+How far each transport has been exercised, on hardware, simulators and unit tests: [Transport Verification](src/delegate-mq/port/transport/README.md#transport-verification).
 
 ## Build Status
 
@@ -501,7 +519,10 @@ Any: point-to-point, star, mesh, broadcast/multicast, or broker-based. A topolog
 Yes, through a shared native core with C# and Python wrappers. See [Cross-Language Interop](docs/INTEROP.md).
 
 **Is DelegateMQ tested?**  
-Yes: unit and stress tests with sanitizers in CI on every push, RTOS simulators and QEMU targets with real hardware interrupts, and real boards. See [Platform Support](#platform-support) for how each platform is verified.
+Yes: unit and stress tests with sanitizers in CI on every push, RTOS simulators and QEMU targets with real hardware interrupts, and real boards. See [Platform Support](#platform-support) for how each platform is verified, and [Quality & Verification](docs/QUALITY.md) for the checks and reviews every change goes through.
+
+**Is it maintained?**  
+Yes. DelegateMQ grew out of more than two decades of delegate libraries by the same author, starting with C++03 (see [History](#history)), and this repository has been in active development since 2020. Releases are versioned with a [changelog](CHANGELOG.md), and CI runs on every push.
 
 **Can I use it with an AI coding agent?**  
 Yes, see [Coding Agents](#coding-agents).
@@ -511,26 +532,28 @@ Yes. DelegateMQ is MIT licensed: use, modify and ship it, closed source included
 
 # Documentation
 
-| Guide | Description | Key Focus |
-| :--- | :--- | :--- |
-| [**Library Reference**](docs/REFERENCE.md) | One-page map of every API, port, tool, and config macro | Whole-Library Index |
-| [**Tutorial**](docs/TUTORIAL.md) | Step-by-step system evolution | Adoption & Use Cases |
-| [**Application Guide**](docs/APP-GUIDE.md) | Rules for writing an app with DelegateMQ (also for coding agents) | Setup, Threads, Shutdown Order |
-| [**Choosing a Configuration**](docs/CHOOSING.md) | Which OS port, transport, serializer and topology for your system | Selection Tables |
-| [**Build**](docs/BUILD.md) | Build & configuration guide | CMake & Setup |
-| [**PlatformIO**](example/platformio/PLATFORMIO.md) | Arduino and PlatformIO boards | ESP32, STM32, Pico, Setup |
-| [**Signals**](docs/SIGNALS.md) | Decoupled event handling | Signal/Slot RAII |
-| [**DataBus**](docs/DATABUS.md) | Topic-based pub/sub middleware | DDS Lite & Networking |
-| [**Design Details**](docs/DETAILS.md) | Deep technical architecture | API Reference |
-| [**Porting Guide**](docs/PORTING.md) | OS & Hardware abstraction | Platform Support |
-| [**Interop**](docs/INTEROP.md) | Multi-language integration | C# & Python |
-| [**Tools**](tools/TOOLS.md) | Diagnostic TUI dashboards and integrations | Spy, Monitor, Wireshark, PlotJuggler |
-| [**Comparison**](docs/COMPARISON.md) | Middleware benchmarks | Tradeoff Analysis |
-| [**Safety Notes**](docs/SAFETY.md) | Informational MISRA-style self-assessment | Not a certified/compliant standard |
+| Guide | Description |
+| :--- | :--- |
+| [**Library Reference**](docs/REFERENCE.md) | One-page map of every API, port, tool, and config macro |
+| [**Tutorial**](docs/TUTORIAL.md) | Step-by-step system evolution |
+| [**Application Guide**](docs/APP-GUIDE.md) | Rules for writing an app with DelegateMQ (also for coding agents) |
+| [**Choosing a Configuration**](docs/CHOOSING.md) | Which OS port, transport, serializer and topology for your system |
+| [**Build**](docs/BUILD.md) | Build & configuration guide |
+| [**PlatformIO**](example/platformio/PLATFORMIO.md) | Arduino and PlatformIO boards: ESP32, STM32, Raspberry Pi Pico |
+| [**Signals**](docs/SIGNALS.md) | Decoupled event handling |
+| [**DataBus**](docs/DATABUS.md) | Topic-based pub/sub middleware |
+| [**Design Details**](docs/DETAILS.md) | Deep technical architecture |
+| [**Porting Guide**](docs/PORTING.md) | OS & Hardware abstraction |
+| [**Interop**](docs/INTEROP.md) | Calling DelegateMQ from C# and Python |
+| [**Wire Protocol**](docs/WIRE-PROTOCOL.md) | The bytes on the wire, for implementing a peer in another language |
+| [**Tools**](tools/TOOLS.md) | Diagnostic TUI dashboards and integrations |
+| [**Comparison**](docs/COMPARISON.md) | Trade-offs against Qt, Boost, DDS, gRPC, eRPC, QP and others |
+| [**Safety Notes**](docs/SAFETY.md) | Informational MISRA-style self-assessment, not a certification |
+| [**Quality & Verification**](docs/QUALITY.md) | Rules, automatic checks, tests and AI review, and how they apply to your own port |
 
-# Other Projects Using DelegateMQ
+# Projects Built on DelegateMQ
 
-Repositories built on DelegateMQ.
+Companion libraries from the DelegateMQ organization, each built on the library.
 
 | Project | Description |
 | :--- | :--- |

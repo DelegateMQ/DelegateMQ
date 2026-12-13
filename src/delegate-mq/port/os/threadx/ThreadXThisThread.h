@@ -19,34 +19,44 @@
 #include <tx_api.h>
 #include "ThreadXCriticalSection.h"
 #include "ThreadXClock.h"
+#include "ThreadXTicks.h"
 #include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
 namespace dmq::os {
 
-    /// @brief Key for RegistryCurrentThread: the calling thread's control block.
-    /// @TODO: Return 0 inside an ISR if your target can detect it (e.g. read IPSR on
-    /// ARM Cortex-M). tx_thread_identify() returns the interrupted thread there, so
-    /// dmq::ThisThread::GetCurrent() from an ISR returns that thread's IThread
-    /// instead of nullptr. See docs/PORTING.md, "Current Thread".
+    /// @brief Key for RegistryCurrentThread: the calling thread's control
+    /// block, or 0 in an ISR (and during tx_application_define()).
+    /// tx_thread_identify() returns the interrupted thread inside an ISR, so
+    /// dmq::ThisThread::GetCurrent() from an ISR returned that thread's
+    /// IThread instead of nullptr; the kernel's system state tells them apart
+    /// (detail::ThreadXSystemState(), on every ThreadX port). See
+    /// docs/PORTING.md, "Current Thread".
     inline uintptr_t ThreadXCurrentThreadKey() {
+        if (detail::ThreadXSystemState() != 0)
+            return 0;
         return reinterpret_cast<uintptr_t>(tx_thread_identify());
     }
 
     struct ThreadXThisThread : RegistryCurrentThread<ThreadXCurrentThreadKey, ThreadXCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            const auto count = ms.count();
-            if (count <= 0) {
-                tx_thread_sleep(0);
+            // Zero or negative: yield, as std::this_thread::sleep_for() may
+            if (d <= std::chrono::duration<Rep, Period>::zero()) {
+                tx_thread_relinquish();
                 return;
             }
-            // Round up so a sub-tick sleep still yields the CPU for at least
-            // one tick rather than returning immediately.
-            ULONG ticks = static_cast<ULONG>((static_cast<uint64_t>(count) * TX_TIMER_TICKS_PER_SECOND) / 1000u);
-            if (ticks == 0) ticks = 1;
-            tx_thread_sleep(ticks);
+            // Rounded up to whole ticks, from microseconds: a sub-tick or
+            // sub-millisecond sleep still waits a tick (this rounded down
+            // before: 15 ms at 100 Hz slept 10). A wait too long for a
+            // ULONG goes in steps.
+            uint64_t ticks = detail::DurationToTicks(d, TX_TIMER_TICKS_PER_SECOND, UINT64_MAX);
+            constexpr uint64_t MAX_STEP = 0x7FFFFFFFu;
+            while (ticks > 0) {
+                const uint64_t step = ticks > MAX_STEP ? MAX_STEP : ticks;
+                tx_thread_sleep(static_cast<ULONG>(step));
+                ticks -= step;
+            }
         }
 
         /// @brief Sleep until dmq::Clock reaches t; returns at once if it

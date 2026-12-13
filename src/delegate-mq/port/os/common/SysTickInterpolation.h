@@ -60,6 +60,11 @@ namespace dmq::os::detail {
             // the counter again (it may have been read before the wrap)
             val = SysTickReg(SYST_CVR) & 0x00FFFFFFu;
             us = ((ticks + 1u) * 1000000u) / ticksPerSecond;
+            // Still 0: the counter hasn't reloaded yet (it stays 0 for one
+            // SysTick clock after the wrap). The new tick has just begun, so
+            // none of it has passed; load - 0 would add a second whole tick.
+            if (val == 0)
+                val = load;
         }
         if (val > load)
             val = load;     // reload changed under us: treat as the tick's start

@@ -1,10 +1,10 @@
 #ifndef DMQ_MAKE_TUPLE_HEAP_H
 #define DMQ_MAKE_TUPLE_HEAP_H
 
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, Aug 2020.
-
-/// @file
+/// @file make_tuple_heap.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, Aug 2020.
+///
 /// @brief Helpers for storing the arguments of a non-blocking async call.
 ///
 /// @details `DelegateAsyncMsg` (`DelegateAsync.h`) builds its `std::tuple<Args...>` of

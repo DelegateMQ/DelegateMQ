@@ -45,6 +45,20 @@ struct ThreadLocalCurrentThread
     /// @return the IThread whose worker is the calling thread, or nullptr.
     static dmq::IThread* GetCurrent() noexcept { return Slot(); }
 
+    /// @brief Refresh the calling thread's watchdog heartbeat: calls
+    /// IThread::ThreadCheck() on GetCurrent(), or does nothing when the caller
+    /// isn't an IThread worker. For code that runs on a watched thread but
+    /// doesn't know its Thread, such as a loop that blocks in a socket read.
+    /// @tparam T leave the default: a template so IThread, only declared
+    /// here, is complete where the call is compiled.
+    template<typename T = dmq::IThread>
+    static void ThreadCheck()
+    {
+        T* thread = GetCurrent();
+        if (thread != nullptr)
+            thread->ThreadCheck();
+    }
+
 private:
     friend class dmq::CurrentThreadScope;
 
@@ -97,6 +111,20 @@ public:
             return nullptr;
         Slot* slot = Find(key);
         return slot ? slot->thread : nullptr;
+    }
+
+    /// @brief Refresh the calling thread's watchdog heartbeat: calls
+    /// IThread::ThreadCheck() on GetCurrent(), or does nothing when the caller
+    /// isn't an IThread worker. For code that runs on a watched thread but
+    /// doesn't know its Thread, such as a loop that blocks in a socket read.
+    /// @tparam T leave the default: a template so IThread, only declared
+    /// here, is complete where the call is compiled.
+    template<typename T = dmq::IThread>
+    static void ThreadCheck()
+    {
+        T* thread = GetCurrent();
+        if (thread != nullptr)
+            thread->ThreadCheck();
     }
 
 private:
@@ -176,6 +204,9 @@ struct NoCurrentThread
 
     /// @return always nullptr.
     static dmq::IThread* GetCurrent() noexcept { return nullptr; }
+
+    /// @brief Does nothing: no threads, so no watchdog.
+    static void ThreadCheck() noexcept {}
 
 private:
     friend class dmq::CurrentThreadScope;

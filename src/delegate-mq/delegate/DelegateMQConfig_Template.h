@@ -81,10 +81,14 @@
 /// this: HighResClock then has tick resolution. See SysTickInterpolation.h.
 // #define DMQ_NO_SYSTICK_INTERPOLATION
 
-/// Default dmq::os::Thread priority on the RTOS ports whose default is a plain
-/// number. SetThreadPriority() overrides it per thread. ThreadX: 0 is highest.
-/// Zephyr: passed to K_PRIO_PREEMPT(). NuttX: SCHED_FIFO priority. (FreeRTOS and
-/// CMSIS-RTOS2 derive their defaults from configMAX_PRIORITIES / osPriorityNormal.)
+/// Default dmq::os::Thread priority on the RTOS ports. SetThreadPriority()
+/// overrides it per thread. FreeRTOS: 0 to configMAX_PRIORITIES - 1, higher is
+/// more urgent; -1 (the default) is configMAX_PRIORITIES - 2, near the top
+/// (23 on ESP-IDF, level with its WiFi task). CMSIS-RTOS2: an osPriority_t
+/// value, 24 is osPriorityNormal. ThreadX: 0 is highest. Zephyr: passed to
+/// K_PRIO_PREEMPT(). NuttX: SCHED_FIFO priority.
+#define DMQ_FREERTOS_THREAD_PRIORITY    -1
+#define DMQ_CMSIS_RTOS2_THREAD_PRIORITY 24
 #define DMQ_THREADX_THREAD_PRIORITY     10
 #define DMQ_ZEPHYR_THREAD_PRIORITY      5
 #define DMQ_NUTTX_THREAD_PRIORITY       100
@@ -150,21 +154,32 @@
 /// only if xallocator faults at runtime.
 #define DMQ_XALLOCATOR_MAX_ALLOCATORS   15
 
-/// Max number of threads that can be registered with the watchdog.
-#define DMQ_MAX_WATCHDOG_THREADS        16
+/// Max number of threads dmq::util::ThreadMonitor tracks (not a watchdog
+/// limit: every Thread's watchdog works without it).
+#define DMQ_MAX_MONITOR_THREADS         16
 
 /// A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog
 /// timeout divided by this: an idle thread refreshes its heartbeat this many
 /// times per timeout. Higher is more margin, more wakeups. At least 2.
 #define DMQ_WATCHDOG_HEARTBEAT_DIVISOR  4
 
+/// The tick the desktop ports (stdlib, Win32, POSIX, Qt) use for the shortest
+/// watchdog timeout: CreateThread() faults on one under
+/// DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 ticks (96 ms by default). A desktop OS
+/// wait can last a Windows timer period (15.6 ms), and a thread can be
+/// scheduled late by other processes. RTOS ports use their kernel tick.
+#define DMQ_WATCHDOG_DESKTOP_TICK_MS    16
+
 /// Max threads registered for dmq::ThisThread::GetCurrent() at once on RTOS ports
 /// (one per running dmq::os::Thread or custom IThread worker). Exceeding it faults.
 /// Unused on desktop ports, which use thread_local storage.
 #define DMQ_MAX_CURRENT_THREADS         16
 
-/// Duplicate-detection ring buffer depth per remote Participant.
-/// Larger values catch more out-of-order duplicates; reduce on RAM-constrained targets.
+/// Duplicate-detection ring buffer depth per remote Participant, per sender and
+/// remote ID. A retry is caught only if fewer than this many newer messages on
+/// that ID arrived since the original: keep it >= msg/s per reliable ID x the
+/// ACK timeout (default 8: ~4 msg/s at a 2 s timeout). Reduce on RAM-constrained
+/// targets with slow topics.
 #define DMQ_SEQ_HISTORY_SIZE            8
 
 /// How long (ms) a received sequence number counts toward duplicate detection.
@@ -193,6 +208,16 @@
 
 /// Interval (ms) between TransportMonitor::Process() sweeps in NetworkNode.
 #define DMQ_NETWORK_NODE_MONITOR_PERIOD_MS  100
+
+/// Default NetworkNode::Start() receive-thread watchdog timeout (ms); 0 = none.
+#define DMQ_NETWORK_NODE_WATCHDOG_MS        30000
+
+/// Default NetworkNode::Start() receive poll interval (ms).
+#define DMQ_NETWORK_NODE_TICK_PERIOD_MS     10
+
+/// NetworkNode receive thread's message queue capacity. A full queue faults
+/// (FullPolicy::FAULT).
+#define DMQ_NETWORK_NODE_QUEUE_SIZE         100
 
 /// Default interval (ms) between TransportMonitor::Process() and ServiceLink
 /// timeout sweeps in LinkNode (overridable per Start() call).
@@ -223,6 +248,10 @@
 /// dropped (counted, reported by NodeReporter::OnDropped). Override per
 /// instance via NodeReporter's constructor.
 #define DMQ_NODE_REPORTER_QUEUE_SIZE      16
+
+/// Signal connections NodeReporter::Watch() can hold: a NetworkNode takes 4,
+/// a TransportMonitor 3, a RetryMonitor 1. Exceeding it faults.
+#define DMQ_NODE_REPORTER_MAX_WATCHES     16
 
 /// Default NodeReporter heartbeat period (ms): how often a node sends its
 /// heartbeat and health counters to dmq-monitor. Override per instance via

@@ -1084,6 +1084,166 @@ static void Watchdog_ReportPassesThreadAndStall()
     DMQ_ASSERT_TRUE(s_watchdogHookStalled == dmq::Duration(std::chrono::milliseconds(250)));
     std::cout << "Watchdog_ReportPassesThreadAndStall() complete!" << std::endl;
 }
+
+// detail::WatchdogTimeoutMs(): CreateThread()'s timeout check and conversion.
+// The faults (negative, too long, under DIVISOR + 2 ticks) end the process, so
+// only the accepted values are checked here.
+static void Watchdog_TimeoutConversion()
+{
+    using dmq::os::detail::WatchdogTimeoutMs;
+    const std::chrono::microseconds tick1ms(1000);
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(std::nullopt, tick1ms) == 0);
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(dmq::Duration::zero(), tick1ms) == 0);
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(std::chrono::milliseconds(100), tick1ms) == 100);
+    // Rounded up, never to a shorter timeout
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(std::chrono::microseconds(100001), tick1ms) == 101);
+    // The shortest one allowed: DIVISOR + 2 ticks
+    const auto shortest = tick1ms * (dmq::WATCHDOG_HEARTBEAT_DIVISOR + 2);
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(std::chrono::duration_cast<dmq::Duration>(shortest), tick1ms)
+        == static_cast<uint32_t>(dmq::WATCHDOG_HEARTBEAT_DIVISOR + 2));
+    // A 100 Hz kernel tick: 60 ms is the shortest with the default divisor of 4
+    const std::chrono::microseconds tick10ms(10000);
+    const auto shortest10 = tick10ms * (dmq::WATCHDOG_HEARTBEAT_DIVISOR + 2);
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(std::chrono::duration_cast<dmq::Duration>(shortest10), tick10ms)
+        == static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(shortest10).count()));
+    // The longest one (about 12.4 days)
+    DMQ_ASSERT_TRUE(WatchdogTimeoutMs(std::chrono::milliseconds(dmq::os::WATCHDOG_MAX_TIMEOUT_MS), tick1ms)
+        == dmq::os::WATCHDOG_MAX_TIMEOUT_MS);
+    std::cout << "Watchdog_TimeoutConversion() complete!" << std::endl;
+}
+
+// detail::ThreadWatchdog on its own: armed, watched from LoopStarted(), expired
+// once the heartbeat is older than the timeout, alive again after Beat().
+static void Watchdog_StateMachine()
+{
+    dmq::os::detail::ThreadWatchdog wd;
+    dmq::Duration stalled{};
+    DMQ_ASSERT_TRUE(!wd.IsArmed());
+    DMQ_ASSERT_TRUE(wd.HeartbeatWait() < std::chrono::microseconds::zero());
+    wd.LoopStarted();                       // no timeout: never watched
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+
+    wd.Arm(20);
+    DMQ_ASSERT_TRUE(wd.IsArmed());
+    // timeout / divisor, rounded up
+    const int64_t d = static_cast<int64_t>(dmq::WATCHDOG_HEARTBEAT_DIVISOR);
+    DMQ_ASSERT_TRUE(wd.HeartbeatWait() == std::chrono::microseconds((20000 + d - 1) / d));
+
+    // Armed but the loop hasn't started (start handler, start gate): not watched
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+
+    wd.LoopStarted();
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    DMQ_ASSERT_TRUE(wd.Expired(stalled));
+    DMQ_ASSERT_TRUE(stalled > dmq::Duration(std::chrono::milliseconds(20)));
+
+    wd.Beat();
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+
+    // Re-armed (a thread created again): not watched until its loop starts,
+    // whatever the old heartbeat was
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    wd.Arm(20);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+
+    wd.LoopStarted();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    wd.Disarm();
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+    DMQ_ASSERT_TRUE(!wd.IsArmed());
+    wd.Beat();                              // disarmed: no effect
+    DMQ_ASSERT_TRUE(!wd.Expired(stalled));
+    std::cout << "Watchdog_StateMachine() complete!" << std::endl;
+}
+
+// A start handler longer than the watchdog timeout isn't reported: watching
+// starts with the loop. CreateThread() waits for the start handler, so the
+// checks run on another thread meanwhile.
+static void Watchdog_SlowStartHandlerNotReported()
+{
+    Thread thread("WatchdogSlowStartThread");
+    thread.SetStartHandler(dmq::MakeDelegate(std::function<void()>([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    })));
+    auto checks = std::async(std::launch::async, []() { WatchdogCheckFor(500); });
+    thread.CreateThread(std::chrono::milliseconds(100));
+    checks.get();
+    thread.ExitThread();
+    std::cout << "Watchdog_SlowStartHandlerNotReported() complete!" << std::endl;
+}
+
+// A handler that runs for most of the timeout, right after an idle wait, isn't
+// reported: the loop refreshes the heartbeat when it wakes, so the handler gets
+// the full timeout, not what was left of the last idle wait.
+static void Watchdog_HandlerAfterIdleGetsFullTimeout()
+{
+    Thread thread("WatchdogAfterIdleThread");
+    thread.CreateThread(std::chrono::milliseconds(250));
+    std::atomic<bool> done{false};
+    auto checks = std::async(std::launch::async, [&done]() {
+        while (!done.load())
+        {
+            Thread::WatchdogCheckAll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+    for (int i = 0; i < 4; ++i)
+    {
+        // Idle for a part of a heartbeat wait, then 210 ms of work: without the
+        // beat after the wait, a handler started up to 62 ms after the last idle
+        // beat had only 188 ms, so this fails if that beat is missing
+        std::this_thread::sleep_for(std::chrono::milliseconds(30 + 10 * i));
+        MakeDelegate(std::function<void()>([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(210));
+        }), thread, TEST_TIMEOUT)();
+    }
+    done.store(true);
+    checks.get();
+    thread.ExitThread();
+    std::cout << "Watchdog_HandlerAfterIdleGetsFullTimeout() complete!" << std::endl;
+}
+
+// dmq::ThisThread::ThreadCheck(): refreshes the calling thread's watchdog from
+// code that doesn't know its Thread, so a handler longer than the timeout that
+// calls it isn't reported. Off an IThread worker it does nothing.
+struct ThreadCheckCounter : public dmq::IThread
+{
+    int checks = 0;
+    bool DispatchDelegate(std::shared_ptr<dmq::DelegateMsg>) override { return false; }
+    bool IsCurrentThread() override { return true; }
+    void ThreadCheck() override { checks++; }
+};
+
+static void Watchdog_ThisThreadThreadCheck()
+{
+    dmq::ThisThread::ThreadCheck();         // main(): no IThread, nothing happens
+    ThreadCheckCounter counter;
+    {
+        CurrentThreadScope scope(&counter);
+        dmq::ThisThread::ThreadCheck();
+        dmq::ThisThread::ThreadCheck();
+    }
+    dmq::ThisThread::ThreadCheck();
+    DMQ_ASSERT_TRUE(counter.checks == 2);
+
+    Thread thread("WatchdogThisThreadCheck");
+    thread.CreateThread(std::chrono::milliseconds(100));
+    auto checks = std::async(std::launch::async, []() { WatchdogCheckFor(500); });
+    MakeDelegate(std::function<void()>([]() {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+        while (std::chrono::steady_clock::now() < end)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            dmq::ThisThread::ThreadCheck();
+        }
+    }), thread, TEST_TIMEOUT)();
+    checks.get();
+    thread.ExitThread();
+    std::cout << "Watchdog_ThisThreadThreadCheck() complete!" << std::endl;
+}
 #endif // StartGate ports
 
 // The fault hook (dmq::util::SetFaultHook()). FaultHandler() itself ends the
@@ -1292,6 +1452,11 @@ void DelegateThreadsTests()
     Watchdog_RecreatedWithoutTimeoutNotReported();
     Watchdog_HookNotCalledForLiveThreads();
     Watchdog_ReportPassesThreadAndStall();
+    Watchdog_TimeoutConversion();
+    Watchdog_StateMachine();
+    Watchdog_SlowStartHandlerNotReported();
+    Watchdog_HandlerAfterIdleGetsFullTimeout();
+    Watchdog_ThisThreadThreadCheck();
 #endif
     FaultHook_CalledOnceWithFileAndLine();
 #if (defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_POSIX)) && (defined(_WIN32) || defined(__linux__))

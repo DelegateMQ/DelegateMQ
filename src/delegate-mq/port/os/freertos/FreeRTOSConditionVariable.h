@@ -1,8 +1,15 @@
 #ifndef FREERTOS_CONDITION_VARIABLE_H
 #define FREERTOS_CONDITION_VARIABLE_H
 
+/// @file FreeRTOSConditionVariable.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::ConditionVariable for FreeRTOS, over a binary semaphore, with ISR-safe notify.
+
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
+#include "FreeRTOSTicks.h"
 #include <chrono>
 
 namespace dmq::os {
@@ -47,7 +54,7 @@ namespace dmq::os {
         {
             if (!m_sem) return;
 
-#if defined(_WIN32) || defined(WIN32) || defined(__linux__)
+#if defined(DMQ_FREERTOS_SIMULATOR)
             // Simulator Ports (Windows/Linux): 
             // "Interrupts" are simulated. The hardware ISR check 
             // often does not exist. Standard API is safe here.
@@ -78,8 +85,10 @@ namespace dmq::os {
                     lock.unlock();
 
                 // Wait indefinitely
-                BaseType_t ret = xSemaphoreTake(m_sem, portMAX_DELAY);
+                const BaseType_t ret = FreeRTOSWaitForever(
+                    [this](TickType_t t) { return xSemaphoreTake(m_sem, t); });
                 DMQ_ASSERT_TRUE(ret == pdTRUE);
+                (void)ret;
 
                 if (!lock.owns_lock())
                     lock.lock();
@@ -91,7 +100,15 @@ namespace dmq::os {
         template <typename Lock, typename Predicate>
         bool wait_for(Lock& lock, std::chrono::milliseconds timeout, Predicate pred)
         {
-            const TickType_t timeoutTicks = pdMS_TO_TICKS(timeout.count());
+            // max() is forever: the elapsed-time arithmetic below would turn
+            // portMAX_DELAY into a finite wait after the first tick
+            if (timeout == (std::chrono::milliseconds::max)()) {
+                wait(lock, pred);
+                return true;
+            }
+            // Rounded up; negative is 0 (pdMS_TO_TICKS() of a negative count
+            // wrapped to a huge wait)
+            const TickType_t timeoutTicks = FreeRTOSToTicks(timeout);
             const TickType_t start = xTaskGetTickCount();
 
             while (!pred())

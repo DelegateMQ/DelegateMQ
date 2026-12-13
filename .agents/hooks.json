@@ -1,0 +1,16 @@
+{
+  "edit-checks": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../scripts/agent_check.py --agy || python3 ../scripts/agent_check.py --agy",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

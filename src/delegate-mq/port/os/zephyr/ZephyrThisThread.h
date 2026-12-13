@@ -19,6 +19,7 @@
 #include <zephyr/kernel.h>
 #include "ZephyrCriticalSection.h"
 #include "ZephyrClock.h"
+#include "ZephyrTicks.h"
 #include "delegate-mq/port/os/common/CurrentThreadStorage.h"
 #include <chrono>
 
@@ -34,8 +35,19 @@ namespace dmq::os {
     struct ZephyrThisThread : RegistryCurrentThread<ZephyrCurrentThreadKey, ZephyrCriticalSection> {
         template<typename Rep, typename Period>
         static void sleep_for(std::chrono::duration<Rep, Period> d) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(d);
-            k_sleep(K_MSEC(ms.count()));
+            // Zero or negative: yield, as std::this_thread::sleep_for() may
+            if (d <= std::chrono::duration<Rep, Period>::zero()) {
+                k_yield();
+                return;
+            }
+            // Rounded up, in ticks (K_MSEC() truncated a sub-millisecond sleep
+            // to none). A wait longer than k_ticks_t holds goes in steps.
+            uint64_t ticks = detail::DurationToTicks(d, CONFIG_SYS_CLOCK_TICKS_PER_SEC, UINT64_MAX);
+            while (ticks > 0) {
+                const uint64_t step = ticks > ZEPHYR_MAX_TIMEOUT_TICKS ? ZEPHYR_MAX_TIMEOUT_TICKS : ticks;
+                k_sleep(K_TICKS(static_cast<k_ticks_t>(step)));
+                ticks -= step;
+            }
         }
 
         /// @brief Sleep until dmq::Clock (k_uptime_get()) reaches t; returns at
@@ -53,10 +65,10 @@ namespace dmq::os {
 #if defined(CONFIG_TIMEOUT_64BIT)
                 k_sleep(K_TIMEOUT_ABS_MS(target));
 #else
-                // K_MSEC() takes 32 bits: a longer wait goes in steps
-                constexpr int64_t MAX_STEP = 0x7FFFFFFF;
-                const int64_t left = target - now;
-                k_sleep(K_MSEC(static_cast<int32_t>(left > MAX_STEP ? MAX_STEP : left)));
+                // A relative sleep for the time left, saturated at the longest
+                // 32-bit timeout in ticks (a cap in milliseconds overflowed
+                // above 1 kHz): the loop sleeps again for the rest
+                k_sleep(ZephyrToTimeout(std::chrono::milliseconds(target - now)));
 #endif
             }
         }

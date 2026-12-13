@@ -1,6 +1,13 @@
 #ifndef THREAD_MONITOR_H
 #define THREAD_MONITOR_H
 
+/// @file ThreadMonitor.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief ThreadMonitor: publishes each thread's queue depth, dispatch latency and stack use on the
+/// DataBus (DMQ_DATABUS_TOOLS).
+
 #include "delegate-mq/DelegateMQ.h"
 
 // ThreadMonitor publishes per-thread stats gathered by Thread::SnapshotStats(),
@@ -67,7 +74,7 @@ private:
 
     void MonitorLoop();
 
-    std::array<dmq::os::Thread*, dmq::MAX_WATCHDOG_THREADS> m_threads{};
+    std::array<dmq::os::Thread*, dmq::MAX_MONITOR_THREADS> m_threads{};
     size_t m_threadCount = 0;
     dmq::Mutex m_mutex;
     std::optional<dmq::os::Thread> m_monitorThread;

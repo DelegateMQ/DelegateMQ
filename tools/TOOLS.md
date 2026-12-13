@@ -374,7 +374,7 @@ dmq::util::ThreadMonitor::Register(networkNode.GetThread());
 dmq::util::ThreadMonitor::Enable();
 ```
 
-- **Its own thread**, like `SpyReporter`: the queue (heartbeat ticks, thread statistics) drops when full, a failed send is dropped too, and every drop is counted (`GetDropped()`) and reported (`OnDropped`). Queue size `DMQ_NODE_REPORTER_QUEUE_SIZE` (default 16), heartbeat `DMQ_NODE_REPORTER_HEARTBEAT_MS` (default 1000) or `Start()`'s arguments; optional watchdog in `Start()`.
+- **Its own thread**, like `SpyReporter`: the queue (heartbeat ticks, thread statistics) drops when full, a failed send is dropped too, and every drop is counted (`GetDropped()`) and reported (`OnDropped`). Queue size `DMQ_NODE_REPORTER_QUEUE_SIZE` (default 16), heartbeat `DMQ_NODE_REPORTER_HEARTBEAT_MS` (default 1000) or `Start()`'s arguments; optional watchdog in `Start()`. `Watch()` holds up to `DMQ_NODE_REPORTER_MAX_WATCHES` (default 16) signal connections: 4 per `NetworkNode`, 3 per `TransportMonitor`, 1 per `RetryMonitor`.
 - **The message count and topics** are counted on the publishing thread (a counter and a set lookup under a mutex), through `DataBus::Monitor()`.
 - **Timers:** the heartbeat is a `dmq::util::Timer`, so the target must call `Timer::ProcessTimers()`.
 - **Cost on an ESP32-S3:** about 32 KB of flash and 6 KB of static RAM, with `ThreadMonitor` and `DMQ_DATABUS_TOOLS`. See [Pumptron's ESP32-S3 controller](../example/pumptron/PUMPTRON.md#esp32-s3-firmware).

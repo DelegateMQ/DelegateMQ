@@ -10,16 +10,15 @@
 /// @details
 /// pthread_mutex_lock() is a priority-inheritance-aware, thread-only
 /// primitive on NuttX, like every other RTOS mutex in this library -- it
-/// cannot be used from ISR context. This type uses up_irq_save()/
-/// up_irq_restore(flags) instead: NuttX's own architecture-portable
-/// interrupt-masking primitive (declared in <nuttx/irq.h>), implemented on
-/// every supported CPU architecture and used throughout NuttX's own kernel
-/// for exactly this purpose -- protecting something tiny that both ISR and
-/// thread code touch. This is the same save/disable/restore technique
-/// ThreadXCriticalSection and ZephyrCriticalSection use, just NuttX's own
-/// primitive instead of a vendor CMSIS-Core intrinsic.
+/// cannot be used from ISR context. This type uses enter_critical_section()/
+/// leave_critical_section(flags) instead (declared in <nuttx/irq.h>): the
+/// kernel's own lock for something tiny that both ISR and thread code touch.
+/// Without CONFIG_SMP it is up_irq_save()/up_irq_restore(), interrupt
+/// masking on the one CPU. Under CONFIG_SMP it also takes the global
+/// spinlock, so code on another CPU is excluded too (up_irq_save() alone
+/// masks only the calling CPU). It nests on the same CPU.
 ///
-/// @warning up_irq_save()/up_irq_restore() are only reachable from
+/// @warning enter_critical_section() is only reachable from
 /// application code in a NuttX FLAT build (the default for most boards,
 /// where apps and the kernel share one address space). In a PROTECTED or
 /// KERNEL build, application code runs in unprivileged userspace with no
@@ -60,11 +59,14 @@ namespace dmq::os {
         NuttXCriticalSection() = default;
 
         void lock() {
-            m_flags = up_irq_save();
+            // Saved to the member only once held: an ISR taking the same
+            // instance in between can't overwrite the state this restores
+            const irqstate_t flags = enter_critical_section();
+            m_flags = flags;
         }
 
         void unlock() {
-            up_irq_restore(m_flags);
+            leave_critical_section(m_flags);
         }
 
         // No try_lock(): interrupt masking cannot fail to "acquire", so a

@@ -236,6 +236,8 @@ seq = bus.send(COMMAND_ID, [250])   # matches the seq in status callbacks
 
 If you are implementing a custom transport or a new language wrapper without using the `DmqInterop` DLL, you must adhere to the standard DelegateMQ wire protocol.
 
+The full specification, with framing for each transport type, reliability rules, payload encodings and test vectors, is [Wire Protocol](WIRE-PROTOCOL.md). This section is a summary.
+
 ### 10-Byte Binary Header
 All messages begin with a fixed 10-byte header, followed immediately by the payload. Multi-byte fields are in **Network Byte Order (Big Endian)**.
 

@@ -2,7 +2,7 @@
 
 Supported out of the box: Windows, Linux, POSIX, FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2, NuttX, Qt, and bare metal (ARM and RISC-V).
 
-The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and serializers (`port/serialize`) form the **DelegateMQ Abstraction Layer** (see the [layer diagram](../README.md#overview)). Porting means implementing an interface in that layer; nothing above it changes.
+The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and serializers (`port/serialize`) form the **DelegateMQ Abstraction Layer** (see the [layer diagram](../README.md#overview)). Porting means implementing an interface in that layer; nothing above it changes. A new port gets the same rule checks, tests and agent review as the built-in ones: see [Extending It Yourself](QUALITY.md#5-extending-it-yourself).
 
 ---
 
@@ -16,7 +16,7 @@ The OS ports (`src/delegate-mq/port/os`), transports (`port/transport`) and seri
    | `delegate/IThread.h`, `ISerializer.h`, `IDispatcher.h`, `port/transport/common/ITransport.h`, `ITransportMonitor.h` | Interfaces to implement for your own thread, serializer, dispatcher or transport |
    | `extras/util/Timer.h` | Where and when `ProcessTimers()` runs (step 6) |
    | `extras/allocator/xallocator.cpp` | `CHECK_ALIGNMENT`: turn on while porting to check block alignment |
-   | `port/os/threadx/ThreadXThisThread.h`, `cmsis-rtos2/CmsisRtos2ThisThread.h`, `freertos/FreeRTOSThisThread.h` | Interrupt detection for `ThisThread::GetCurrent()` on cores the port doesn't detect yet ([Current Thread](#current-thread)) |
+   | `port/os/cmsis-rtos2/CmsisRtos2ThisThread.h`, `freertos/FreeRTOSThisThread.h` | Interrupt detection for `ThisThread::GetCurrent()` on cores the port doesn't detect yet ([Current Thread](#current-thread)) |
 
 2. **Implement `dmq::IThread`** — needed for **asynchronous** delegates.
 3. **A new OS or RTOS port** (only if none of `port/os/` fits): besides the thread, a port provides `Mutex`, `RecursiveMutex`, a semaphore (`dmq::Semaphore`: wrap the RTOS's own binary semaphore, as every RTOS port does, e.g. `FreeRTOSSemaphore.h`; each async-wait call creates and destroys one, so avoid the heap and extra locks there), a clock, the message queue its thread uses, a current-thread key ([Current Thread](#current-thread)) and `CriticalSection`. Copy the closest existing port under `port/os/<os>/` and add its `DMQ_THREAD_<OS>` selection to `DelegateOpt.h` and `Port.cmake`.
@@ -77,6 +77,9 @@ public:
 
     /// Return true if the calling thread is this thread.
     virtual bool IsCurrentThread() = 0;
+
+    /// Optional: refresh this thread's watchdog (dmq::ThisThread::ThreadCheck()).
+    virtual void ThreadCheck() {}
 };
 ```
 
@@ -131,7 +134,7 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             return false;  // timed out — dropped
     }
 
-    auto threadMsg = xmake_shared<ThreadMsg>(MSG_DISPATCH_DELEGATE, msg);
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
     m_queue.push(threadMsg);
     m_cv.notify_one();
     return true;
@@ -140,12 +143,14 @@ bool StdlibThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 // RTOS style (e.g. FreeRTOS) — allocate first, let the queue wrapper enforce the limit
 bool FreeRTOSThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
-    ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(MSG_DISPATCH_DELEGATE, msg);
+    ThreadMsg* threadMsg = new (std::nothrow) ThreadMsg(ThreadMsg::DISPATCH_DELEGATE, msg);
     if (!threadMsg) return false;
 
-    // TIMEOUT waits up to m_dispatchTimeout; DROP and FAULT don't wait
+    // TIMEOUT waits up to m_dispatchTimeout; DROP and FAULT don't wait.
+    // FreeRTOSToTicks() (FreeRTOSTicks.h) rounds up and saturates: every
+    // port converts its timeouts through port/os/common/TickConversion.h
     TickType_t timeout = (FULL_POLICY == FullPolicy::TIMEOUT)
-        ? pdMS_TO_TICKS(std::chrono::duration_cast<std::chrono::milliseconds>(m_dispatchTimeout).count())
+        ? FreeRTOSToTicks(m_dispatchTimeout)
         : 0;
     if (!m_queue.Send(threadMsg, msg->GetPriority() == dmq::Priority::URGENT, timeout))
     {
@@ -178,7 +183,7 @@ Your thread loop calls it for each dequeued message:
 void Thread::Process()
 {
     // ...
-            case MSG_DISPATCH_DELEGATE:
+            case ThreadMsg::DISPATCH_DELEGATE:
             {
                 auto delegateMsg = msg->GetData();
                 DMQ_ASSERT_TRUE(delegateMsg);
@@ -433,7 +438,7 @@ gate.Open();                    // every held thread starts together
 - **No blocking calls to a held thread** before `Open()`: an async-wait delegate times out (or hangs with `WAIT_INFINITE`).
 - **`Open()` is permanent** until `Close()`; threads created after it pass straight through. A gate never opened holds its threads until they exit.
 - **Exit while held:** queued messages are canceled, as with `DISCARD`.
-- **Watchdog** starts when the gate opens.
+- **Watchdog** starts when the gate opens, as the thread's loop starts.
 - **Lifetime:** the gate may be destroyed right after `Open()` (e.g. a local); destroying it while a thread is held faults. Call `SetStartGate(nullptr)` before re-creating a thread whose gate is gone. On an RTOS, construct it after the RTOS heap is available (not as a global) and don't destroy it before the scheduler starts.
 
 On FreeRTOS, creating every thread before `vTaskStartScheduler()` gives the same effect at boot without a gate.
@@ -444,9 +449,8 @@ On FreeRTOS, creating every thread before `vTaskStartScheduler()` gives the same
 
 - `SetStartGate()` → `m_startGate.Set(gate)`.
 - `CreateThread()`: call `OnCreate()` before creating the thread, `OnCreateFailed()` if creation fails.
-- Worker entry, after signalling `CreateThread()` and before the loop: if `Enabled()`, call `Wait(m_exit)`, refresh the watchdog heartbeat, then `Passed()`. `Wait()` returns `true` if opened (even with an exit pending, so `DRAIN` still runs), `false` if exiting while held; then return without running messages.
+- Worker entry, after signalling `CreateThread()` and before the loop: if `Enabled()`, call `Wait(m_exit)`, then `Passed()`. `Wait()` returns `true` if opened (even with an exit pending, so `DRAIN` still runs), `false` if exiting while held; then return without running messages.
 - `ExitThread()`: call `Wake()` after setting the exit flag.
-- `WatchdogExpired()`: return `false` while `IsHeld()`.
 
 References: `StdlibThread.cpp`; `FreeRTOSThread.cpp` for a port whose exit send can block on a full queue. Portable tests: `test/portable/` (`StartGatePortableTest.h`, and `PortableTests.h`, which every OS port sample runs).
 
@@ -458,25 +462,27 @@ Every `dmq::os::Thread` port supports an optional watchdog, enabled by passing a
 thread.CreateThread(std::chrono::seconds(2));  // fault if thread stalls > 2s
 ```
 
-There's no timer or extra thread. The application calls the static `Thread::WatchdogCheckAll()` periodically (e.g. every 100 ms); `ProcessTimers()` doesn't. It checks each watched thread's `m_lastAliveTime` and calls `WatchdogHandler()` (fault by default) if it's older than the timeout.
+There's no timer or extra thread. The application calls the static `Thread::WatchdogCheckAll()` periodically (e.g. every 100 ms); `ProcessTimers()` doesn't. It checks each watched thread's heartbeat and calls `WatchdogHandler()` (fault by default) if it's older than the timeout.
 
-The worker refreshes `m_lastAliveTime` at the top of each loop. With a watchdog set, its queue wait is finite (timeout / `DMQ_WATCHDOG_HEARTBEAT_DIVISOR`, default 4; Qt uses a timer), so an idle thread still refreshes without any messages.
+Watching starts when the worker's loop starts, after its start handler and start gate. The loop stamps the heartbeat after every queue wait and before each message, idle handler and exit handler, so each gets the full timeout. With a watchdog set, its queue wait is at most timeout / `DMQ_WATCHDOG_HEARTBEAT_DIVISOR` (default 4; Qt uses a timer), so an idle thread still stamps it without any messages.
+
+The timeout must be at least `DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2` kernel ticks (60 ms on a 100 Hz tick; the desktop ports use a 16 ms tick, `DMQ_WATCHDOG_DESKTOP_TICK_MS`, so 96 ms), and at most `dmq::os::WATCHDOG_MAX_TIMEOUT_MS` (about 12.4 days); outside that, or negative, `CreateThread()` faults. Zero or `std::nullopt` means no watchdog.
 
 ```
 Application watchdog task (highest priority)
    │
    └─ Thread::WatchdogCheckAll() every ~100 ms
-        └─ WatchdogExpired() per registered thread — reads m_lastAliveTime atomically
-             └─ gap > timeout → watchdog hook, if set (every expired thread)
-        └─ any expired → WatchdogHandler() once (never returns)
+        └─ under the list lock, per registered thread: heartbeat older than timeout?
+             └─ yes → watchdog hook, if set (every expired thread)
+        └─ lock released; any expired → WatchdogHandler() once (never returns)
 
-worker loop
-   top-of-loop: m_lastAliveTime = now           ← refreshed every iteration
-   queue wait (finite when a watchdog is set)    ← loops even when idle
-   process message (or wake on timeout, loop back)
+worker loop (watched from its start, after the start handler and gate)
+   queue wait (at most timeout / divisor)      ← loops even when idle
+   heartbeat = now                             ← after every wait
+   process message (or the idle handler), loop back
 ```
 
-**Porting:** a thread port keeps a private `bool WatchdogExpired(dmq::Duration& stalledFor)` (false while held at its start gate), and its `WatchdogCheckAll()` feeds each expired thread to a `dmq::os::detail::WatchdogReport` (`port/os/common/WatchdogHook.h`), then calls its `Finish()`. That's what calls the watchdog hook for every expired thread and `WatchdogHandler()` once. Reference: `StdlibThread.cpp`; 32-bit clock counts: `FreeRTOSThread.cpp`.
+**Porting:** a thread port holds a `dmq::os::detail::ThreadWatchdog m_watchdog` (`port/os/common/ThreadWatchdog.h`, whose header lists the calls): `Arm(detail::WatchdogTimeoutMs(timeout, tick))` in `CreateThread()` and `Disarm()` in `ExitThread()` and on a failed create, both under the watchdog list lock; `LoopStarted()` before the loop; `Beat()` after each queue wait and before each handler; `HeartbeatWait()` (through `ThreadIdleTimer::WaitTimeUs()` and the port's round-up tick conversion) as the longest queue wait; `ThreadCheck() override { m_watchdog.Beat(); }`. Its `WatchdogCheckAll()` feeds each thread whose `Expired()` is true to a `dmq::os::detail::WatchdogReport` (`port/os/common/WatchdogHook.h`) under the lock, then calls `Finish()` after releasing it. That's what calls the watchdog hook for every expired thread and `WatchdogHandler()` once. Reference: `StdlibThread.cpp`; an RTOS with kernel ticks: `FreeRTOSThread.cpp`.
 
 #### Priority Requirement — Critical on Single-Core RTOS
 
@@ -509,7 +515,7 @@ xTaskCreate(WatchdogTask, "Watchdog", 512, nullptr, configMAX_PRIORITIES - 1, nu
 
 #### Watchdog Limitations
 
-1. **Long handlers trip it.** A handler running longer than the timeout fires the watchdog (the thread really is unresponsive). For legitimately long work, call `ThreadCheck()` inside the handler or raise the timeout.
+1. **Long handlers trip it.** A handler running longer than the timeout fires the watchdog (the thread really is unresponsive). For legitimately long work, call `ThreadCheck()` inside the handler (`dmq::ThisThread::ThreadCheck()` from code that doesn't know its thread) or raise the timeout. `LinkNode::SetReconnect()`'s `reopen` runs on the send thread: give its connect a timeout shorter than the watchdog's, or call `dmq::ThisThread::ThreadCheck()` between attempts.
 2. **The checker must stay alive.** If the `WatchdogCheckAll()` task stalls, nothing is checked. Run it at highest priority, and feed a hardware watchdog right after it returns (see [Hardware Watchdog](#hardware-watchdog)).
 3. **Priority** — see the table above.
 
@@ -670,7 +676,7 @@ Each port's `ThisThread` (`port/os/<os>/<Os>ThisThread.h`) derives its storage f
 |---|---|---|
 | stdlib, Win32, Qt, POSIX | `ThreadLocalCurrentThread` (C++ `thread_local`) | N/A |
 | FreeRTOS | `RegistryCurrentThread`, keyed by task handle | `nullptr` on ARM Cortex-M and ESP-IDF; other cores see TODOs below |
-| ThreadX | `RegistryCurrentThread`, keyed by `tx_thread_identify()` | See TODOs below |
+| ThreadX | `RegistryCurrentThread`, keyed by `tx_thread_identify()` | `nullptr` (the kernel's system state, on every ThreadX port) |
 | Zephyr | `RegistryCurrentThread`, keyed by `k_current_get()` | `nullptr` (`k_is_in_isr()`) |
 | CMSIS-RTOS2 | `RegistryCurrentThread`, keyed by `osThreadGetId()` | `nullptr` on ARM Cortex-M (IPSR); other cores see TODOs below |
 | NuttX | `RegistryCurrentThread`, keyed by `pthread_self()` | `nullptr` (`up_interrupt_context()`) |
@@ -682,7 +688,6 @@ A new RTOS port supplies a key function (nonzero and unique per thread, 0 in an 
 
 **Porting TODOs** (tagged `@TODO`):
 
-- **ThreadX** (`ThreadXThisThread.h`): in an ISR `tx_thread_identify()` returns the interrupted thread, so `GetCurrent()` returns its `IThread`. Return 0 from `ThreadXCurrentThreadKey()` in an ISR if you can detect it (e.g. IPSR on Cortex-M).
 - **CMSIS-RTOS2 on a core other than Cortex-M** (`CmsisRtos2ThisThread.h`): on Cortex-M the key is 0 in an ISR (`__get_IPSR() != 0`, through CMSIS-Core). On another core (e.g. Cortex-A), extend `detail::IsInsideCmsisRtos2Interrupt()` in `CmsisRtos2CriticalSection.h`.
 - **FreeRTOS on another non-ARM core** (`FreeRTOSThisThread.h`): ISR detection uses `xPortIsInsideInterrupt()` on Cortex-M and `xPortInIsrContext()` on ESP-IDF (ESP32 Xtensa and RISC-V). For another core (e.g. a non-ESP-IDF RISC-V port), extend `detail::IsInsideFreeRTOSInterrupt()` in `FreeRTOSCriticalSection.h`.
 

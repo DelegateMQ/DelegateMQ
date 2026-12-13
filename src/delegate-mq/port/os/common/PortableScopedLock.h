@@ -8,7 +8,7 @@
 /// @brief Multi-mutex lock for toolchains without std::scoped_lock.
 ///
 /// @details Some bare-metal standard libraries, built without thread support
-/// (e.g. Arm GNU Toolchain 14), provide <mutex> but no std::scoped_lock.
+/// (e.g. Arm GNU Toolchain 14), provide `<mutex>` but no std::scoped_lock.
 /// DelegateOpt.h selects this class as dmq::ScopedLock on those toolchains only;
 /// everywhere else dmq::ScopedLock is std::scoped_lock.
 ///

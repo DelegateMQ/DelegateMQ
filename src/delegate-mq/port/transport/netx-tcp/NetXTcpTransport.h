@@ -569,9 +569,13 @@ private:
     }
 
     /// @brief Read exactly `len` bytes from buffered/incoming NetX packets.
+    /// @param dst           Where the bytes go; room for `len` bytes.
+    /// @param len           The number of bytes to read.
     /// @param isFrameStart  True for a frame's header: until its first byte
     ///                      arrives, wait up to `startWaitTicks` and return
     ///                      NO_FRAME if nothing comes.
+    /// @param startWaitTicks How long (ticks) to wait for a frame's first byte,
+    ///                      when `isFrameStart`.
     /// @param frameWait     The frame's remaining stall budget (ticks), shared
     ///                      by the header and payload reads once started.
     ReadStatus ReadExact(UCHAR* dst, size_t len, bool isFrameStart, ULONG startWaitTicks, ULONG& frameWait)

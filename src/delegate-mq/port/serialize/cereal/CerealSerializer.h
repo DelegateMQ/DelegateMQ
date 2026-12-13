@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 ///
-/// Serialize callable argument data using Cereal library for transport
+/// @brief Serialize callable argument data using Cereal library for transport
 /// to a remote. Endianness handled internally by Cereal.
 ///
 /// Cereal reports errors by throwing; the exception propagates to

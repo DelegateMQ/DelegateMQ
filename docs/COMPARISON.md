@@ -342,7 +342,7 @@ Key points:
 - **Header-only core**: the delegates and DataBus are templates in headers; the OS port, allocator, fault handler and a few utilities are a small set of `.cpp` files built with your application. Compiled code size scales with the templates instantiated — topics and serializers you don't use contribute zero code.
 - **Predictable allocation**: Per-topic overhead is a `dmq::Signal<>` and a small `xmap` entry. No hidden history queues or discovery tables consume memory in the background.
 - **Fixed-block allocator**: Building with `DMQ_ALLOCATOR=ON` replaces `new`/`delete` with a fixed-block pool, eliminating heap fragmentation; with static pools it never touches the heap. General-purpose DDS implementations allocate at run time.
-- **Bare-metal proof**: The `bare-metal/qemu` sample runs on Cortex-M0, Cortex-M3, Cortex-M4, Cortex-M33 and RISC-V (RV32) with no OS and no transport, driven by real hardware timer interrupts (delegates allocate from a minimal `_sbrk` heap; `DMQ_ALLOCATOR` can replace it with fixed-block pools). Bare-metal Cortex-M0 builds fit under 20 KB flash and 1 KB static RAM at `-Os` (with `-fno-rtti`, `-fno-exceptions`, zero libatomic RMWs, and zero `__cxa_guard_*` statics) — demonstrating the lower bound of the footprint.
+- **Bare-metal proof**: The `bare-metal/qemu` sample runs on Cortex-M0, Cortex-M3, Cortex-M4, Cortex-M33 and RISC-V (RV32) with no OS and no transport, driven by real hardware timer interrupts (delegates allocate from a minimal `_sbrk` heap; `DMQ_ALLOCATOR` can replace it with fixed-block pools). Its Cortex-M0 build, the whole program with its tests and `printf`, [measures](../example/sample-projects/bare-metal/qemu/README.md#code-size) 21 KB flash and under 1 KB static RAM at `-Os` (with `-fno-rtti`, `-fno-exceptions`, zero libatomic RMWs, and zero `__cxa_guard_*` statics) — demonstrating the lower bound of the footprint.
 
 Micro XRCE-DDS is the embedded-targeted DDS variant and achieves a much smaller footprint (~100 KB flash, ~20 KB RAM) but at the cost of requiring a full DDS broker/agent process on the other end of the connection and losing most standard QoS policies.
 
@@ -398,6 +398,61 @@ The generated code is then used directly in C++. Schema changes require regenera
 
 ---
 
+### eRPC (Embedded RPC)
+
+[eRPC](https://github.com/EmbeddedRPC/erpc), from NXP, is the established remote procedure call system for embedded systems: between the cores of a multicore SoC, or between an MCU and another chip or a PC. It is small, mature, BSD-3-Clause licensed, and ships in NXP's MCUXpresso SDK, though it is not tied to NXP parts. Of everything compared here, it is the closest to DelegateMQ's remote half.
+
+**eRPC requires:**
+- An IDL file (`.erpc`) describing the interfaces
+- The `erpcgen` code generator, which writes the client and server shims (C or C++, and Python for host tools)
+- The eRPC runtime, a transport (UART, SPI, RPMsg-Lite, TCP, USB CDC, NXP Messaging Unit, ...) and a codec
+
+```
+// motor.erpc
+program motor
+interface Motor {
+    setSpeed(int32 rpm) -> void
+    getSpeed() -> int32
+    oneway logEvent(int32 code)
+}
+```
+
+The client calls the generated function, which serializes the arguments, sends them, and by default blocks until the server replies. The server registers the generated service and runs a loop that receives each request and calls the implementing function.
+
+**Where eRPC is strong:** request/reply with return values and `out` parameters is its core, not an add-on; the IDL is language-neutral, so a Python tool and C firmware share one definition; it has years of use in NXP multicore products.
+
+**Thread dispatch:** the server's functions run on the thread that runs the eRPC server loop. Getting the call onto the thread that owns the data, or handling calls for several subsystems on their own threads, is application code. eRPC is RPC only: it has no in-process thread dispatch, no publish/subscribe, and no reliability layer above the transport (acks, retries, duplicate filtering, link supervision).
+
+**DelegateMQ equivalent:** no IDL, no generator; the signature is the C++ function's:
+
+```cpp
+// Sender
+dmq::RemoteChannel<void(int)> motorChannel(transport, serializer, MOTOR_SPEED_ID);
+motorChannel(3000);
+
+// Receiver: bind the ID to the handler; it runs on the handler's own thread
+motorChannel.Bind(&motor, &Motor::SetSpeed, MOTOR_SPEED_ID);
+```
+
+A blocking call with a reply is a DataBus `ServiceLink` request (`node.Services().Request<Req, Rep>(id, req, 200ms)`), served on whichever thread the server names.
+
+**Key differences:**
+
+| Feature | eRPC | DelegateMQ |
+|---|---|---|
+| Interface definition | `.erpc` IDL + `erpcgen` | Plain C++ signature |
+| Languages | C, C++, Python (generated) | C++; C# and Python through the [interop](INTEROP.md) layer |
+| Blocking call with return value | Yes (default) | Yes (`ServiceLink`) |
+| One-way call | Yes (`oneway`) | Yes (default) |
+| Handler runs on | The eRPC server thread | The thread the handler names |
+| In-process thread dispatch | No | Yes (same API) |
+| Publish/subscribe | No | Yes (DataBus) |
+| Acks, retries, duplicate filtering | No (transport's job) | Yes (`ReliableTransport`, `NetworkNode`, `LinkNode`) |
+| Link up/down supervision | No | Yes (heartbeats, `OnLinkStateChanged`) |
+| License | BSD-3-Clause | MIT |
+
+---
+
 ### Raw ZeroMQ / NNG
 
 ZeroMQ and NNG provide fast, flexible socket-style messaging with patterns like pub/sub, push/pull, and request/reply. They handle transport reliability and message framing well, but they are transport-only — serialization, type safety, and thread dispatch are entirely the application's responsibility.
@@ -429,16 +484,16 @@ DelegateMQ can use ZeroMQ or NNG as its `dmq::transport::ITransport` backend, ad
 
 ### Remote Summary
 
-| Feature | DDS | gRPC | Raw ZMQ/NNG | DelegateMQ |
-|---|---|---|---|---|
-| No IDL / codegen | No | No | Yes | Yes |
-| Type-safe call syntax | Partial (generated) | Yes (generated) | No | Yes (C++ template) |
-| Thread dispatch on receive | Manual | Manual | Manual | Automatic |
-| Embedded / RTOS support | Limited | No | Limited | Yes |
-| Transport agnostic | No (RTPS) | No (HTTP/2) | Yes (core) | Yes (`dmq::transport::ITransport`) |
-| Automatic discovery | Yes | Via service mesh | No | No |
-| Blocking remote call (return value) | No (DDS) | Yes | No | Yes via DataBus `ServiceLink` (`NetworkNode::Services()` / `LinkNode::Services()` returning `RequestResult<Rep>`); `RemoteDispatcher::RemoteInvokeWait` also blocks until ACK without a return value |
-| External runtime dependencies | Yes | Yes | Yes | None (core) |
+| Feature | DDS | gRPC | eRPC | Raw ZMQ/NNG | DelegateMQ |
+|---|---|---|---|---|---|
+| No IDL / codegen | No | No | No | Yes | Yes |
+| Type-safe call syntax | Partial (generated) | Yes (generated) | Yes (generated) | No | Yes (C++ template) |
+| Thread dispatch on receive | Manual | Manual | Manual | Manual | Automatic |
+| Embedded / RTOS support | Limited | No | Yes | Limited | Yes |
+| Transport agnostic | No (RTPS) | No (HTTP/2) | Yes (pluggable transports) | Yes (core) | Yes (`dmq::transport::ITransport`) |
+| Automatic discovery | Yes | Via service mesh | No | No | No |
+| Blocking remote call (return value) | No (DDS) | Yes | Yes | No | Yes via DataBus `ServiceLink` (`NetworkNode::Services()` / `LinkNode::Services()` returning `RequestResult<Rep>`); `RemoteDispatcher::RemoteInvokeWait` also blocks until ACK without a return value |
+| External runtime dependencies | Yes | Yes | eRPC runtime | Yes | None (core) |
 
 ---
 
@@ -519,6 +574,55 @@ dmq::MakeDelegate(this, &SensorTask::HandleSensor, workerThread)(5, 10);
 
 ---
 
+### QP Real-Time Event Frameworks (QP/C, QP/C++)
+
+[QP](https://www.state-machine.com/), from Quantum Leaps (Miro Samek), is the established active-object framework for embedded systems. Each active object owns a thread and an event queue and runs a hierarchical state machine; objects communicate only by posting events, never by sharing data. QP runs on its own kernels (QV cooperative, QK preemptive run-to-completion, QXK with blocking threads as well) or on top of an RTOS such as FreeRTOS, ThreadX or Zephyr, or on Windows and POSIX. Events come from fixed-size pools, so it runs without a heap.
+
+**Where QP is strong:** hierarchical (UML) state machines are the center of the design, with a graphical modeling tool (QM) that generates the code; strict run-to-completion semantics; the QS software tracing system and QUTest unit-test harness; and two decades of use in commercial products. It is dual-licensed: GPL, or a commercial license with support, and safety-certified editions (SafeQP) are available commercially.
+
+**What QP leaves to the application:** communication between processors. QP's events stay inside one address space; QS carries trace data to a PC, not application messages. Sending an event to another CPU means writing the transport, framing, serialization and reliability yourself. Within one CPU, an event is a signal number plus a struct, not a typed call:
+
+```cpp
+// QP/C++ (simplified): declare the event, allocate it from a pool, post it
+struct SpeedEvt : public QP::QEvt { int rpm; };
+
+SpeedEvt* e = Q_NEW(SpeedEvt, SET_SPEED_SIG);
+e->rpm = 3000;
+AO_Motor->POST(e, this);
+
+// The motor's state handler unpacks it
+case SET_SPEED_SIG:
+    setSpeed(Q_EVT_CAST(SpeedEvt)->rpm);
+    status = Q_HANDLED();
+    break;
+```
+
+**DelegateMQ equivalent:** the call itself is the message; the same line works across threads or, with a `RemoteChannel`, across processors:
+
+```cpp
+dmq::MakeDelegate(&motor, &Motor::SetSpeed, motorThread)(3000);
+```
+
+DelegateMQ is not a state-machine framework. Its threads run whatever handler is called, so a design built around state machines pairs it with a state-machine library (for example [active-fsm](https://github.com/DelegateMQ/active-fsm)) or its own. The two can also be combined: QP for the state machines on each CPU, DelegateMQ for the links between them.
+
+**Key differences:**
+
+| Feature | QP | DelegateMQ |
+|---|---|---|
+| Programming model | Active objects + hierarchical state machines | Typed function calls dispatched to threads |
+| Message definition | Signal number + event struct per message | The function's signature |
+| Return value from an async call | No (events are one-way) | Yes (`dmq::DelegateAsyncWait`) |
+| Publish/subscribe | Yes (by signal, within one CPU) | Yes (`Signal`; DataBus by topic, across CPUs) |
+| Communication between processors | No (application code) | Yes (transports, serializers, acks and retries) |
+| Kernel | Own kernels (QV, QK, QXK) or a host RTOS | Host RTOS, or bare metal without threads |
+| No heap | Yes (event pools) | Yes (fixed-block allocator, static pools) |
+| ISR-safe post | Yes | Yes (`dmq::util::IsrDelegate`) |
+| State-machine modeling and code generation | Yes (QM) | No |
+| Tracing and test tools | QS / QSpy, QUTest | `dmq-spy`, `dmq-monitor`, `dmq-thread`, MCP server |
+| License | GPL or commercial | MIT |
+
+---
+
 ### Boost.Asio / Executors
 
 Boost.Asio's `post(executor, handler)` / `dispatch(executor, handler)` dispatches a callable to a specific executor (thread pool or strand). This is the closest standard-library equivalent to DelegateMQ's async dispatch concept.
@@ -595,7 +699,7 @@ DelegateMQ's mechanisms run in its test suite on every change: unit and stress t
 | Platform layer: desktop / ESP32-S3 (with Wi-Fi) | 86 / 187 |
 | PC client, with its self-test | 320 |
 
-A hand-coded equivalent (FreeRTOS queues, sockets, its own framing, ACKs, retries and duplicate filtering, plus the PC side of that protocol) is an estimate, not a measurement: roughly 1,500 to 2,200 lines for the node alone, two to three times as much. The bigger difference is which lines: DelegateMQ's are mostly application logic; the hand-coded version's extra lines are protocol and plumbing, the error-prone part.
+A hand-coded equivalent (FreeRTOS queues, sockets, its own framing, ACKs, retries and duplicate filtering, plus the PC side of that protocol) is an estimate, not a measurement: roughly 1,500 to 2,200 lines for the node alone, two to three times as much. For a measured comparison, [`patterns/code-size`](../example/sample-projects/patterns/code-size/README.md) writes a smaller app both ways, passing the same test: the hand-coded version is 2.4 times the lines. The bigger difference is which lines: DelegateMQ's are mostly application logic; the hand-coded version's extra lines are protocol and plumbing, the error-prone part.
 
 The node was built and tested on Windows and Linux before the board arrived, then ran on the ESP32-S3 the first day with only its platform layer added.
 

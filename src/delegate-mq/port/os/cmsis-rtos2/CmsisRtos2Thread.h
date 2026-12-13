@@ -44,8 +44,10 @@
 #include "delegate-mq/extras/util/Timer.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/StartGate.h"
+#include "delegate-mq/port/os/common/DispatchGate.h"
 #include "delegate-mq/port/os/common/StackWatermark.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include "CmsisRtos2DelegateQueue.h"
 #include "cmsis_os2.h"
 #include <string>
@@ -64,6 +66,7 @@ using ExitPolicy = dmq::ExitPolicy;
 
 class CmsisRtos2Thread : public dmq::IThread
 {
+    XALLOCATOR
 public:
 #if defined(DMQ_DATABUS_TOOLS)
     /// @brief Statistics captured for thread monitoring.
@@ -106,8 +109,13 @@ public:
 
     /// Called once to create the worker thread. If watchdogTimeout value
     /// provided, the maximum watchdog interval is used. Otherwise no watchdog.
-    /// @param[in] watchdogTimeout - optional watchdog timeout.
-    /// @return TRUE if thread is created. FALSE otherwise.
+    /// @param[in] watchdogTimeout - optional watchdog timeout; std::nullopt or zero
+    ///   for none. Faults if negative, above dmq::os::WATCHDOG_MAX_TIMEOUT_MS, or
+    ///   shorter than DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 kernel ticks. Watching
+    ///   starts after the start handler and start gate (port/os/common/ThreadWatchdog.h).
+    /// @return TRUE if thread is created (or already was). FALSE if the OS
+    /// couldn't create its queue or thread (out of memory): logged, and the
+    /// Thread is left as before, so CreateThread() may be called again.
     bool CreateThread(std::optional<dmq::Duration> watchdogTimeout = std::nullopt);
 
     /// Shut down the worker thread.
@@ -116,6 +124,10 @@ public:
     ///   the rest (see dmq::ExitPolicy). Called from the thread's own message
     ///   handler (a self-exit), queued messages are always discarded.
     void ExitThread(ExitPolicy policy = ExitPolicy::DRAIN);
+
+    /// @return true from CreateThread() until ExitThread() (from any thread,
+    /// this one too) has finished with it
+    bool IsThreadCreated() const { return m_thread.load() != NULL; }
 
     osThreadId_t GetThreadId();
     static osThreadId_t GetCurrentThreadId();
@@ -134,11 +146,13 @@ public:
 
     /// Set the thread priority.
     /// Can be called before or after CreateThread().
-    /// @return false if the running thread's priority couldn't be changed
-    /// (the OS rejected it). Before CreateThread() it is stored and returns true.
+    /// @return false if priority is outside osPriorityLow to
+    /// osPriorityRealtime7, or the running thread's priority couldn't be
+    /// changed (the OS rejected it); nothing is changed then.
     bool SetThreadPriority(osPriority_t priority);
 
-    /// Get current priority
+    /// The thread's priority: the last one SetThreadPriority() accepted, or the
+    /// default (DMQ_CMSIS_RTOS2_THREAD_PRIORITY)
     osPriority_t GetThreadPriority();
 
     dmq::xstring GetThreadName() { return THREAD_NAME; }
@@ -227,11 +241,11 @@ public:
     ///   osThreadAttr_t::affinity_mask; a kernel without SMP may ignore it.
     /// - Older API: only a mask that includes core 0.
     /// Any other mask faults (DMQ_ASSERT) in CreateThread().
-    void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(m_thread == NULL); m_coreMask = coreMask; }
+    void SetCoreAffinity(uint32_t coreMask) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_coreMask = coreMask; }
     uint32_t GetCoreAffinity() const { return m_coreMask; }
 
-    void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_startHandler = handler; }
-    void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_startHandler = std::move(handler); }
+    void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startHandler = handler; }
+    void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startHandler = std::move(handler); }
 
     /// @brief Optional: hold this thread at `gate` once it is created, until
     /// `gate->Open()`. Pass nullptr (the default) to start at once.
@@ -240,7 +254,7 @@ public:
     /// the gate opens. Use one gate for a group of threads so they all start
     /// together after setup. See port/os/common/StartGate.h. Must be called while
     /// the thread is not running; calling it on a running thread faults.
-    void SetStartGate(StartGate* gate) { DMQ_ASSERT_TRUE(m_thread == NULL); m_startGate.Set(gate); }
+    void SetStartGate(StartGate* gate) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_startGate.Set(gate); }
 
     /// @brief Register a handler invoked on the worker thread after it processes
     /// its last message, as the thread exits. Use it to undo SetStartHandler() setup.
@@ -249,8 +263,8 @@ public:
     /// ExitThread() from another thread returns after it completes. If the thread
     /// exits itself (ExitThread() from a handler on this thread), it runs after the
     /// owning CmsisRtos2Thread may already be destroyed, so it must not touch that object.
-    void SetExitHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_exitHandler = handler; }
-    void SetExitHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(m_thread == NULL); m_exitHandler = std::move(handler); }
+    void SetExitHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_exitHandler = handler; }
+    void SetExitHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!IsThreadCreated()); m_exitHandler = std::move(handler); }
 
     /// @brief Register a handler invoked on the worker thread when its queue has
     /// been empty for `interval`, then again every `interval` while it stays empty.
@@ -266,24 +280,25 @@ public:
     ///                       Defaults to dmq::THREAD_IDLE_INTERVAL (DMQ_THREAD_IDLE_INTERVAL).
     void SetIdleHandler(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval = dmq::THREAD_IDLE_INTERVAL)
     {
-        DMQ_ASSERT_TRUE(m_thread == NULL);
+        DMQ_ASSERT_TRUE(!IsThreadCreated());
         DMQ_ASSERT_TRUE(interval > dmq::Duration::zero());
         m_idleHandler = handler;
         m_idleInterval = interval;
     }
     void SetIdleHandler(dmq::UnicastDelegate<void()>&& handler, dmq::Duration interval = dmq::THREAD_IDLE_INTERVAL)
     {
-        DMQ_ASSERT_TRUE(m_thread == NULL);
+        DMQ_ASSERT_TRUE(!IsThreadCreated());
         DMQ_ASSERT_TRUE(interval > dmq::Duration::zero());
         m_idleHandler = std::move(handler);
         m_idleInterval = interval;
     }
 
     /// @brief Manually update the watchdog alive timestamp.
-    /// @details The Run() loop refreshes the timestamp automatically on every iteration.
-    /// Call this from inside long-running message handlers to prevent a false watchdog
-    /// alarm when a handler legitimately takes longer than watchdogTimeout.
-    void ThreadCheck();
+    /// @details The Run() loop refreshes the timestamp before each message and idle
+    /// handler. Call this from inside a long-running handler to prevent a false
+    /// watchdog alarm when it legitimately takes longer than watchdogTimeout (or
+    /// dmq::ThisThread::ThreadCheck() from code that doesn't know its Thread).
+    void ThreadCheck() override { m_watchdog.Beat(); }
 
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
@@ -304,9 +319,8 @@ private:
     static void Process(void* argument);
     void Run();
 
-    /// Check watchdog is expired. Called by WatchdogCheckAll().
-    /// @return true if expired, with the time since the thread was last alive in stalledFor.
-    bool WatchdogExpired(dmq::Duration& stalledFor);
+    /// Stop watchdog checks of this thread (exit, failed create).
+    void DisarmWatchdog();
 
     /// Free stack of thread in bytes (osThreadGetStackSpace()), or STACK_UNKNOWN
     static uint32_t MeasureStackFree(osThreadId_t thread);
@@ -366,6 +380,13 @@ private:
     // Optional start gate (SetStartGate()): its state, and whether the thread is
     // held at it (the watchdog doesn't report a thread waiting by design)
     StartGateClient m_startGate;
+    // Closed while the thread isn't running: DispatchDelegate() refuses posts,
+    // and ExitThread() waits out the ones in progress before deleting the queue
+    detail::DispatchGate m_gate;
+    // Open while SetThreadPriority() may change the running thread's priority:
+    // ExitThread() closes it, and waits for a change in progress, before the
+    // thread can end
+    detail::DispatchGate m_priorityGate;
     std::atomic<bool> m_discard = false; // ExitPolicy::DISCARD: cancel queued messages instead of invoking
     uint32_t m_discardedAtExit = 0;      // Messages Run() canceled under m_discard; written by the thread, reported by ExitThread()
     bool* m_selfExitPtr = nullptr;
@@ -374,13 +395,8 @@ private:
     static const uint32_t STACK_SIZE = static_cast<uint32_t>(dmq::CMSIS_RTOS2_STACK_BYTES); // Bytes, DMQ_CMSIS_RTOS2_STACK_BYTES
     static const uint32_t START_FLAG = 0x1U; // Thread flag: CreateThread() has stored m_thread
 
-    // Watchdog related members, as 32-bit dmq::Clock counts rather than
-    // std::atomic<dmq::TimePoint>/<dmq::Duration>: those are 64-bit, and a
-    // 64-bit atomic on a 32-bit Cortex-M (no 64-bit LDREX/STREX) is a libatomic
-    // call that arm-none-eabi toolchains don't provide. Wrap-safe: elapsed time
-    // is an unsigned 32-bit difference. Same as FreeRTOSThread.
-    std::atomic<uint32_t> m_lastAliveTime{0};
-    std::atomic<uint32_t> m_watchdogTimeout{0};
+    // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
+    detail::ThreadWatchdog m_watchdog;
     CmsisRtos2Thread* m_watchdogNext = nullptr;
 
 #if defined(DMQ_DATABUS_TOOLS)

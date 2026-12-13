@@ -1,6 +1,13 @@
 #ifndef CLOCK_HELPER_H
 #define CLOCK_HELPER_H
 
+/// @file ClockHelper.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Timestamps in milliseconds since process start, comparable across nodes whose clocks count
+/// from different epochs.
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include <chrono>
 

@@ -1,6 +1,13 @@
 #ifndef DMQ_SPY_PACKET_H
 #define DMQ_SPY_PACKET_H
 
+/// @file SpyPacket.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief SpyPacket: the record of one bus message that DataBus::Monitor subscribers receive and
+/// SpyReporter sends to dmq-spy.
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 

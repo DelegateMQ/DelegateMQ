@@ -1,11 +1,19 @@
 #ifndef FREERTOS_CLOCK_H
 #define FREERTOS_CLOCK_H
 
+/// @file FreeRTOSClock.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief dmq::Clock for FreeRTOS: milliseconds from the tick count (esp_timer on ESP-IDF), also from
+/// an interrupt.
+
 #include "FreeRTOSHeaders.h"
 #include "FreeRTOSCriticalSection.h"
 #include "delegate-mq/port/os/common/SysTickInterpolation.h"
 #include <chrono>
 #include <cstdint>
+#include <type_traits>
 
 #if defined(ESP_PLATFORM)
     #include "esp_timer.h"
@@ -49,7 +57,19 @@ namespace dmq::os {
             // FreeRTOSCriticalSection is safe: each instance saves and restores
             // its own state, released in LIFO order.
             const bool inIsr = detail::IsInsideFreeRTOSInterrupt() != pdFALSE;
+#if defined(ESP_PLATFORM)
+            // ESP32 (SMP): the critical section is a spinlock, so both cores
+            // must share one. A new one per call excluded nothing across
+            // cores at a tick wrap. Constant-initialized (portMUX_TYPE is a
+            // plain struct): no guard code on this ISR path.
+            static_assert(std::is_trivially_destructible_v<FreeRTOSCriticalSection>,
+                "a static on an ISR path must need no guard or exit-time destructor");
+            static FreeRTOSCriticalSection cs;
+#else
+            // One core: interrupt masking, which is global; a local keeps
+            // its saved state per call
             FreeRTOSCriticalSection cs;
+#endif
             cs.lock();
 
             TickType_t cur = inIsr ? xTaskGetTickCountFromISR() : xTaskGetTickCount();
@@ -99,7 +119,7 @@ namespace dmq::os {
         static time_point now() noexcept {
 #if defined(ESP_PLATFORM)
             return time_point(duration(static_cast<rep>(esp_timer_get_time())));
-#elif defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+#elif defined(DMQ_FREERTOS_SIMULATOR)
             return time_point(std::chrono::duration_cast<duration>(
                 std::chrono::steady_clock::now().time_since_epoch()));
 #else

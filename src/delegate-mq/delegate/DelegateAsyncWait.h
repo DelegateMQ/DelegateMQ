@@ -4,11 +4,10 @@
 #include "DelegateOpt.h"
 #ifdef DMQ_HAS_SEMAPHORE
 
-// DelegateAsyncWait.h
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, Aug 2020.
-
-/// @file
+/// @file DelegateAsyncWait.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, Aug 2020.
+///
 /// @brief Delegate "`AsyncWait`" series of classes used to invoke a function asynchronously and
 /// block waiting for completion by the target thread. 
 /// 
@@ -580,8 +579,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -595,6 +594,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
@@ -1017,8 +1017,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -1032,6 +1032,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
@@ -1371,8 +1372,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -1386,6 +1387,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
@@ -1727,8 +1729,8 @@ public:
             return TakeRet(copy);
         }
     }
-    ///@brief Get the destination thread that the target function is invoked on.
-    // @return The target thread.
+    /// @brief Get the destination thread that the target function is invoked on.
+    /// @return The target thread.
     IThread* GetThread() noexcept { return m_state.GetThread(); }
 
     /// @brief Get the delegate message priority
@@ -1742,6 +1744,7 @@ private:
 
     /// Dispatch to the destination thread and wait (up to the timeout) for the call.
     /// @param[out] retVal The target function's return value, set when this returns `true`.
+    /// @param[in] args The arguments for the target function.
     /// @return `true` if the target function was invoked and completed.
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())

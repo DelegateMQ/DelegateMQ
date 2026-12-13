@@ -27,6 +27,33 @@ Use this side-by-side comparison when weighing transport tradeoffs (for a quick 
 | **SPI Inter-MCU** (`SpiTransport` on `FramedStream`) | MCU ⇄ MCU, MCU ⇄ FPGA | Yes / CRC-16 *(single-transfer coalescing)* | 1:1 Master/Slave | Stateless | Configurable (`DMQ_UART_MAX_PAYLOAD`) | `LinkNode`, `Participant` | None / None |
 | **CAN / CAN-FD (ISO-TP)** (`IsoTpTransport` + `SocketCan`/`Stm32Fdcan`/`Stm32Bxcan`/`Esp32Twai`) | Linux ⇄ MCU, MCU ⇄ MCU | Yes / ISO 15765-2 `FF`/`FC`/`CF` + CAN CRC | 1:1 per CAN ID pair *(shared bus)* | Stateless | 512 B (`DMQ_CAN_MAX_PAYLOAD`, up to 4085 B) | `LinkNode`, `Participant` | None / None |
 
+## Transport Verification
+
+How far each transport has been exercised. **Hardware** means a sample or stress test run on the boards listed in [Platform Support](../../../../README.md#platform-support), not in CI; **host or simulator** means a sample run on Windows, Linux or an RTOS simulator. Details for each transport: [Implementations](#implementations).
+
+| Transport | Unit tests | Host or simulator | Hardware |
+| :--- | :---: | :--- | :--- |
+| UDP: Windows, Linux | | Desktop samples, stress tests | PC side of the ESP32-S3 and NUCLEO-H755ZI-Q stress tests |
+| UDP: lwIP (socket API) | | lwIP Unix port | ESP32-S3 over Wi-Fi ([sensor-node](../../../../example/sensor-node/README.md)); NUCLEO-H755ZI-Q over Ethernet ([Pumptron](../../../../example/pumptron/PUMPTRON.md), stress test) |
+| UDP: lwIP (netconn API) | | lwIP Unix port | |
+| TCP: Windows, Linux | | Desktop samples | PC side of [tcp-mcu](../../../../example/sample-projects/transport/tcp-mcu/README.md) |
+| TCP: lwIP | ✓ | lwIP Unix port | ESP32-S3 over Wi-Fi, against Windows and Linux ([tcp-mcu](../../../../example/sample-projects/transport/tcp-mcu/README.md)) |
+| UDP and TCP: NetX Duo | ✓ (TCP) | ThreadX Linux port | |
+| UDP and TCP: Zephyr | ✓ (TCP) | Zephyr `native_sim` | |
+| ZeroMQ, NNG, MQTT | | Desktop samples | |
+| Named pipe (Windows), Unix domain socket (Linux) | | Desktop samples | |
+| Shared memory (`ShmRingTransport`) | ✓ | Between Windows or Linux processes | NUCLEO-H755ZI-Q, between its two cores |
+| Serial port (PC, libserialport) | | | PC side of the STM32F4 Discovery stress test and Pumptron |
+| UART: STM32 HAL | | | STM32F4 Discovery stress test, interrupt and DMA; NUCLEO-H755ZI-Q |
+| UART: ESP-IDF | | | ESP32-S3, UART loopback ([stream-loopback](../../../../example/sample-projects/transport/stream-loopback/README.md)) |
+| RS-485 | ✓ | | ESP32-S3 UART loopback with a GPIO DE pin; DE pin on STM32F4 Discovery and NUCLEO-H755ZI-Q |
+| SPI | ✓ | | ESP32-S3, SPI DMA loopback; STM32 boards over a software link |
+| USB: ESP32 USB-Serial/JTAG | | | ESP32-S3 against a PC |
+| USB: STM32 USB-CDC | ✓ | | STM32F4 Discovery and NUCLEO-H755ZI-Q, with the USB driver simulated |
+| CAN / CAN-FD (ISO-TP) | ✓ | Linux `vcan0` | Controller in loopback mode: NUCLEO-H755ZI-Q (FDCAN, CAN-FD), STM32F4 Discovery (bxCAN), ESP32-S3 (TWAI) ([can-loopback](../../../../example/sample-projects/transport/can-loopback/README.md)). Not yet on a bus with a second node |
+| RPMsg (OpenAMP, Linux) | ✓ | | Not yet on Linux + MCU hardware |
+| USB: TinyUSB CDC; UART: Zephyr | | | Not yet: no test or sample uses them |
+
 ## Implementations
 
 The subdirectories contain ready-to-use transport implementations for specific platforms and libraries:

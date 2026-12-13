@@ -5,7 +5,7 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 ///
-/// Serialize callable argument data using Bitsery for transport
+/// @brief Serialize callable argument data using Bitsery for transport
 /// to a remote. Bitsery provides fast, compact binary serialization.
 
 #include "delegate-mq/delegate/ISerializer.h"

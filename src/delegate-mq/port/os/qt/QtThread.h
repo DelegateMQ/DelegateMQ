@@ -28,6 +28,7 @@
 #include "delegate-mq/delegate/UnicastDelegate.h"
 #include "delegate-mq/port/os/common/StartGate.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include <QThread>
 #include <QObject>
 #include <QMutex>
@@ -66,6 +67,10 @@ public:
     /// Refresh the watchdog heartbeat every `interval` while the event loop is
     /// idle. Must be called on the worker's thread.
     void StartHeartbeat(dmq::Duration interval);
+
+    /// Refresh the watchdog heartbeat now, if the QtThread still exists. On the
+    /// worker's thread.
+    void Heartbeat();
 
     /// Register `thread` for dmq::ThisThread::GetCurrent() until EndCurrentScope().
     /// Both must be called on the worker's thread.
@@ -156,7 +161,10 @@ public:
 
     /// Create and start the internal QThread. If watchdogTimeout value
     /// provided, the maximum watchdog interval is used. Otherwise no watchdog.
-    /// @param[in] watchdogTimeout - optional watchdog timeout.
+    /// @param[in] watchdogTimeout - optional watchdog timeout; std::nullopt or zero
+    ///   for none. Faults if negative, above dmq::os::WATCHDOG_MAX_TIMEOUT_MS, or
+    ///   shorter than DMQ_WATCHDOG_HEARTBEAT_DIVISOR + 2 kernel ticks. Watching
+    ///   starts after the start handler and start gate (port/os/common/ThreadWatchdog.h).
     /// @return TRUE if thread is created. FALSE otherwise.
     bool CreateThread(std::optional<dmq::Duration> watchdogTimeout = std::nullopt);
 
@@ -166,6 +174,10 @@ public:
     ///   the rest (see dmq::ExitPolicy). Called from the thread's own message
     ///   handler (a self-exit), queued messages are always discarded.
     void ExitThread(ExitPolicy policy = ExitPolicy::DRAIN);
+
+    /// @return true from CreateThread() until ExitThread() (from any thread,
+    /// this one too) has finished with it
+    bool IsThreadCreated() const { return m_created.load(); }
 
     /// Get the QThread pointer (used as the ID)
     QThread* GetThreadId();
@@ -276,10 +288,11 @@ public:
     }
 
     /// @brief Manually update the watchdog alive timestamp.
-    /// @details The Run() loop refreshes the timestamp automatically on every iteration.
-    /// Call this from inside long-running message handlers to prevent a false watchdog
-    /// alarm when a handler legitimately takes longer than watchdogTimeout.
-    void ThreadCheck();
+    /// @details The event loop refreshes the timestamp before each message and idle
+    /// handler. Call this from inside a long-running handler to prevent a false
+    /// watchdog alarm when it legitimately takes longer than watchdogTimeout (or
+    /// dmq::ThisThread::ThreadCheck() from code that doesn't know its Thread).
+    void ThreadCheck() override { m_watchdog.Beat(); }
 
     /// @brief Static method to check all registered threads for watchdog expiration.
     static void WatchdogCheckAll();
@@ -313,9 +326,8 @@ private:
     QtThread(const QtThread&) = delete;
     QtThread& operator=(const QtThread&) = delete;
 
-    /// Check watchdog is expired. Called by WatchdogCheckAll().
-    /// @return true if expired, with the time since the thread was last alive in stalledFor.
-    bool WatchdogExpired(dmq::Duration& stalledFor);
+    /// Stop watchdog checks of this thread (exit, failed create).
+    void DisarmWatchdog();
 
     /// Get registry head using the "Immortal" Pattern
     static QtThread*& GetWatchdogHead();
@@ -329,6 +341,8 @@ private:
     const FullPolicy m_fullPolicy;
     const dmq::Duration m_dispatchTimeout;
     QThread* m_thread = nullptr;
+    // m_thread exists: read by DispatchDelegate() on other threads, without m_mutex
+    std::atomic<bool> m_created{ false };
     Worker* m_worker = nullptr;
     std::atomic<size_t> m_queueSize{0};
     QMutex m_mutex;
@@ -361,9 +375,8 @@ private:
     dmq::UnicastDelegate<void()> m_idleHandler;
     dmq::Duration m_idleInterval = dmq::Duration::zero();
 
-    // Watchdog related members
-    std::atomic<dmq::TimePoint> m_lastAliveTime{dmq::TimePoint()};
-    std::atomic<dmq::Duration> m_watchdogTimeout{dmq::Duration(0)};
+    // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
+    detail::ThreadWatchdog m_watchdog;
     QtThread* m_watchdogNext = nullptr;
 
     // Optional start gate (SetStartGate()): its state, and whether the thread is

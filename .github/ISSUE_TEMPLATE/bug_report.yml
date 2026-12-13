@@ -1,0 +1,74 @@
+name: Bug report
+description: A crash, hang, fault, lost message or wrong result in DelegateMQ
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Several common problems fail silently, with no error or log, and look like library bugs. Please check these first (details in [docs/APP-GUIDE.md](https://github.com/DelegateMQ/DelegateMQ/blob/master/docs/APP-GUIDE.md), Pitfalls and Checklist).
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checked first
+      options:
+        - label: "Something calls `Timer::ProcessTimers()` regularly (timers, and the network nodes' receive, ACK and retry, depend on it)"
+        - label: "Every `ScopedConnection` returned by `Connect()` / `Subscribe*()` is stored, not discarded"
+        - label: "`dmq::SetErrorHandler()` is set, and nothing it received explains the problem"
+  - type: input
+    id: version
+    attributes:
+      label: DelegateMQ version or commit
+      placeholder: "4.0.0, or a commit id"
+    validations:
+      required: true
+  - type: dropdown
+    id: port
+    attributes:
+      label: OS port
+      options:
+        - stdlib (std::thread, any desktop OS)
+        - Windows (Win32)
+        - Linux / POSIX
+        - macOS (POSIX)
+        - Qt
+        - FreeRTOS
+        - ThreadX
+        - Zephyr
+        - CMSIS-RTOS2
+        - NuttX
+        - Bare metal
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target, compiler and build options
+      placeholder: "e.g. STM32F407, arm-none-eabi-gcc 15.2, DMQ_ALLOCATOR + DMQ_ASSERTS; or MSVC 2022 Debug"
+    validations:
+      required: true
+  - type: input
+    id: transport
+    attributes:
+      label: Transport and serializer (if remote)
+      placeholder: "e.g. linux-udp + MessagePack, or none"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The smallest code or steps that show it. Say whether it happens every time or only sometimes (and how often).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: Console output, fault handler stack, `DMQ_LOG` lines, error handler reports. Pasted as text.
+      render: text

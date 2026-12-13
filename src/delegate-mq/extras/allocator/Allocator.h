@@ -1,6 +1,14 @@
 #ifndef DMQ_ALLOCATOR_H
 #define DMQ_ALLOCATOR_H
 
+/// @file Allocator.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// @see https://github.com/endurodave/Allocator
+/// David Lafreniere, 2024.
+///
+/// @brief Fixed-block memory allocator: blocks of one size from a static pool or the heap, allocated
+/// and freed in constant time with no fragmentation.
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdint>
 #include <cstddef>
@@ -113,7 +121,7 @@ private:
     const char* m_name;
 };
 
-// Template class to create external memory pool
+/// Template class to create external memory pool
 template <class T, uint32_t Objects>
 class AllocatorPool : public Allocator
 {
@@ -131,7 +139,7 @@ private:
 
 } // namespace dmq
 
-// macro to provide header file interface
+/// macro to provide header file interface
 #define DECLARE_ALLOCATOR \
     public: \
         void* operator new(size_t size) { \
@@ -146,7 +154,7 @@ private:
         static dmq::Allocator _allocator; \
         static dmq::Mutex _allocatorMutex;
 
-// macro to provide source file interface
+/// macro to provide source file interface
 #define IMPLEMENT_ALLOCATOR(class, objects, memory) \
 	dmq::Allocator class::_allocator(sizeof(class), objects, memory, #class); \
 	dmq::Mutex class::_allocatorMutex;

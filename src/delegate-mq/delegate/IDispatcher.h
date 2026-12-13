@@ -34,6 +34,8 @@ public:
     /// serial, ...), and empties `os` afterwards (`reset()`) for the next message.
     /// @param[in] os The outgoing bytes.
     /// @param[in] id The unique delegate identifier shared between sender and receiver.
+    /// @param[out] outSeqNum If not nullptr, receives the sequence number the message
+    /// was sent with (for matching its ACK).
     virtual int Dispatch(ByteWriter& os, DelegateRemoteId id, uint16_t* outSeqNum = nullptr) = 0;
 };
 

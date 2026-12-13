@@ -40,9 +40,13 @@ public:
     /// loop signals ExitThread() that it has finished. Runs it at most once.
     void Fire()
     {
-        if (!m_fired && m_handler)
-            m_handler();
+        // Marked first: a handler that throws must not run again from the
+        // destructor as the stack unwinds
+        if (m_fired)
+            return;
         m_fired = true;
+        if (m_handler)
+            m_handler();
     }
 
 private:
@@ -70,6 +74,15 @@ public:
         : m_handler(handler), m_interval(interval), m_due(dmq::Clock::now() + interval),
           m_lastRun(dmq::Clock::now()) {}
 
+    /// @brief Start the countdown from now: call once the loop is ready to take
+    /// messages, after its start handler and start gate. The time spent there
+    /// isn't quiet time, so the handler isn't due (or starved) at once.
+    void Reset()
+    {
+        m_lastRun = dmq::Clock::now();
+        m_due = m_lastRun + m_interval;
+    }
+
     /// @return true if an idle handler is set.
     bool Enabled() const { return static_cast<bool>(m_handler); }
 
@@ -86,6 +99,24 @@ public:
         if (untilIdle < dmq::Duration::zero())
             untilIdle = dmq::Duration::zero();
         if (wait < dmq::Duration::zero() || untilIdle < wait)
+            return untilIdle;
+        return wait;
+    }
+
+    /// @brief WaitTime() in microseconds, the time until due rounded up: for a
+    /// queue wait bounded by ThreadWatchdog::HeartbeatWait(), which can be shorter
+    /// than dmq::Duration's unit (milliseconds on some ports).
+    /// @param[in] wait - the loop's own bound, or a negative duration for none.
+    /// @return the shorter of `wait` and the time until the idle handler is due
+    ///   (never negative when it is enabled); `wait` unchanged otherwise.
+    std::chrono::microseconds WaitTimeUs(std::chrono::microseconds wait) const
+    {
+        if (!Enabled())
+            return wait;
+        auto untilIdle = std::chrono::ceil<std::chrono::microseconds>(m_due - dmq::Clock::now());
+        if (untilIdle < std::chrono::microseconds::zero())
+            untilIdle = std::chrono::microseconds::zero();
+        if (wait < std::chrono::microseconds::zero() || untilIdle < wait)
             return untilIdle;
         return wait;
     }

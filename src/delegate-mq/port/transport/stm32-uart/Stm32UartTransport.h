@@ -136,6 +136,7 @@ public:
     ///               Close(); size it for the bytes between two events (half of
     ///               it fills at most per interrupt). Cortex-M7 with D-cache:
     ///               32-byte aligned, a multiple of 32 bytes, not in DTCM.
+    /// @param dmaLen The size of dmaBuf in bytes (at least 2).
     /// @return 0, or -1 (no handle or RX DMA, a cache-misaligned buffer, or
     ///         reception didn't start)
     int CreateDma(UART_HandleTypeDef* huart, uint8_t* dmaBuf, uint16_t dmaLen)

@@ -1,10 +1,8 @@
 #ifndef CRC16_H
 #define CRC16_H
 
-/**
- * @file crc16.h
- * @brief Header-only 16-bit CRC-CCITT implementation (Polynomial 0x1021).
- */
+/// @file crc16.h
+/// @brief Header-only 16-bit CRC-CCITT implementation (Polynomial 0x1021).
 
 // Define USE_CRC_TABLE to use the faster table-based calculation.
 // If commented out, the smaller loop-based calculation is used.
@@ -14,13 +12,11 @@ namespace dmq::util {
 
 #ifdef USE_CRC_TABLE
 
-/**
- * @brief CRC-CCITT lookup table based on x^16 + x^12 + x^5 + 1 (0x1021).
- *
- * `inline constexpr` (C++17) so every translation unit shares one definition.
- * Plain `constexpr` at namespace scope has internal linkage, so each TU that
- * used the table would get its own 512-byte copy.
- */
+/// @brief CRC-CCITT lookup table based on x^16 + x^12 + x^5 + 1 (0x1021).
+///
+/// `inline constexpr` (C++17) so every translation unit shares one definition.
+/// Plain `constexpr` at namespace scope has internal linkage, so each TU that
+/// used the table would get its own 512-byte copy.
 inline constexpr unsigned short crcccitt_table[] = {
     0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7, 0x8108, 0x9129,
     0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef, 0x1231, 0x0210, 0x3273, 0x2252,
@@ -50,9 +46,7 @@ inline constexpr unsigned short crcccitt_table[] = {
     0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1, 0x1ef0
 };
 
-/**
- * @brief Calculates a 16-bit CRC using the table-based method.
- */
+/// @brief Calculates a 16-bit CRC using the table-based method.
 inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsigned short crc = 0xFFFF)
 {
     while (len--)
@@ -62,9 +56,7 @@ inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsi
 
 #else
 
-/**
- * @brief Calculates a 16-bit CRC using the loop-based method (saves memory).
- */
+/// @brief Calculates a 16-bit CRC using the loop-based method (saves memory).
 inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsigned short crc = 0xFFFF)
 {
     constexpr unsigned short POLY = 0x1021;

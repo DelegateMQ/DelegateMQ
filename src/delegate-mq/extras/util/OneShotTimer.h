@@ -156,6 +156,7 @@ public:
 
     /// @brief Run callback once, timeout from now. If already running, the
     ///        countdown restarts and callback replaces the previous one.
+    /// @param timeout how long from now until callback runs
     /// @param callback a synchronous delegate, e.g. MakeDelegate(this, &X::F):
     ///        it runs on the constructor's thread, so it needs no thread of its own
     void Start(dmq::Duration timeout, const dmq::Delegate<void()>& callback)

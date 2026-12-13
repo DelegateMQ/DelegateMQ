@@ -49,6 +49,7 @@
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/databus/DataBus.h"
 #include "delegate-mq/extras/databus/NodePackets.h"
+#include "delegate-mq/port/os/OsThread.h"
 #include "delegate-mq/extras/util/Timer.h"
 #include "delegate-mq/extras/util/TransportMonitor.h"
 #include "delegate-mq/extras/util/RetryMonitor.h"
@@ -138,8 +139,9 @@ namespace detail {
 class NodeReporter {
 public:
     /// Signal connections Watch() can hold: a NetworkNode takes 4, a
-    /// TransportMonitor 3, a RetryMonitor 1. Exceeding it faults.
-    static constexpr size_t MAX_WATCHES = 16;
+    /// TransportMonitor 3, a RetryMonitor 1. Exceeding it faults
+    /// (DMQ_NODE_REPORTER_MAX_WATCHES).
+    static constexpr size_t MAX_WATCHES = dmq::NODE_REPORTER_MAX_WATCHES;
 
     /// @param queueSize Heartbeat ticks and thread statistics that may wait to
     ///        be sent; beyond it new ones are dropped (default
@@ -172,7 +174,8 @@ public:
     /// @param watchdog Optional watchdog timeout for the reporter's thread;
     ///        none by default. With one, a thread stuck in Send() faults like
     ///        any other hung thread (Thread::WatchdogCheckAll()).
-    /// @return false if the thread could not be created.
+    /// @return false if the thread could not be created, or a Stop() is
+    ///         still running on another thread.
     bool Start(dmq::transport::ITransport& transport, const char* nodeId, const char* ipAddress,
                const char* hostname = "", dmq::Duration heartbeat = dmq::NODE_REPORTER_HEARTBEAT,
                std::optional<dmq::Duration> watchdog = std::nullopt)
@@ -180,6 +183,8 @@ public:
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_running)
             return true;
+        if (m_stopping)
+            return false;   // its thread is still exiting
         m_transport = &transport;
         m_nodeId = nodeId ? nodeId : "";
         m_ipAddress = ipAddress ? ipAddress : "";
@@ -203,7 +208,11 @@ public:
 #if defined(DMQ_DATABUS_TOOLS)
         // ThreadMonitor's statistics, forwarded on the reporter's thread. The
         // stringifier gives them readable values in dmq-spy too.
-        DataBus::RegisterSerializer<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC, m_threadStatsSer);
+        // Owned by DataBus (a copy, not m_threadStatsSer): the process-wide bus
+        // keeps it after this reporter is destroyed
+        DataBus::RegisterSerializer<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
+            std::shared_ptr<dmq::ISerializer<void(dmq::util::ThreadStatsPacket)>>(
+                dmq::xmake_shared<dmq::util::ThreadStatsPacketSerializer>()));
         DataBus::RegisterStringifier<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
             dmq::MakeDelegate(&dmq::util::ThreadStatsPacketToString));
         m_threadStatsConn = DataBus::Subscribe<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
@@ -220,22 +229,38 @@ public:
     ///        exit the thread. Start() may be called again afterwards.
     void Stop()
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        m_heartbeatTimer.Stop();
-        m_timerConn.Disconnect();
-        m_monitorConn.Disconnect();
-        m_dataBusErrorConn.Disconnect();
+        bool otherStop = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            otherStop = m_stopping;
+            m_heartbeatTimer.Stop();
+            m_timerConn.Disconnect();
+            m_monitorConn.Disconnect();
+            m_dataBusErrorConn.Disconnect();
 #if defined(DMQ_DATABUS_TOOLS)
-        m_threadStatsConn.Disconnect();
+            m_threadStatsConn.Disconnect();
 #endif
-        for (size_t i = 0; i < m_watchCount; ++i)
-            m_watchConns[i].Disconnect();
-        m_watchCount = 0;
-        AddSources(0, true);
-        if (m_running) {
-            m_thread.ExitThread();
-            m_running = false;
+            for (size_t i = 0; i < m_watchCount; ++i)
+                m_watchConns[i].Disconnect();
+            m_watchCount = 0;
+            AddSources(0, true);
+            if (!otherStop) {
+                if (!m_running)
+                    return;
+                m_running = false;
+                m_stopping = true;
+            }
         }
+        if (otherStop) {
+            WaitForOtherStop();
+            return;
+        }
+        // Outside m_mutex: the thread may be in a drop's error handler
+        // (dmq::ReportError()), which must not wait on a Watch() or Start()
+        // blocked on m_mutex while this waits for the thread
+        m_thread.ExitThread();
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        m_stopping = false;
     }
 
     /// @brief Report a TransportMonitor's ACK timeouts and limits in the health packet.
@@ -289,6 +314,23 @@ public:
 
 private:
     using Status = dmq::util::TransportMonitor::Status;
+
+    // Another thread's Stop() is waiting for the thread to exit: return once
+    // it has, so the caller (a destructor) may free what the thread uses. Not
+    // on the reporter's own thread, which that Stop() is waiting for.
+    void WaitForOtherStop()
+    {
+        if (m_thread.IsCurrentThread())
+            return;
+        for (;;) {
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (!m_stopping)
+                    return;
+            }
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     static constexpr size_t LAST_EVENT_SIZE = 96;
 
     // --- Publishing thread ---------------------------------------------------
@@ -521,6 +563,7 @@ private:
     char m_lastEvent[LAST_EVENT_SIZE] = {};
 
     bool m_running = false;                             // m_mutex
+    bool m_stopping = false;                            // m_mutex: Stop() waiting for the thread to exit
     dmq::RecursiveMutex m_mutex;                        // Start/Stop/Watch
 };
 

@@ -1,6 +1,13 @@
 #ifndef TIMER_DELEGATE_H
 #define TIMER_DELEGATE_H
 
+/// @file TimerDelegate.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief TimerDelegate and PacedDispatch: a timer that dispatches its callback to a thread with at
+/// most one call in flight, so a slow thread can't flood its queue or stall ProcessTimers().
+
 #include "Timer.h"
 #include "delegate-mq/delegate/DelegateAsync.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"

@@ -70,8 +70,11 @@ public:
     {
         dmq::SetLogHandler(Next().load());
         Spy().store(nullptr);
+        // Sleep, not yield(): on an RTOS, yield() runs only tasks of the same
+        // priority, so a lower-priority task inside Handler() would never
+        // finish and this would spin forever
         while (InFlight().load() != 0)
-            dmq::ThisThread::yield();
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
     }
 
     /// @brief Lines not sent to dmq-spy because the sink was busy with

@@ -395,11 +395,15 @@ namespace dmq
     /// Never a real size, and never 0, which would read as an overflow.
     inline constexpr uint32_t STACK_UNKNOWN = 0xFFFFFFFFu;
 
-    /// @brief Default dmq::os::Thread priority on the ThreadX, Zephyr (passed to
-    /// K_PRIO_PREEMPT()) and NuttX (SCHED_FIFO) ports. SetThreadPriority()
-    /// overrides it per thread.
-    /// Override via DMQ_THREADX_THREAD_PRIORITY, DMQ_ZEPHYR_THREAD_PRIORITY and
+    /// @brief Default dmq::os::Thread priority on the RTOS ports: FreeRTOS (-1:
+    /// configMAX_PRIORITIES - 2), CMSIS-RTOS2 (an osPriority_t value), ThreadX,
+    /// Zephyr (passed to K_PRIO_PREEMPT()) and NuttX (SCHED_FIFO).
+    /// SetThreadPriority() overrides it per thread.
+    /// Override via DMQ_FREERTOS_THREAD_PRIORITY, DMQ_CMSIS_RTOS2_THREAD_PRIORITY,
+    /// DMQ_THREADX_THREAD_PRIORITY, DMQ_ZEPHYR_THREAD_PRIORITY and
     /// DMQ_NUTTX_THREAD_PRIORITY in delegatemqconfig.h.
+    inline constexpr int FREERTOS_THREAD_PRIORITY = DMQ_FREERTOS_THREAD_PRIORITY;
+    inline constexpr int CMSIS_RTOS2_THREAD_PRIORITY = DMQ_CMSIS_RTOS2_THREAD_PRIORITY;
     inline constexpr int THREADX_THREAD_PRIORITY = DMQ_THREADX_THREAD_PRIORITY;
     inline constexpr int ZEPHYR_THREAD_PRIORITY = DMQ_ZEPHYR_THREAD_PRIORITY;
     inline constexpr int NUTTX_THREAD_PRIORITY = DMQ_NUTTX_THREAD_PRIORITY;
@@ -443,15 +447,23 @@ namespace dmq
     /// Override via DMQ_THREAD_DESKTOP_QUEUE_SIZE in delegatemqconfig.h.
     inline constexpr size_t THREAD_DESKTOP_QUEUE_SIZE = DMQ_THREAD_DESKTOP_QUEUE_SIZE;
 
-    /// @brief Max number of threads that can be monitored by the watchdog.
-    /// Override via DMQ_MAX_WATCHDOG_THREADS in delegatemqconfig.h.
-    inline constexpr size_t MAX_WATCHDOG_THREADS = DMQ_MAX_WATCHDOG_THREADS;
+    /// @brief Max number of threads dmq::util::ThreadMonitor tracks.
+    /// Override via DMQ_MAX_MONITOR_THREADS in delegatemqconfig.h.
+    inline constexpr size_t MAX_MONITOR_THREADS = DMQ_MAX_MONITOR_THREADS;
+    /// @brief Same as MAX_MONITOR_THREADS.
+    inline constexpr size_t MAX_WATCHDOG_THREADS = MAX_MONITOR_THREADS;
 
     /// @brief A watched thread's queue wait (and Qt's heartbeat timer) is its
     /// watchdog timeout divided by this.
     /// Override via DMQ_WATCHDOG_HEARTBEAT_DIVISOR in delegatemqconfig.h.
     inline constexpr int WATCHDOG_HEARTBEAT_DIVISOR = DMQ_WATCHDOG_HEARTBEAT_DIVISOR;
     static_assert(WATCHDOG_HEARTBEAT_DIVISOR >= 2, "DMQ_WATCHDOG_HEARTBEAT_DIVISOR must be at least 2");
+
+    /// @brief The tick the desktop ports use for the shortest watchdog timeout
+    /// (WATCHDOG_HEARTBEAT_DIVISOR + 2 ticks). RTOS ports use their kernel tick.
+    /// Override via DMQ_WATCHDOG_DESKTOP_TICK_MS in delegatemqconfig.h.
+    inline constexpr std::chrono::milliseconds WATCHDOG_DESKTOP_TICK{DMQ_WATCHDOG_DESKTOP_TICK_MS};
+    static_assert(DMQ_WATCHDOG_DESKTOP_TICK_MS >= 1, "DMQ_WATCHDOG_DESKTOP_TICK_MS must be at least 1");
 
     /// @brief Max threads registered for ThisThread::GetCurrent() at once on RTOS
     /// ports (see port/os/common/CurrentThreadStorage.h). Exceeding it faults.
@@ -498,6 +510,25 @@ namespace dmq
     static_assert(DMQ_NETWORK_NODE_MONITOR_PERIOD_MS >= 1,
                   "DMQ_NETWORK_NODE_MONITOR_PERIOD_MS must be at least 1");
 
+    /// @brief Default NetworkNode::Start() receive-thread watchdog timeout (ms); 0 = none.
+    /// Override via DMQ_NETWORK_NODE_WATCHDOG_MS in delegatemqconfig.h, or per Start() call.
+    inline constexpr uint32_t NETWORK_NODE_WATCHDOG_MS = DMQ_NETWORK_NODE_WATCHDOG_MS;
+    // On the uint32_t constant: a negative macro value wraps past the limit
+    static_assert(NETWORK_NODE_WATCHDOG_MS <= 0x3FFFFFFFu,
+                  "DMQ_NETWORK_NODE_WATCHDOG_MS must be 0 (none) to 0x3FFFFFFF (dmq::os::WATCHDOG_MAX_TIMEOUT_MS)");
+
+    /// @brief Default NetworkNode::Start() receive poll interval (ms).
+    /// Override via DMQ_NETWORK_NODE_TICK_PERIOD_MS in delegatemqconfig.h, or per Start() call.
+    inline constexpr uint32_t NETWORK_NODE_TICK_PERIOD_MS = DMQ_NETWORK_NODE_TICK_PERIOD_MS;
+    static_assert(DMQ_NETWORK_NODE_TICK_PERIOD_MS >= 1,
+                  "DMQ_NETWORK_NODE_TICK_PERIOD_MS must be at least 1");
+
+    /// @brief NetworkNode receive thread's message queue capacity (FullPolicy::FAULT).
+    /// Override via DMQ_NETWORK_NODE_QUEUE_SIZE in delegatemqconfig.h.
+    inline constexpr size_t NETWORK_NODE_QUEUE_SIZE = DMQ_NETWORK_NODE_QUEUE_SIZE;
+    static_assert(DMQ_NETWORK_NODE_QUEUE_SIZE >= 1,
+                  "DMQ_NETWORK_NODE_QUEUE_SIZE must be at least 1");
+
     /// @brief Default interval (ms) between TransportMonitor::Process() and ServiceLink
     /// timeout sweeps in LinkNode. Override via DMQ_LINK_NODE_MONITOR_PERIOD_MS in
     /// delegatemqconfig.h, or per Start() call.
@@ -533,6 +564,10 @@ namespace dmq
     /// Override via DMQ_NODE_REPORTER_QUEUE_SIZE in delegatemqconfig.h, or per
     /// instance via NodeReporter's constructor.
     inline constexpr size_t NODE_REPORTER_QUEUE_SIZE = DMQ_NODE_REPORTER_QUEUE_SIZE;
+
+    /// @brief Signal connections NodeReporter::Watch() can hold.
+    /// Override via DMQ_NODE_REPORTER_MAX_WATCHES in delegatemqconfig.h.
+    inline constexpr size_t NODE_REPORTER_MAX_WATCHES = DMQ_NODE_REPORTER_MAX_WATCHES;
 
     /// @brief Default NodeReporter heartbeat period.
     /// Override via DMQ_NODE_REPORTER_HEARTBEAT_MS in delegatemqconfig.h, or per
@@ -670,6 +705,10 @@ namespace dmq
         "DMQ_CAN_RX_SLOTS must be a power of 2, at least 2");
 
     // --- MUTEX / LOCK SELECTION ---
+    // dmq::Mutex is recursive on ThreadX and Zephyr, CMSIS-RTOS2 on Zephyr
+    // included (the kernel mutex always is), and not on the other ports or
+    // kernels: code that locks it twice on one thread
+    // works there and deadlocks elsewhere. Relock only a dmq::RecursiveMutex.
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     // Windows / Linux / macOS / Qt / POSIX
     using Mutex = std::mutex;

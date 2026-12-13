@@ -1,0 +1,28 @@
+{
+  "agentMode": "",
+  "permissions": {
+    "allow": [
+      "command(regex:^git status( .*)?$)",
+      "command(regex:^git diff( .*)?$)",
+      "command(regex:^git log( .*)?$)",
+      "command(regex:^git show( .*)?$)",
+      "command(regex:^git rev-parse( .*)?$)",
+      "command(regex:^git ls-files( .*)?$)",
+      "command(regex:^git branch (--show-current|--list|-a|-r|-v|-vv)$)",
+      "command(regex:^python3? scripts/check_rules\\.py( src/delegate-mq/[A-Za-z0-9_./-]+)*$)"
+    ],
+    "deny": [
+      "write_file(*)",
+      "mcp(*)",
+      "command(regex:(?s)^.*[^A-Za-z0-9 ._/:=~+,-].*$)",
+      "command(regex:(?s)^.*--output.*$)",
+      "command(regex:(?s)^.*--ext.*$)",
+      "command(regex:(?s)^.*--no-index.*$)",
+      "command(regex:(?s)^.*[ =:][/~].*$)",
+      "command(regex:(?s)^.*[ =:][A-Za-z]:.*$)",
+      "command(regex:(?s)^.*\\.\\./.*$)",
+      "command(regex:(?s)^.*[ =:]\\.\\.( .*)?$)",
+      "command(regex:(?s)^.*/\\.\\.( .*)?$)"
+    ]
+  }
+}

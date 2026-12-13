@@ -9,7 +9,7 @@
 #define DMQ_MAX_TIMER_EXPIRED           16
 #define DMQ_SIGNAL_SBO_COUNT            8
 #define DMQ_DEFAULT_QUEUE_SIZE          20
-#define DMQ_MAX_WATCHDOG_THREADS        16
+#define DMQ_MAX_MONITOR_THREADS         16
 #define DMQ_SEQ_HISTORY_SIZE            8
 #define DMQ_MAX_PARTICIPANTS            8
 

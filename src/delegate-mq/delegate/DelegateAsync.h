@@ -1,11 +1,10 @@
 #ifndef DMQ_DELEGATE_ASYNC_H
 #define DMQ_DELEGATE_ASYNC_H
 
-// DelegateAsync.h
-// @see https://github.com/DelegateMQ/DelegateMQ
-// David Lafreniere, Aug 2020.
-
-/// @file
+/// @file DelegateAsync.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, Aug 2020.
+///
 /// @brief Delegate "`Async`" series of classes used to invoke a function asynchronously. 
 /// 
 /// @details The classes are not thread safe. Invoking a function asynchronously requires 

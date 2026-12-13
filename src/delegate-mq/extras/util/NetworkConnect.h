@@ -1,6 +1,13 @@
 #ifndef NETWORK_CONNECT_H
 #define NETWORK_CONNECT_H
 
+/// @file NetworkConnect.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief NetworkContext: RAII setup and cleanup of the platform's network stack; empty stubs on bare
+/// metal.
+
 /// @brief RAII wrapper to initialize and cleanup network stacks.
 /// Instantiate this ONCE at the top of main().
 ///
