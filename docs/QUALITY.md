@@ -21,7 +21,7 @@ The rules are the same for people and coding agents: agents load them automatica
 
 | Check | What it catches | Runs |
 | :--- | :--- | :--- |
-| `scripts/check_rules.py` | iostreams or heap containers in MCU code, atomic read-modify-write, `throw` instead of `BAD_ALLOC()`, raw platform logging, include paths, the self-guarding `.cpp` layout | CI on every push to `master` and every pull request; after each file edit by a coding agent |
+| `scripts/check_rules.py` | iostreams or heap containers in MCU code, atomic read-modify-write, `throw` instead of `BAD_ALLOC()`, raw platform logging, include paths, the self-guarding `.cpp` layout | CI on every push and pull request to `develop` or `master`; after each file edit by a coding agent |
 | `scripts/check_objects.sh` | The same bans in compiled embedded objects, where a template or indirect include can't hide them: `__atomic_*`, `__cxa_guard_*`, iostream symbols, `__cxa_throw`, a non-atomic `std::shared_ptr` | CI, on the FreeRTOS, ThreadX and CMSIS-RTOS2 cross-compiles |
 | Compile-time guards | Toolchain setups that would silently corrupt memory, such as a single-threaded `libstdc++` under an RTOS | Every build (`#error` in `DelegateOpt.h`) |
 
@@ -29,7 +29,7 @@ An exception to a rule is a `// dmq-allow: <rule> (reason)` comment on the line,
 
 ## 3. Tests
 
-- **CI on every push to `master` and every pull request:** unit tests on Windows (MSVC), Linux (GCC, Clang) and with sanitizers (ASan, TSan, UBSan), stress tests, embedded cross-compiles, PlatformIO and Qt builds.
+- **CI on every push and pull request to `develop` or `master`** (a pull request merges only when it passes): unit tests on Windows (MSVC), Linux (GCC, Clang) and with sanitizers (ASan, TSan, UBSan), stress tests, embedded cross-compiles, PlatformIO and Qt builds.
 - **Full suite** (`build_all.py --full`, run before a release with library changes): every sample, no-RTTI, C++20 and allocator builds, unit tests on big-endian s390x and 32-bit Arm under QEMU, and Cortex-M0, M3, M4, M33 and RISC-V targets under QEMU with hardware timer interrupts.
 - **Portable tests** ([`test/portable`](../test/portable/PortableTests.h)): one set of tests written only against the library's portable APIs, run by every OS port sample: cross-thread dispatch, queue full policies, timers, start gates, priorities, stacks, clocks and semaphores.
 - **Hardware:** STM32F4 Discovery, a dual-core NUCLEO-H755ZI-Q and a dual-core ESP32-S3, including stress tests with interrupts on both cores.
