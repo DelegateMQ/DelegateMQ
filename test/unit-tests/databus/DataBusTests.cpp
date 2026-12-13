@@ -18,6 +18,7 @@ extern int LinkNodeTestMain();
 extern int ThreadMonitorTestMain();
 extern int NodeReporterTestMain();
 extern int ServiceLinkTestMain();
+extern int DataBusDeathTestMain();
 
 // The suites in the order RunDataBusTests() runs them, by name for DMQ_TEST
 // (see test/main.cpp): the name is the function's, without "TestMain".
@@ -37,6 +38,7 @@ static const NamedDataBusTest s_dataBusTests[] = {
     { "ThreadMonitor", ThreadMonitorTestMain },
     { "NodeReporter", NodeReporterTestMain },
     { "ServiceLink", ServiceLinkTestMain },
+    { "DataBusDeath", DataBusDeathTestMain },   // child processes: calls that must fault
 };
 
 // Runs the suite with this name. Returns false if there is none.

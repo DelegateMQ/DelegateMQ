@@ -4,6 +4,7 @@
 #include "delegate-mq/extras/databus/SpyLogSink.h"
 #endif
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <vector>
 #include <iostream>
@@ -310,6 +311,70 @@ int DataBusSpyTestMain() {
 
         dmq::SetErrorHandler(savedErr);
         dmq::SetLogHandler(saved);
+    }
+
+    // 7. Stop() while the bridge's thread is busy: Start() returns false until
+    //    the thread has exited, a second Stop() waits for the first, and Stop()
+    //    waits with its lock released, so a drop handler on the bridge's thread
+    //    that calls Report() or Start() returns instead of deadlocking
+    {
+        DataBus::ResetForTesting();
+
+        SpyCaptureTransport transport;
+        transport.Hold(true);
+        transport.Fail(true);
+        SpyReporter bridge;
+        std::atomic<bool> handlerRan{false};
+        std::atomic<bool> handlerStart{true};
+        auto dropConn = bridge.OnDropped.Connect(dmq::MakeDelegate(std::function<void(uint32_t)>(
+            [&](uint32_t) {
+                if (handlerRan.exchange(true))
+                    return;   // the Report() below is a drop too
+                bridge.Report("spy/handler", "x", 0);                    // dropped: bridge's own thread
+                handlerStart = bridge.Start(transport, "FromHandler");
+            })));
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "NodeStop"));
+
+        // The bridge's thread is now inside Send(), held
+        DataBus::Publish<int>("spy/stop", 1);
+        DMQ_ASSERT_TRUE(transport.WaitForEntered());
+
+        std::atomic<bool> stop1Done{false}, stop2Done{false};
+        std::thread stopper1([&] { bridge.Stop(); stop1Done = true; });
+
+        // Running: Start() is a no-op returning true. Stopping: false.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool refused = false;
+        while (!refused && std::chrono::steady_clock::now() < deadline) {
+            refused = !bridge.Start(transport, "WhileStopping");
+            if (!refused)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        DMQ_ASSERT_TRUE(refused);
+
+        std::thread stopper2([&] { bridge.Stop(); stop2Done = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        DMQ_ASSERT_TRUE(!stop1Done && !stop2Done);   // both wait for the held send
+
+        // The send fails: the drop handler runs on the bridge's thread
+        transport.Hold(false);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!(stop1Done && stop2Done) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        DMQ_ASSERT_TRUE(stop1Done && stop2Done);
+        stopper1.join();
+        stopper2.join();
+        DMQ_ASSERT_TRUE(handlerRan);
+        DMQ_ASSERT_TRUE(!handlerStart);              // refused, not deadlocked
+        DMQ_ASSERT_TRUE(bridge.GetDropped() == 2);   // the failed send and the handler's Report()
+
+        // Usable again
+        dropConn.Disconnect();
+        transport.Fail(false);
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "Restarted"));
+        DataBus::Publish<int>("spy/stop", 2);
+        DMQ_ASSERT_TRUE(transport.WaitForSends(2));
+        bridge.Stop();
     }
 
     std::cout << "DataBusSpyTest PASSED!" << std::endl;

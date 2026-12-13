@@ -3,7 +3,9 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 
 #if defined(DMQ_DATABUS)
 
@@ -644,6 +646,55 @@ int NetworkNodeTestMain() {
         DMQ_ASSERT_TRUE(node.RemovePeer("P1"));
         DMQ_ASSERT_TRUE(node.AddPeer("P2", "127.0.0.1", 15342, 7));
         node.Stop();
+        DataBus::ResetForTesting();
+    }
+
+    // Stop() waits for a RemovePeer() still running on another thread: the
+    // removal uses the peer's slot and this node until it returns. Held inside
+    // the removal by a request to that peer, whose NO_ROUTE completion runs on
+    // the removing thread and blocks until released.
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId SILENT_ID = 7101;
+        NetworkNode<NetworkNodeTestTransport> node;
+        DMQ_ASSERT_TRUE(node.Start("NodeA_Rm", 15346));
+        DMQ_ASSERT_TRUE(node.AddPeer("Silent", "127.0.0.1", 15347, 9));   // nothing listens there
+        node.Services().AddService<int, int>(SILENT_ID, serializer, serializer);
+
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool released = false;
+        std::atomic<bool> inCallback{false};
+        std::atomic<int> callbackStatus{-1};
+        auto onResult = MakeDelegate(std::function<void(RequestResult<int>)>(
+            [&](RequestResult<int> res) {
+                callbackStatus = static_cast<int>(res.status);
+                inCallback = true;
+                std::unique_lock<std::mutex> lock(gateMutex);
+                gateCv.wait(lock, [&] { return released; });
+            }));
+        DMQ_ASSERT_TRUE((node.Services().RequestAsync<int, int>(9, SILENT_ID, 1, std::chrono::seconds(30), onResult) != 0));
+
+        std::atomic<bool> removed{false}, removeDone{false}, stopDone{false};
+        std::thread remover([&] { removed = node.RemovePeer("Silent"); removeDone = true; });
+        DMQ_ASSERT_TRUE(WaitFor([&] { return inCallback.load(); }, std::chrono::seconds(2)));
+        DMQ_ASSERT_TRUE(callbackStatus == static_cast<int>(RequestStatus::NO_ROUTE));
+
+        std::thread stopper([&] { node.Stop(); stopDone = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        DMQ_ASSERT_TRUE(!stopDone);                 // still waiting for the removal
+        DMQ_ASSERT_TRUE(!removeDone);
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            released = true;
+        }
+        gateCv.notify_all();
+        // Bounded: a regression fails here instead of hanging in join()
+        DMQ_ASSERT_TRUE(WaitFor([&] { return removeDone.load() && stopDone.load(); }, std::chrono::seconds(3)));
+        remover.join();
+        stopper.join();
+        DMQ_ASSERT_TRUE(removed);
+        DMQ_ASSERT_TRUE(node.GetPeerCount() == 0);
         DataBus::ResetForTesting();
     }
 
