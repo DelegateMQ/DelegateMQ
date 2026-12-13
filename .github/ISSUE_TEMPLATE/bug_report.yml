@@ -26,9 +26,10 @@ body:
     attributes:
       label: OS port
       options:
-        - Windows (Win32 / stdlib)
+        - stdlib (std::thread, any desktop OS)
+        - Windows (Win32)
         - Linux / POSIX
-        - macOS
+        - macOS (POSIX)
         - Qt
         - FreeRTOS
         - ThreadX
