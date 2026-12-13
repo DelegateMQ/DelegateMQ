@@ -4,6 +4,9 @@
 #include <atomic>
 #include <thread>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 
 #if defined(DMQ_DATABUS)
 
@@ -43,6 +46,38 @@ public:
 private:
     std::queue<Packet> m_queue;
     Packet m_current;
+};
+
+// Send() blocks while held, then fails: a send whose error arrives later
+class HoldFailTransport : public ITransport {
+public:
+    int Send(const dmq::ByteWriter&, const DmqHeader&) override {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_entered = true;
+        m_cv.notify_all();
+        m_cv.wait(lock, [this] { return !m_hold; });
+        ++m_sends;
+        m_cv.notify_all();
+        return -1;
+    }
+    int Receive(dmq::ByteReader&, DmqHeader&) override { return -1; }
+
+    void Release() { std::lock_guard<std::mutex> lock(m_mutex); m_hold = false; m_cv.notify_all(); }
+    bool WaitForEntered() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(3), [this] { return m_entered; });
+    }
+    bool WaitForSends(int n) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(3), [&] { return m_sends >= n; });
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_hold = true;
+    bool m_entered = false;
+    int m_sends = 0;
 };
 
 int DataBusRemoteTestMain() {
@@ -360,6 +395,43 @@ int DataBusRemoteTestMain() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         inject(3, 9, 31);                  // after the window: delivered
         DMQ_ASSERT_TRUE(count == 5 && last == 31);
+    }
+
+    // A node's participant (detail::MakeNodeParticipant()) is held weakly by its
+    // channels' error handlers: a send still queued on the send thread when
+    // the node destroys the participant fails without reaching it. The same
+    // failure with the participant alive is reported, so the error path runs.
+    {
+        DataBus::ResetForTesting();
+        Serializer<void(int)> serializer;
+        Thread sendThread("WeakSend");
+        sendThread.CreateThread();
+
+        for (int destroy = 0; destroy <= 1; ++destroy) {
+            HoldFailTransport transport;
+            auto participant = dmq::databus::detail::MakeNodeParticipant(transport);
+            participant->SetSendThread(&sendThread);
+            participant->AddRemoteTopic("weak/topic", 400);
+            std::atomic<int> errors{0};
+            auto errConn = participant->SubscribeError([&](const dmq::xstring&, dmq::DelegateError) { errors++; });
+
+            participant->Send<int>("weak/topic", 1, serializer);   // queued: AsyncSend holds the channel
+            DMQ_ASSERT_TRUE(transport.WaitForEntered());
+            std::weak_ptr<Participant> weak = participant;
+            if (destroy) {
+                errConn.Disconnect();
+                participant.reset();       // the node drops it while the send is held
+                DMQ_ASSERT_TRUE(weak.expired());   // nothing (the queued send's error handler) keeps it
+            }
+            transport.Release();           // the send fails on sendThread
+            DMQ_ASSERT_TRUE(transport.WaitForSends(1));
+            // Drain sendThread: the failed send's error handling has finished
+            (void)dmq::MakeDelegate(+[] {}, sendThread, dmq::WAIT_INFINITE).AsyncInvoke();
+            if (!destroy)
+                DMQ_ASSERT_TRUE(errors.load() == 1);
+        }
+        sendThread.ExitThread();
+        DataBus::ResetForTesting();
     }
 
     std::cout << "DataBusRemoteTest PASSED!" << std::endl;
