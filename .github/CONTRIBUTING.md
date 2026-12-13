@@ -6,6 +6,7 @@ Bug reports, fixes, new ports and transports are welcome.
 
 - **Open pull requests against `develop`, not `master`.** `master` holds the latest release and changes only when a new version is released; GitHub offers `master` by default, so change the base branch when you open the PR.
 - Work on a branch named after the issue: `feature/<issue>-<short-name>` or `fix/<issue>-<short-name>`.
+- **Link the issue:** end the commit message with `Closes #<issue>` (one keyword per issue: `Closes #20, closes #21`), and put the same line in the pull request description. The issue closes when the release carrying your change reaches `master`, not when the PR merges into `develop`.
 - For anything beyond a small fix, open an issue first so the approach can be agreed before you write the code.
 
 ## Before you open a pull request

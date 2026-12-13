@@ -5,7 +5,7 @@ description: "Releasing a new DelegateMQ version, start to finish. Use when cutt
 
 # Releasing DelegateMQ
 
-Branches: one `feature/<issue>-<name>` branch per GitHub issue, merged by PR into `develop`; `master` changes only through the release PR from `develop` (rulesets on both enforce PR-only with green CI). Git rules are in the workspace `CLAUDE.md` (`C:\Projects\Software\CLAUDE.md`); load the user-level `pio-publish` skill for the PlatformIO tools. Ask before each outward step (push, PR merge, tag push, GitHub release, `pio pkg publish`): the user may want to do it, or wait.
+Branches: one `feature/<issue>-<name>` branch per GitHub issue, merged by PR into `develop`; `master` changes only through the release PR from `develop` (rulesets on both enforce PR-only with green CI). An issue's commit ends with `Closes #<n>` (one keyword per issue), and its PR description repeats it: GitHub acts on keywords only on the default branch, so the issue closes when the release merges into `master`. Git rules are in the workspace `CLAUDE.md` (`C:\Projects\Software\CLAUDE.md`); load the user-level `pio-publish` skill for the PlatformIO tools. Ask before each outward step (push, PR merge, tag push, GitHub release, `pio pkg publish`): the user may want to do it, or wait.
 
 ## 1. Pick the version (semver)
 
@@ -47,7 +47,7 @@ The Claude Code plugin (`plugins/delegatemq/.claude-plugin/plugin.json`) has its
 ## 5. Release PRs
 
 1. The version bump and changelog go on a branch `feature/release-vX.Y.Z` from `origin/develop`. Commit (stage files by name), push it, open a PR into `develop`, wait for green CI, `gh pr merge <n> --merge`.
-2. Open a PR from `develop` into `master` titled `Release vX.Y.Z`, wait until every check passes, then `gh pr merge <n> --merge` (merge commit, never squash). `develop` survives: its ruleset blocks deletion.
+2. Open a PR from `develop` into `master` titled `Release vX.Y.Z`. Its description lists the issues it ships, one keyword each (`Closes #20`, `Closes #21`); find them with `git log --oneline origin/master..origin/develop` and the merged PRs' descriptions, and add any whose commits lack the keyword. Wait until every check passes, then `gh pr merge <n> --merge` (merge commit, never squash). `develop` survives: its ruleset blocks deletion. Afterwards, check that those issues closed (`gh issue list --state open`).
 
 ## 6. Tag and GitHub release
 
