@@ -11,7 +11,7 @@ while the review runs do not change what it sees.
   python scripts/review_snapshot.py --range   # prints <base>...<id>, the default review scope
 
 The default scope is what has not been pushed yet: the base is the current branch's upstream
-(origin/feature/updates on the working branch), or master when the branch has none. Both ends
+(origin/feature/<issue>-<name> on an issue branch), or master when the branch has none. Both ends
 are commit ids, so the range can go into an agy prompt, whose settings deny `@{...}`.
 See skill dmq-review.
 """

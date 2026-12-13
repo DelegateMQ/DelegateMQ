@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - master
+      - develop
   pull_request:
     branches:
       - master
+      - develop
 
 # These jobs compile a single translation unit per RTOS port against real
 # vendor headers (not a simulator, not stub headers) using the ARM GNU

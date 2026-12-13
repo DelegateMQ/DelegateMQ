@@ -5,7 +5,7 @@ description: "Releasing a new DelegateMQ version, start to finish. Use when cutt
 
 # Releasing DelegateMQ
 
-Work on `feature/updates` (the long-lived working branch). Git rules are in the workspace `CLAUDE.md` (`C:\Projects\Software\CLAUDE.md`); load the user-level `pio-publish` skill for the PlatformIO tools. Ask before each outward step (push, PR merge, tag push, GitHub release, `pio pkg publish`): the user may want to do it, or wait.
+Branches: one `feature/<issue>-<name>` branch per GitHub issue, merged by PR into `develop`; `master` changes only through the release PR from `develop` (rulesets on both enforce PR-only with green CI). Git rules are in the workspace `CLAUDE.md` (`C:\Projects\Software\CLAUDE.md`); load the user-level `pio-publish` skill for the PlatformIO tools. Ask before each outward step (push, PR merge, tag push, GitHub release, `pio pkg publish`): the user may want to do it, or wait.
 
 ## 1. Pick the version (semver)
 
@@ -42,11 +42,12 @@ The Claude Code plugin (`plugins/delegatemq/.claude-plugin/plugin.json`) has its
 - `python scripts/check_rules.py` and `python scripts/sync_agent_skills.py --check`.
 - PlatformIO, from `example/platformio/async-delegates`: `pio run -e disco_f407vg`, `-e esp32dev`, `-e pico` (`native` needs gcc: CI only). Then `pio pkg pack` in the repo root and list the tarball (`tar --force-local -tzf ...`): `src`, `docs`, `example/platformio`, `LICENSE`, `README.md`, `CHANGELOG.md`, `llms.txt`, `library.json`; no `.pio/`, no `.gitignore`. A new top-level file users need goes into `library.json` `export.include`.
 - The full suite as `dmq-testing` describes, if the release has library changes since the last full run.
-- Merge `origin/master` into `feature/updates` first if it has commits the branch lacks (`git log --oneline HEAD..origin/master`), so CI tests what will be released.
+- If `origin/master` has commits `develop` lacks (`git log --oneline origin/develop..origin/master`, e.g. a hotfix), merge `master` into `develop` through a PR first, so CI tests what will be released. Release merge commits alone don't count: they bring nothing `develop` lacks.
 
-## 5. Release PR
+## 5. Release PRs
 
-Commit (stage files by name), push `feature/updates`, open a PR into `master` titled `Release vX.Y.Z`. PlatformIO CI and most workflows run only for `master` and PRs into it, so this is the first time they see the branch: wait until every check passes, then `gh pr merge <n> --merge` (merge commit, never squash; don't delete `feature/updates`).
+1. The version bump and changelog go on a branch `feature/release-vX.Y.Z` from `origin/develop`. Commit (stage files by name), push it, open a PR into `develop`, wait for green CI, `gh pr merge <n> --merge`.
+2. Open a PR from `develop` into `master` titled `Release vX.Y.Z`, wait until every check passes, then `gh pr merge <n> --merge` (merge commit, never squash). `develop` survives: its ruleset blocks deletion.
 
 ## 6. Tag and GitHub release
 
@@ -54,7 +55,7 @@ Commit (stage files by name), push `feature/updates`, open a PR into `master` ti
 git fetch origin && git checkout master && git pull
 git tag -a vX.Y.Z -m ""          # on the merge commit
 git push origin vX.Y.Z
-git checkout feature/updates && git merge --ff-only origin/master && git push
+git checkout develop && git pull
 ```
 
 GitHub release, notes in the workspace style: first line `Release vX.Y.Z:`, then `- Topic: details` bullets summarizing the changelog section (breaking changes first, with a link to the changelog for the upgrade steps):

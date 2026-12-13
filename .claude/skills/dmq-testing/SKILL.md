@@ -49,4 +49,4 @@ Details: "Full Test Suite" in `docs/BUILD.md`.
 
 ## CI
 
-Workflows in `.github/workflows/`: `cmake_windows`, `cmake_ubuntu`, `cmake_clang`, `cmake_sanitizers`, `cmake_stress`, `cmake_embedded`, `embedded_ports_compile` (cross-compiles with `check_objects.sh`), `platformio`, `qt`, `rules` (`check_rules.py`), `docs` (`mkdocs build --strict`). The build workflows run on pushes and pull requests to `master` only: a working branch isn't CI-tested until its PR, so run the rule checks and the relevant local builds first.
+Workflows in `.github/workflows/`: `cmake_windows`, `cmake_ubuntu`, `cmake_clang`, `cmake_sanitizers`, `cmake_stress`, `cmake_embedded`, `embedded_ports_compile` (cross-compiles with `check_objects.sh`), `platformio`, `qt`, `rules` (`check_rules.py`), `docs` (`mkdocs build --strict`). The build workflows run on pushes and pull requests to `develop` and `master` (`docs` deploys from `master` only): an issue branch isn't CI-tested until its PR into `develop`, so run the rule checks and the relevant local builds first. Rulesets on both branches require those checks to pass before a PR merges.

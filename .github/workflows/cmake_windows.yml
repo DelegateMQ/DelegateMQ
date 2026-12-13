@@ -3,10 +3,12 @@ name: Windows
 on:
   push:
     branches:
-      - master  # Trigger on push 
+      - master
+      - develop
   pull_request:
     branches:
-      - master  # Trigger on pull 
+      - master
+      - develop
 
 # Least privilege for GITHUB_TOKEN: these jobs only check out code.
 permissions:

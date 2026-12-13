@@ -37,7 +37,7 @@ git diff <base>...<id>       # the whole change
 git show <id>:<path>         # a file as it was
 ```
 
-**Scope.** `<base>` is the branch's upstream (`origin/feature/updates` on the working branch),
+**Scope.** `<base>` is the branch's upstream (`origin/feature/<issue>-<name>` on an issue branch),
 so the default scope is what has not been pushed yet: unpushed commits plus the working tree.
 Work here is pushed often, so when the person asks about something else, set the range
 yourself, with commit ids (agy denies `@{...}`):

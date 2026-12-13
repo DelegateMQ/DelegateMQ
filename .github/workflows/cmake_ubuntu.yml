@@ -3,10 +3,12 @@ name: Ubuntu
 on:
   push:
     branches:
-      - master  # Trigger on push to master
+      - master
+      - develop
   pull_request:
     branches:
-      - master  # Trigger on pull request to master
+      - master
+      - develop
 
 # Least privilege for GITHUB_TOKEN: these jobs only check out code.
 permissions:
