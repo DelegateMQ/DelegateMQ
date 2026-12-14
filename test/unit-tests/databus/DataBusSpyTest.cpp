@@ -316,7 +316,7 @@ int DataBusSpyTestMain() {
     // 7. Stop() while the bridge's thread is busy: Start() returns false until
     //    the thread has exited, a second Stop() waits for the first, and Stop()
     //    waits with its lock released, so a drop handler on the bridge's thread
-    //    that calls Report() or Start() returns instead of deadlocking
+    //    that calls Report(), Start() or Stop() returns instead of deadlocking
     {
         DataBus::ResetForTesting();
 
@@ -326,12 +326,15 @@ int DataBusSpyTestMain() {
         SpyReporter bridge;
         std::atomic<bool> handlerRan{false};
         std::atomic<bool> handlerStart{true};
+        std::atomic<bool> handlerStopped{false};
         auto dropConn = bridge.OnDropped.Connect(dmq::MakeDelegate(std::function<void(uint32_t)>(
             [&](uint32_t) {
                 if (handlerRan.exchange(true))
                     return;   // the Report() below is a drop too
                 bridge.Report("spy/handler", "x", 0);                    // dropped: bridge's own thread
                 handlerStart = bridge.Start(transport, "FromHandler");
+                bridge.Stop();   // a second Stop() on the thread the first waits for: returns at once
+                handlerStopped = true;
             })));
         DMQ_ASSERT_TRUE(bridge.Start(transport, "NodeStop"));
 
@@ -366,6 +369,7 @@ int DataBusSpyTestMain() {
         stopper2.join();
         DMQ_ASSERT_TRUE(handlerRan);
         DMQ_ASSERT_TRUE(!handlerStart);              // refused, not deadlocked
+        DMQ_ASSERT_TRUE(handlerStopped);
         DMQ_ASSERT_TRUE(bridge.GetDropped() == 2);   // the failed send and the handler's Report()
 
         // Usable again
