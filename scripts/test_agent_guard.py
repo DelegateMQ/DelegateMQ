@@ -739,6 +739,171 @@ class Folders(GuardTest):
     def test_many_folder_options_do_not_overflow(self):
         self.assertIsNone(guard.reason_for("git " + "-C . " * 3000 + "status"))
 
+# Found reviewing the guard's port (DelegateMQ #32) and its fixes (obdmind #239).
+REVIEW_BLOCKED = [
+    'git commit -m "line 1\nline 2" --no-verify',
+    'gh pr merge 60 --body "a\nb" --admin',
+    'eval "git reset --hard"',
+    "sudo -u root bash -c 'git push --force'",
+    "find . -name x -exec bash -c 'git push --force' ;",
+    'bash <<EOF\ngit push --force\nEOF',
+    'git clean --f -dx',
+    'git fetch -f origin x:heads/develop',
+    'git push origin @{-1}',
+    'gh secret -e prod delete TOKEN',
+    "# Check the agent's branch\ngit push --force origin feature/x\n# it's done",
+    'if bash -c "git push --force"; then echo ok; fi',
+    'for r in a b; do bash -c "git push --force"; done',
+    '{ bash -c "git push --force"; }',
+    'winpty bash -c "git push --force"',
+    'flock /tmp/l bash -c "git push --force"',
+    'git fetch origin feature/y:develop',
+    'git rebase --onto origin/develop base develop',
+    'git rebase --root develop',
+    'if /usr/bin/bash -c "git push --force"; then :; fi',
+    'winpty "C:/Program Files/Git/bin/bash.exe" -c "git push --force"',
+    '{ /bin/sh -c "git push --force"; }',
+    'git rebase -s ort origin/develop develop',
+    'git rebase --onto x --ro develop',
+    'git switch develop -- && git commit -m x',
+    'git checkout develop -- && git commit -m x',
+    'git switch de\\velop && git commit -m x',
+    'git checkout -t remotes/origin/develop && git commit -m x',
+    'git rebase feature/y develop',
+]
+REVIEW_BLOCKED_ON_DEVELOP = [
+    'git merge --ff feature/x',
+    'git rebase feature/x',
+    'git rebase --continue',
+    'git reset --soft HEAD~1',
+    'git reset HEAD~1',
+    'git branch -m old-develop',
+    'git update-ref HEAD HEAD~1',
+    'git pull origin feature/x',
+    'git pull --rebase',
+    'git merge --ff-only feature/x',
+    'git switch -c feature/y || git commit -m x',
+    'git switch -c feature/y & git commit -m x',
+    'false && git switch -c feature/y; git commit -m x',
+    'if false; then git switch -c feature/y; fi; git commit -m x',
+    'true || git switch -c feature/y && git commit -m x',
+    'git fetch origin feature/x && git merge --ff-only FETCH_HEAD',
+    'git pull fork develop',
+]
+REVIEW_PASSES = [
+    'git grep -e --no-verify',
+    "cat > msg.txt <<'EOF'\ncd build\nEOF\ngit commit -F msg.txt",
+    'git commit -m "$(cat <<\'EOF\'\nFix it\n\nDon\'t cd build first.\nEOF\n)"',
+    'git rebase origin/develop',
+    'git fetch origin +refs/heads/*:refs/remotes/origin/*',
+    'git branch -m feature/better-name',
+    'git rebase -X theirs develop',
+]
+REVIEW_PASSES_ON_DEVELOP = [
+    'git pull',
+    'git pull --ff-only',
+    'git pull origin develop',
+    'git merge --ff-only origin/develop',
+    'git merge --ff-only @{u}',
+    'git merge --abort',
+    'git rebase --abort',
+    'git reset',
+    'git reset -- a.py',
+    'git reset HEAD a.py',
+    'git switch -c feature/y; git commit -m x',
+    'git switch -c feature/y && git commit -m x',
+    'git push --tags',
+    'rg src/cmd -e "git commit -m x"',
+    'git pull --rebase=false origin develop',
+    'git pull --no-rebase',
+    'git rebase origin/develop feature/x',
+    'git reset --soft HEAD',
+    'git fetch origin develop:develop',
+]
+
+
+class ReviewFixes(GuardTest):
+    def test_blocked(self):
+        for command in REVIEW_BLOCKED:
+            with self.subTest(command=command):
+                self.assertTrue(guard.reason_for(command))
+
+    def test_blocked_on_develop(self):
+        with _on("develop"):
+            for command in REVIEW_BLOCKED_ON_DEVELOP:
+                with self.subTest(command=command):
+                    self.assertTrue(guard.reason_for(command))
+
+    def test_passes(self):
+        for command in REVIEW_PASSES:
+            with self.subTest(command=command):
+                self.assertIsNone(guard.reason_for(command))
+
+    def test_passes_on_develop(self):
+        with _on("develop"):
+            for command in REVIEW_PASSES_ON_DEVELOP:
+                with self.subTest(command=command):
+                    self.assertIsNone(guard.reason_for(command))
+
+    def test_a_quote_that_never_closes_stays_fast(self):
+        """Joining quoted lines must not rescan the text per line: agy lets a timed-out hook through."""
+        start = time.perf_counter()
+        guard.reason_for("echo '" + "\nx" * 20000)
+        guard.reason_for("echo '\n" + "a ' b\n" * 5000 + "echo \"")
+        self.assertLess(time.perf_counter() - start, 2)
+
+    def test_a_long_line_is_refused_before_it_is_split(self):
+        calls = []
+        real = guard._commands
+        with mock.patch.object(guard, "_commands", lambda *a: calls.append(1) or real(*a)), \
+                mock.patch.object(guard, "BUDGET", 1000):
+            self.assertIn("too long", guard.reason_for("echo " + "x" * 2000))
+        self.assertEqual(calls, [])
+
+    def test_no_folder_in_the_hook_event_counts_as_develop(self):
+        event = {"toolCall": {"args": {"CommandLine": "git commit -m x"}}}
+        with mock.patch.object(guard, "current_branch", REAL_BRANCH):
+            self.assertIn("deny", self.run_hook(event, ["--agy"])[1])
+        self.assertIs(guard._from_hook[0], False)       # the next check is not the hook's
+
+
+class ReviewFixesRealGit(GuardTest):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+
+    def test_agy_reads_the_documented_folder_fields(self):
+        """On develop the commit is denied; on a feature branch it passes, which shows the folder
+        was read (no folder at all would count as develop and deny)."""
+        for branch in ("develop", "feature/x"):
+            repo = self.tmp / branch.replace("/", "-")
+            _git("init", "-q", "-b", branch, str(repo))
+            r, root = repo.as_posix(), self.tmp.as_posix()
+            for event in ({"cwd": r, "workspacePaths": [root]},              # agy's documented fields
+                          {"workspacePaths": [r]},
+                          {"toolCall": {"args": {"Cwd": json.dumps(r)}}}):  # JSON-encoded
+                event.setdefault("toolCall", {}).setdefault("args", {})["CommandLine"] = "git commit -m x"
+                with self.subTest(branch=branch, event=event), \
+                        mock.patch.object(guard, "current_branch", REAL_BRANCH):
+                    denied = "deny" in self.run_hook(event, ["--agy"])[1]
+                    self.assertEqual(denied, branch == "develop")
+
+    def test_reset_of_a_file_on_develop_passes(self):
+        home = self.tmp / "home"
+        _git("init", "-q", "-b", "develop", str(home))
+        (home / "a.cpp").write_text("x", encoding="utf-8")
+        with mock.patch.object(guard, "current_branch", REAL_BRANCH), \
+                mock.patch.object(guard, "_cwd", [str(home)]):
+            self.assertIsNone(guard.reason_for("git reset a.cpp"))
+            self.assertTrue(guard.reason_for("git reset HEAD~1"))
+            # Undoing a git rm: the file is gone but staged.
+            _git("add", "a.cpp", cwd=str(home))
+            (home / "a.cpp").unlink()
+            self.assertIsNone(guard.reason_for("git reset a.cpp"))
+            self.assertTrue(guard.reason_for("git reset gone.cpp"))     # not staged: a commit
+
 
 if __name__ == "__main__":
     os.chdir(ROOT)

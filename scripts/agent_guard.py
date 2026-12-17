@@ -6,9 +6,10 @@ not affected: hooks see only agent tool calls.
 The git rules (_git, _gh) split the command into words like a shell, find the real git or gh
 subcommand (also behind env, sudo and the like, inside the string given to bash -c, cmd /c,
 powershell -Command or iex, and inside $(...) or backticks), and block: force pushes, remote
-deletes and mirror remotes, reset --hard, clean -f, rm -f or discarding the whole working tree,
-dropping stashes, losing history (reflog expire, gc --prune, prune, filter-branch), deleting,
-moving or resetting develop or master, committing on them or pushing to them (they change only
+deletes and mirror remotes, reset --hard or --merge, clean -f, rm -f or discarding the whole
+working tree, dropping stashes, losing history (reflog expire, gc --prune, prune, filter-branch),
+deleting, moving, renaming, rebasing or resetting develop or master, pulling or fast-forwarding
+another branch into them, committing on them or pushing to them (they change only
 through pull requests; the branch is the one checked out in the folder the command runs in:
 the agent's folder, the folder git -C names, or the one a plain cd at the start of the line
 moves to (git_danger says which); or the one a switch earlier in the same command line made.
@@ -62,7 +63,7 @@ GIT_OPTS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "-
 FALSY = {"false", "no", "off", "0", ""}
 # Programs that run the string they are given as a command line.
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh", "iex",
-          "invoke-expression", "wsl"}
+          "invoke-expression", "wsl", "eval"}
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 GIT_CONFIG_ENV = re.compile(r"GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)=", re.I)
 ESCAPES = re.compile(r"[\\`^]")         # bash, PowerShell and cmd.exe escapes inside a word
@@ -72,7 +73,14 @@ MOVE_MAIN = "deleting, moving or resetting develop or master"
 DISCARD = "discarding uncommitted changes, or moving develop or master"
 MAIN_WORK = ("committing to or pushing develop or master; work goes in through a pull request "
              "(git switch -c feature/<topic>, commit there, push it, gh pr create --base develop)")
+MAIN_PULL = ("bringing another branch into develop or master (on them, only git pull of the same "
+             "branch from origin, or git merge --ff-only origin/<it>)")
+# Subcommands that run the commit checks (hooks): --no-verify on another (git grep -e
+# --no-verify) is only a word.
+HOOKED = {"commit", "merge", "push", "pull", "am", "rebase", "cherry-pick", "revert", "checkout",
+          "switch", "worktree", "clone", "commit-tree"}
 _cwd: list = [None]     # the agent's folder, from the hook event
+_from_hook = [False]    # running as the hook: a missing folder is then an unknown one
 _branch: list = [None]  # the branch the command line is on so far; None: what git says
 _looked_up: list = [None]  # what git said for this command line; None: not asked yet
 _deadline = [0.0]      # when git lookups for this command line stop: then the branch is unknown
@@ -84,8 +92,8 @@ def _git_says(*args):
     """git's output for `args` in the agent's folder; "" if it failed (no git, not a
     repository), UNKNOWN if it did not answer before the line's deadline."""
     left = _deadline[0] - time.monotonic() if _deadline[0] else LOOKUP_SECONDS
-    if left <= 0:
-        return UNKNOWN
+    if left <= 0 or (_cwd[0] is None and _from_hook[0]):
+        return UNKNOWN                  # no folder in the hook event: not the hook's own folder
     try:
         out = subprocess.run(["git", *args], cwd=_cwd[0], capture_output=True, text=True, timeout=left)
     except subprocess.TimeoutExpired:
@@ -120,7 +128,7 @@ MOVES = FOLLOW | {"popd", "pop-location"}
 SET_LOCATION_OPTS = {"-path", "-literalpath"}
 # Words after which the next word is a command: a cd behind one runs only sometimes, or in a loop.
 KEYWORDS = {"{", "}", "if", "then", "else", "elif", "do", "while", "until", "!", "builtin",
-            "command", "time", "exec", "foreach", "for"}
+            "command", "time", "exec", "foreach", "for", "eval"}
 _lost = [False]         # the line moved where the guard cannot follow: every branch is unknown
 _switched = [False]     # the line ran a checkout or switch: a later folder change is not followed
 
@@ -204,14 +212,107 @@ def _on_main() -> bool:
     return _branch[0] in MAIN_BRANCHES or _branch[0] == UNKNOWN
 
 
-def _commands(command: str, join: bool = True):
+HEREDOC = "<<heredoc>>"
+HEREDOC_START = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+def _open_quote(text: str, quote=None):
+    """The quote left open at the end of `text` (' or "), or None, starting inside `quote`.
+    No escapes: like the lexer. Jumps from quote to quote, so linear and fast."""
+    k = 0
+    while True:
+        if quote:
+            k = text.find(quote, k)
+            if k < 0:
+                return quote
+            quote, k = None, k + 1
+        else:
+            m = QUOTE.search(text, k)
+            if not m:
+                return None
+            quote, k = m.group(), m.end()
+
+
+QUOTE = re.compile(r"['\"]")
+
+
+def _lines(text: str, quotes: bool = True):
+    """(code, a command line) and (HEREDOC, its text), in order. With quotes, a line whose quote
+    stays open goes on to the line that closes it (git commit -m "a<newline>b" --no-verify is
+    one command); a quote that never closes is an apostrophe in text (Don't): one line, as
+    typed. Without, each line alone: an apostrophe in a # comment opens no quote there, so
+    git_danger reads a line both ways."""
+    lines = text.splitlines()
+    # Each line's quote state is found once, carried as lines are joined. Joining stops when the
+    # quote never closes, and past a work limit (several stray quotes, each scanning to the end):
+    # the hook must stay fast, and the line-alone reading checks the rest anyway.
+    i, work = 0, 0
+    while i < len(lines):
+        line, j = lines[i], i
+        quote = _open_quote(line)
+        if quotes and quote and work < 4 * len(text):
+            part = [line]
+            while quote and j + 1 < len(lines):
+                j += 1
+                part.append(lines[j])
+                work += len(lines[j]) + 1
+                quote = _open_quote(lines[j], quote)
+            line = "\n".join(part)
+        if quote:
+            line, j = lines[i], i
+        yield "code", line
+        i = j + 1
+        # Heredocs started outside quotes: their text follows, up to the closing word.
+        for dash, _, end in _heredocs(line):
+            body = []
+            while i < len(lines) and (lines[i].lstrip("\t") if dash else lines[i]) != end:
+                body.append(lines[i])
+                i += 1
+            i += 1
+            yield HEREDOC, "\n".join(body)
+
+
+def _heredocs(line: str):
+    """The heredocs a command line starts (<<EOF, <<-'EOF'), outside quotes; not <<<."""
+    found, quote, k = [], None, 0
+    while k < len(line):
+        c = line[k]
+        if quote:
+            quote = None if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif line.startswith("<<", k) and not line.startswith("<<<", k):
+            m = HEREDOC_START.match(line, k)
+            if m:
+                found.append(m.groups())
+                k = m.end()
+                continue
+        k += 1
+    return found
+
+
+def _readings(command: str):
+    """The ways a shell may read the line, as (join, quotes) for _commands: \\ ` ^ before a
+    newline continues the line in one shell only; a quote over several lines may be a quote,
+    or an apostrophe in a comment. git_danger checks each and blocks if any reading blocks."""
+    joins = (True, False) if CONTINUATION.search(command) else (True,)
+    quotes = (True, False) if "\n" in command and ("'" in command or '"' in command) else (True,)
+    return [(j, q) for j in joins for q in quotes]
+
+
+def _commands(command: str, join: bool = True, quotes: bool = True):
     """Each simple command in a command line, as a list of words.
 
     Split like a shell: quotes group words, ; & | ( ) separate commands, a line is a command.
     Backslashes are kept (Windows paths). With join, line continuations join lines first.
     Separators come as one-word lists too: ["("], [")"], ["&&"], [";"] (also a line's end).
+    A heredoc's text comes as [HEREDOC, text]: it may be a script (bash <<EOF), so it is
+    checked, but as a command of its own (git_danger).
     """
-    for line in (CONTINUATION.sub("", command) if join else command).splitlines():
+    for kind, line in _lines(CONTINUATION.sub("", command) if join else command, quotes):
+        if kind == HEREDOC:
+            yield [HEREDOC, line]
+            continue
         try:
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
             lex.whitespace_split = True
@@ -257,22 +358,30 @@ def _prog(word: str) -> str:
 
 
 def _long(given, *names) -> bool:
-    """Is one of these long options given, in full or shortened as git allows (--har)?"""
-    return any(o == n or (len(o) >= 4 and n.startswith(o)) for o in given for n in names)
+    """Is one of these long options given, in full or shortened as git allows (--har, --f)?
+    For an option that blocks: a shortened one counts. For one that allows, use _exact."""
+    return any(o == n or (len(o) >= 3 and n.startswith(o)) for o in given for n in names)
+
+
+def _exact(given, *names) -> bool:
+    """Is one of these long options given in full? An option that lets a command through must
+    be the one meant: --ff is not --ff-only."""
+    return any(o in given for o in names)
 
 
 # Short options that take a value, per subcommand: in -m"-note" or -m -note the value is not
 # a cluster of flags, and not a word either (git stash -m drop is not git stash drop).
 VALUED = {"commit": "mFcCt", "checkout": "bB", "switch": "cC", "push": "o", "stash": "m",
           "tag": "mF", "merge": "mF", "restore": "s", "clean": "e", "update-ref": "m",
-          "rebase": "x"}
+          "rebase": "xsX"}
 # Long options that take a value in the next word, per subcommand (commit --message "-n x").
 LONG_VALUED = {
     "commit": ("--message", "--file", "--reuse-message", "--reedit-message", "--template",
                "--author", "--date", "--fixup", "--squash", "--trailer", "--cleanup"),
     "stash": ("--message",), "tag": ("--message", "--file"), "merge": ("--message", "--file"),
     "switch": ("--force-create", "--create", "--orphan"), "checkout": ("--orphan",),
-    "restore": ("--source",), "fetch": ("--refmap",), "rebase": ("--exec",),
+    "restore": ("--source",), "fetch": ("--refmap",),
+    "rebase": ("--exec", "--onto", "--strategy", "--strategy-option"),
     "push": ("--push-option", "--repo", "--receive-pack", "--exec"),
 }
 # Short options whose value can only be attached (commit -uno, -S<key>): the rest is the value.
@@ -356,16 +465,18 @@ def _switched_to(sub, long, short, values, words, rest):
             + values.get("--create", []) + values.get("--force-create", []) + values.get("--orphan", []))
     if made:
         return made[-1].lower()
-    if _long(long, "--detach") or "d" in short:
+    if _exact(long, "--detach") or "d" in short:
         return ""                                   # no branch: nothing to protect
     current = _branch[0] if _branch[0] is not None else _checked_out()
-    if not words or "--" in rest or (sub == "checkout" and len(words) > 1):
-        return current                              # checkout <branch> <file>: files only
-    target = words[0]
+    paths = rest[rest.index("--") + 1:] if "--" in rest else []
+    if not words or (sub == "checkout" and (paths or len(words) > 1)):
+        return current                              # checkout <branch> -- <file>: files only
+    target = words[0]                               # switch develop --, checkout develop --: a switch
     if target == "-" or target.startswith("@{"):
         return UNKNOWN                              # the branch before (@{-1}): only git knows
     if "t" in short or _long(long, "--track"):
-        return target.split("/", 1)[-1].lower()     # origin/develop makes a local develop
+        # origin/develop, remotes/origin/develop, refs/remotes/origin/develop: a local develop
+        return target.lower().removeprefix("refs/").removeprefix("remotes/").split("/", 1)[-1]
     if target.lower() in ("head", "@"):
         return current                              # the branch it is on: no switch
     if sub == "checkout" and target.lower() not in MAIN_BRANCHES:
@@ -469,7 +580,7 @@ def _git_here(args, depth=0):
     main = MAIN_BRANCHES & set(lowered)
     whole = any(_whole_tree(w) for w in words)
 
-    if _long(long, "--no-verify"):
+    if sub in HOOKED and _long(long, "--no-verify"):     # git grep -e --no-verify only searches
         return SKIP_CHECKS
     if sub == "commit" and "n" in short:
         return SKIP_CHECKS
@@ -493,32 +604,48 @@ def _git_here(args, depth=0):
             return MAIN_WORK
         specs = lowered[1:]                     # after the remote
         # git push, git push -u origin: the current branch; --tags alone pushes only tags.
-        if not specs and not _long(long, "--tags") and _on_main():
+        if not specs and not _exact(long, "--tags") and _on_main():
             return MAIN_WORK
         for spec in specs:
             # refs/heads/develop, heads/develop and develop all name the branch; a pattern
-            # (refs/heads/*) may cover it; HEAD and @ are the current branch. Other refs/
-            # (refs/tags/*) are no branch.
+            # (refs/heads/*) may cover it; HEAD and @ are the current branch, @{-1} one before.
+            # Other refs/ (refs/tags/*) are no branch.
             target = spec.rsplit(":", 1)[-1]
             if target.startswith("refs/") and not target.startswith("refs/heads/"):
                 continue
             target = target.removeprefix("refs/").removeprefix("heads/")
-            if target in MAIN_BRANCHES or "*" in target or (target in ("head", "@") and _on_main()):
+            if (target in MAIN_BRANCHES or "*" in target or target.startswith("@{")
+                    or (target in ("head", "@") and _on_main())):
                 return MAIN_WORK
-    # Leaving a half-done cherry-pick, revert, am or merge makes no commit; --skip and --continue
-    # go on and do. Not for commit itself, where --qu is --quiet.
-    stopping = sub != "commit" and _long(long, "--abort", "--quit")
+    # Leaving a half-done cherry-pick, revert, am, merge or rebase makes no commit; --skip and
+    # --continue go on and do.
+    stopping = sub != "commit" and _exact(long, "--abort", "--quit")
     if ((sub in ("commit", "cherry-pick", "revert", "am") and not stopping)
-            or (sub == "merge" and not stopping and not _long(long, "--ff-only"))) and _on_main():
+            or (sub == "merge" and not stopping and not _exact(long, "--ff-only"))) and _on_main():
         return MAIN_WORK
+    if sub == "merge" and _exact(long, "--ff-only") and _on_main() and not _upstream_only(lowered):
+        return MAIN_PULL
+    if sub == "pull" and _on_main() and (
+            "r" in short or _long(long, "--no-ff") or _rebasing(rest)
+            or (lowered[1:] and lowered[0] != "origin")         # git pull fork develop
+            or not _upstream_only(lowered[1:], ref=True)):
+        return MAIN_PULL
+    if sub == "rebase" and not stopping:
+        # The branch it rebases: the one named after the base (git rebase x develop; with
+        # --root, the only word), else the current one.
+        named = lowered[0:1] if _long(long, "--root") else lowered[1:2]
+        if MAIN_BRANCHES & set(named) or (not named and _on_main()):
+            return MOVE_MAIN
     if sub in ("checkout", "switch"):
         _switched[0] = True
         if not whole:
             _branch[0] = _switched_to(sub, long, short, values, words, rest)
-    if sub == "reset" and _long(long, "--hard"):
+    if sub == "reset" and _long(long, "--hard", "--merge"):
         return "git reset --hard"
+    if sub == "reset" and _on_main() and _moves_head(long, words, rest):
+        return MOVE_MAIN
     if sub == "clean":
-        dry = ("n" in short or _long(long, "--dry-run")) and not _long(long, "--no-dry-run")
+        dry = ("n" in short or _exact(long, "--dry-run")) and not _long(long, "--no-dry-run")
         if ("f" in short or _long(long, "--force")) and not dry:
             return "git clean -f"
     if sub == "checkout":
@@ -532,7 +659,7 @@ def _git_here(args, depth=0):
         if MAIN_BRANCHES & {c.lower() for c in created}:
             return DISCARD
     if sub == "restore" and whole:
-        staged = ("S" in short or _long(long, "--staged")) and not _long(long, "--no-staged")
+        staged = ("S" in short or _exact(long, "--staged")) and not _long(long, "--no-staged")
         worktree = "W" in short or _long(long, "--worktree")
         if worktree or not staged:
             return "discarding every uncommitted change"
@@ -552,16 +679,68 @@ def _git_here(args, depth=0):
             return MOVE_MAIN            # copying over develop; copying develop to a new branch is fine
         if ("f" in short or _long(long, "--force")) and lowered[0] in MAIN_BRANCHES:
             return MOVE_MAIN            # branch -f develop <x>; branch -f feature/x develop is fine
+    if (sub == "branch" and len(words) == 1 and ({"m", "M"} & short or _long(long, "--move"))
+            and _on_main()):
+        return MOVE_MAIN                # branch -m <new name> renames the current branch
     if sub == "update-ref" and (_long(long, "--stdin")
-                                or MAIN_BRANCHES & {w.removeprefix("refs/heads/") for w in lowered[:1]}):
+                                or MAIN_BRANCHES & {w.removeprefix("refs/heads/") for w in lowered[:1]}
+                                or (lowered[:1] in (["head"], ["@"]) and not _exact(long, "--no-deref")
+                                    and _on_main())):
         return MOVE_MAIN
     if sub == "fetch":
         forced = "f" in short or _long(long, "--force")
         for w in lowered + [v.lower() for v in values.get("--refmap", [])]:
-            target = re.fullmatch(r"(\+?)[^:]*:(?:refs/heads/)?([\w*]+)", w)
-            if target and (target[2] in MAIN_BRANCHES or "*" in target[2]) and (target[1] or forced):
+            target = re.fullmatch(r"(\+?)[^:]*:(.+)", w)
+            if not target or (target[2].startswith("refs/") and not target[2].startswith("refs/heads/")):
+                continue                        # refs/remotes/origin/*: no branch of ours
+            into = target[2].removeprefix("refs/").removeprefix("heads/")    # heads/develop too
+            if (into in MAIN_BRANCHES or "*" in into) and (target[1] or forced):
                 return MOVE_MAIN
+            source = w.lstrip("+").split(":", 1)[0].removeprefix("refs/").removeprefix("heads/")
+            if into in MAIN_BRANCHES and source != into:
+                return MOVE_MAIN                # fetch origin feature/x:develop fast-forwards develop
     return None
+
+
+def _rebasing(rest) -> bool:
+    """Does git pull rebase (--rebase, --rebase=merges; not --rebase=false, --no-rebase)?"""
+    for a in rest:
+        name, eq, value = a.partition("=")
+        if name.startswith("--") and _long({name}, "--rebase") and not (eq and value.lower() in FALSY):
+            return True
+    return False
+
+
+def _upstream_only(refs, ref=False) -> bool:
+    """On develop or master, do `refs` (git merge --ff-only's, or git pull's after the remote
+    with ref=True) bring only that same branch from origin? Nothing given counts: the upstream."""
+    branch = _branch[0]
+    if branch not in MAIN_BRANCHES:
+        return not refs                 # the branch can't be known: only a bare pull or merge
+    same = ({branch, f"refs/heads/{branch}"} if ref else
+            {f"origin/{branch}", f"refs/remotes/origin/{branch}", "@{u}", "@{upstream}",
+             f"{branch}@{{u}}", f"{branch}@{{upstream}}"})     # not FETCH_HEAD: any fetch
+    return all(r.rsplit(":", 1)[0] in same for r in refs)
+
+
+def _moves_head(long, words, rest) -> bool:
+    """Does this git reset move the branch (reset HEAD~1, --soft x), not just unstage files
+    (git reset, reset -- a.py, reset HEAD a.py, reset --soft HEAD, reset a.py)?"""
+    if not words or (len(words) == 1 and words[0].lower() in ("head", "@")):
+        return False                    # to HEAD itself: nothing moves
+    if _long(long, "--soft", "--mixed", "--keep", "--hard", "--merge"):
+        return True
+    if "--" in rest:
+        return False                    # reset [<commit>] -- <files>: files only
+    first = words[0]
+    if first.lower() in ("head", "@"):
+        return False
+    # A file to unstage: it exists, or git has it staged (a git rm to undo, a *.py pattern).
+    # Anything else is a commit to move to.
+    if _cwd[0] and os.path.exists(os.path.join(_cwd[0], first)):
+        return False
+    staged = _git_says("diff", "--cached", "--name-only", "--", first)
+    return staged == UNKNOWN or not staged.strip()
 
 
 CONFIG_VALUED = ("--file", "--blob", "--default", "--type", "--comment", "--value")
@@ -589,7 +768,7 @@ def _git_config(rest, long, short):
     if (_long(long, "--remove-section", "--rename-section")
             or lowered[:1] in (["remove-section"], ["rename-section"])) and "core" in lowered:
         return SKIP_CHECKS
-    if (_long(long, "--get", "--get-all", "--get-regexp", "--list") or "l" in short
+    if (_exact(long, "--get", "--get-all", "--get-regexp", "--list") or "l" in short
             or lowered[:1] in (["get"], ["list"])):
         return None
     at = next((k for k, w in enumerate(lowered)
@@ -597,6 +776,7 @@ def _git_config(rest, long, short):
     if at is None:
         return None
     key = lowered[at]
+    # Prefix match: unsetting core.hooksPath is blocked (--unse too); unsetting others is harmless.
     if _long(long, "--unset", "--unset-all") or lowered[:1] == ["unset"]:
         return SKIP_CHECKS if key == "core.hookspath" else None
     value = next((w for k, w in enumerate(rest) if k > at and k not in options), None)
@@ -666,10 +846,14 @@ def _gh_api(args):
     return None
 
 
+GH_GLOBAL_VALUED = {"-R", "--repo", "-e", "--env", "-o", "--org", "-a", "--app", "-u", "--user"}
+
+
 def _gh(args):
     """What is dangerous about `gh <args>`, or None."""
+    # The values of options that come before the subcommand's own words (gh secret -e prod delete).
     words = [a.lower() for k, a in enumerate(args) if not a.startswith("-")
-             and not (k and args[k - 1] in ("-R", "--repo"))]
+             and not (k and args[k - 1] in GH_GLOBAL_VALUED)]
     if words[:2] == ["repo", "edit"] and any(a.startswith("--visibility") for a in args):
         return "changing the repository's visibility"
     if words[:2] in (["repo", "delete"], ["repo", "archive"], ["repo", "rename"]):
@@ -696,6 +880,27 @@ GIT_REASON = (
 )
 
 
+# Programs that run the program named after them (and their options): sudo bash -c "...".
+WRAPPERS = {"env", "sudo", "doas", "command", "builtin", "exec", "nohup", "timeout", "time",
+            "nice", "ionice", "stdbuf", "xargs", "chronic", "call", "start", "su", "runas",
+            "winpty", "flock", "setsid"}
+
+
+def _shell_at(words, progs, first):
+    """Where a shell runs in this command, or None: the program (bash -c), any word after a
+    wrapper (sudo -u x /bin/sh -c, find -exec bash -c), or a shell's bare name anywhere (if
+    bash -c, winpty bash -c). Not a path in another program's words (rg src/cmd -e ...)."""
+    program = first                     # if /bin/bash -c, { /bin/sh -c: after the keywords
+    while program + 1 < len(words) and words[program].lower() in KEYWORDS:
+        program += 1
+    wrapped = (_program(words[program]) in WRAPPERS
+               or any(w in ("-exec", "-execdir", "-ok") for w in words))
+    for k in range(first, len(words)):
+        if progs[k] in SHELLS and (k == program or wrapped or not re.search(r"[\\/]", words[k])):
+            return k
+    return None
+
+
 def _danger_in(words, depth):
     first = next((k for k, w in enumerate(words) if not ASSIGNMENT.match(w)), None)
     if first is None:
@@ -714,7 +919,9 @@ def _danger_in(words, depth):
         # Escapes removed (g\it, --h`ard), then with backslashes kept as Windows separators
         # (.\*, src\..). A closing } of a PowerShell block ({git reset --hard}) is no part of a word.
         backslash = any("\\" in w for w in words[k + 1:])
+        before, readings = _branch[0], []
         for escapes in (ESCAPES, WINDOWS_ESCAPES) if backslash else (ESCAPES,):
+            _branch[0] = before                     # each reading starts where the line was
             args = [a if "{" in a else a.rstrip("}") for a in (escapes.sub("", w) for w in words[k + 1:])]
             # git -C's folder keeps its \ (git -C ..\other); _folder checks bash's reading of it.
             # Only git's own -C: a subcommand's (switch -C de\velop) is read like any word.
@@ -723,8 +930,11 @@ def _danger_in(words, depth):
             what = _git(args, depth) if progs[k] == "git" else _gh(args)
             if what:
                 return what
+            readings.append(_branch[0])
+        # switch de\velop: bash reads develop, PowerShell de\velop. Develop (or unknown) wins.
+        _branch[0] = next((b for b in readings if b in MAIN_BRANCHES or b == UNKNOWN), readings[-1])
     if progs[first] not in ("git", "gh"):
-        shell = next((k for k in range(first, len(words)) if progs[k] in SHELLS), None)
+        shell = _shell_at(words, progs, first)
         for w in words[shell + 1:] if shell is not None else ():
             if re.search(r"\s", w):                 # bash -c "git push --force"
                 what = _nested(w, depth)
@@ -814,46 +1024,67 @@ def _separator(words) -> bool:
     return len(words) == 1 and set(words[0]) <= set(";&|()")
 
 
-def git_danger(command: str, depth: int = 0):
+def git_danger(command: str, depth: int = 0, top: bool = True):
     """What is dangerous about a git or gh command in the command line, or None.
 
     Folders: the line follows one cd, when it is the line's first command, outside any subshell
     or nested command, to a folder _follow can be sure of, and joined to the rest by && (or by
     ; or a new line when the folder has no backslash, which bash would read differently and
     fail on). Any other cd, pushd, popd or Set-Location makes the folder unknown (_lost), so a
-    commit or push after it counts as on develop."""
-    if depth == 0:
+    commit or push after it counts as on develop.
+
+    A switch off develop counts only when it surely ran before what follows: not when || | &
+    follow it, nor when it was behind && || or a keyword (if ...; then git switch ...) and ;
+    follows. top=False: a heredoc's text, part of the same check (one length budget)."""
+    if depth == 0 and top:
         _work[0] = 0
+    if _work[0] + len(command) > BUDGET:            # before any splitting: a hook must stay fast
+        return TOO_LONG
     # A GraphQL query written over several lines is not one word: look at the whole text.
     if _graphql(command) and (MUTATION.search(command) or GRAPHQL_FROM.search(command)):
         return "a gh api call that changes GitHub (only lookups are allowed)"
     # $(...) runs where the line is when its command runs: after a cd, a folder not followed.
+    substitutions = list(_substitutions(command))
     lost = _lost[0]
-    moving = any(_move(words) for join in (True, False) for words in _commands(command, join))
-    _lost[0] = lost or moving
+    if substitutions:
+        _lost[0] = lost or any(_move(words) for join, quotes in _readings(command)
+                               for words in _commands(command, join, quotes))
     try:
-        for inner in _substitutions(command):
+        for inner in substitutions:
             what = _nested(inner, depth)
             if what:
                 return what
     finally:
         _lost[0] = lost
-    # Each of \ ` ^ before a newline continues the line in one shell only: check both ways.
+    # Every way a shell may read the line (_readings): blocked if any of them is.
     start = _branch[0], _cwd[0], _looked_up[0], _lost[0], _switched[0]
-    for join in (True, False) if CONTINUATION.search(command) else (True,):
+    for join, quotes in _readings(command):
         _work[0] += len(command)
         if _work[0] > BUDGET:
             return "a command too long or complex to check (blocked to be safe)"
         # Each way of reading the line starts on one branch, in one folder.
         _branch[0], _cwd[0], _looked_up[0], _lost[0], _switched[0] = start
         subshells, seen, joins = [], False, None    # joins: what may follow a followed cd
-        for words in _commands(command, join):
+        after, switched_off = ";", None             # the separator before; (branch, behind a condition)
+        for words in _commands(command, join, quotes):
             separator = _separator(words)
             if joins is not None:
                 if not (separator and words[0] in joins):
                     _lost[0] = True                 # cd x || ..., cd x | ..., cd x & ...
                 joins = None
+            if switched_off is not None:
+                was, conditional = switched_off
+                follows = words[0] if separator else ";"
+                if follows in ("||", "|", "&") or (conditional and follows == ";"):
+                    _branch[0] = was                # the switch may not have run
+                switched_off = None
+            if words[0] == HEREDOC:
+                what = _heredoc(words[1], depth)
+                if what:
+                    return what
+                continue
             if separator:
+                after = words[0]
                 # After && || | & ( ), a later cd may not run, or runs in a subshell.
                 seen = seen or words[0] != ";"
                 if words[0] == "(":
@@ -879,10 +1110,29 @@ def git_danger(command: str, depth: int = 0):
             # A=$(false) fails, like any command; A=1 alone does not.
             if not all(ASSIGNMENT.match(w) and not re.search(r"[$`]", w) for w in words):
                 seen = True
+            was = _branch[0]
             what = _danger_in(words, depth)
             if what:
                 return what
+            if _branch[0] != was and _branch[0] not in MAIN_BRANCHES and _branch[0] != UNKNOWN:
+                if after == "||":
+                    _branch[0] = was                # true || git switch -c x: may never run
+                else:
+                    conditional = after in ("&&", "|", "&") or words[0].lower() in KEYWORDS
+                    switched_off = was, conditional
+            after = None
     return None
+
+
+def _heredoc(text: str, depth: int):
+    """git_danger for a heredoc's text (bash <<EOF runs it). A cd in it does not move the line
+    it belongs to; a switch onto develop or master counts, as for a subshell."""
+    saved = _branch[0], _cwd[0], _looked_up[0], _lost[0]
+    try:
+        return git_danger(text, depth, top=False)
+    finally:
+        _cwd[0], _looked_up[0], _lost[0] = saved[1], saved[2], saved[3]
+        _leave(saved[0])
 
 
 # NAME=value set in the command line itself (G="/c/.../gh.exe"; "$G" api ...).
@@ -974,13 +1224,21 @@ def main(argv: list[str]) -> int:
     try:
         reason = None
         event = json.load(sys.stdin)
-        # Claude Code: cwd. agy: the command's own Cwd when it gives one, else the workspace.
+        # Claude Code: cwd. agy: the command's own Cwd when it gives one, else the event's cwd,
+        # else the workspace (workspacePaths in agy's hook docs; workspaceRoots seen before).
         args = (event.get("toolCall") or {}).get("args") or {}
-        root = (event.get("workspaceRoots") or [None])[0]
-        cwd = (args.get("Cwd") or root) if agy else event.get("cwd")
+        root = (event.get("workspacePaths") or event.get("workspaceRoots") or [None])[0]
+        given = args.get("Cwd")
+        if isinstance(given, str) and given.startswith('"'):
+            try:
+                given = json.loads(given)       # JSON-encoded, like CommandLine can be
+            except ValueError:
+                pass
+        cwd = (given or event.get("cwd") or root) if agy else event.get("cwd")
         if isinstance(cwd, str) and isinstance(root, str) and not os.path.isabs(cwd):
             cwd = os.path.join(root, cwd)           # a Cwd relative to the workspace
         _cwd[0] = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
+        _from_hook[0] = True
         for command in commands_of(event, agy):
             reason = NOT_TEXT if not isinstance(command, str) else reason_for(command)
             if reason:
@@ -988,6 +1246,8 @@ def main(argv: list[str]) -> int:
         deny = reason is not None
     except Exception as e:  # unreadable input: block, since agy would otherwise allow it
         deny, reason = True, f"scripts/agent_guard.py could not read the tool call ({e}); blocked to be safe."
+    finally:
+        _from_hook[0] = False
     if agy:
         # No objection is no output at all. "allow" would approve the command and override the
         # session's own permission rules, and agy reads {} as a deny.
