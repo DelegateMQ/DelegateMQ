@@ -846,11 +846,16 @@ class ReviewFixes(GuardTest):
                     self.assertIsNone(guard.reason_for(command))
 
     def test_a_quote_that_never_closes_stays_fast(self):
-        """Joining quoted lines must not rescan the text per line: agy lets a timed-out hook through."""
+        """Joining quoted lines must not rescan the text per line: agy lets a timed-out hook through.
+        The split alone is timed (0.015 s now, 7 s when it was quadratic), so a slow CI machine
+        cannot fail it; the whole check only has to stay well inside agy's 10 s."""
+        start = time.perf_counter()
+        list(guard._lines("echo '" + "\nx" * 20000))
+        self.assertLess(time.perf_counter() - start, 0.5)
         start = time.perf_counter()
         guard.reason_for("echo '" + "\nx" * 20000)
         guard.reason_for("echo '\n" + "a ' b\n" * 5000 + "echo \"")
-        self.assertLess(time.perf_counter() - start, 2)
+        self.assertLess(time.perf_counter() - start, 5)
 
     def test_a_long_line_is_refused_before_it_is_split(self):
         calls = []
