@@ -20,6 +20,12 @@ as a read-only second reviewer. Both use the same checklist, `.claude/agents/dmq
 **proposal or plan** before work starts (section 6). When the other agent is out of quota, the
 calling agent's own reviewer does the cross-check, and the report says so (section 7).
 
+**When.** A pull request into `develop` whose change is critical (section 5: `python
+scripts/review_model.py <base>...<id>` prints `critical`) gets a review by the other agent
+before it merges, and the person decides on its findings. For other changes the cross-check is
+optional: ask for it when a second opinion is worth the time. The release PR into `master`
+carries only what `develop` already had reviewed, and Dependabot's PRs are checked by CI.
+
 ## 1. Snapshot and scope
 
 A review takes from seconds (Claude) to several minutes (agy). Files edited meanwhile would give
@@ -128,6 +134,47 @@ Example (made up):
 > **Decision (4):** on a full queue...
 > 1. Fault, as the rules default to (recommended).
 > 2. Report and drop, as now, documented.
+>
+> **Next:** fix 1 and 2 once you agree; 3 is closed.
+
+### Two reviewers, one report
+
+When both reviewers check the same snapshot (`dmq-reviewer` and agy, most often from Claude
+Code), the person gets one report, not two:
+
+- **The heading names both reviewers and the models the runs used**, filled in at report time
+  (the skills keep saying "the critical model", never a name).
+- **A line on how each run went**, before the count line: time, quota (agy only: Claude has no
+  usage command, section 7), nothing denied; or the quota notice of section 7 when one reviewer
+  stood in for the other.
+- **Duplicates merged**, with the count shown: "N findings, M once duplicates are merged". A
+  claim both raised is one row.
+- **Each claim says who raised it:** `(both)`, `(agy)` or `(Claude)`. A claim both raised is
+  stronger evidence; one the two disagree on, that the evidence doesn't settle, is a decision
+  (section 3).
+- **One line on what both checked and found fine**, after the table, so the person sees what was
+  checked and not only what was wrong.
+
+Example (made up):
+
+> ### Claude (<claude critical model>) + agy (<agy critical model>) review: triage
+>
+> Claude: 3 min, nothing denied. agy: 9 min, quota ok (5h 71%), nothing denied.
+>
+> Range `develop...e4f5a6b` · 5 findings, 4 once duplicates are merged · 🟢 2 · 🔴 1 · 🔵 1
+>
+> | # | | Reviewer's claim | Evidence | Action |
+> |---|---|---|---|---|
+> | 1 | 🟢 valid · bug (both) | `ThreadZephyr.cpp:210` reads the queue after `k_thread_abort` | The control block is gone by then | Read it before the abort |
+> | 2 | 🟢 valid · nit (agy) | `PORTING.md` still names the old macro | Renamed in this change | Update the doc |
+> | 3 | 🔴 invalid · ~~bug~~ (Claude) | `Timer.cpp:95` misses a wrapped tick | Handled at `Timer.cpp:101`; the wrap test covers it | None |
+> | 4 | 🔵 decision · bug (agy) | A full ISR ring drops the newest message | Report and drop, or fault: a policy choice | Asking ↓ |
+>
+> Both checked and found fine: no heap use added to library code, and every new `.cpp` self-guards.
+>
+> **Decision (4):** on a full ISR ring...
+> 1. Fault, as the rules default to (recommended).
+> 2. Report and drop, documented.
 >
 > **Next:** fix 1 and 2 once you agree; 3 is closed.
 

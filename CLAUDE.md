@@ -23,6 +23,15 @@ The hooks and the agents in `.claude/agents/` load only when this repository is 
 
 `.claude/settings.json` and `.agents/hooks.json` run `scripts/agent_check.py` after every file edit: an edited library file gets `scripts/check_rules.py`, and its new findings come back in place of the edit's result. Fix them (or add a `// dmq-allow: <rule> (reason)` comment when the exception is real). A Claude Code hook (`scripts/review_model.py --hook`) also makes `dmq-reviewer` start on the critical model (`scripts/review_models.json`) when the change touches RTOS-critical code or the review tooling. New agent types in `.claude/agents/` load only when a session starts.
 
+Before every shell command an agent runs, a hook (`scripts/agent_guard.py`, in both files) blocks git and `gh` commands that can destroy work, history or privacy; the list is under "Git" below. Never work around it: if the person wants such a command, they run it in their own terminal (in Claude Code: `! <command>`). It matches the command's text, so write a commit message or PR body that quotes one with the file tools and pass it with `-F`.
+
+## Git
+
+- Work on a branch from `develop` (`feature/<issue>-<topic>`, `fix/...`) and open the pull request into `develop`. `develop` and `master` change only through pull requests (`master` only at a release); the rulesets on GitHub require one and green CI. Merge with a merge commit (`gh pr merge <n> --merge`).
+- A pull request into `develop` whose change is critical (`python scripts/review_model.py develop...HEAD` prints `critical`) gets a review by the other agent before it merges: skill `dmq-review`.
+- Stage files by name, not `git add -A`. Never skip the commit checks (`--no-verify`).
+- The agent guard blocks, for agents only: force pushes and remote deletes, `reset --hard`, `clean -f`, discarding the whole working tree, dropping stashes, losing history (`reflog expire`, `gc --prune`, `filter-branch`), deleting, moving or committing on `develop` or `master` and pushing to them, `--no-verify` and other `core.hooksPath` values, git aliases, and changing, deleting or making public anything on GitHub (`gh repo edit --visibility`, `gh ... delete`, `gh pr merge --admin`, `gh api` writes). For the branch it checks the folder the command runs in: the agent's own, the one `git -C <folder>` names, or the one a plain `cd <folder> &&` at the start of the line moves to. Any other change of folder (a second `cd`, `popd`, a variable, a `cd` in a subshell or after a switch) counts as `develop`: split the line, or use `git -C`.
+
 ## Library rules, one line each
 
 Breaking these fails an MCU build or faults on hardware. Details and exceptions are in `dmq-library` and `dmq-rtos-port`.
