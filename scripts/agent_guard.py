@@ -16,13 +16,18 @@ moves to (git_danger says which); or the one a switch earlier in the same comman
 One that cannot be known counts as develop: after git switch -, after any other cd, pushd,
 popd or Set-Location (a second one, one to a variable, inside a subshell or after a switch),
 or when git takes longer than LOOKUP_SECONDS; checkout <word> asks git whether the word is a branch. A
-commit through GIT_DIR is left to the repo's pre-commit and pre-push hooks and the CI check;
+commit through GIT_DIR is left to GitHub's rulesets and CI;
 this guard blocks the usual ways round the hooks, not deliberate ones), skipping the commit checks (--no-verify, commit -n,
 another core.hooksPath), git aliases and settings that would hide one of these (-c alias.x=...,
 GIT_CONFIG_* variables), and making the repository public, deleting it or anything else on
-GitHub (gh ... delete), gh pr merge --admin, or changing GitHub through `gh api` or a `gh
-alias` (attaching an issue to a parent issue through the sub_issues endpoint is allowed). Long
-options count in the shortened forms git accepts (--har for --hard). A variable set in the
+GitHub (gh ... delete), gh pr merge --admin, resetting a branch (gh repo sync --force, gh pr
+checkout --force), syncing from another repository (gh repo sync --source), or changing
+GitHub through `gh api` or a `gh alias` (attaching an issue to a parent issue through the
+sub_issues endpoint is allowed). gh pr checkout switches to a branch the guard can't know: a
+commit or push after it in the same line counts as on develop. Long options count in the
+shortened forms git accepts (--har for --hard). Escapes are read as each shell would:
+backslash, backtick and caret removed; backslash kept as a Windows separator; caret kept as a
+character (HEAD^). A variable set in the
 same command line in bash's form (G=gh; "$G" api ...) is replaced by the value set before
 each use; a line that would grow past BUDGET that way is blocked.
 
@@ -68,6 +73,7 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 GIT_CONFIG_ENV = re.compile(r"GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)=", re.I)
 ESCAPES = re.compile(r"[\\`^]")         # bash, PowerShell and cmd.exe escapes inside a word
 WINDOWS_ESCAPES = re.compile(r"[`^]")   # the same, with \ kept as a path separator
+CARET_KEPT = re.compile(r"[\\`]")       # bash and PowerShell: ^ is a character (HEAD^)
 SKIP_CHECKS = "skipping the commit checks"
 MOVE_MAIN = "deleting, moving or resetting develop or master"
 DISCARD = "discarding uncommitted changes, or moving develop or master"
@@ -447,7 +453,7 @@ def _whole_tree(word: str) -> bool:
 
 def _config_danger(key: str, value: str, unknown: bool = False):
     """What is dangerous about setting git config `key` to `value` (unknown: from a variable)."""
-    if key == "core.hookspath" and (unknown or posixpath.normpath(value or "x") != ".githooks"):
+    if key == "core.hookspath":         # no shared hooks folder here: any value skips a developer's
         return SKIP_CHECKS
     if key.startswith("alias."):
         return "a git alias (it can hide any command)"
@@ -869,7 +875,54 @@ def _gh(args):
     if words[:2] == ["pr", "merge"] and any(
             a == "--admin" or (a.startswith("--admin=") and a[8:].lower() not in FALSY) for a in args):
         return "merging past the branch rules (gh pr merge --admin)"
+    # Both reset a branch, losing its commits: repo sync on GitHub or here, pr checkout here.
+    forced = _gh_flag(args, "--force", "f")
+    if words[:2] == ["repo", "sync"]:
+        if forced:
+            return "resetting a branch (gh repo sync --force)"
+        # From another repository: gh's form of git pull fork develop. Without --source it
+        # fast-forwards from origin, like a plain git pull.
+        if _gh_value(args, "--source", "s") is not None:
+            return MAIN_PULL
+    if words[:2] == ["pr", "checkout"]:
+        if forced:
+            return "resetting a local branch (gh pr checkout --force)"
+        # It switches to the pull request's branch, which may be develop (a release PR).
+        _branch[0], _switched[0] = UNKNOWN, True
     return None
+
+
+def _gh_flag(args, name, letter) -> bool:
+    """Is gh's boolean option set (--force, --forc, --force=true, -f in a group like -fb x)?
+    Short groups end at a letter that takes a value (-bfix is -b fix)."""
+    for a in args:
+        if a.startswith("--"):
+            opt, eq, value = a.partition("=")
+            if _long({opt}, name) and not (eq and value.lower() in FALSY):
+                return True
+        elif a.startswith("-"):
+            for c in a[1:]:
+                if c == letter:
+                    return True
+                if c in GH_SHORT_VALUED:
+                    break
+    return False
+
+
+def _gh_value(args, name, letter):
+    """The value of gh's option (--source x, --source=x, -s x, -sx), or None."""
+    for k, a in enumerate(args):
+        nxt = args[k + 1] if k + 1 < len(args) else ""
+        if a.startswith("--"):
+            opt, eq, value = a.partition("=")
+            if _long({opt}, name):
+                return value if eq else nxt
+        elif a.startswith("-" + letter):
+            return a[2:] or nxt
+    return None
+
+
+GH_SHORT_VALUED = set("bsRBe")      # gh options whose value may follow the letter (-bfix)
 
 
 GIT_REASON = (
@@ -918,9 +971,12 @@ def _danger_in(words, depth):
             return "git settings from GIT_CONFIG_* variables"
         # Escapes removed (g\it, --h`ard), then with backslashes kept as Windows separators
         # (.\*, src\..). A closing } of a PowerShell block ({git reset --hard}) is no part of a word.
+        # ^ is cmd.exe's escape but a plain character in bash and PowerShell (HEAD^): a reading
+        # that keeps it too.
         backslash = any("\\" in w for w in words[k + 1:])
+        caret = any("^" in w for w in words[k + 1:])
         before, readings = _branch[0], []
-        for escapes in (ESCAPES, WINDOWS_ESCAPES) if backslash else (ESCAPES,):
+        for escapes in [ESCAPES] + [WINDOWS_ESCAPES] * backslash + [CARET_KEPT] * caret:
             _branch[0] = before                     # each reading starts where the line was
             args = [a if "{" in a else a.rstrip("}") for a in (escapes.sub("", w) for w in words[k + 1:])]
             # git -C's folder keeps its \ (git -C ..\other); _folder checks bash's reading of it.
