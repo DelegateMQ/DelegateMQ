@@ -16,12 +16,13 @@ moves to (git_danger says which); or the one a switch earlier in the same comman
 One that cannot be known counts as develop: after git switch -, after any other cd, pushd,
 popd or Set-Location (a second one, one to a variable, inside a subshell or after a switch),
 or when git takes longer than LOOKUP_SECONDS; checkout <word> asks git whether the word is a branch. A
-commit through GIT_DIR is left to GitHub's rulesets and CI;
-this guard blocks the usual ways round the hooks, not deliberate ones), skipping the commit checks (--no-verify, commit -n,
+commit through GIT_DIR is left to GitHub's rulesets and CI), skipping git
+hooks, a developer's own (--no-verify, commit -n,
 another core.hooksPath), git aliases and settings that would hide one of these (-c alias.x=...,
 GIT_CONFIG_* variables), and making the repository public, deleting it or anything else on
 GitHub (gh ... delete), gh pr merge --admin, resetting a branch (gh repo sync --force, gh pr
-checkout --force), syncing from another repository (gh repo sync --source), or changing
+checkout --force), syncing from another repository (gh repo sync --source), checking a pull request out
+onto develop (gh pr checkout -b develop), or changing
 GitHub through `gh api` or a `gh alias` (attaching an issue to a parent issue through the
 sub_issues endpoint is allowed). gh pr checkout switches to a branch the guard can't know: a
 commit or push after it in the same line counts as on develop. Long options count in the
@@ -74,7 +75,7 @@ GIT_CONFIG_ENV = re.compile(r"GIT_CONFIG_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)=",
 ESCAPES = re.compile(r"[\\`^]")         # bash, PowerShell and cmd.exe escapes inside a word
 WINDOWS_ESCAPES = re.compile(r"[`^]")   # the same, with \ kept as a path separator
 CARET_KEPT = re.compile(r"[\\`]")       # bash and PowerShell: ^ is a character (HEAD^)
-SKIP_CHECKS = "skipping the commit checks"
+SKIP_CHECKS = "skipping git hooks (a developer's own)"
 MOVE_MAIN = "deleting, moving or resetting develop or master"
 DISCARD = "discarding uncommitted changes, or moving develop or master"
 MAIN_WORK = ("committing to or pushing develop or master; work goes in through a pull request "
@@ -882,11 +883,16 @@ def _gh(args):
             return "resetting a branch (gh repo sync --force)"
         # From another repository: gh's form of git pull fork develop. Without --source it
         # fast-forwards from origin, like a plain git pull.
-        if _gh_value(args, "--source", "s") is not None:
+        if _gh_values(args, "--source", "s"):
             return MAIN_PULL
     if words[:2] == ["pr", "checkout"]:
         if forced:
             return "resetting a local branch (gh pr checkout --force)"
+        # -b develop moves local develop onto the pull request's commits: gh's form of
+        # git fetch origin feature/x:develop. Every value counts: gh keeps the last.
+        if any(v.lower().removeprefix("refs/").removeprefix("heads/") in MAIN_BRANCHES
+               for v in _gh_values(args, "--branch", "b")):
+            return MAIN_PULL
         # It switches to the pull request's branch, which may be develop (a release PR).
         _branch[0], _switched[0] = UNKNOWN, True
     return None
@@ -909,17 +915,25 @@ def _gh_flag(args, name, letter) -> bool:
     return False
 
 
-def _gh_value(args, name, letter):
-    """The value of gh's option (--source x, --source=x, -s x, -sx), or None."""
-    for k, a in enumerate(args):
-        nxt = args[k + 1] if k + 1 < len(args) else ""
+def _gh_values(args, name, letter) -> list:
+    """Every value given to gh's option (--source x, --source=x, -s x, -sx, -s=x, -fs x)."""
+    values, k = [], 0
+    while k < len(args):
+        a, k = args[k], k + 1
+        nxt = args[k] if k < len(args) else ""
         if a.startswith("--"):
             opt, eq, value = a.partition("=")
             if _long({opt}, name):
-                return value if eq else nxt
-        elif a.startswith("-" + letter):
-            return a[2:] or nxt
-    return None
+                values.append(value if eq else nxt)
+                k += not eq
+        elif a.startswith("-"):
+            for i, c in enumerate(a[1:], 2):
+                if c == letter:
+                    values.append(a[i:].removeprefix("=") or nxt)
+                    k += not a[i:]
+                if c in GH_SHORT_VALUED:
+                    break
+    return values
 
 
 GH_SHORT_VALUED = set("bsRBe")      # gh options whose value may follow the letter (-bfix)
