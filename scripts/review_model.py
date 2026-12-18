@@ -114,6 +114,7 @@ CRITICAL = (
     LIB + "delegate/LockedAtomic.h", LIB + "delegate/Immortal.h",
     LIB + "delegate/Semaphore.h", LIB + "delegate/IThread.h",
     "scripts/review_*.py", "scripts/review_models.json", "scripts/agent_check.py",
+    "scripts/agent_guard.py",
     ".claude/settings.json", ".agents/hooks.json", ".claude/agents/*.md",
     ".claude/skills/*/review-settings.json", ".agents/skills/*/review-settings.json",
     ".claude/skills/*-review/SKILL.md", ".agents/skills/*-review/SKILL.md",
