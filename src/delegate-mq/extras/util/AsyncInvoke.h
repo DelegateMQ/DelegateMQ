@@ -43,6 +43,9 @@
 
 #include "delegate-mq/delegate/IThread.h"
 #include "delegate-mq/delegate/DelegateAsyncWait.h"
+// Not used here: kept because code that includes DelegateMQ.h relies on it
+// (Async-SQLite uses std::any_cast without including <any>).
+#include <any>
 #include <functional>
 #include <memory>
 #include <optional>
