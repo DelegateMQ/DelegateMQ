@@ -118,7 +118,10 @@ struct OneShotState : std::enable_shared_from_this<OneShotState>
         dmq::IThread* target = nullptr;
         {
             dmq::LockGuard<dmq::Mutex> guard(tickLock);
-            if (!armed)
+            // Before the deadline: a tick of the previous Start(), collected
+            // just before a restart. Stamped with the new generation, its
+            // dispatch could be rejected and disarm the new Start().
+            if (!armed || Timer::GetNow() < deadline)
                 return;
             gen = generation;
             target = thread;

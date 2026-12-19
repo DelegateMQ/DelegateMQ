@@ -110,6 +110,15 @@ struct SlowRestartDestroy {
 
 } // namespace
 
+// Test 15: a plain Timer whose callback restarts a OneShotTimer
+static OneShotTimer* s_restartTarget = nullptr;
+static std::atomic<bool> s_restarted{false};
+static void RestartOneShot()
+{
+    s_restartTarget->Start(10s);
+    s_restarted = true;
+}
+
 void OneShotTimerTests()
 {
     if (!TestThread().CreateThread())
@@ -302,6 +311,36 @@ void OneShotTimerTests()
             std::this_thread::sleep_for(5ms);
         DMQ_ASSERT_TRUE(!t.IsRunning());
         DMQ_ASSERT_TRUE(s_fired.load() == 0);
+    }
+
+    // 15. A tick collected just before a restart (another timer's callback in
+    //     the same ProcessTimers() pass calls Start()) belongs to the old
+    //     Start(): its rejected dispatch must not disarm the new one. Both
+    //     orders of the two timers in the list are tried.
+    {
+        Thread stopped("OneShotStale");                // never created: rejects
+        for (int i = 0; i < 40; ++i) {
+            auto t = std::make_unique<OneShotTimer>(&stopped);
+            auto restarter = std::make_unique<Timer>();
+            s_restartTarget = t.get();
+            s_restarted = false;
+            auto conn = restarter->OnExpired.Connect(dmq::MakeDelegate(&RestartOneShot));
+            // A timer joins the list at its first Start(): alternate the order
+            if (i % 2 == 0) {
+                t->Start(2ms, dmq::MakeDelegate(&OnFired));
+                restarter->Start(2ms, true);
+            } else {
+                restarter->Start(2ms, true);
+                t->Start(2ms, dmq::MakeDelegate(&OnFired));
+            }
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!s_restarted.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(1ms);
+            DMQ_ASSERT_TRUE(s_restarted.load());
+            std::this_thread::sleep_for(15ms);          // the rest of that pass
+            DMQ_ASSERT_TRUE(t->IsRunning());            // restarted for 10 s
+            t->Stop();
+        }
     }
 
     TestThread().ExitThread();

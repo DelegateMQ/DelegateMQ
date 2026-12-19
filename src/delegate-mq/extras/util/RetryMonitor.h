@@ -168,12 +168,16 @@ public:
             added = m_monitor->Add(header.GetSeqNum(), header.GetId());
 
         if (!added) {
+            size_t erased = 0;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
-                m_retryStore.erase(key);
+                erased = EraseLocked(key, header.GetId());
             }
-            DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed for seq %u", static_cast<unsigned>(header.GetSeqNum()));
-            ReportDeliveryFailed(header.GetId(), header.GetSeqNum());
+            // erased == 0: Clear() discarded it meanwhile (and reported that)
+            if (erased > 0) {
+                DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed for seq %u", static_cast<unsigned>(header.GetSeqNum()));
+                ReportDeliveryFailed(header.GetId(), header.GetSeqNum());
+            }
             return -1;
         }
 

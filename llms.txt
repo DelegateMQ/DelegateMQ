@@ -242,8 +242,17 @@ void TimerTask(void*) {
     for (;;) {
         dmq::util::Timer::ProcessTimers();
         const dmq::Duration next = dmq::util::Timer::GetNextExpiry();
-        ulTaskNotifyTake(pdTRUE, next == dmq::Duration::max() ? portMAX_DELAY
-                                                              : pdMS_TO_TICKS(next.count()));
+        if (next == dmq::Duration(0))
+            continue;                                   // a timer is already due
+        TickType_t ticks = portMAX_DELAY;
+        if (next != dmq::Duration::max()) {
+            // Round up: pdMS_TO_TICKS() rounds down, and a 0-tick wait spins
+            // until the deadline when the tick is slower than 1 ms.
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(next).count();
+            const uint64_t t = (static_cast<uint64_t>(ms) * configTICK_RATE_HZ + 999) / 1000;
+            ticks = t >= portMAX_DELAY ? portMAX_DELAY - 1 : (t == 0 ? 1 : static_cast<TickType_t>(t));
+        }
+        ulTaskNotifyTake(pdTRUE, ticks);
     }
 }
 // At startup: dmq::util::Timer::SetScheduleChangedHandler(&WakeTimerTask);

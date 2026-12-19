@@ -616,6 +616,7 @@ namespace dmq
     /// @brief Expired messages TransportMonitor::Process() handles per pass.
     /// Override via DMQ_TRANSPORT_MONITOR_BATCH_SIZE in delegatemqconfig.h.
     inline constexpr size_t TRANSPORT_MONITOR_BATCH_SIZE = DMQ_TRANSPORT_MONITOR_BATCH_SIZE;
+    static_assert(DMQ_TRANSPORT_MONITOR_BATCH_SIZE >= 1, "DMQ_TRANSPORT_MONITOR_BATCH_SIZE must be at least 1");
 
     /// @brief Largest serialized message (payload bytes) a dmq::ByteWriter holds;
     /// writing past it fails (ERR_MESSAGE_TOO_LARGE). Override via

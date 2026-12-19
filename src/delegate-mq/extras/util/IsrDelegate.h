@@ -173,27 +173,33 @@ public:
         /// otherwise it doesn't wait for one.
         void Unlink()
         {
-            for (;;) {
-                {
-                    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
-                    if (m_busy == 0) {
-                        for (Node** p = &GetHead(); *p != nullptr; p = &(*p)->m_next) {
-                            if (*p == this) {
-                                *p = m_next;
-                                break;
-                            }
-                        }
-                        return;
-                    }
-                }
-                // Busy: wait for the ProcessAll() calling it. Recursive, so on
-                // the thread that is calling it this doesn't wait, and the
-                // check below finds it still busy.
-                const dmq::LockGuard<dmq::RecursiveMutex> invokeLock(GetInvokeLock());
+            {
                 const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
-                // Still busy while this thread holds the invoke lock: destroyed
-                // from its own target (or from a nested ProcessAll() in it)
-                DMQ_ASSERT_TRUE(m_busy == 0);
+                if (m_busy == 0) {
+                    UnlinkLocked();
+                    return;
+                }
+            }
+            // Busy: wait for the ProcessAll() calling it. Recursive, so on
+            // the thread that is calling it this doesn't wait, and the
+            // check below finds it still busy.
+            const dmq::LockGuard<dmq::RecursiveMutex> invokeLock(GetInvokeLock());
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
+            // Still busy while this thread holds the invoke lock: destroyed
+            // from its own target (or from a nested ProcessAll() in it)
+            DMQ_ASSERT_TRUE(m_busy == 0);
+            // Removed under both locks: no ProcessAll() can mark it busy again
+            UnlinkLocked();
+        }
+
+        /// Caller holds GetListLock()
+        void UnlinkLocked()
+        {
+            for (Node** p = &GetHead(); *p != nullptr; p = &(*p)->m_next) {
+                if (*p == this) {
+                    *p = m_next;
+                    break;
+                }
             }
         }
 

@@ -44,16 +44,20 @@ inline void InitTimestamps() { (void)detail::ProcessStart(); }
 /// @return Milliseconds elapsed since dmq::Init(), or the first call to a dmq::util::Timestamp
 /// function if dmq::Init() wasn't called.
 inline uint64_t TimestampMs() {
+    // The time base first: the operands of `-` have no set order, and a base
+    // set after reading now() would make the difference negative
+    const auto start = detail::ProcessStart();
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        dmq::Clock::now() - detail::ProcessStart()).count());
+        dmq::Clock::now() - start).count());
 }
 
 /// @brief Get elapsed time since the time base in microseconds.
 /// @return Microseconds elapsed since dmq::Init(), or the first call to a dmq::util::Timestamp
 /// function if dmq::Init() wasn't called.
 inline uint64_t TimestampUs() {
+    const auto start = detail::ProcessStart();   // first, as in TimestampMs()
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-        dmq::Clock::now() - detail::ProcessStart()).count());
+        dmq::Clock::now() - start).count());
 }
 
 } // namespace dmq::util
