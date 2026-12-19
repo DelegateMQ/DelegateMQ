@@ -4,7 +4,7 @@ This directory contains concrete utility classes and helper functions that compl
 
 While the core library (`namespace dmq`) provides the fundamental mechanism for delegates and threading interfaces, this directory provides the **"batteries included"** implementations required to build real-world applications (Timers, Reliability, Networking logic, etc.).
 
-> **Note:** Most classes here reside in **`dmq::util`**. `Error.h` (`dmq::SetErrorHandler`) and `Log.h` (`dmq::SetLogHandler`) reside in **`dmq`**, `LogSinks.h` in **`dmq::log`**, and `ByteWriter.h`/`ByteReader.h` in **`dmq`**.
+> **Note:** Most classes here reside in **`dmq::util`**. `Error.h` (`dmq::SetErrorHandler`) and `Log.h` (`dmq::SetLogHandler`) reside in **`dmq`** and `LogSinks.h` in **`dmq::log`**.
 
 ## Functional Modules
 
@@ -19,16 +19,18 @@ While the core library (`namespace dmq`) provides the fundamental mechanism for 
 * **`Timer.h`** (`dmq::util`): Software timer system supporting one-shot and periodic delegate callbacks, plus `Timer::GetNextExpiry()` and `Timer::SetScheduleChangedHandler()` for tickless idle (`WFI`).
 * **`TimerDelegate.h`** (`dmq::util`): Stateful delegate wrapper capping in-flight timer ticks per thread to 1.
 * **`OneShotTimer.h`** (`dmq::util`): Single-member thread-affine one-shot timer for debounce and timeouts with generation-checked `Stop()`.
+* **`TickSupervisor.h`** (`dmq::util`): Reports `TIMER/NOT_DRIVEN` when an expected timer tick stops arriving (no `Timer::ProcessTimers()` caller, or a blocked one); `NetworkNode` and `LinkNode` use it.
 
 ### 3. Reliability Layer (QoS)
 These classes provide transport-layer reliability (ACKs and Retries) over unreliable media (like UDP, UART, or shared memory).
-* **`TransportMonitor.h`** (`dmq::util`): Tracks outgoing messages and ACK timeouts by sequence number.
-* **`RetryMonitor.h`** (`dmq::util`): Detects timed-out packets and triggers bounded re-transmissions (`OnDeliveryFailed`).
+* **`TransportMonitor.h`** (`dmq::util`): Tracks outgoing messages and ACK timeouts by sequence number (`DMQ_TRANSPORT_MONITOR_MAX_PENDING`, `DMQ_TRANSPORT_MONITOR_BATCH_SIZE`).
+* **`RetryMonitor.h`** (`dmq::util`): Detects timed-out packets and triggers bounded re-transmissions (`OnDeliveryFailed`); `SetRetryOnSendFailure()` keeps a message whose retry send fails for the next timeout.
 * **`ReliableTransport.h`** (`dmq::util`): Composite transport wrapping a raw `ITransport` with `RetryMonitor`.
 
-### 4. Networking & Serialization Buffers
-* **`NetworkConnect.h`** (`dmq::util`): Platform-specific socket initialization helpers (e.g., `dmq::util::NetworkContext` for `WSAStartup`).
-* **`ByteWriter.h`** / **`ByteReader.h`** (`dmq`): Bounded binary buffers (`DMQ_MAX_MESSAGE_SIZE`) replacing `<iostream>`/`<sstream>`.
+### 4. Networking
+* **`NetworkConnect.h`** (`dmq::util`): Platform-specific socket initialization helpers (e.g., `dmq::util::NetworkContext` for `WSAStartup`, with `Ok()`).
+
+> The bounded binary buffers `ByteWriter`/`ByteReader` (`dmq`, `DMQ_MAX_MESSAGE_SIZE`) live in [`delegate/ByteWriter.h`](../../delegate/ByteWriter.h) and [`ByteReader.h`](../../delegate/ByteReader.h).
 
 > **`RemoteDispatcher`/`RemoteEndpoint`** (the point-to-point RPC pattern) live in [`extras/rpc`](../rpc/README.md). They share this directory's `TransportMonitor`/`RetryMonitor`/`ReliableTransport` reliability plumbing.
 
@@ -39,9 +41,10 @@ These classes provide transport-layer reliability (ACKs and Retries) over unreli
 ### 6. System, Diagnostics & Faults
 * **`Error.h`** (`dmq`): Global recoverable error hook (`dmq::SetErrorHandler()`, `dmq::ReportError()`, `dmq::ErrorEvent`) with zero subsystem dependencies.
 * **`Log.h`** (`dmq`) & **`LogSinks.h`** (`dmq::log`): Portable zero-iostream logging (`DMQ_LOG_ERR/WRN/INF/DBG`, `dmq::SetLogHandler()`) with ready-made stdio, ESP-IDF, Zephyr, and NuttX sinks.
-* **`ThreadMonitor.h`** (`dmq::util`): Periodic per-thread queue depth, dispatch latency, and stack high-water-mark publisher (`DMQ_DATABUS_TOOLS`).
+* **`ThreadMonitor.h`** (`dmq::util`): Periodic per-thread queue depth, dispatch latency, and stack high-water-mark publisher (`DMQ_DATABUS_TOOLS`, `DMQ_THREAD_MONITOR_PERIOD_MS`). A registered `Thread` deregisters itself when destroyed.
+* **`ThreadMonitorSer.h`** (`dmq::util`): Serializer and text form of `ThreadStatsPacket`, for sending the stats to another node (e.g., `dmq-thread`).
 * **`Fault.h`** (`dmq::util`): Assertions and fault trapping macros (`DMQ_ASSERT_TRUE`, `dmq::util::FaultHandler`, `SetFaultHook()`).
-* **`crc16.h`** (`dmq::util`): CRC-16 checksum utility for framed stream transports.
+* **`crc16.h`** (`dmq::util`): CRC-16 checksum utility for framed stream transports (table by default; `DMQ_CRC16_NO_TABLE` for the smaller loop).
 
 ## Usage
 
