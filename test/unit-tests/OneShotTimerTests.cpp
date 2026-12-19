@@ -330,8 +330,11 @@ void OneShotTimerTests()
                 t->Start(2ms, dmq::MakeDelegate(&OnFired));
                 restarter->Start(2ms, true);
             } else {
-                restarter->Start(2ms, true);
+                // Joins the list first, but can't fire before t is armed;
+                // the second Start() keeps its list position
+                restarter->Start(10s, true);
                 t->Start(2ms, dmq::MakeDelegate(&OnFired));
+                restarter->Start(2ms, true);
             }
             const auto deadline = std::chrono::steady_clock::now() + 2s;
             while (!s_restarted.load() && std::chrono::steady_clock::now() < deadline)
