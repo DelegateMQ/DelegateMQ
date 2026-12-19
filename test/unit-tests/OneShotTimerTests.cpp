@@ -86,6 +86,28 @@ struct Repeater {
     }
 };
 
+// A callback that restarts its own timer, does slow work while the new expiry
+// comes due, then destroys the timer (issue #35, C1: the expiry used to wait
+// for the callback inside ProcessTimers(), and the destroy then deadlocked)
+// Counts ticks of a plain periodic Timer, to see ProcessTimers() isn't blocked
+std::atomic<int> s_probeTicks{0};
+void OnProbe() { s_probeTicks++; }
+
+struct SlowRestartDestroy {
+    std::unique_ptr<OneShotTimer> timer = std::make_unique<OneShotTimer>(&TestThread());
+    std::atomic<bool> ran{false};
+    std::atomic<int> probeTicks{0};     // probe ticks during the slow work
+    void Run()
+    {
+        timer->Start(5ms);
+        const int before = s_probeTicks.load();
+        std::this_thread::sleep_for(60ms);
+        probeTicks = s_probeTicks.load() - before;
+        timer.reset();
+        ran = true;
+    }
+};
+
 } // namespace
 
 void OneShotTimerTests()
@@ -246,6 +268,40 @@ void OneShotTimerTests()
         t.Start(20ms, dmq::MakeDelegate(&OnFired));
         DMQ_ASSERT_TRUE(WaitFired(1));
         DMQ_ASSERT_TRUE(!s_onTestThread.load());
+    }
+
+    // 13. A slow callback that restarts its own timer doesn't hold up
+    //     ProcessTimers(), and may then destroy the timer (C1)
+    {
+        Timer probe;
+        s_probeTicks = 0;
+        auto probeConn = probe.OnExpired.Connect(dmq::MakeDelegate(&OnProbe));
+        probe.Start(5ms);
+
+        SlowRestartDestroy d;
+        d.timer->Start(10ms, dmq::MakeDelegate(&d, &SlowRestartDestroy::Run));
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!d.ran.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        DMQ_ASSERT_TRUE(d.ran.load());
+        DMQ_ASSERT_TRUE(d.timer == nullptr);
+        // The probe kept ticking (every 5 ms) during the 60 ms of slow work
+        DMQ_ASSERT_TRUE(d.probeTicks.load() >= 3);
+        probe.Stop();
+    }
+
+    // 14. The callback's thread rejects the expiry (not running): the thread
+    //     reports it and the timer stops instead of staying armed (C9)
+    {
+        s_fired = 0;
+        Thread stopped("OneShotStopped");             // never created
+        OneShotTimer t(&stopped);
+        t.Start(10ms, dmq::MakeDelegate(&OnFired));
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (t.IsRunning() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        DMQ_ASSERT_TRUE(!t.IsRunning());
+        DMQ_ASSERT_TRUE(s_fired.load() == 0);
     }
 
     TestThread().ExitThread();

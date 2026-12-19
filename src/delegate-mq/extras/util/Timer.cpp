@@ -161,13 +161,13 @@ void Timer::Stop()
 //------------------------------------------------------------------------------
 // CheckExpired
 //------------------------------------------------------------------------------
-bool Timer::CheckExpired(bool& fellBehind)
+bool Timer::CheckExpired(dmq::TimePoint now, bool& fellBehind)
 {
     if (!m_enabled)
         return false;
 
     // Has the timer expired?
-    if (GetNow() < m_expireTime)
+    if (now < m_expireTime)
         return false;     // Not expired yet
 
     if (m_once)
@@ -180,14 +180,15 @@ bool Timer::CheckExpired(bool& fellBehind)
         // Increment the timer to the next expiration
         m_expireTime += m_timeout;
 
-        // Check if we are still behind (timer starvation)
-        // If the new deadline is STILL in the past, we are falling behind.
-        const dmq::TimePoint now = GetNow();
-        if (now > m_expireTime)
+        // Check if we are still behind (timer starvation). If the new deadline
+        // is not after `now`, a whole period was missed. `>=`, not `>`: a
+        // deadline equal to `now` would leave the timer due and fire it again
+        // in the same ProcessTimers() call.
+        if (now >= m_expireTime)
         {
             // The timer has fallen behind. Skip the missed periods and expire one
-            // full period from now; expiring at `now` would fire again on the
-            // very next ProcessTimers() call.
+            // full period from now. Every expired timer so leaves this call with
+            // a deadline after `now`, so it fires at most once per call.
             m_expireTime = now + m_timeout;
 
             // Timer processing is falling behind. Maybe user timer expiration is too
@@ -210,7 +211,13 @@ void Timer::ProcessTimers()
     // fully clears the backlog, regardless of how many timers expired in the
     // same tick — mirrors TransportMonitor::Process()'s identical "batch cap
     // exceeded mid-drain" handling for the same MAX_TIMER_EXPIRED-sized batch.
-    size_t count;
+    //
+    // One `now` for the whole call: a timer that expires is re-armed after it
+    // (CheckExpired()), so each pass finds fewer due timers and the call ends
+    // even when callbacks take longer than the timers' periods. Reading the
+    // clock per pass let a busy system find 16 due timers forever.
+    const dmq::TimePoint now = GetNow();
+    size_t remaining;
 
     do {
         std::array<dmq::Signal<void()>::Snapshot, dmq::MAX_TIMER_EXPIRED> snapshots;
@@ -218,15 +225,20 @@ void Timer::ProcessTimers()
         // timer points back at its entry (m_slot) until its callbacks have run;
         // ~Timer() sets the entry to nullptr to cancel them (see ~Timer()).
         std::array<Timer*, dmq::MAX_TIMER_EXPIRED> expired{};
-        count = 0;
-        size_t remaining = 0;
+        size_t count = 0;
+        remaining = 0;
         bool fellBehind = false;
 
         // Clears the back-pointers of entries not yet run if a callback throws,
-        // so no timer is left pointing into this stack frame.
+        // so no timer is left pointing into this stack frame. Disarmed once every
+        // callback has run (each entry is cleared then), so the normal path
+        // doesn't take the process lock again.
         struct SlotGuard {
             std::array<Timer*, dmq::MAX_TIMER_EXPIRED>& entries;
+            bool active = true;
             ~SlotGuard() {
+                if (!active)
+                    return;
                 const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
                 for (Timer*& t : entries) {
                     if (t) {
@@ -277,16 +289,19 @@ void Timer::ProcessTimers()
                         // mutate their expiry state (advance m_expireTime / disable
                         // a one-shot) without capturing a snapshot, permanently
                         // dropping that expiration. Leaving them untouched lets the
-                        // next pass process them correctly.
-                        Timer* rem = t;
-                        while (rem != nullptr) { ++remaining; rem = rem->m_next; }
+                        // next pass process them correctly. Count only those that
+                        // are due and that the next pass would take.
+                        for (const Timer* rem = t; rem != nullptr; rem = rem->m_next) {
+                            if (rem->m_enabled && rem->m_slot == nullptr && now >= rem->m_expireTime)
+                                ++remaining;
+                        }
                         break;
                     }
 
                     // A timer whose callbacks from an earlier expiry haven't finished
                     // (another thread's ProcessTimers(), or a ProcessTimers() called
                     // from one of its callbacks) is left for a later pass, untouched.
-                    if (t->m_slot == nullptr && t->CheckExpired(fellBehind))
+                    if (t->m_slot == nullptr && t->CheckExpired(now, fellBehind))
                         expired[count++] = t;
                     t = t->m_next;
                 }
@@ -335,6 +350,7 @@ void Timer::ProcessTimers()
             }
             snapshots[i] = {};  // release shared_ptr refs so delegates aren't held between calls
         }
+        slotGuard.active = false;   // every entry was cleared above
 
         if (fellBehind) {
             // Rate-limited log: the first time, then every 100th. A plain counter
@@ -346,11 +362,15 @@ void Timer::ProcessTimers()
             dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(s_fellBehind));
         }
         if (remaining > 0) {
-            DMQ_LOG_WRN("Timer", "batch cap reached, %lu timers remain: continuing", static_cast<unsigned long>(remaining));
+            // Rate-limited like the fell-behind log; the error report is not
+            static uint32_t s_batchCap = 0;
+            if (++s_batchCap == 1 || s_batchCap % 100 == 0)
+                DMQ_LOG_WRN("Timer", "batch cap reached, %lu due timers remain: continuing (%lu times)",
+                            static_cast<unsigned long>(remaining), static_cast<unsigned long>(s_batchCap));
             dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::BATCH_CAP), static_cast<int>(remaining));
         }
 
-    } while (count == dmq::MAX_TIMER_EXPIRED);
+    } while (remaining > 0);
 }
 
 //------------------------------------------------------------------------------
@@ -390,8 +410,8 @@ void Timer::SetScheduleChangedHandler(void (*handler)()) noexcept
 //------------------------------------------------------------------------------
 dmq::TimePoint Timer::GetNow()
 {
-    // time_point_cast converts the internal clock resolution (nanos) 
-    // to your custom resolution (millis) inside the time_point wrapper.
+    // dmq::Duration is the clock's own duration on every port (nanoseconds on
+    // the desktop ports and NuttX), so this cast only fixes the time_point type.
     return std::chrono::time_point_cast<dmq::Duration>(dmq::Clock::now());
 }
 
