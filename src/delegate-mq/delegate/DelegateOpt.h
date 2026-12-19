@@ -311,9 +311,11 @@ namespace dmq
     /// "use this port's default capacity" (dmq::DEFAULT_QUEUE_SIZE for the RTOS ports,
     /// dmq::THREAD_DESKTOP_QUEUE_SIZE for stdlib/Win32/POSIX/Qt), not "disable the cap." Every port's
     /// effective queue capacity is therefore always > 0 at runtime.
-    ///   - DROP:    DispatchDelegate() silently discards the message and returns immediately.
+    ///   - DROP:    DispatchDelegate() discards the message and returns false at once; the drop
+    ///              is reported (THREAD/QUEUE_DROPPED, and the thread's dropped handler).
     ///   - FAULT:   DispatchDelegate() triggers a system fault if the queue is full.
-    ///   - TIMEOUT: DispatchDelegate() waits up to dispatchTimeout, then logs and drops.
+    ///   - TIMEOUT: DispatchDelegate() waits up to dispatchTimeout, then drops and reports it
+    ///              (THREAD/QUEUE_TIMEOUT, and the thread's dropped handler).
     ///
     /// Use DROP for high-rate best-effort topics (sensor telemetry, display updates) where
     /// a stale sample is preferable to stalling the publisher. Use TIMEOUT for critical topics
@@ -807,10 +809,10 @@ namespace dmq
     // RTOS ports need).
     using Mutex = dmq::os::NuttXMutex;
     using RecursiveMutex = dmq::os::NuttXRecursiveMutex;
-    // ISR-safe (up_irq_save()/up_irq_restore(), NuttX's own architecture-
-    // portable interrupt-masking primitive, not a pthread_mutex_t) -- see
-    // NuttXCriticalSection.h, including its FLAT-vs-PROTECTED/KERNEL-build
-    // caveat.
+    // ISR-safe (enter_critical_section()/leave_critical_section(): masks
+    // interrupts and, under CONFIG_SMP, also takes the global lock, so it holds
+    // across cores; not a pthread_mutex_t) -- see NuttXCriticalSection.h,
+    // including its FLAT-vs-PROTECTED/KERNEL-build caveat.
     using CriticalSection = dmq::os::NuttXCriticalSection;
     // No dmq::ConditionVariable port for NuttX (no DMQ_HAS_CV) -- not
     // because NuttX lacks pthread_cond_t (it has a real one), but because

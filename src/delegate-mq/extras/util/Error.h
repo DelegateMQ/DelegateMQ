@@ -127,9 +127,12 @@ enum class ThreadError : int
     DISCARDED     = 4,      ///< Messages still queued when the thread exited, not run
                             ///< (ExitPolicy::DISCARD, or posted while it was exiting).
                             ///< aux = how many; one event per exit
-    ISR_POST_DROPPED = 5    ///< IsrDelegate ring full: posts from the interrupt dropped. Reported
+    ISR_POST_DROPPED = 5,   ///< IsrDelegate ring full: posts from the interrupt dropped. Reported
                             ///< by the next ProcessAll() (task context): aux = drops since the
                             ///< last report, name = IsrDelegate::SetName()
+    WOULD_DEADLOCK = 6      ///< A blocking async-wait delegate called on its own target thread:
+                            ///< the call isn't made (it would wait for itself until the timeout),
+                            ///< and the delegate reports failure. aux 0
 };
 
 /// @brief Error codes for `ErrorSource::TIMER`.

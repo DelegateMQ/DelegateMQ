@@ -22,8 +22,12 @@
 /// completion by the destination target thread. Invoking a function asynchronously requires making 
 /// a clone of the object to be sent to the destination thread message queue. The destination thread 
 /// calls `Invoke()` to invoke the target function. The source thread blocks on a semaphore 
-/// waiting for the destination thread to complete the function invoke. If the caller timeout expires, 
-/// the target function is not invoked. 
+/// waiting for the destination thread to complete the function invoke. If the caller timeout expires
+/// before the destination thread starts the call, the target function is not invoked; a call that has
+/// already started is waited for, however long it takes.
+///
+/// A call made on the destination thread itself fails at once (`IsSuccess()` false) and is reported
+/// (`THREAD/WOULD_DEADLOCK`): the thread would otherwise wait for itself until the timeout.
 /// 
 /// The `m_lock` mutex is used to protect shared state data between the source and destination 
 /// threads using the two thread-safe functions below:
@@ -231,12 +235,42 @@ public:
         return m_thread == rhs.m_thread && m_priority == rhs.m_priority && m_timeout == rhs.m_timeout;
     }
 
+    /// Strict weak order over the fields `Equal()` compares.
+    bool Less(const AsyncWaitDispatchState& rhs) const noexcept {
+        if (m_thread != rhs.m_thread)
+            return std::less<IThread*>{}(m_thread, rhs.m_thread);
+        if (m_priority != rhs.m_priority)
+            return m_priority < rhs.m_priority;
+        return m_timeout < rhs.m_timeout;
+    }
+
 private:
     IThread* m_thread = nullptr;
     Priority m_priority = Priority::NORMAL;
     Duration m_timeout = WAIT_INFINITE;
     bool m_success = false;
 };
+
+/// @brief Checks that a blocking call can be made, before anything is allocated
+/// for it.
+/// @param[in] thread The destination thread, or `nullptr` if unbound (a delegate
+/// bound through its sync base class).
+/// @return `true` if the call can be dispatched. `false` after reporting
+/// `THREAD/NOT_RUNNING` (no thread) or `THREAD/WOULD_DEADLOCK` (called on `thread`
+/// itself: the queued call could only run after the wait ends, so the caller would
+/// block until the timeout, for good with `WAIT_INFINITE`, and the call would run
+/// later, unobserved).
+inline bool AsyncWaitTargetReady(IThread* thread) {
+    if (!thread) {
+        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::NOT_RUNNING));
+        return false;
+    }
+    if (thread->IsCurrentThread()) {
+        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::WOULD_DEADLOCK));
+        return false;
+    }
+    return true;
+}
 
 /// @brief Builds the argument message, dispatches it to `thread`, and waits (up to
 /// `timeout`) for the destination thread to signal completion.
@@ -246,7 +280,7 @@ private:
 /// own copy of this logic.
 /// @param[in] invoker The already-cloned delegate to invoke on the destination thread,
 /// type-erased through `IThreadInvoker`.
-/// @param[in] thread The destination thread, or `nullptr` if unbound.
+/// @param[in] thread The destination thread, checked by `AsyncWaitTargetReady()`.
 /// @param[in] priority The message priority.
 /// @param[in] timeout How long to wait for the destination thread to invoke the function.
 /// @param[in] args The function arguments, if any.
@@ -256,7 +290,7 @@ private:
 /// The caller is responsible for pulling the return value off its own cloned delegate
 /// (written there by `Invoke()` on the destination thread) when this returns `true`.
 template <class... Args>
-bool DispatchAsyncWait(std::shared_ptr<IThreadInvoker> invoker, IThread* thread, Priority priority,
+bool DispatchAsyncWait(std::shared_ptr<IThreadInvoker> invoker, IThread& thread, Priority priority,
     Duration timeout, Args&&... args) {
     // Create a new message instance for sending to the destination thread. Erase to
     // the non-templated DelegateMsg base BEFORE constructing the shared_ptr (rather
@@ -273,14 +307,12 @@ bool DispatchAsyncWait(std::shared_ptr<IThreadInvoker> invoker, IThread* thread,
     std::shared_ptr<DelegateMsg> msg(msgBase, std::default_delete<DelegateMsg>(), dmq::stl_allocator<DelegateMsg>());
     rawMsg->SetInvokerWaiting(true);
 
-    if (thread) {
-        // Dispatch message onto the callback destination thread. Invoke()
-        // will be called by the destination thread.
-        if (thread->DispatchDelegate(msg)) {
-            // Wait for destination thread to execute the delegate function and get return value
-            // Its result isn't needed: GetInvokeSucceeded() below is the answer.
-            (void)rawMsg->GetSema().Wait(timeout);
-        }
+    // Dispatch message onto the callback destination thread. Invoke()
+    // will be called by the destination thread.
+    if (thread.DispatchDelegate(msg)) {
+        // Wait for destination thread to execute the delegate function and get return value
+        // Its result isn't needed: GetInvokeSucceeded() below is the answer.
+        (void)rawMsg->GetSema().Wait(timeout);
     }
 
     // Single lock: read the result and clear InvokerWaiting atomically. Invoke()
@@ -410,6 +442,15 @@ public:
         return this->Clear();
     }
 
+    /// @brief Clear the target function and the last call's result, so
+    /// `IsSuccess()` and `GetRetVal()` don't report a call made before.
+    void Clear() noexcept {
+        BaseType::Clear();
+        const dmq::LockGuard<RecursiveMutex> lock(detail::AsyncWaitResultLock());
+        m_state.SetSuccess(false);
+        m_retVal.reset();
+    }
+
     /// @brief Compares two delegate objects for equality.
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
@@ -518,6 +559,10 @@ public:
     /// @return `true` if target function invoked or timeout expired; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
         static_assert(!(is_unique_ptr<RetType>::value), "std::unique_ptr return value not allowed");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async-wait delegates (the caller would get a dangling reference)");
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
 
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncWaitMsg<Args...>>(msg);
@@ -536,6 +581,12 @@ public:
                 Semaphore& sema;
                 ~SemaSignalGuard() { sema.Signal(); }
             } semaSignalGuard{ delegateMsg->GetSema() };
+
+            // Keep the target alive for the call. A shared_ptr-bound target that died
+            // while the message was queued isn't called, and the call isn't a success.
+            const auto pin = this->PinTarget();
+            if (!pin)
+                return true;
 
             // Does target function have a void return value?
             if constexpr (std::is_void<RetType>::value == true) {
@@ -568,8 +619,9 @@ public:
 
     /// Get the asynchronous function return value of the last call on this delegate.
     /// @return The destination thread target function return value
+    /// A default value if there is none (the last call failed, or there was no call yet).
     /// @note Same caveat as `IsSuccess()` for concurrent callers.
-    RetType GetRetVal() noexcept {
+    RetType GetRetVal() {
         if constexpr (std::is_void<RetType>::value == false) {
             std::optional<RetStorage> copy;
             {
@@ -599,6 +651,9 @@ private:
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
             return false;
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncWaitTargetReady(thread))
+            return false;
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -613,7 +668,7 @@ private:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        bool success = detail::DispatchAsyncWait(delegate, m_state.GetThread(), m_state.GetPriority(),
+        bool success = detail::DispatchAsyncWait(delegate, *thread, m_state.GetPriority(),
             m_state.GetTimeout(), std::forward<Args>(args)...);
         if (success) {
             // Invoke() (running as the clone, on the destination thread) wrote the
@@ -624,11 +679,10 @@ private:
     }
 
     /// Move the value out of `v`, or return a default value if it holds none.
-    static RetType TakeRet(std::optional<RetStorage>& v) noexcept {
+    /// No fault when empty: another thread's failed call on this delegate can
+    /// empty the last result between that thread's IsSuccess() and GetRetVal().
+    static RetType TakeRet(std::optional<RetStorage>& v) {
         if (v) return std::move(*v);
-#if defined(DMQ_ASSERTS)
-        DMQ_ASSERT();    // no result stored (e.g. GetRetVal() before any successful call)
-#endif
         return RetType();
     }
 
@@ -651,6 +705,18 @@ private:
     std::optional<RetStorage> m_retVal;
 
     // </common_code>
+
+public:
+    /// @brief Orders by the target function, then by the dispatch state that
+    /// `operator==` also compares (thread, priority, timeout), so a `std::set` keeps two delegates
+    /// that `==` says differ.
+    bool operator<(const ClassType& rhs) const {
+        if (BaseType::operator<(rhs))
+            return true;
+        if (rhs.BaseType::operator<(*this))
+            return false;
+        return m_state.Less(rhs.m_state);
+    }
 };
 
 template <class C, class R>
@@ -691,7 +757,7 @@ public:
     /// @param[in] thread The execution thread to invoke `func`.
     /// @param[in] timeout The calling thread timeout for destination thread to
     /// invoke the target function. 
-    DelegateMemberAsyncWait(SharedPtr object, ConstMemberFunc func, IThread& thread, Duration timeout) :
+    DelegateMemberAsyncWait(SharedPtr object, ConstMemberFunc func, IThread& thread, Duration timeout = WAIT_INFINITE) :
         BaseType(object, func) {
         Bind(object, func, thread, timeout);
     }
@@ -713,7 +779,7 @@ public:
     /// @param[in] thread The execution thread to invoke `func`.
     /// @param[in] timeout The calling thread timeout for destination thread to
     /// invoke the target function. 
-    DelegateMemberAsyncWait(ObjectPtr object, ConstMemberFunc func, IThread& thread, Duration timeout) :
+    DelegateMemberAsyncWait(ObjectPtr object, ConstMemberFunc func, IThread& thread, Duration timeout = WAIT_INFINITE) :
         BaseType(object, func) {
         Bind(object, func, thread, timeout);
     }
@@ -848,6 +914,15 @@ public:
         return this->Clear();
     }
 
+    /// @brief Clear the target function and the last call's result, so
+    /// `IsSuccess()` and `GetRetVal()` don't report a call made before.
+    void Clear() noexcept {
+        BaseType::Clear();
+        const dmq::LockGuard<RecursiveMutex> lock(detail::AsyncWaitResultLock());
+        m_state.SetSuccess(false);
+        m_retVal.reset();
+    }
+
     /// @brief Compares two delegate objects for equality.
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
@@ -956,6 +1031,10 @@ public:
     /// @return `true` if target function invoked or timeout expired; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
         static_assert(!(is_unique_ptr<RetType>::value), "std::unique_ptr return value not allowed");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async-wait delegates (the caller would get a dangling reference)");
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
 
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncWaitMsg<Args...>>(msg);
@@ -974,6 +1053,12 @@ public:
                 Semaphore& sema;
                 ~SemaSignalGuard() { sema.Signal(); }
             } semaSignalGuard{ delegateMsg->GetSema() };
+
+            // Keep the target alive for the call. A shared_ptr-bound target that died
+            // while the message was queued isn't called, and the call isn't a success.
+            const auto pin = this->PinTarget();
+            if (!pin)
+                return true;
 
             // Does target function have a void return value?
             if constexpr (std::is_void<RetType>::value == true) {
@@ -1006,8 +1091,9 @@ public:
 
     /// Get the asynchronous function return value of the last call on this delegate.
     /// @return The destination thread target function return value
+    /// A default value if there is none (the last call failed, or there was no call yet).
     /// @note Same caveat as `IsSuccess()` for concurrent callers.
-    RetType GetRetVal() noexcept {
+    RetType GetRetVal() {
         if constexpr (std::is_void<RetType>::value == false) {
             std::optional<RetStorage> copy;
             {
@@ -1037,6 +1123,9 @@ private:
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
             return false;
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncWaitTargetReady(thread))
+            return false;
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -1051,7 +1140,7 @@ private:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        bool success = detail::DispatchAsyncWait(delegate, m_state.GetThread(), m_state.GetPriority(),
+        bool success = detail::DispatchAsyncWait(delegate, *thread, m_state.GetPriority(),
             m_state.GetTimeout(), std::forward<Args>(args)...);
         if (success) {
             // Invoke() (running as the clone, on the destination thread) wrote the
@@ -1062,11 +1151,10 @@ private:
     }
 
     /// Move the value out of `v`, or return a default value if it holds none.
-    static RetType TakeRet(std::optional<RetStorage>& v) noexcept {
+    /// No fault when empty: another thread's failed call on this delegate can
+    /// empty the last result between that thread's IsSuccess() and GetRetVal().
+    static RetType TakeRet(std::optional<RetStorage>& v) {
         if (v) return std::move(*v);
-#if defined(DMQ_ASSERTS)
-        DMQ_ASSERT();    // no result stored (e.g. GetRetVal() before any successful call)
-#endif
         return RetType();
     }
 
@@ -1203,6 +1291,15 @@ public:
         return this->Clear();
     }
 
+    /// @brief Clear the target function and the last call's result, so
+    /// `IsSuccess()` and `GetRetVal()` don't report a call made before.
+    void Clear() noexcept {
+        BaseType::Clear();
+        const dmq::LockGuard<RecursiveMutex> lock(detail::AsyncWaitResultLock());
+        m_state.SetSuccess(false);
+        m_retVal.reset();
+    }
+
     /// @brief Compares two delegate objects for equality.
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
@@ -1311,6 +1408,10 @@ public:
     /// @return `true` if target function invoked or timeout expired; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
         static_assert(!(is_unique_ptr<RetType>::value), "std::unique_ptr return value not allowed");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async-wait delegates (the caller would get a dangling reference)");
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
 
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncWaitMsg<Args...>>(msg);
@@ -1329,6 +1430,12 @@ public:
                 Semaphore& sema;
                 ~SemaSignalGuard() { sema.Signal(); }
             } semaSignalGuard{ delegateMsg->GetSema() };
+
+            // Keep the target alive for the call. A shared_ptr-bound target that died
+            // while the message was queued isn't called, and the call isn't a success.
+            const auto pin = this->PinTarget();
+            if (!pin)
+                return true;
 
             // Does target function have a void return value?
             if constexpr (std::is_void<RetType>::value == true) {
@@ -1361,8 +1468,9 @@ public:
 
     /// Get the asynchronous function return value of the last call on this delegate.
     /// @return The destination thread target function return value
+    /// A default value if there is none (the last call failed, or there was no call yet).
     /// @note Same caveat as `IsSuccess()` for concurrent callers.
-    RetType GetRetVal() noexcept {
+    RetType GetRetVal() {
         if constexpr (std::is_void<RetType>::value == false) {
             std::optional<RetStorage> copy;
             {
@@ -1392,6 +1500,9 @@ private:
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
             return false;
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncWaitTargetReady(thread))
+            return false;
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -1406,7 +1517,7 @@ private:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        bool success = detail::DispatchAsyncWait(delegate, m_state.GetThread(), m_state.GetPriority(),
+        bool success = detail::DispatchAsyncWait(delegate, *thread, m_state.GetPriority(),
             m_state.GetTimeout(), std::forward<Args>(args)...);
         if (success) {
             // Invoke() (running as the clone, on the destination thread) wrote the
@@ -1417,11 +1528,10 @@ private:
     }
 
     /// Move the value out of `v`, or return a default value if it holds none.
-    static RetType TakeRet(std::optional<RetStorage>& v) noexcept {
+    /// No fault when empty: another thread's failed call on this delegate can
+    /// empty the last result between that thread's IsSuccess() and GetRetVal().
+    static RetType TakeRet(std::optional<RetStorage>& v) {
         if (v) return std::move(*v);
-#if defined(DMQ_ASSERTS)
-        DMQ_ASSERT();    // no result stored (e.g. GetRetVal() before any successful call)
-#endif
         return RetType();
     }
 
@@ -1560,6 +1670,15 @@ public:
         return this->Clear();
     }
 
+    /// @brief Clear the target function and the last call's result, so
+    /// `IsSuccess()` and `GetRetVal()` don't report a call made before.
+    void Clear() noexcept {
+        BaseType::Clear();
+        const dmq::LockGuard<RecursiveMutex> lock(detail::AsyncWaitResultLock());
+        m_state.SetSuccess(false);
+        m_retVal.reset();
+    }
+
     /// @brief Compares two delegate objects for equality.
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
@@ -1668,6 +1787,10 @@ public:
     /// @return `true` if target function invoked or timeout expired; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
         static_assert(!(is_unique_ptr<RetType>::value), "std::unique_ptr return value not allowed");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async-wait delegates (the caller would get a dangling reference)");
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
 
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncWaitMsg<Args...>>(msg);
@@ -1686,6 +1809,12 @@ public:
                 Semaphore& sema;
                 ~SemaSignalGuard() { sema.Signal(); }
             } semaSignalGuard{ delegateMsg->GetSema() };
+
+            // Keep the target alive for the call. A shared_ptr-bound target that died
+            // while the message was queued isn't called, and the call isn't a success.
+            const auto pin = this->PinTarget();
+            if (!pin)
+                return true;
 
             // Does target function have a void return value?
             if constexpr (std::is_void<RetType>::value == true) {
@@ -1718,8 +1847,9 @@ public:
 
     /// Get the asynchronous function return value of the last call on this delegate.
     /// @return The destination thread target function return value
+    /// A default value if there is none (the last call failed, or there was no call yet).
     /// @note Same caveat as `IsSuccess()` for concurrent callers.
-    RetType GetRetVal() noexcept {
+    RetType GetRetVal() {
         if constexpr (std::is_void<RetType>::value == false) {
             std::optional<RetStorage> copy;
             {
@@ -1749,6 +1879,9 @@ private:
     bool DispatchWait(std::optional<RetStorage>& retVal, Args&&... args) {
         if (this->Empty())
             return false;
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncWaitTargetReady(thread))
+            return false;
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -1763,7 +1896,7 @@ private:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        bool success = detail::DispatchAsyncWait(delegate, m_state.GetThread(), m_state.GetPriority(),
+        bool success = detail::DispatchAsyncWait(delegate, *thread, m_state.GetPriority(),
             m_state.GetTimeout(), std::forward<Args>(args)...);
         if (success) {
             // Invoke() (running as the clone, on the destination thread) wrote the
@@ -1774,11 +1907,10 @@ private:
     }
 
     /// Move the value out of `v`, or return a default value if it holds none.
-    static RetType TakeRet(std::optional<RetStorage>& v) noexcept {
+    /// No fault when empty: another thread's failed call on this delegate can
+    /// empty the last result between that thread's IsSuccess() and GetRetVal().
+    static RetType TakeRet(std::optional<RetStorage>& v) {
         if (v) return std::move(*v);
-#if defined(DMQ_ASSERTS)
-        DMQ_ASSERT();    // no result stored (e.g. GetRetVal() before any successful call)
-#endif
         return RetType();
     }
 

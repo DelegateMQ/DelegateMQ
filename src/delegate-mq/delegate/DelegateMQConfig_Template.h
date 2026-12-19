@@ -155,8 +155,9 @@
 #define DMQ_XALLOCATOR_MAX_ALLOCATORS   15
 
 /// Max number of threads dmq::util::ThreadMonitor tracks (not a watchdog
-/// limit: every Thread's watchdog works without it).
-#define DMQ_MAX_MONITOR_THREADS         16
+/// limit: every Thread's watchdog works without it). Commented out so the old
+/// name, DMQ_MAX_WATCHDOG_THREADS, still sets it when an older config uses it.
+// #define DMQ_MAX_MONITOR_THREADS      16
 
 /// A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog
 /// timeout divided by this: an idle thread refreshes its heartbeat this many
@@ -277,7 +278,9 @@
 /// larger one fails with ERR_MESSAGE_TOO_LARGE before anything is allocated.
 /// At most 65535. Default 65535, or 4096 under DMQ_ALLOCATOR (at most 8181
 /// there: the buffer's block must fit the allocator's largest, 16 KB).
-#define DMQ_MAX_MESSAGE_SIZE            65535
+/// Commented out: the default depends on DMQ_ALLOCATOR, and 65535 with it on
+/// fails ByteWriter's static_assert. Uncomment with a value that fits.
+// #define DMQ_MAX_MESSAGE_SIZE         65535
 
 /// UDP transports: datagram buffer size (header + payload, keep within the link
 /// MTU; embedded transports: lwIP, netconn, Zephyr, NetX), the PUB socket's

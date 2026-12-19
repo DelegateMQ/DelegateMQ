@@ -129,9 +129,15 @@ private:
     T& InitSlow()
     {
         auto& cs = ImmortalLock<dmq::CriticalSection, ImmortalInitLockTag>::Get();
+#if defined(DMQ_HAS_THREADING)
+        // The calling thread: 0 where the port can't tell (in an ISR, or before
+        // an RTOS scheduler runs), and then re-entry isn't detected
+        const uintptr_t self = dmq::ThisThread::CurrentKey();
+#endif
         for (;;)
         {
             bool shouldConstruct = false;
+            bool reentered = false;
             {
                 dmq::LockGuard<dmq::CriticalSection> guard(cs);
                 const uint8_t s = m_state.load(std::memory_order_acquire);
@@ -141,8 +147,20 @@ private:
                 {
                     m_state.store(IN_PROGRESS, std::memory_order_relaxed);
                     shouldConstruct = true;
+#if defined(DMQ_HAS_THREADING)
+                    m_initOwner = self;
+#endif
                 }
+#if defined(DMQ_HAS_THREADING)
+                else if (self != 0 && m_initOwner == self)
+                {
+                    // T's own constructor called Get(): waiting would wait for itself
+                    reentered = true;
+                }
+#endif
             }
+            // Faulted outside the critical section (the fault handler may log)
+            DMQ_ASSERT_TRUE(!reentered);
 
             if (shouldConstruct)
             {
@@ -186,6 +204,9 @@ private:
 
     alignas(T) unsigned char m_storage[sizeof(T)]{};
     std::atomic<uint8_t> m_state{NOT_STARTED};
+#if defined(DMQ_HAS_THREADING)
+    uintptr_t m_initOwner = 0;      // under the init lock: the thread constructing T
+#endif
 };
 
 } // namespace dmq::detail
