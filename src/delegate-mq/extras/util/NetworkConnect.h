@@ -27,24 +27,38 @@ namespace dmq::util {
 class NetworkContext
 {
 public:
+    /// @brief Starts the network stack (WinSock on Windows). Check Ok(): if it
+    ///        failed, every socket call fails (WSANOTINITIALISED on Windows).
     NetworkContext()
     {
 #if defined(DMQ_NETWORK_CONNECT_DESKTOP_HOST_HEADERS) && defined(_WIN32)
         WSADATA wsaData;
-        int result = WSAStartup(MAKEWORD(2, 2), &wsaData);
-        if (result != 0)
-        {
-            // WSAStartup failed — network unavailable
-        }
+        m_error = WSAStartup(MAKEWORD(2, 2), &wsaData);
+        if (m_error != 0)
+            DMQ_LOG_ERR("NetworkContext", "WSAStartup() failed: %d", m_error);
 #endif
     }
 
     ~NetworkContext()
     {
 #if defined(DMQ_NETWORK_CONNECT_DESKTOP_HOST_HEADERS) && defined(_WIN32)
-        WSACleanup();
+        // Only a successful WSAStartup() is matched by a WSACleanup()
+        if (m_error == 0)
+            WSACleanup();
 #endif
     }
+
+    // One startup, one cleanup: a copy would clean up twice
+    NetworkContext(const NetworkContext&) = delete;
+    NetworkContext& operator=(const NetworkContext&) = delete;
+
+    /// @brief True if the network stack started (always true where there is
+    ///        nothing to start).
+    bool Ok() const { return m_error == 0; }
+
+    /// @brief The platform's startup error code (WSAStartup()'s result on
+    ///        Windows), 0 on success.
+    int GetError() const { return m_error; }
 
     /// @brief Helper to find the first non-loopback physical IPv4 address.
     /// @return The IP address as a string (e.g. "192.168.1.5") or "127.0.0.1" if none found.
@@ -74,11 +88,14 @@ public:
 
         std::string firstIp = "127.0.0.1";
         for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
-            char ipStr[INET_ADDRSTRLEN];
+            if (p->ai_addr == nullptr)
+                continue;
+            char ipStr[INET_ADDRSTRLEN] = {};
             sockaddr_in* ipv4 = reinterpret_cast<sockaddr_in*>(p->ai_addr);
-            inet_ntop(AF_INET, &(ipv4->sin_addr), ipStr, INET_ADDRSTRLEN);
+            if (inet_ntop(AF_INET, &(ipv4->sin_addr), ipStr, INET_ADDRSTRLEN) == nullptr)
+                continue;
             std::string current(ipStr);
-            if (current.find("127.") != 0) {
+            if (current != "0.0.0.0" && current.find("127.") != 0) {
                 firstIp = current;
                 break;
             }
@@ -101,9 +118,10 @@ public:
             if (!(ifa->ifa_flags & IFF_UP))
                 continue;
 
-            char ipStr[INET_ADDRSTRLEN];
+            char ipStr[INET_ADDRSTRLEN] = {};
             void* addrPtr = &reinterpret_cast<struct sockaddr_in*>(ifa->ifa_addr)->sin_addr;
-            inet_ntop(AF_INET, addrPtr, ipStr, INET_ADDRSTRLEN);
+            if (inet_ntop(AF_INET, addrPtr, ipStr, INET_ADDRSTRLEN) == nullptr)
+                continue;
             std::string current(ipStr);
             if (current != "0.0.0.0" && current.find("127.") != 0) {
                 firstIp = current;
@@ -117,6 +135,9 @@ public:
         return "127.0.0.1";
 #endif
     }
+
+private:
+    int m_error = 0;
 };
 
 } // namespace dmq::util

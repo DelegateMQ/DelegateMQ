@@ -24,13 +24,13 @@
 ///  +-----------------------+
 ///             |
 ///             v
-///  +-----------------------+                      +------------------+
-///  |     RetryMonitor      | <----(Signaled)----- | TransportMonitor |
-///  | (Manages Re-sending)  |                      | (Tracks Timeouts)|
+///  +-----------------------+   Add(SeqNum)        +------------------+
+///  |     RetryMonitor      | -------------------> | TransportMonitor |
+///  | (Manages Re-sending)  | <----(Signaled)----- | (Tracks Timeouts)|
 ///  +-----------------------+                      +------------------+
 ///             |                                            ^
-///             | Send()                                     | Add(SeqNum)
-///             v                                            |
+///             | Send()                                     | Remove(SeqNum)
+///             v                                            | (ACK received)
 ///  +-----------------------+                               |
 ///  |   PhysicalTransport   | ------------------------------+
 ///  | (TCP, UDP, Serial...) |

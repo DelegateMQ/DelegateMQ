@@ -201,6 +201,11 @@
     #define DMQ_TRANSPORT_MONITOR_MAX_PENDING 100
 #endif
 
+// Expired messages TransportMonitor::Process() reports per pass (stack array)
+#ifndef DMQ_TRANSPORT_MONITOR_BATCH_SIZE
+    #define DMQ_TRANSPORT_MONITOR_BATCH_SIZE 16
+#endif
+
 // Largest serialized message (payload bytes, no header) a remote delegate can
 // send: a ByteWriter fails (ERR_MESSAGE_TOO_LARGE) instead of growing past it.
 // At most 65535 (the header's 16-bit length). Under DMQ_ALLOCATOR the buffer's

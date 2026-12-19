@@ -695,8 +695,9 @@ public:
                         node.transportMonitor.SetName(truncName);
                         node.retryMonitor.SetName(truncName);
 
-                        // Wire the transport monitor so Send() calls TransportMonitor::Add(seqNum)
-                        // and incoming ACKs call TransportMonitor::Remove(seqNum). Without this,
+                        // Wire the transport monitor so incoming ACKs call
+                        // TransportMonitor::Remove(seqNum) (RetryMonitor calls Add()
+                        // itself before each send). Without this,
                         // m_pending stays empty, Process() never fires timeouts, and RetryMonitor
                         // entries are never erased.
                         node.rawTransport.SetTransportMonitor(&node.transportMonitor);

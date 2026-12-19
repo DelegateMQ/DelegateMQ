@@ -607,6 +607,10 @@ namespace dmq
     /// Override via DMQ_TRANSPORT_MONITOR_MAX_PENDING in delegatemqconfig.h.
     inline constexpr size_t MAX_TRANSPORT_MONITOR_PENDING = DMQ_TRANSPORT_MONITOR_MAX_PENDING;
 
+    /// @brief Expired messages TransportMonitor::Process() handles per pass.
+    /// Override via DMQ_TRANSPORT_MONITOR_BATCH_SIZE in delegatemqconfig.h.
+    inline constexpr size_t TRANSPORT_MONITOR_BATCH_SIZE = DMQ_TRANSPORT_MONITOR_BATCH_SIZE;
+
     /// @brief Largest serialized message (payload bytes) a dmq::ByteWriter holds;
     /// writing past it fails (ERR_MESSAGE_TOO_LARGE). Override via
     /// DMQ_MAX_MESSAGE_SIZE in delegatemqconfig.h.
