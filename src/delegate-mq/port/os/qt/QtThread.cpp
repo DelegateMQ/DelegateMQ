@@ -186,6 +186,9 @@ QtThread::QtThread(const char* threadName, size_t maxQueueSize, FullPolicy fullP
 //----------------------------------------------------------------------------
 QtThread::~QtThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());

@@ -257,7 +257,9 @@ Defaults live in `delegate/DelegateMQConfig_Default.h`; override them in your ow
 
 - `DMQ_TIMER_STALL_TIMEOUT` (2000 ms; 0 = off) — how long a `NetworkNode`/`LinkNode` timer tick may stop arriving before the node reports `TIMER/NOT_DRIVEN` (no `ProcessTimers()` caller, or a blocked one)
 - `DMQ_MAX_TIMER_EXPIRED` (16) — timers collected per `ProcessTimers()` pass; a larger backlog is drained in further bounded passes, not by allocating
-- `DMQ_MAX_MONITOR_THREADS` (16) — maximum threads `ThreadMonitor` tracks (not a watchdog limit)
+- `DMQ_MAX_MONITOR_THREADS` (16) — maximum threads `ThreadMonitor` tracks (not a watchdog limit); a registered `Thread` deregisters itself when destroyed
+- `DMQ_THREAD_MONITOR_PERIOD_MS` / `_QUEUE_SIZE` (2000 / 10) — `ThreadMonitor` publish period and its thread's queue size
+- `DMQ_TRANSPORT_MONITOR_BATCH_SIZE` (16) — expired messages `TransportMonitor::Process()` handles per pass
 - `DMQ_NETWORK_NODE_WATCHDOG_MS` / `_TICK_PERIOD_MS` / `_QUEUE_SIZE` (30000 / 10 / 100) — `NetworkNode::Start()` default receive-thread watchdog (0 = none) and poll interval, and its queue capacity
 
 ## Best Practices for Constrained Systems (STM32, ESP32, etc.)

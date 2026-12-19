@@ -151,6 +151,14 @@
     #endif
 #endif
 
+// ThreadMonitor publish period (ms) and its thread's queue size
+#ifndef DMQ_THREAD_MONITOR_PERIOD_MS
+    #define DMQ_THREAD_MONITOR_PERIOD_MS    2000
+#endif
+#ifndef DMQ_THREAD_MONITOR_QUEUE_SIZE
+    #define DMQ_THREAD_MONITOR_QUEUE_SIZE   10
+#endif
+
 // A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog timeout
 // divided by this, so an idle thread refreshes its heartbeat this many times per
 // timeout. At least 2.

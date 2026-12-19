@@ -160,6 +160,12 @@
 /// name, DMQ_MAX_WATCHDOG_THREADS, still sets it when an older config uses it.
 // #define DMQ_MAX_MONITOR_THREADS      16
 
+/// How often (ms) ThreadMonitor publishes each registered thread's stats.
+#define DMQ_THREAD_MONITOR_PERIOD_MS 2000
+
+/// Queue size of ThreadMonitor's own thread (it receives almost nothing).
+#define DMQ_THREAD_MONITOR_QUEUE_SIZE 10
+
 /// A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog
 /// timeout divided by this: an idle thread refreshes its heartbeat this many
 /// times per timeout. Higher is more margin, more wakeups. At least 2.

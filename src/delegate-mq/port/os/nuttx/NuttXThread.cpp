@@ -70,6 +70,9 @@ NuttXThread::NuttXThread(const char* threadName, size_t maxQueueSize, FullPolicy
 //----------------------------------------------------------------------------
 NuttXThread::~NuttXThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     // Deleting a NuttXThread from one of its own callbacks is not supported,
     // as on ThreadX and Zephyr: the thread couldn't be joined, so its queue and
     // the messages in it would never be cleaned up. Fault instead. To stop a

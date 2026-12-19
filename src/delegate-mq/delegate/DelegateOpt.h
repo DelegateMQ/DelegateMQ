@@ -455,6 +455,12 @@ namespace dmq
     /// @brief Same as MAX_MONITOR_THREADS.
     inline constexpr size_t MAX_WATCHDOG_THREADS = MAX_MONITOR_THREADS;
 
+    /// @brief How often ThreadMonitor publishes. Override via DMQ_THREAD_MONITOR_PERIOD_MS.
+    inline constexpr std::chrono::milliseconds THREAD_MONITOR_PERIOD{DMQ_THREAD_MONITOR_PERIOD_MS};
+    static_assert(DMQ_THREAD_MONITOR_PERIOD_MS > 0, "DMQ_THREAD_MONITOR_PERIOD_MS must be greater than zero");
+    /// @brief ThreadMonitor's thread queue size. Override via DMQ_THREAD_MONITOR_QUEUE_SIZE.
+    inline constexpr size_t THREAD_MONITOR_QUEUE_SIZE = DMQ_THREAD_MONITOR_QUEUE_SIZE;
+
     /// @brief A watched thread's queue wait (and Qt's heartbeat timer) is its
     /// watchdog timeout divided by this.
     /// Override via DMQ_WATCHDOG_HEARTBEAT_DIVISOR in delegatemqconfig.h.

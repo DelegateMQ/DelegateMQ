@@ -49,6 +49,9 @@ StdlibThread::StdlibThread(const char* threadName, size_t maxQueueSize, FullPoli
 //----------------------------------------------------------------------------
 StdlibThread::~StdlibThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());

@@ -107,6 +107,9 @@ CmsisRtos2Thread::CmsisRtos2Thread(const char* threadName, size_t maxQueueSize, 
 //----------------------------------------------------------------------------
 CmsisRtos2Thread::~CmsisRtos2Thread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     // A thread on an application stack that exited itself still runs on that

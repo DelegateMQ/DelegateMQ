@@ -132,5 +132,7 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_RETRY_MONITOR_MAX_RETRIES` / `DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC` | `3` / `2` | Default reliable-delivery retry count and ACK timeout (s) |
 | `DMQ_LOG_LEVEL` / `DMQ_LOG_LINE_SIZE` | `3` (INF) / `128` | Compiled-in log verbosity (0–4) and stack line buffer |
 | `DMQ_MAX_MONITOR_THREADS` | `16` | Max threads `ThreadMonitor` tracks |
+| `DMQ_THREAD_MONITOR_PERIOD_MS` / `DMQ_THREAD_MONITOR_QUEUE_SIZE` | `2000` / `10` | `ThreadMonitor` publish period and its thread's queue size |
+| `DMQ_TRANSPORT_MONITOR_BATCH_SIZE` | `16` | Expired messages `TransportMonitor::Process()` handles per pass |
 | `DMQ_REPLY_SCOPE_MAX_THREADS` | `8` | Max distinct threads simultaneously active on one `ReplyScope` |
 | `DMQ_NODE_ID` | `0` | Node ID (1–255) stamped into `DmqHeader` for multi-node duplicate filtering & `ServiceLink` routing |

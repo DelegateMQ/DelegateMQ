@@ -27,7 +27,7 @@ Diagnostic tools and Terminal User Interface (TUI) dashboards for the DelegateMQ
 *   **Latency Analysis**: Measures how long messages wait in the queue before being dispatched (Average and Max).
 *   **Stack Usage**: The *Stack* column shows, as used/size, each thread's peak stack use (`GetStackSize() - GetStackFreeMin()`, in bytes) and its stack size. Yellow over 75% used (<25% free), red over 90% used (<10% free). Reported by the RTOS ports (FreeRTOS, ThreadX, Zephyr, CMSIS-RTOS2; NuttX the size only); `n/a` on desktop threads, which don't track it. Some kernels need an option on: FreeRTOS `INCLUDE_uxTaskGetStackHighWaterMark`, Zephyr `CONFIG_INIT_STACKS` and `CONFIG_THREAD_STACK_INFO`.
 *   **CPU Grouping**: Threads are grouped by their logical CPU name (e.g. GUI, Controller, Safety): the `cpuName` given to the `Thread` constructor, or else the node name the `NodeReporter` (or `NodeBridge`) reporting it was started with, which also covers the threads the library creates itself (`NetworkNode`, the reporters).
-*   **Live Updates**: `ThreadMonitor` publishes each registered thread's statistics every 2 seconds.
+*   **Live Updates**: `ThreadMonitor` publishes each registered thread's statistics every 2 seconds (`DMQ_THREAD_MONITOR_PERIOD_MS`).
 *   **Multi-Node Aggregation**: Automatically aggregates and sorts threads from multiple physical machines or processes.
 *   **Zero-Impact Design**: Statistics are captured atomically and transmitted via a dedicated background bridge to ensure no interference with application timing.
 
@@ -52,7 +52,7 @@ dmq::util::ThreadMonitor::Register(&myNetworkThread);
 ```
 
 #### 2. Start the Monitor
-Enable the polling (every 2 s):
+Enable the polling (every 2 s, `DMQ_THREAD_MONITOR_PERIOD_MS`). `Enable()` returns `false` if the monitor's thread could not be created. A registered `Thread` deregisters itself when it is destroyed.
 
 ```cpp
 dmq::util::ThreadMonitor::Enable();

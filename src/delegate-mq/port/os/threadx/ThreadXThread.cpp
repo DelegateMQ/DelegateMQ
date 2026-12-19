@@ -110,6 +110,9 @@ ThreadXThread::ThreadXThread(const char* threadName, size_t maxQueueSize, FullPo
 //----------------------------------------------------------------------------
 ThreadXThread::~ThreadXThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     // Deleting a ThreadXThread from one of its own callbacks is not supported: the
     // destructor would free the stack and control block the thread is still
     // running on, and ThreadX/Zephyr (unlike FreeRTOS, whose idle task frees a

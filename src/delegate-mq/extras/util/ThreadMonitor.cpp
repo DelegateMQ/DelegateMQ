@@ -8,12 +8,12 @@
 
 #include "ThreadMonitor.h"
 #include "delegate-mq/DelegateMQ.h"
+#include "delegate-mq/port/os/common/ThreadHooks.h"   // g_threadDestroyedHook
 
 #include <array>
 #include <chrono>
 
 namespace dmq::util {
-// ... rest of namespace dmq::util content ...
 
 namespace detail {
 void InitThreadMonitor() {
@@ -28,6 +28,8 @@ ThreadMonitor::~ThreadMonitor() {
 void ThreadMonitor::Register(dmq::os::Thread* thread) {
     if (!thread) return;
     auto& instance = GetInstance();
+    // From now on a destroyed Thread deregisters itself (see ~Thread())
+    dmq::os::detail::g_threadDestroyedHook.store(&ThreadMonitor::OnThreadDestroyed);
     dmq::LockGuard<dmq::Mutex> lock(instance.m_mutex);
     for (size_t i = 0; i < instance.m_threadCount; ++i) {
         if (instance.m_threads[i] == thread) return;
@@ -39,6 +41,10 @@ void ThreadMonitor::Register(dmq::os::Thread* thread) {
 }
 
 void ThreadMonitor::Deregister(dmq::os::Thread* thread) {
+    OnThreadDestroyed(thread);
+}
+
+void ThreadMonitor::OnThreadDestroyed(const void* thread) {
     if (!thread) return;
     auto& instance = GetInstance();
     dmq::LockGuard<dmq::Mutex> lock(instance.m_mutex);
@@ -51,53 +57,60 @@ void ThreadMonitor::Deregister(dmq::os::Thread* thread) {
     }
 }
 
-void ThreadMonitor::Enable(const dmq::xstring& topic) {
+bool ThreadMonitor::Enable(const dmq::xstring& topic) {
     auto& instance = GetInstance();
-    if (dmq::detail::LockedExchange<ThreadMonitor>(instance.m_enabled, true)) return;
+    bool created = true;
+    {
+        dmq::LockGuard<dmq::Mutex> lock(instance.m_lifecycleMutex);
+        if (instance.m_enabled.load())
+            return true;
 
-    instance.m_topic = topic;
+        // The monitor thread isn't running: nothing reads m_topic yet
+        instance.m_topic = topic;
 
-    dmq::LockGuard<dmq::Mutex> lock(instance.m_mutex);
-    instance.m_monitorThread.emplace("ThreadMonitor", 10);
-    instance.m_monitorThread->CreateThread();
-    
-    (void)dmq::MakeDelegate(&instance, &ThreadMonitor::MonitorLoop, *instance.m_monitorThread).AsyncInvoke();
+        // Publish once at start (CreateThread() returns after it), then from
+        // the idle handler: it runs after each quiet period (the thread
+        // receives no messages), so Disable() never waits out a sleep
+        instance.m_monitorThread.emplace("ThreadMonitor", dmq::THREAD_MONITOR_QUEUE_SIZE);
+        instance.m_monitorThread->SetStartHandler(dmq::MakeDelegate(&instance, &ThreadMonitor::Publish));
+        instance.m_monitorThread->SetIdleHandler(
+            dmq::MakeDelegate(&instance, &ThreadMonitor::Publish), dmq::THREAD_MONITOR_PERIOD);
+        created = instance.m_monitorThread->CreateThread();
+        if (created)
+            instance.m_enabled.store(true);
+        else
+            instance.m_monitorThread.reset();
+    }
+    if (!created)
+        DMQ_LOG_ERR("ThreadMonitor", "Enable(): its thread could not be created");
+    return created;
 }
 
 void ThreadMonitor::Disable() {
     auto& instance = GetInstance();
-    if (!dmq::detail::LockedExchange<ThreadMonitor>(instance.m_enabled, false)) return;
+    dmq::LockGuard<dmq::Mutex> lock(instance.m_lifecycleMutex);
+    if (!instance.m_enabled.load())
+        return;
+    instance.m_enabled.store(false);
 
-    // ExitThread() must not be called while holding m_mutex: MonitorLoop
-    // acquires m_mutex after Sleep() to check m_enabled before re-arming,
-    // which would deadlock if Disable() held the lock across the join.
-    if (instance.m_monitorThread) {
-        instance.m_monitorThread->ExitThread();
-    }
-
-    dmq::LockGuard<dmq::Mutex> lock(instance.m_mutex);
+    // Joins the monitor thread (waits for a Publish() in progress). Not under
+    // m_mutex: Publish() takes it, and so does the reset()'s ~Thread() hook
+    instance.m_monitorThread->ExitThread();
     instance.m_monitorThread.reset();
 }
 
-void ThreadMonitor::MonitorLoop() {
-    if (!m_enabled) return;
-
-    std::array<dmq::os::Thread::ThreadStats, dmq::MAX_MONITOR_THREADS> snapshots;
+void ThreadMonitor::Publish() {
     size_t snapshotCount = 0;
     {
         dmq::LockGuard<dmq::Mutex> lock(m_mutex);
-        for (size_t i = 0; i < dmq::MAX_MONITOR_THREADS; ++i) {
-            if (i >= m_threadCount || snapshotCount >= dmq::MAX_MONITOR_THREADS) 
-                break;
-
-            if (m_threads[i] != nullptr) {
-                snapshots[snapshotCount++] = m_threads[i]->SnapshotStats();
-            }
+        for (size_t i = 0; i < m_threadCount && i < dmq::MAX_MONITOR_THREADS; ++i) {
+            if (m_threads[i] != nullptr)
+                m_snapshots[snapshotCount++] = m_threads[i]->SnapshotStats();
         }
     }
 
     for (size_t i = 0; i < snapshotCount; ++i) {
-        const auto& s = snapshots[i];
+        const auto& s = m_snapshots[i];
         ThreadStatsPacket packet;
         packet.cpu_name = s.cpu_name;
         packet.thread_name = s.thread_name;
@@ -117,16 +130,8 @@ void ThreadMonitor::MonitorLoop() {
 
         dmq::databus::DataBus::Publish(m_topic, packet);
     }
-
-    if (m_enabled) {
-        dmq::os::Thread::Sleep(std::chrono::seconds(2));
-        
-        dmq::LockGuard<dmq::Mutex> lock(m_mutex);
-        if (m_enabled && m_monitorThread.has_value())
-            (void)dmq::MakeDelegate(this, &ThreadMonitor::MonitorLoop, *m_monitorThread).AsyncInvoke();
-    }
 }
 
 } // namespace dmq::util
 
-#endif // DMQ_DATABUS && DMQ_DATABUS_TOOLS
+#endif // DMQ_HAS_THREADING && DMQ_DATABUS && DMQ_DATABUS_TOOLS
