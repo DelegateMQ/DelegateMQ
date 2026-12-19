@@ -109,6 +109,27 @@ struct LatestWakeToken {
     }
 };
 
+/// Clears `inFlight` unless disarmed: covers the gap between setting it and
+/// the wake token existing (a throwing allocation would leave it set forever,
+/// and no later call would dispatch again)
+template <typename Arg>
+struct InFlightRollback {
+    LatestState<Arg>* state;
+    bool armed = true;
+
+    explicit InFlightRollback(LatestState<Arg>* s) : state(s) {}
+    InFlightRollback(const InFlightRollback&) = delete;
+    InFlightRollback& operator=(const InFlightRollback&) = delete;
+
+    ~InFlightRollback()
+    {
+        if (armed) {
+            dmq::LockGuard<dmq::Mutex> lock(state->mutex);
+            state->inFlight = false;
+        }
+    }
+};
+
 } // namespace detail
 
 template <typename Signature>
@@ -237,7 +258,9 @@ public:
         }
 
         if (needDispatch) {
+            detail::InFlightRollback<Arg> rollback(m_state.get());
             auto token = dmq::xmake_shared<detail::LatestWakeToken<Arg>>(m_state);
+            rollback.armed = false;     // the token clears inFlight from here on
             using DispatchDel = dmq::DelegateFreeAsync<void(std::shared_ptr<detail::LatestWakeToken<Arg>>)>;
             DispatchDel(&SelfType::InvokeTarget, *m_thread)(std::move(token));
         }
@@ -266,7 +289,9 @@ public:
         }
 
         if (needDispatch) {
+            detail::InFlightRollback<Arg> rollback(m_state.get());
             auto token = dmq::xmake_shared<detail::LatestWakeToken<Arg>>(m_state);
+            rollback.armed = false;     // the token clears inFlight from here on
             using DispatchDel = dmq::DelegateFreeAsync<void(std::shared_ptr<detail::LatestWakeToken<Arg>>)>;
             DispatchDel(&SelfType::InvokeTarget, *m_thread)(std::move(token));
         }

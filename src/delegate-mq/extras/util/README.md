@@ -9,7 +9,7 @@ While the core library (`namespace dmq`) provides the fundamental mechanism for 
 ## Functional Modules
 
 ### 1. Asynchronous & Interrupt Helpers
-* **`AsyncInvoke.h`** (`dmq::util`): One-line fire-and-forget or blocking cross-thread invocation without storing a delegate (`dmq::util::AsyncInvoke(myFunc, workerThread, 1s, arg1)`).
+* **`AsyncInvoke.h`** (`dmq::util`): One-line blocking cross-thread invocation without storing a delegate (`dmq::util::AsyncInvoke(myFunc, workerThread, 1s, arg1)`). Returns `std::optional<R>` (`bool` for a `void` function), empty if the call didn't run.
 * **`ReplyToCaller.h`** (`dmq::util`): Non-blocking C++17 cross-thread request/response with no C++20 coroutines or coroutine heap frames (`ReplyToCaller<void(Args...)>`, `MakeReplyToCaller(...)`, RAII `ReplyScope` cancellation guard, and one-line `AsyncRequest(...)`).
 * **`LatestDelegate.h`** (`dmq::util`): Latest-value-only (`KEEP_LAST(1)`) coalescing async delegate (`LatestDelegate<void(T)>`, `MakeLatestDelegate(...)`). Caps queue depth to at most 1 wake-up in flight, overwrites undelivered values (counted via `GetOverwrittenCount()`), and rejects pointer/mutable-ref arguments at compile time.
 * **`IsrDelegate.h`** (`dmq::util`): ISR-safe interrupt-to-thread (or bare-metal main loop) post queue with fixed storage and drop counting (`IsrDelegate<Sig>`, `IsrDelegates::ProcessAll()`).
@@ -64,6 +64,8 @@ Or to invoke a function on a specific thread with a 5-second timeout:
 ```cpp
 #include "delegate-mq/extras/util/AsyncInvoke.h"
 
-// Fires and waits up to 5s for completion on workerThread
-dmq::util::AsyncInvoke(myWorkerFunc, workerThread, 5s, 123, "hello");
+// Runs myWorkerFunc on workerThread and waits up to 5s for it.
+// void myWorkerFunc(int, std::string): the result is true if it ran.
+if (!dmq::util::AsyncInvoke(myWorkerFunc, workerThread, 5s, 123, std::string("hello")))
+    HandleTimeout();   // not run, and it won't run later
 ```

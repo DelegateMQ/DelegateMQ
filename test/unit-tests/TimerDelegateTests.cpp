@@ -903,6 +903,25 @@ static void Timer_ScheduleChangedHandler_CalledByStart()
     std::cout << "Timer_ScheduleChangedHandler_CalledByStart() complete!" << std::endl;
 }
 
+// Issue #35 (G12): a UnicastDelegate is stored as is, and TimerDelegates
+// compare with == / != (DelegateBase's operators stay visible)
+static void TimerDelegate_UnicastCtor_AndEquality()
+{
+    TDTarget target;
+    dmq::UnicastDelegate<void()> uni = dmq::MakeDelegate(&target, &TDTarget::OnTick);
+    TimerDelegate fromUni(uni, s_thread);
+    fromUni();
+    DMQ_ASSERT_TRUE(WaitCount(target.count, 1));
+    Drain(s_thread);
+
+    auto a = MakeTimerDelegate(&target, &TDTarget::OnTick, s_thread);
+    auto b = MakeTimerDelegate(&target, &TDTarget::OnTick, s_thread);
+    DMQ_ASSERT_TRUE(a == b);
+    DMQ_ASSERT_TRUE(!(a != b));
+    DMQ_ASSERT_TRUE(fromUni == a);
+    std::cout << "TimerDelegate_UnicastCtor_AndEquality() complete!" << std::endl;
+}
+
 // =============================================================================
 // Test runner
 // =============================================================================
@@ -931,6 +950,7 @@ void TimerDelegateTests()
     TimerDelegate_Move_TransfersQueuedTick();
 
     TimerDelegate_Equal_SameUnderlyingAndThread();
+    TimerDelegate_UnicastCtor_AndEquality();
     TimerDelegate_Equal_RawCallables();
     TimerDelegate_Equal_DifferentTargetObject();
     TimerDelegate_Equal_DifferentThread();

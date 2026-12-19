@@ -311,22 +311,20 @@ public:
 
     /// @brief Deliver the reply back to the caller's thread (or inline if already
     ///        on that thread or if `GetCallerThread() == nullptr`).
-    /// @return true if delivered inline or dispatched onto the caller thread;
-    ///         false if empty or its `ReplyScope` was cancelled/destroyed.
+    /// @return true if delivered inline or queued to the caller thread (that
+    ///         thread can still reject it, e.g. queue full or stopped: it reports
+    ///         that itself, THREAD/QUEUE_DROPPED, and the scope's counters don't
+    ///         see it); false if empty or its `ReplyScope` was cancelled/destroyed.
     bool operator()(Args... args) const
     {
         if (!m_callback)
             return false;
 
-        // Already on the caller thread, or caller was not an IThread (e.g. main()):
-        // run inline directly without an extra hop (DeliverImpl checks ReplyScope).
-        if (m_callerThread == nullptr || m_callerThread->IsCurrentThread()) {
-            return DeliverImpl(m_callback, m_scope, m_generation, m_scoped, std::forward<Args>(args)...);
-        }
-
-        // Cross-thread bounce: check scope and mark this dispatch as in-flight
-        // BEFORE releasing scope->mutex so CancelAll() / ~ReplyScope() waits for
-        // AsyncInvoke() to complete before the caller stops or destroys m_callerThread.
+        // Check the scope and mark this delivery in-flight BEFORE touching
+        // m_callerThread: once the scope is cancelled or destroyed, the caller
+        // may already have destroyed its thread. In-flight, CancelAll() and
+        // ~ReplyScope() wait for this call (inline or the queued dispatch) to
+        // finish before the caller can stop or destroy m_callerThread.
         std::shared_ptr<detail::ReplyScopeState> scope;
         uintptr_t curKey = 0;
         if (m_scoped) {
@@ -343,6 +341,13 @@ public:
         }
 
         detail::ScopeInFlightGuard dispatchGuard(scope.get(), curKey);
+
+        // Already on the caller thread, or caller was not an IThread (e.g. main()):
+        // run inline without an extra hop (the scope was checked above).
+        if (m_callerThread == nullptr || m_callerThread->IsCurrentThread()) {
+            m_callback(std::forward<Args>(args)...);
+            return true;
+        }
 
         // Bounce back onto the caller's IThread via a plain function pointer async
         // delegate (zero capturing lambda, zero std::function).
@@ -411,7 +416,8 @@ private:
                                 bool scoped,
                                 std::decay_t<Args>... args)
     {
-        (void)DeliverImpl(cb, weakScope, gen, scoped, args...);
+        // forward: moves the by-value copies, still binds a T& parameter
+        (void)DeliverImpl(cb, weakScope, gen, scoped, std::forward<Args>(args)...);
     }
 
     static bool DeliverImpl(const Callback& cb,
@@ -846,6 +852,9 @@ private:
                 if (m_state->totalInFlight <= m_state->CountForLocked(currentKey))
                     break;
             }
+            // A 1 ms poll, not a condition variable: this runs only at
+            // CancelAll() or teardown, while a reply already running finishes,
+            // and it keeps ReplyScopeState to a mutex and counters.
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
     }
@@ -866,7 +875,9 @@ void RunAsyncRequestHelper(dmq::UnicastDelegate<Ret(WorkArgs...)> work,
 {
     if (ReplyAccess::TrySkipIfCancelled(reply))
         return;
-    if (!work) {
+    // Empty() alone misses a UnicastDelegate holding an empty delegate (a null
+    // function, an expired shared_ptr target)
+    if (work.Empty() || *work.GetDelegate() == nullptr) {
         ReplyAccess::MarkAbandoned(reply);
         DMQ_LOG_WRN("ReplyToCaller", "AsyncRequest abandoned: empty or expired work delegate");
         return;

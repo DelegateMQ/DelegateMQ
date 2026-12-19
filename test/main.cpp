@@ -569,7 +569,7 @@ public:
             return true;
             };
 
-        return AsyncInvoke(storeLambda, m_thread, WAIT_INFINITE, data);
+        return AsyncInvoke(storeLambda, m_thread, WAIT_INFINITE, data).value_or(false);
     }
 
 private:

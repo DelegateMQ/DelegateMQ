@@ -235,10 +235,12 @@ class Database
 public:
     Database() : m_thread("DbThread") { m_thread.CreateThread(); }
 
-    // Callable from any thread; InternalWrite() always runs on m_thread
+    // Callable from any thread; InternalWrite() always runs on m_thread.
+    // AsyncInvoke() returns std::optional<bool>: empty if the call didn't run
+    // (timeout, thread stopped)
     bool Write(const std::string& key, int value) {
         return dmq::util::AsyncInvoke(this, &Database::InternalWrite, m_thread,
-                                      dmq::WAIT_INFINITE, key, value);
+                                      std::chrono::seconds(1), key, value).value_or(false);
     }
 
 private:
