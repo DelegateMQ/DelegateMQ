@@ -816,10 +816,7 @@ static void DelegateFunctionAsyncWaitTests()
     auto delS2 = MakeDelegate(LambdaNoCapture2, workerThread, WAIT_INFINITE);
     //DMQ_ASSERT_TRUE(!(delS1 == delS2));  // std::function can't distriguish difference
 
-    std::set<Del> setDel;
-    setDel.insert(delS1);
-    setDel.insert(delS2);
-    DMQ_ASSERT_TRUE(setDel.size() == 1);
+    // DelegateFunction has no operator< (it can't order callables), so no std::set
 
     delS1.Clear();
     DMQ_ASSERT_TRUE(delS1.Empty());

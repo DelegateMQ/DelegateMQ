@@ -55,7 +55,8 @@ namespace dmq {
         /// to a `const T*` (`const T*&`). Because the object is conceptually const, writing 
         /// deserialized data directly to `*arg` is ill-formed. As a workaround, implementations 
         /// must use `const_cast<T*>(arg)` to cast away constness and write to the underlying 
-        /// mutable storage provided by the framework, or allocate a new object if preferred.
+        /// mutable storage provided by the framework. Fill that storage; don't point the
+        /// pointer at a new object, which nothing would free.
         /// 
         /// @param[in] is The received bytes. On bad or missing data, call `is.setfail()`
         /// (reading past the end sets it already).

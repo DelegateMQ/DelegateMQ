@@ -99,6 +99,18 @@ namespace trait
     struct function_traits<RetType(ClassType::*)(Args...)> {
         using function_type = RetType(Args...);
     };
+
+    // C++17: noexcept is part of the function type, so a noexcept lambda's
+    // operator() needs its own specializations
+    template <typename ClassType, typename RetType, typename... Args>
+    struct function_traits<RetType(ClassType::*)(Args...) const noexcept> {
+        using function_type = RetType(Args...);
+    };
+
+    template <typename ClassType, typename RetType, typename... Args>
+    struct function_traits<RetType(ClassType::*)(Args...) noexcept> {
+        using function_type = RetType(Args...);
+    };
 }
 
 /// @brief In MakeDelegate(F&& func, ...): record F's type in the delegate
@@ -175,7 +187,24 @@ public:
     virtual const void* CastTo(dmq::TypeId id) const noexcept {
         return id == dmq::TypeIdOf<DelegateBase>() ? static_cast<const void*>(this) : nullptr;
     }
+
+    /// @brief The TypeId of this delegate's most derived class: what typeid()
+    /// answers, without RTTI. Each delegate class overrides it with DMQ_DELEGATE_CAST_TO().
+    virtual dmq::TypeId GetTypeId() const noexcept { return dmq::TypeIdOf<DelegateBase>(); }
 #endif
+
+    /// @brief `true` if `rhs` is the same delegate class as this one.
+    /// @details Each `Equal()` checks it first: a cast to its own class also
+    /// succeeds for a derived class (an async delegate is a sync one), so
+    /// without it `sync.Equal(async)` was `true` while `async.Equal(sync)` was
+    /// `false`, and removing one from a container could remove the other.
+    bool SameType(const DelegateBase& rhs) const noexcept {
+#if defined(DMQ_NO_RTTI)
+        return GetTypeId() == rhs.GetTypeId();
+#else
+        return typeid(*this) == typeid(rhs);
+#endif
+    }
 
     // Optional fixed block allocator for delegates created on the heap 
     // using operator new(). See DMQ_ALLOCATOR in DelegateOpt.h and 
@@ -252,7 +281,8 @@ public:
     /// @return `true` if the current object's value is less than the other object's value,
     /// `false` otherwise.
     bool operator<(const ClassType& rhs) const {
-        return m_func < rhs.m_func;
+        // std::less: a total order, where < on unrelated pointers is unspecified
+        return std::less<FreeFunc>{}(m_func, rhs.m_func);
     }
 
     /// @brief Creates a copy of the current object.
@@ -313,6 +343,8 @@ public:
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
     virtual bool Equal(const DelegateBase& rhs) const override {
+        if (!this->SameType(rhs))
+            return false;
         auto derivedRhs = dmq::DelegateCast<ClassType>(rhs);
         return derivedRhs &&
             m_func == derivedRhs->m_func;
@@ -357,6 +389,11 @@ public:
     /// @brief Implicit conversion operator to `bool`.
     /// @return `true` if the object is not empty, `false` if the object is empty.
     explicit operator bool() const noexcept { return !Empty(); }
+
+protected:
+    /// @brief Called by the async-wait delegates before invoking: nothing to keep
+    /// alive, as this target can't expire. See DelegateMemberSp::PinTarget().
+    bool PinTarget() const noexcept { return true; }
 
 private:
     /// @brief Pointer to a free function, representing the bound target function.
@@ -536,6 +573,8 @@ public:
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
     virtual bool Equal(const DelegateBase& rhs) const override {
+        if (!this->SameType(rhs))
+            return false;
         auto derivedRhs = dmq::DelegateCast<ClassType>(rhs);
         return derivedRhs &&
             m_func == derivedRhs->m_func &&
@@ -581,6 +620,11 @@ public:
     /// @brief Implicit conversion operator to `bool`.
     /// @return `true` if the object is not empty, `false` if the object is empty.
     explicit operator bool() const noexcept { return !Empty(); }
+
+protected:
+    /// @brief Called by the async-wait delegates before invoking: nothing to keep
+    /// alive, as this target can't expire. See DelegateMemberSp::PinTarget().
+    bool PinTarget() const noexcept { return true; }
 
 private:
     /// Compares two ClassType objects using the '<' operator.
@@ -670,6 +714,10 @@ public:
     /// @brief Invoke the bound delegate function synchronously.
     /// @details SAFELY locks the weak pointer. If object is dead, returns default.
     virtual RetType operator()(Args... args) override {
+        // Bound to a live object with a null member function: Empty(), nothing to call
+        if (!m_func)
+            return RetType();
+
         // 1. Try to promote weak_ptr to strong shared_ptr
         if (auto strongPtr = m_object.lock())
         {
@@ -709,14 +757,23 @@ public:
 
     /// @brief Compares two delegate objects for equality.
     virtual bool Equal(const DelegateBase& rhs) const override {
+        if (!this->SameType(rhs))
+            return false;
         auto derivedRhs = dmq::DelegateCast<ClassType>(rhs);
         if (!derivedRhs) return false;
+        if (m_func != derivedRhs->m_func)
+            return false;
 
         // Compare Weak Pointers by locking them first
         auto ptr1 = m_object.lock();
         auto ptr2 = derivedRhs->m_object.lock();
+        if (ptr1 || ptr2)
+            return ptr1 == ptr2;
 
-        return (ptr1 == ptr2) && (m_func == derivedRhs->m_func);
+        // Both expired: equal only if bound to the same object, which the
+        // control block still tells (two expired pointers both lock to null)
+        return !m_object.owner_before(derivedRhs->m_object) &&
+               !derivedRhs->m_object.owner_before(m_object);
     }
 
     // Standard operator== overloads
@@ -733,6 +790,12 @@ public:
     void Clear() noexcept { m_object.reset(); m_func = nullptr; }
 
     explicit operator bool() const noexcept { return !Empty(); }
+
+protected:
+    /// @brief Called by the async-wait delegates before invoking: the target object,
+    /// held for the call, or null if it has expired (the call then isn't made and
+    /// isn't reported as a success).
+    SharedPtr PinTarget() const noexcept { return m_object.lock(); }
 
 private:
     bool operator<(const ClassType& rhs) const = delete;
@@ -828,14 +891,6 @@ public:
 #endif
     }
 
-    /// Compares two ClassType objects using the '<' operator.
-    /// @param rhs The object to compare with.
-    /// @return `true` if the current object's value is less than the other object's value,
-    /// `false` otherwise.
-    bool operator<(const ClassType& rhs) const {
-        return m_func.template target<FunctionType>() < rhs.m_func.template target<FunctionType>();
-    }
-
     /// @brief Creates a copy of the current object.
     /// @details Clones the current instance of the class by creating a new object
     /// and copying the state of the current object to it. 
@@ -902,6 +957,8 @@ public:
     /// @param[in] rhs The `DelegateBase` object to compare with the current object.
     /// @return `true` if the two delegate objects are equal, `false` otherwise.
     virtual bool Equal(const DelegateBase& rhs) const override {
+        if (!this->SameType(rhs))
+            return false;
         auto derivedRhs = dmq::DelegateCast<ClassType>(rhs);
         if (derivedRhs) {
             // If both delegates are empty, they are equal
@@ -981,6 +1038,11 @@ public:
     /// @brief Implicit conversion operator to `bool`.
     /// @return `true` if the object is not empty, `false` if the object is empty.
     explicit operator bool() const noexcept { return !Empty(); }
+
+protected:
+    /// @brief Called by the async-wait delegates before invoking: nothing to keep
+    /// alive, as this target can't expire. See DelegateMemberSp::PinTarget().
+    bool PinTarget() const noexcept { return true; }
 
 private:
     /// A std::function instance, representing the bound target function.
