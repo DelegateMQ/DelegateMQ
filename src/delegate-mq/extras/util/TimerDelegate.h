@@ -146,12 +146,26 @@ public:
         m_gate.OnStuck = std::move(onStuck);
     }
 
+    // Constructor for a UnicastDelegate<void()>: stored as is, no std::function
+    // wrapping (which would allocate outside DMQ_ALLOCATOR).
+    TimerDelegate(dmq::UnicastDelegate<void()> func, dmq::IThread& thr,
+                  dmq::UnicastDelegate<void()> onStuck = dmq::UnicastDelegate<void()>(),
+                  dmq::Duration stuckTimeout = dmq::Duration(0))
+        : m_thread(&thr)
+        , m_stuckTimeout(stuckTimeout)
+    {
+        m_fn = std::move(func);
+        m_gate.OnStuck = std::move(onStuck);
+    }
+
     // Constructor for raw callables (lambdas, function pointers, functors).
-    // SFINAE excludes Delegate<void()> subtypes so the overload above is preferred for them.
+    // SFINAE excludes Delegate<void()> subtypes and UnicastDelegate<void()> so the
+    // overloads above are preferred for them.
     template <typename F,
               typename = std::enable_if_t<
-                  !std::is_class_v<std::decay_t<F>> ||
-                  !std::is_base_of_v<dmq::Delegate<void()>, std::decay_t<F>>>>
+                  (!std::is_class_v<std::decay_t<F>> ||
+                   !std::is_base_of_v<dmq::Delegate<void()>, std::decay_t<F>>) &&
+                  !std::is_same_v<std::decay_t<F>, dmq::UnicastDelegate<void()>>>>
     TimerDelegate(F&& func, dmq::IThread& thr,
                   dmq::UnicastDelegate<void()> onStuck = dmq::UnicastDelegate<void()>(),
                   dmq::Duration stuckTimeout = dmq::Duration(0))
@@ -257,6 +271,10 @@ public:
                Fn().GetDelegate()->Equal(*derived->Fn().GetDelegate());
     }
 
+    // Keep DelegateBase's operator==(const DelegateBase&) visible: the nullptr
+    // overloads below would hide it
+    using dmq::DelegateBase::operator==;
+    using dmq::DelegateBase::operator!=;
     virtual bool operator==(std::nullptr_t) const noexcept override { return Empty(); }
     virtual bool operator!=(std::nullptr_t) const noexcept override { return !Empty(); }
 

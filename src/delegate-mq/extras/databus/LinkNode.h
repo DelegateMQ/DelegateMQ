@@ -247,7 +247,10 @@ public:
 
     /// @brief Reopen the transport while the link is down, every `retryInterval`.
     /// @details `reopen` calls the transport's Create() again (the LinkNode keeps
-    ///          running; topics, services and pending retries carry over) and
+    ///          running; topics, services and pending retries carry over: a
+    ///          retry whose send fails while the link is down waits for the
+    ///          next timeout instead of being abandoned, see
+    ///          RetryMonitor::SetRetryOnSendFailure()) and
     ///          returns 0 on success, e.g. a TCP client reconnecting:
     ///          `link.SetReconnect(dmq::MakeDelegate(std::function<int()>(
     ///              [&]{ return link.GetTransport().Create(Tcp::Type::CLIENT, ip, port); })));`
@@ -268,6 +271,8 @@ public:
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_reopen = std::move(reopen);
+        // Retries outlive a short outage only while something reopens the link
+        m_retry.SetRetryOnSendFailure(!m_reopen.Empty());
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(retryInterval).count();
         m_retryIntervalMs = (ms > 0) ? static_cast<uint32_t>(ms) : 1000u;
     }

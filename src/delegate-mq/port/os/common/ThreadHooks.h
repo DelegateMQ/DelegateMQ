@@ -25,8 +25,31 @@
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
+#include <atomic>
 
 namespace dmq::os {
+
+#if defined(DMQ_DATABUS_TOOLS)
+namespace detail {
+/// Set by ThreadMonitor::Register() to its deregistration, so a Thread that is
+/// destroyed while registered is never polled again. Constant-initialized (no
+/// guarded static, no ThreadMonitor unless something registers). load/store only.
+inline std::atomic<void (*)(const void*)> g_threadDestroyedHook{nullptr};
+} // namespace detail
+#endif
+
+/// @brief Called first thing by every port's ~Thread(), before anything it
+/// tears down: ThreadMonitor forgets the thread (it no longer calls its
+/// SnapshotStats()). No-op without DMQ_DATABUS_TOOLS or ThreadMonitor in use.
+inline void NotifyThreadDestroyed(const void* thread)
+{
+#if defined(DMQ_DATABUS_TOOLS)
+    if (auto hook = detail::g_threadDestroyedHook.load())
+        hook(thread);
+#else
+    (void)thread;
+#endif
+}
 
 /// @brief Runs a thread's exit handler when the worker loop's stack frame unwinds.
 /// Declare it at the top of the loop function, before any return.

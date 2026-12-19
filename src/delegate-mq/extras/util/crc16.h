@@ -2,15 +2,21 @@
 #define CRC16_H
 
 /// @file crc16.h
-/// @brief Header-only 16-bit CRC-CCITT implementation (Polynomial 0x1021).
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
+/// @brief Header-only 16-bit CRC-CCITT implementation (Polynomial 0x1021, CRC-16/CCITT-FALSE
+/// with seed 0xFFFF).
+///
+/// The table-based calculation (512 bytes of flash) is the default. Define DMQ_CRC16_NO_TABLE
+/// (DelegateMQConfig.h or the compiler command line) for the smaller, slower loop.
 
-// Define USE_CRC_TABLE to use the faster table-based calculation.
-// If commented out, the smaller loop-based calculation is used.
-#define USE_CRC_TABLE
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include <cstddef>
 
 namespace dmq::util {
 
-#ifdef USE_CRC_TABLE
+#if !defined(DMQ_CRC16_NO_TABLE)
 
 /// @brief CRC-CCITT lookup table based on x^16 + x^12 + x^5 + 1 (0x1021).
 ///
@@ -47,7 +53,7 @@ inline constexpr unsigned short crcccitt_table[] = {
 };
 
 /// @brief Calculates a 16-bit CRC using the table-based method.
-inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsigned short crc = 0xFFFF)
+inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, size_t len, unsigned short crc = 0xFFFF)
 {
     while (len--)
         crc = static_cast<unsigned short>((static_cast<unsigned int>(crc) << 8) ^ crcccitt_table[(crc >> 8) ^ *crc_msg++]);
@@ -57,13 +63,15 @@ inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsi
 #else
 
 /// @brief Calculates a 16-bit CRC using the loop-based method (saves memory).
-inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsigned short crc = 0xFFFF)
+inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, size_t len, unsigned short crc = 0xFFFF)
 {
     constexpr unsigned short POLY = 0x1021;
     unsigned short data;
 
     while (len--) {
-        data = static_cast<unsigned short>(*crc_msg++ << 8);
+        // Widened before the shift: on a 16-bit int target, a byte >= 0x80
+        // shifted as int would overflow into the sign bit
+        data = static_cast<unsigned short>(static_cast<unsigned short>(*crc_msg++) << 8);
         for (int i = 8; i > 0; i--) {
             if ((data ^ crc) & 0x8000)
                 crc = static_cast<unsigned short>((crc << 1) ^ POLY);
@@ -75,7 +83,7 @@ inline unsigned short Crc16CalcBlock(const unsigned char* crc_msg, int len, unsi
     return crc;
 }
 
-#endif // USE_CRC_TABLE
+#endif // DMQ_CRC16_NO_TABLE
 
 } // namespace dmq::util
 

@@ -79,6 +79,9 @@ PosixThread::PosixThread(const char* threadName, size_t maxQueueSize, FullPolicy
 //----------------------------------------------------------------------------
 PosixThread::~PosixThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     {

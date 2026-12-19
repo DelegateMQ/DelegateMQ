@@ -70,6 +70,9 @@ FreeRTOSThread::FreeRTOSThread(const char* threadName, size_t maxQueueSize, Full
 //----------------------------------------------------------------------------
 FreeRTOSThread::~FreeRTOSThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     // A static task that exited itself still runs on m_tcb and its stack

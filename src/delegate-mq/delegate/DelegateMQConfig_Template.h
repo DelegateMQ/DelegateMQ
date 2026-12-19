@@ -28,6 +28,7 @@
 // #define DMQ_DATABUS_OFF              //    DMQ_DATABUS_OFF turns it off there)
 // #define DMQ_CUSTOM_FAULT_HANDLER     // application defines FaultHandler()/WatchdogHandler()
 //                                      //    itself; port/fault/Fault.cpp compiles to nothing
+// #define DMQ_CRC16_NO_TABLE           // framed-stream CRC-16 by loop: 512 bytes less flash, slower
 
 /// Timeout (seconds) used by the TIMEOUT queue-full policy on all threads.
 #define DMQ_DEFAULT_DISPATCH_TIMEOUT    2
@@ -159,6 +160,12 @@
 /// name, DMQ_MAX_WATCHDOG_THREADS, still sets it when an older config uses it.
 // #define DMQ_MAX_MONITOR_THREADS      16
 
+/// How often (ms) ThreadMonitor publishes each registered thread's stats.
+#define DMQ_THREAD_MONITOR_PERIOD_MS 2000
+
+/// Queue size of ThreadMonitor's own thread (it receives almost nothing).
+#define DMQ_THREAD_MONITOR_QUEUE_SIZE 10
+
 /// A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog
 /// timeout divided by this: an idle thread refreshes its heartbeat this many
 /// times per timeout. Higher is more margin, more wakeups. At least 2.
@@ -273,6 +280,11 @@
 /// a new message isn't tracked: Add() fails,
 /// OnCapExceeded fires and the error hook gets CAP_EXCEEDED.
 #define DMQ_TRANSPORT_MONITOR_MAX_PENDING 100
+
+/// Expired messages TransportMonitor::Process() collects per pass before it
+/// reports their timeouts (a stack array of this many small entries). A larger
+/// backlog takes more passes in the same call; OnPendingExceeded fires.
+#define DMQ_TRANSPORT_MONITOR_BATCH_SIZE 16
 
 /// Largest serialized message (payload bytes) a remote delegate can send; a
 /// larger one fails with ERR_MESSAGE_TOO_LARGE before anything is allocated.

@@ -8,6 +8,10 @@
 /// @brief Serializer for ThreadStatsPacket, the message ThreadMonitor publishes.
 
 #include "ThreadMonitor.h"
+
+// Same condition as ThreadMonitor.h: ThreadStatsPacket exists only then
+#if defined(DMQ_HAS_THREADING) && defined(DMQ_DATABUS) && defined(DMQ_DATABUS_TOOLS)
+
 #include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 #include <cstdio>
 
@@ -80,5 +84,7 @@ inline dmq::xstring ThreadStatsPacketToString(const ThreadStatsPacket& p) {
 }
 
 } // namespace dmq::util
+
+#endif // DMQ_HAS_THREADING && DMQ_DATABUS && DMQ_DATABUS_TOOLS
 
 #endif

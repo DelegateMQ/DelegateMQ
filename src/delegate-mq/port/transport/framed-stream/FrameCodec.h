@@ -60,10 +60,10 @@ inline void EncodeFrame(const DmqHeader& header, const void* payload, uint16_t p
     DmqHeader h = header;
     h.SetLength(payloadSize);
     h.Encode(out.header);
-    uint16_t crc = dmq::util::Crc16CalcBlock(out.header, static_cast<int>(DmqHeader::HEADER_SIZE), 0xFFFF);
+    uint16_t crc = dmq::util::Crc16CalcBlock(out.header, DmqHeader::HEADER_SIZE, 0xFFFF);
     if (payloadSize > 0)
         crc = dmq::util::Crc16CalcBlock(static_cast<const unsigned char*>(payload),
-                                        static_cast<int>(payloadSize), crc);
+                                        static_cast<size_t>(payloadSize), crc);
     out.crc[0] = static_cast<uint8_t>(crc >> 8);
     out.crc[1] = static_cast<uint8_t>(crc & 0xFF);
 }
@@ -119,9 +119,9 @@ public:
 
         case State::CRC_LOW: {
             m_crc = static_cast<uint16_t>(m_crc | b);
-            uint16_t calc = dmq::util::Crc16CalcBlock(m_header, static_cast<int>(DmqHeader::HEADER_SIZE), 0xFFFF);
+            uint16_t calc = dmq::util::Crc16CalcBlock(m_header, DmqHeader::HEADER_SIZE, 0xFFFF);
             if (m_length > 0)
-                calc = dmq::util::Crc16CalcBlock(m_payload, static_cast<int>(m_length), calc);
+                calc = dmq::util::Crc16CalcBlock(m_payload, static_cast<size_t>(m_length), calc);
             m_state = State::SYNC;
             return (calc == m_crc) ? FrameStatus::FRAME : FrameStatus::BAD_CRC;
         }

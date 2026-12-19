@@ -656,6 +656,8 @@ Update the window counters on every dispatch and message under the same lock `Sn
 
 4. **Stack:** `GetStackSize()` and `GetStackFreeMin()` (the high-water mark: the least free stack the thread has had), both in bytes, filled into `stats.stack_size` and `stats.stack_free_min`. A port that can't tell returns `dmq::STACK_UNKNOWN` (the desktop ports do). Measure with the kernel's own API (FreeRTOS `uxTaskGetStackHighWaterMark()`, Zephyr `k_thread_stack_space_get()`, CMSIS-RTOS2 `osThreadGetStackSpace()`) or by scanning the fill pattern the kernel writes into a new stack (ThreadX). The thread's control block or stack may be freed while another thread asks, so wrap the measurement in `dmq::os::detail::StackWatermark` (`port/os/common/StackWatermark.h`): `Start()` after creating the thread, `Get()` for each query, and `Finish()` with a last reading before the memory can go away. That is on the thread itself just before it exits, if the kernel frees it on self-delete (FreeRTOS, CMSIS-RTOS2), or in `ExitThread()`'s cleanup before the free (ThreadX, Zephyr). `test/portable/StackPortableTest.h` checks a port; set `PortableTests::Options::realStacks` on real hardware or QEMU.
 
+5. **Destructor:** call `NotifyThreadDestroyed(this)` (`port/os/common/ThreadHooks.h`) as the first statement of `~Thread()`, before `ExitThread()` and before the stats lock is destroyed. `ThreadMonitor` then stops polling a registered thread that is destroyed without `Deregister()`. It compiles to nothing without `DMQ_DATABUS_TOOLS`.
+
 ### Current Thread
 
 `dmq::ThisThread::GetCurrent()` returns the `dmq::IThread` running the caller, or `nullptr` (main thread, ISR, or unregistered thread). Use it to capture the caller's thread and reply to it later.

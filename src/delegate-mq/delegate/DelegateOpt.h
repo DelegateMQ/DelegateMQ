@@ -455,6 +455,12 @@ namespace dmq
     /// @brief Same as MAX_MONITOR_THREADS.
     inline constexpr size_t MAX_WATCHDOG_THREADS = MAX_MONITOR_THREADS;
 
+    /// @brief How often ThreadMonitor publishes. Override via DMQ_THREAD_MONITOR_PERIOD_MS.
+    inline constexpr std::chrono::milliseconds THREAD_MONITOR_PERIOD{DMQ_THREAD_MONITOR_PERIOD_MS};
+    static_assert(DMQ_THREAD_MONITOR_PERIOD_MS > 0, "DMQ_THREAD_MONITOR_PERIOD_MS must be greater than zero");
+    /// @brief ThreadMonitor's thread queue size. Override via DMQ_THREAD_MONITOR_QUEUE_SIZE.
+    inline constexpr size_t THREAD_MONITOR_QUEUE_SIZE = DMQ_THREAD_MONITOR_QUEUE_SIZE;
+
     /// @brief A watched thread's queue wait (and Qt's heartbeat timer) is its
     /// watchdog timeout divided by this.
     /// Override via DMQ_WATCHDOG_HEARTBEAT_DIVISOR in delegatemqconfig.h.
@@ -606,6 +612,11 @@ namespace dmq
     /// @brief Max number of pending messages the TransportMonitor can track.
     /// Override via DMQ_TRANSPORT_MONITOR_MAX_PENDING in delegatemqconfig.h.
     inline constexpr size_t MAX_TRANSPORT_MONITOR_PENDING = DMQ_TRANSPORT_MONITOR_MAX_PENDING;
+
+    /// @brief Expired messages TransportMonitor::Process() handles per pass.
+    /// Override via DMQ_TRANSPORT_MONITOR_BATCH_SIZE in delegatemqconfig.h.
+    inline constexpr size_t TRANSPORT_MONITOR_BATCH_SIZE = DMQ_TRANSPORT_MONITOR_BATCH_SIZE;
+    static_assert(DMQ_TRANSPORT_MONITOR_BATCH_SIZE >= 1, "DMQ_TRANSPORT_MONITOR_BATCH_SIZE must be at least 1");
 
     /// @brief Largest serialized message (payload bytes) a dmq::ByteWriter holds;
     /// writing past it fails (ERR_MESSAGE_TOO_LARGE). Override via
