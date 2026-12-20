@@ -232,6 +232,7 @@ inline UINT nx_tcp_socket_create(NX_IP* ip, NX_TCP_SOCKET* s, CHAR*, ULONG, ULON
     s->listening = false;
     s->peerClosed = false;
     s->peer = nullptr;
+    s->orphaned = false;
     s->nx_tcp_socket_state = NX_TCP_CLOSED;
     {
         std::lock_guard<std::mutex> lock(ip->mtx);
@@ -465,7 +466,9 @@ inline UINT nx_tcp_socket_disconnect(NX_TCP_SOCKET* s, ULONG) {
         s->peer = nullptr;
     }
     s->connected = false;
-    s->nx_tcp_socket_state = NX_TCP_CLOSED;
+    // NetX: a server socket goes back to LISTEN (still bound to the port,
+    // so it needs unaccept before relisten or delete); a client to CLOSED
+    s->nx_tcp_socket_state = s->listening ? NX_TCP_LISTEN_STATE : NX_TCP_CLOSED;
     s->ip->cv.notify_all();
     return NX_SUCCESS;
 }

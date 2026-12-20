@@ -388,7 +388,7 @@ private:
         uint16_t accepted = 0;          ///< Clients accepted; acceptedSlot the last one's slot
         int acceptedSlot = -1;
         uint16_t rejectedFull = 0;      ///< Rejected: every slot in use
-        uint16_t disconnected = 0;      ///< Clients dropped (closed, bad stream); lastSlot the last
+        uint16_t disconnected = 0;      ///< Clients dropped (closed, bad stream); disconnectedSlot the last
         int disconnectedSlot = -1;
         uint16_t reaped = 0;            ///< Dead connections (failed send) closed
         uint16_t badHeader = 0;
@@ -791,8 +791,8 @@ private:
             m_acceptRetryAt = dmq::Clock::now() + std::chrono::milliseconds(ACCEPT_RETRY_MS);
             const uint32_t n = m_acceptFailures.load(std::memory_order_relaxed) + 1u;
             m_acceptFailures.store(n, std::memory_order_relaxed);   // only this thread writes it
-            // Reported on every failure (rate-limited by the back-off), logged
-            // on the first and every 100th
+            // Reported once per Receive() that sees failures (the back-off
+            // limits how often), logged on the first and every 100th
             ++m_reports->acceptFails;
             m_reports->acceptErr = err;
             if (n == 1u || n % 100u == 0u) {

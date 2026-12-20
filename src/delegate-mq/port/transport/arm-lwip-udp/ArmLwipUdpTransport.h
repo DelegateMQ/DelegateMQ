@@ -127,8 +127,9 @@ public:
             }
         }
         if (!ok) {
-            DMQ_LOG_ERR(NAME, "SetRecvTimeout(%lld ms): SO_RCVTIMEO refused (%d)",
-                        static_cast<long long>(timeout.count()), err);
+            // As SO_RCVTIMEO got it (clamped); %d: nano printf has no %lld
+            const int ms = (timeout.count() > INT_MAX) ? INT_MAX : static_cast<int>(timeout.count());
+            DMQ_LOG_ERR(NAME, "SetRecvTimeout(%d ms): SO_RCVTIMEO refused (%d)", ms, err);
         }
         return ok;
     }
