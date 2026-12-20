@@ -681,6 +681,10 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UART_FRAME_TIMEOUT{ DMQ_UART_FRAME_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UART_RECV_TIMEOUT{ DMQ_UART_RECV_TIMEOUT_MS };
 
+    /// @brief SerialTransport's max payload per frame. Override via
+    /// DMQ_SERIAL_MAX_PAYLOAD in delegatemqconfig.h.
+    inline constexpr size_t SERIAL_MAX_PAYLOAD = DMQ_SERIAL_MAX_PAYLOAD;
+
     /// @brief Shared-memory ring transport (ShmRingTransport) defaults: slots per
     /// direction, max payload per message, and the receive wait with a doorbell.
     /// Override via DMQ_SHM_SLOT_COUNT / DMQ_SHM_MAX_PAYLOAD /
