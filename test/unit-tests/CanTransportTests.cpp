@@ -930,6 +930,87 @@ static void TestFirstFrameHeldWithWait()
 }
 
 // ---------------------------------------------------------------------------
+// Test 9e: With maxWaitFrames 0 a full receiver can't hold a First Frame with
+//          WAIT: it refuses it at once with FC OVFLW. The sender gets
+//          CAN_ERR_OVERFLOW; the receiver counts a queue drop and reports
+//          CAN_ERR_RX_QUEUE_FULL once.
+// ---------------------------------------------------------------------------
+static void TestFirstFrameRefusedWhenNoWaits()
+{
+    MockCanNetwork net(CanFrame::FD_MAX_LEN);
+    IsoTpTransport<256, 2> a, b;
+    a.SetSendTransport(nullptr);
+    b.SetSendTransport(nullptr);
+    IsoTpConfig cfgA = MakeCfg(0x138u, 0x139u, true);
+    cfgA.maxWaitFrames = 0u;
+    DMQ_ASSERT_TRUE(a.Create(net.busA, cfgA) == 0);
+    DMQ_ASSERT_TRUE(b.Create(net.busB, MakeCfg(0x139u, 0x138u, true)) == 0);
+    a.SetRecvTimeout(50ms);
+    b.SetRecvTimeout(50ms);
+    GlobalErrors errs;
+
+    // Fill A's queue: two Single Frames from B wait on A's bus
+    for (uint16_t i = 1; i <= 2; ++i) {
+        dmq::ByteWriter bw;
+        DMQ_ASSERT_TRUE(b.Send(bw, DmqHeader(43u, i)) == 0);
+    }
+
+    std::atomic<bool> stop{ false };
+    std::thread bRx([&] {
+        while (!stop.load()) {
+            dmq::ByteReader br;
+            DmqHeader rh;
+            (void)b.Receive(br, rh);
+        }
+    });
+
+    // B's multi-frame message: its First Frame waits behind the two
+    const auto pm = MakePattern(120u, 0x2Cu);
+    std::atomic<int> mRc{ -99 };
+    std::thread bTx([&] {
+        dmq::ByteWriter bw;
+        bw.write(reinterpret_cast<const char*>(pm.data()), pm.size());
+        mRc = b.Send(bw, DmqHeader(44u, 1u));
+    });
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(net.mtx[0]);
+            if (net.queues[0].size() >= 3u)
+                break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+
+    // A's Send() reads both Single Frames (queue full), then B's First Frame:
+    // no WAIT allowed, so OVFLW
+    const auto pn = MakePattern(100u);
+    dmq::ByteWriter bw;
+    bw.write(reinterpret_cast<const char*>(pn.data()), pn.size());
+    DMQ_ASSERT_TRUE(a.Send(bw, DmqHeader(45u, 1u)) == 0);
+    bTx.join();
+    DMQ_ASSERT_TRUE(mRc.load() == CAN_ERR_OVERFLOW);
+    DMQ_ASSERT_TRUE(a.GetRxQueueDropCount() == 1u);
+    DMQ_ASSERT_TRUE(errs.Count(CAN_ERR_RX_QUEUE_FULL) == 1u);
+
+    // The two queued messages are still delivered
+    int got = 0;
+    for (int i = 0; i < 10 && got < 2; ++i) {
+        dmq::ByteReader br;
+        DmqHeader rh;
+        if (a.Receive(br, rh) == 0) {
+            DMQ_ASSERT_TRUE(rh.GetId() == 43u);
+            ++got;
+        }
+    }
+    DMQ_ASSERT_TRUE(got == 2);
+
+    stop = true;
+    bRx.join();
+    a.Close();
+    b.Close();
+}
+
+// ---------------------------------------------------------------------------
 // Test 9d: Receive()'s ACK is a Send() from the Receive() thread. While it
 //          waits for its Flow Control, the queue can fill: it used to stop
 //          reading then and wait for a Receive() that couldn't come (this very
@@ -1139,9 +1220,13 @@ static void TestStrayCfIgnored()
 // ---------------------------------------------------------------------------
 // Test 15: Frames the bus driver lost (ICanBus::TakeFault()) are reported by
 //          IsoTpTransport after its locks are released: the hook may Send() on
-//          the same transport. Drivers used to report from inside RecvFrame(),
-//          under those locks. CanLoopbackDemux passes a physical bus error on
-//          instead of calling it "no data", and forwards the bus's losses.
+//          the same transport, a multi-frame message too, whose Flow Control
+//          the Send() must read from the bus. Drivers used to report from
+//          inside RecvFrame(), under Receive()'s locks: that Send() then waited
+//          for the Receive() it was called from to read the Flow Control, and
+//          failed (or deadlocked reading the bus itself). CanLoopbackDemux
+//          passes a physical bus error on instead of calling it "no data", and
+//          forwards the bus's losses.
 // ---------------------------------------------------------------------------
 IsoTpTransport<256>* g_faultTp = nullptr;
 std::atomic<int> g_faultSendRc{ -99 };
@@ -1151,18 +1236,38 @@ void OnFaultSend(const dmq::ErrorEvent& e)
     if (e.code != TRANSPORT_ERR_RX_DROPPED || e.name == nullptr || std::strcmp(e.name, "MockCanBus") != 0)
         return;
     g_faultLost += e.aux;
-    dmq::ByteWriter bw;   // a Single Frame: takes the send and state locks
+    // Classic CAN, 100 bytes: a First Frame, then Consecutive Frames once the
+    // peer's Flow Control arrives
+    const auto pattern = MakePattern(100u, 0x6Bu);
+    dmq::ByteWriter bw;
+    bw.write(reinterpret_cast<const char*>(pattern.data()), pattern.size());
     g_faultSendRc = g_faultTp->Send(bw, DmqHeader(80u, 1u));
 }
 
 static void TestBusFaultsReported()
 {
     {
-        MockCanNetwork net(CanFrame::FD_MAX_LEN);
-        IsoTpTransport<256> a;
+        MockCanNetwork net(CanFrame::CLASSIC_MAX_LEN);
+        IsoTpTransport<256> a, b;
         a.SetSendTransport(nullptr);
-        DMQ_ASSERT_TRUE(a.Create(net.busA, MakeCfg(0x190u, 0x191u, true)) == 0);
+        b.SetSendTransport(nullptr);
+        DMQ_ASSERT_TRUE(a.Create(net.busA, MakeCfg(0x190u, 0x191u, false)) == 0);
+        DMQ_ASSERT_TRUE(b.Create(net.busB, MakeCfg(0x191u, 0x190u, false)) == 0);
         a.SetRecvTimeout(10ms);
+        b.SetRecvTimeout(20ms);
+
+        // B receives on its own thread: it answers A's First Frame with FC
+        std::atomic<bool> stop{ false };
+        std::atomic<int> bGot{ 0 };
+        std::thread bRx([&] {
+            while (!stop.load()) {
+                dmq::ByteReader br;
+                DmqHeader rh;
+                if (b.Receive(br, rh) == 0 && rh.GetId() == 80u && br.size() == 100u)
+                    ++bGot;
+            }
+        });
+
         g_faultTp = &a;
         g_faultSendRc = -99;
         g_faultLost = 0;
@@ -1172,13 +1277,23 @@ static void TestBusFaultsReported()
         net.lostFrames[0] = 3u;
         dmq::ByteReader br;
         DmqHeader rh;
+        const auto t0 = std::chrono::steady_clock::now();
         DMQ_ASSERT_TRUE(a.Receive(br, rh) == ITransport::RECEIVE_NO_DATA);
+        const auto took = std::chrono::steady_clock::now() - t0;
         dmq::SetErrorHandler(prev);
         g_faultTp = nullptr;
 
         DMQ_ASSERT_TRUE(g_faultLost.load() == 3);
         DMQ_ASSERT_TRUE(g_faultSendRc.load() == 0);
+        DMQ_ASSERT_TRUE(took < 400ms);      // not the 500 ms Flow Control timeout
+        for (int i = 0; i < 100 && bGot.load() == 0; ++i)
+            std::this_thread::sleep_for(5ms);
+        DMQ_ASSERT_TRUE(bGot.load() == 1);
+
+        stop = true;
+        bRx.join();
         a.Close();
+        b.Close();
     }
     {
         MockCanNetwork net(CanFrame::CLASSIC_MAX_LEN);
@@ -1433,6 +1548,7 @@ void CanTransportTests()
     TestFullDuplexConcurrent();             std::cout << "  [9] FullDuplexConcurrent OK" << std::endl;
     TestRxQueueNoSilentDrop();              std::cout << "  [9b] RxQueueNoSilentDrop OK" << std::endl;
     TestFirstFrameHeldWithWait();           std::cout << "  [9c] FirstFrameHeldWithWait OK" << std::endl;
+    TestFirstFrameRefusedWhenNoWaits();     std::cout << "  [9e] FirstFrameRefusedWhenNoWaits OK" << std::endl;
     TestAckNotStalledByFullQueue();         std::cout << "  [9d] AckNotStalledByFullQueue OK" << std::endl;
     TestErrorHandlerSends();                std::cout << "  [12] ErrorHandlerSends OK" << std::endl;
     TestBusErrorReported();                 std::cout << "  [13] BusErrorReported OK" << std::endl;

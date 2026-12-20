@@ -565,14 +565,17 @@ private:
         // Run ACK step outside m_recvMutex so SendAck() -> Send() cannot deadlock.
         // While it runs this thread isn't reading the bus: the ACK's own Send()
         // must read its Flow Control itself rather than wait for a Receive().
-        const bool acking = (ackTransport != nullptr);
-        if (acking) {
-            m_recvInAck.store(true, std::memory_order_release);
-        }
+        // Cleared by a guard: an error hook that throws (desktop builds with
+        // exceptions) must not leave it set
+        struct InAck {
+            std::atomic<bool>& flag;
+            const bool on;
+            InAck(std::atomic<bool>& f, bool set) : flag(f), on(set) { if (on) flag.store(true, std::memory_order_release); }
+            ~InAck() { if (on) flag.store(false, std::memory_order_release); }
+            InAck(const InAck&) = delete;
+            InAck& operator=(const InAck&) = delete;
+        } inAck{ m_recvInAck, ackTransport != nullptr };
         AckReceived(header, monitor, ackTransport, "IsoTpTransport");
-        if (acking) {
-            m_recvInAck.store(false, std::memory_order_release);
-        }
         return 0;
     }
 
@@ -947,7 +950,7 @@ private:
                             // No slot for the message yet: hold the sender with FC
                             // WAIT; ServiceDeferredFc() sends CTS once Receive()
                             // frees one, or WAIT again before the sender's N_Bs
-                            m_rxNeedCts = true;
+                            m_rxNeedCts.store(true, std::memory_order_release);
                             m_rxWaitsSent = 1u;
                             m_rxLastWait = m_rxLastCfTime;
                             fcStatus = FC_WAIT;
@@ -955,7 +958,7 @@ private:
                     }
                 }
             } else if (pci == PCI_CF) {
-                if (!m_rxActive || m_rxNeedCts) {
+                if (!m_rxActive || m_rxNeedCts.load(std::memory_order_relaxed)) {
                     // ISO 15765-2: a CF with no reassembly in progress (the rest
                     // of a message that already failed) is ignored, as is one sent
                     // while we hold the sender with FC WAIT
@@ -1030,7 +1033,7 @@ private:
     bool CheckCfTimeout()
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-        if (!m_rxActive || m_rxNeedCts) {
+        if (!m_rxActive || m_rxNeedCts.load(std::memory_order_relaxed)) {
             // Held with FC WAIT: ServiceDeferredFc() times that out
             return false;
         }
@@ -1073,7 +1076,7 @@ private:
 
     /// A new SF/FF while a multi-frame message is half received: the partial
     /// message is lost (ISO 15765-2 N_UNEXP_PDU). Counted here, reported as
-    /// CAN_ERR_RX_ABORTED by ReportRxAborts() once the locks are released.
+    /// CAN_ERR_RX_ABORTED by ReportDeferred() once the locks are released.
     void NoteRxAbortLocked()
     {
         if (m_rxActive)
@@ -1185,28 +1188,38 @@ private:
     /// once Receive() has freed a slot, or WAIT again before the sender's N_Bs
     /// (half of our own fcTimeoutMs) runs out. After maxWaitFrames WAITs, give
     /// up with FC OVFLW: the sender gets CAN_ERR_OVERFLOW, we count a queue drop
-    /// and report CAN_ERR_RX_QUEUE_FULL. Called with no lock held.
+    /// and report CAN_ERR_RX_QUEUE_FULL. Called with no lock held; takes
+    /// m_rxPollMutex, as PumpRxFrame() runs under it, so a Flow Control from
+    /// here and one from PumpRxFrame() (a First Frame's WAIT, a new message's
+    /// FC) can't interleave or go out in the wrong order.
     void ServiceDeferredFc(ICanBus* bus)
     {
+        // Nearly always nothing is held: skip the lock
+        if (!m_rxNeedCts.load(std::memory_order_acquire)) {
+            return;
+        }
+        const dmq::LockGuard<dmq::Mutex> pollLock(m_rxPollMutex);
         uint8_t fs = FC_CTS;
         IsoTpConfig cfg{};
         bool useFd = false;
         {
             const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-            if (!m_rxActive || !m_rxNeedCts) {
+            if (!m_rxActive || !m_rxNeedCts.load(std::memory_order_relaxed)) {
                 return;
             }
             cfg = m_cfg;
             useFd = m_useFd;
             const auto now = dmq::Clock::now();
             if (m_cqCount < RxQueueDepth) {
-                m_rxNeedCts = false;
+                m_rxNeedCts.store(false, std::memory_order_release);
                 m_rxLastCfTime = now;   // N_Cr runs from the CTS
                 fs = FC_CTS;
             } else {
                 const auto sinceWait = std::chrono::duration_cast<std::chrono::milliseconds>(
                     now - m_rxLastWait).count();
-                if (sinceWait < static_cast<int64_t>(m_cfg.fcTimeoutMs / 2u)) {
+                // Within the sender's N_Bs (half our own), at least 1 ms apart
+                const uint32_t waitPeriodMs = (m_cfg.fcTimeoutMs >= 2u) ? (m_cfg.fcTimeoutMs / 2u) : 1u;
+                if (sinceWait < static_cast<int64_t>(waitPeriodMs)) {
                     return;
                 }
                 if (m_rxWaitsSent >= m_cfg.maxWaitFrames) {
@@ -1232,7 +1245,7 @@ private:
     void ResetRxStateLocked()
     {
         m_rxActive = false;
-        m_rxNeedCts = false;
+        m_rxNeedCts.store(false, std::memory_order_release);
         m_rxWaitsSent = 0u;
         m_rxExpectedLen = 0u;
         m_rxReceived = 0u;
@@ -1292,7 +1305,9 @@ private:
 
     // RX reassembly state (guarded by m_stateMutex)
     bool           m_rxActive = false;
-    bool           m_rxNeedCts = false;   ///< First Frame held with FC WAIT: queue was full
+    /// First Frame held with FC WAIT (the queue was full). Written under
+    /// m_stateMutex; atomic so ServiceDeferredFc() can skip its locks when clear.
+    std::atomic<bool> m_rxNeedCts{ false };
     uint8_t        m_rxWaitsSent = 0u;    ///< FC WAITs sent for the held First Frame
     dmq::TimePoint m_rxLastWait{};
     size_t         m_rxExpectedLen = 0u;

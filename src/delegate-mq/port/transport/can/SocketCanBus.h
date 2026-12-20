@@ -83,9 +83,18 @@ public:
             return -1;
         }
 
-        Close();
-
+        // Close and open under the locks Close() takes, in its order: two
+        // Open()s at once can't both open a descriptor (one would leak)
+        m_closing.store(true, std::memory_order_release);
+        const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> lock(m_mutex);
+        CloseLocked();
+        // Open or not, nothing is closing once this returns
+        struct ClearClosing {
+            std::atomic<bool>& flag;
+            ~ClearClosing() { flag.store(false, std::memory_order_release); }
+        } clearClosing{ m_closing };
 
         const int fd = ::socket(PF_CAN, SOCK_RAW, CAN_RAW);
         if (fd < 0) {
@@ -143,7 +152,6 @@ public:
         m_isFd.store(fdEnabled, std::memory_order_relaxed);
         m_enableBrs = enableBrs;
         m_fd = fd;
-        m_closing.store(false, std::memory_order_release);
         return 0;
     }
 
@@ -175,8 +183,15 @@ public:
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> lock(m_mutex);
+        CloseLocked();
+    }
+
+private:
+    /// Caller holds m_sendMutex, m_recvMutex and m_mutex (no call is using m_fd).
+    void CloseLocked()
+    {
         if (m_fd >= 0) {
-            ::close(m_fd);
+            (void)::close(m_fd);   // nothing to do about a failed close
             m_fd = -1;
         }
         m_isFd.store(false, std::memory_order_relaxed);
@@ -184,6 +199,7 @@ public:
         m_rxDropsTaken = 0;
     }
 
+public:
     bool IsOpen() const
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
@@ -277,7 +293,6 @@ public:
             } else if (!first) {
                 return ITransport::RECEIVE_NO_DATA;
             }
-            first = false;
 
             struct pollfd pfd{};
             pfd.fd = fd;
@@ -285,10 +300,11 @@ public:
             const int prc = ::poll(&pfd, 1, pollTimeout);
             if (prc < 0) {
                 if (errno == EINTR) {
-                    continue;   // the deadline above still holds
+                    continue;   // a signal isn't an attempt: poll again (the deadline still holds)
                 }
                 return -1;
             }
+            first = false;
             if (prc == 0) {
                 continue;       // slice over: check Close() and the deadline
             }
@@ -311,7 +327,11 @@ public:
             mh.msg_controllen = sizeof(ctrl);
             const ssize_t n = ::recvmsg(fd, &mh, MSG_DONTWAIT);
             if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (errno == EINTR) {
+                    first = true;   // interrupted, not empty: read again, even for a 0 ms poll
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     continue;
                 }
                 return -1;

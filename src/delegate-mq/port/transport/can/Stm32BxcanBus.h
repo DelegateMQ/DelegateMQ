@@ -15,8 +15,8 @@
 ///
 /// Two RX modes are supported:
 /// - **ISR-driven (`isrDriven = true`, default):** Enable `CAN_IT_RX_FIFO0_MSG_PENDING`
-///   and call `bus.OnRxFifoCallbackFromIsr()` from `HAL_CAN_RxFifo0MsgPendingCallback`
-///   (or FIFO1). Frames are buffered in a lock-free `SpscRing<CanFrame, RxSlots>`.
+///   and call `bus.OnRxFifoCallbackFromIsr(hcan)` from `HAL_CAN_RxFifo0MsgPendingCallback`
+///   (or FIFO1), passing the callback's handle. Frames are buffered in a lock-free `SpscRing<CanFrame, RxSlots>`.
 /// - **Polled (`isrDriven = false`):** `RecvFrame()` drains the hardware RX FIFO
 ///   directly without requiring NVIC interrupts.
 ///
@@ -25,7 +25,11 @@
 ///
 /// @note Call `Attach()` and `Detach()` while no `RecvFrame()` runs (before
 /// `IsoTpTransport::Create()`, after `Close()`): `Attach()` drains the RX ring,
-/// which has one consumer. The RX interrupt may run at any time.
+/// which has one consumer. The RX interrupt may run at any time: bxCAN's FIFO
+/// pending interrupt stays asserted until the FIFO is read, so while no
+/// handle is attached `OnRxFifoCallbackFromIsr(hcan)` reads and discards the
+/// frames (called with no handle, it can't, and the interrupt re-enters
+/// forever: keep `CAN_IT_RX_FIFOx_MSG_PENDING` off until `Attach()`).
 /// @note Requires `HAL_CAN_MODULE_ENABLED` in `stm32*xx_hal_conf.h`.
 
 #if defined(DMQ_STM32_HAL_HEADER)
@@ -127,10 +131,22 @@ public:
 
     /// @brief Call from `HAL_CAN_RxFifo0MsgPendingCallback` (or FIFO1) ISR to
     /// drain hardware RX FIFO into the lock-free software ring and wake `RecvFrame()`.
-    void OnRxFifoCallbackFromIsr()
+    /// @param hcan The callback's handle. While no handle is attached
+    /// (before `Attach()`, during it, after `Detach()`) the FIFO is read from
+    /// it and the frames discarded: the interrupt is level-triggered and would
+    /// otherwise re-enter at once, forever.
+    void OnRxFifoCallbackFromIsr(CAN_HandleTypeDef* hcan = nullptr)
     {
         CAN_HandleTypeDef* h = m_hcan.load(std::memory_order_acquire);
         if (h == nullptr) {
+            if (hcan != nullptr) {
+                // Not attached: no session to lose them from
+                CAN_RxHeaderTypeDef rxHdr{};
+                uint8_t discard[CanFrame::CLASSIC_MAX_LEN];
+                while (HAL_CAN_GetRxFifoFillLevel(hcan, m_rxFifo) > 0u &&
+                       HAL_CAN_GetRxMessage(hcan, m_rxFifo, &rxHdr, discard) == HAL_OK) {
+                }
+            }
             return;
         }
 
