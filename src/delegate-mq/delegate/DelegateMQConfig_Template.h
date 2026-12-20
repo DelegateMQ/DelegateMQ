@@ -336,6 +336,10 @@
 #define DMQ_UART_FRAME_TIMEOUT_MS       100
 #define DMQ_UART_RECV_TIMEOUT_MS        100
 
+/// PC serial port transport (SerialTransport): max payload per frame. Both ends
+/// must agree: a larger frame from the peer is dropped and counted.
+#define DMQ_SERIAL_MAX_PAYLOAD          4096
+
 /// Shared-memory ring transport (ShmRingTransport, two cores or two processes):
 /// slots per direction (a power of 2; a full ring fails Send()), max payload
 /// bytes per message (both sides must agree: the region's layout depends on it),

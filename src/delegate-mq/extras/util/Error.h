@@ -64,8 +64,9 @@
 /// - **Interrupt-side drops are reported late:** a full `IsrDelegate` ring, an
 ///   `IsrByteStream` (UART/SPI/USB-CDC) overflow, a full CAN receive ring or a
 ///   controller overrun are counted in the interrupt and reported from task
-///   context (the next `ProcessAll()` or `Read()`; for CAN, `IsoTpTransport`'s
-///   next `Receive()` or `Send()` through `ICanBus::TakeFault()`), aux = how
+///   context (the next `ProcessAll()` or transport `Receive()`; for CAN,
+///   `IsoTpTransport`'s next `Receive()` or `Send()` through
+///   `ICanBus::TakeFault()`), aux = how
 ///   many since the last report.
 /// - **Exclusions and bare-metal timer caveat:** log truncation
 ///   (`GetLogTruncatedCount()`) and `SpyLogSink` skips (`GetSkipped()`) stay

@@ -20,9 +20,15 @@
 /// - On a **full-duplex master** (`ISpiLink::Transfer(tx, rx, len)`): any bytes
 ///   clocked back from the slave during TX (and optional master RX polls when
 ///   `Read()` sees the slave is ready) are pushed into `IsrByteStream`, where
-///   `FrameDecoder` skips SPI idle filler bytes (`0xFF` / `0x00`) automatically.
+///   `FrameDecoder` skips SPI idle filler bytes (`0xFF` / `0x00`) between frames.
+///   A poll that clocks in only filler between frames is dropped, so an idle
+///   slave doesn't keep the receiving thread busy; inside a frame every byte is
+///   kept (a payload may hold a run of filler values).
 /// - On an **IRQ / DMA-driven slave (or async master)**: the SPI DMA completion
 ///   ISR calls `OnRxFromIsr(buf, len)`, waking `Receive()` via `dmq::Semaphore`.
+///   The receive ring has one producer: with `OnRxFromIsr()`, set
+///   `captureRxDuringTx`, `pollPeerWhenReady` and `pollPeerAlways` false (the
+///   first call faults otherwise).
 ///
 /// Zero heap, zero RTTI, zero exceptions, zero libatomic RMWs; fits `LinkNode`.
 
@@ -78,7 +84,7 @@ struct SpiTransportConfig
 
     /// If true, bytes clocked into `rx` during `Transfer()` are automatically pushed
     /// into the local RX ring (standard full-duplex SPI). Set false if a DMA ISR
-    /// separately delivers RX bytes via `OnRxFromIsr()`.
+    /// separately delivers RX bytes via `OnRxFromIsr()` (the ring has one producer).
     bool captureRxDuringTx = true;
 };
 
@@ -94,7 +100,7 @@ public:
     static constexpr size_t MAX_WIRE_FRAME =
         sizeof(FrameEnvelope::header) + MaxPayload + sizeof(FrameEnvelope::crc);
 
-    SpiTransport() = default;
+    SpiTransport() { this->SetReportName("SpiTransport"); }
     ~SpiTransport() { Close(); }
 
     SpiTransport(const SpiTransport&) = delete;
@@ -136,8 +142,11 @@ public:
 
     /// @brief Push raw bytes received by a SPI DMA/IRQ completion callback. Interrupt-safe.
     /// Idle filler bytes (`0xFF` / `0x00`) outside frames are skipped by `FrameDecoder`.
+    /// The ring's only producer: faults if the configuration also captures or
+    /// polls bytes on a thread (see the file comment).
     void OnRxFromIsr(const uint8_t* data, size_t len)
     {
+        DMQ_ASSERT_TRUE(!m_cfg.captureRxDuringTx && !m_cfg.pollPeerWhenReady && !m_cfg.pollPeerAlways);
         if (data != nullptr && len > 0u) {
             m_rx.PutFromIsr(data, len);
         }
@@ -191,7 +200,10 @@ private:
             uint8_t* rxTarget = m_cfg.captureRxDuringTx ? m_txRxScratch : nullptr;
             ok = m_link->Transfer(m_txBuf, rxTarget, n);
             if (ok && rxTarget != nullptr) {
-                PushRxFiltered(rxTarget, n);
+                // Every byte: the receiving thread's decoder may be inside a
+                // frame. Serialized with Read()'s polls by m_spiMutex, so the
+                // ring still has one producer at a time
+                m_rx.PutFromIsr(rxTarget, n);
             }
         }
         return ok;
@@ -235,7 +247,7 @@ private:
                     }
                     xferOk = m_link->Transfer(dummyTx, pollRx, m_cfg.rxPollChunk);
                     if (xferOk) {
-                        PushRxFiltered(pollRx, m_cfg.rxPollChunk);
+                        PushPolled(pollRx, m_cfg.rxPollChunk);
                     }
                 }
                 if (!xferOk) {
@@ -256,7 +268,7 @@ private:
             const auto waitStep = std::chrono::milliseconds(
                 m_cfg.rxPollIntervalMs > 0u ? m_cfg.rxPollIntervalMs : 1u);
             const auto sleepDur = (rem < waitStep) ? rem : waitStep;
-            // Wait on m_rx so an asynchronous OnRxFromIsr() wakes immediately too
+            // Wait on m_rx: a Send()'s captured bytes wake it at once
             n = m_rx.Read(buf, len, sleepDur);
             if (n > 0) {
                 return n;
@@ -264,11 +276,22 @@ private:
         }
     }
 
-    /// Skip runs of pure idle filler bytes only if the entire chunk is idle;
-    /// otherwise preserve every byte verbatim so in-frame 0xFF/0x00 payload bytes
-    /// are never stripped.
-    void PushRxFiltered(const uint8_t* data, size_t len)
+    // Bytes the ring dropped, reported by FramedStreamTransport outside its locks
+    bool TakeError(StreamFault& fault) override { return m_rx.TakeError(fault); }
+
+    /// A master poll's bytes. Between frames a chunk of pure filler is dropped,
+    /// so an idle slave's polls don't wake the decoder for nothing; inside a
+    /// frame every byte is kept, since a payload may hold a run of filler
+    /// values. Read() runs on the receiving thread with everything read
+    /// before already decoded, so InFrame() is current, unless a Send() has
+    /// captured bytes since (the ring isn't empty): then keep everything too.
+    /// Under m_spiMutex.
+    void PushPolled(const uint8_t* data, size_t len)
     {
+        if (this->InFrame() || !m_rx.IsEmpty()) {
+            m_rx.PutFromIsr(data, len);
+            return;
+        }
         bool allIdle = true;
         for (size_t i = 0u; i < len; ++i) {
             if (data[i] != m_cfg.idleByte) {

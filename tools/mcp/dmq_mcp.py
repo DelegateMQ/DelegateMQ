@@ -16,18 +16,23 @@ Description:
     The application decides which topics can be commanded and validates every
     payload in its fromJson; --command-topics narrows that further.
 
-    Runs over stdio. Register it with an MCP client, e.g. Claude Code:
+    Runs over stdio. Install it from PyPI (package dmq-mcp) and register it
+    with an MCP client, e.g. Claude Code:
+        claude mcp add delegatemq -- uvx dmq-mcp
+    or, from a clone of the repository:
         claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py
     See tools/mcp/README.md for options (ports, multicast, MQTT) and the tools.
 
 Usage:
-    python tools/mcp/dmq_mcp.py [--spy-port 9999] [--node-port 9998]
+    dmq-mcp (or python tools/mcp/dmq_mcp.py) [--spy-port 9999] [--node-port 9998]
                                 [--bind 0.0.0.0] [--multicast-group 239.0.0.1 --interface 192.168.0.10]
                                 [--mqtt-broker tcp://127.0.0.1:1883 --mqtt-prefix thermo]
                                 [--allow-commands [--command-topics "thermostat/*,pump/cmd"]]
 """
 
 from __future__ import annotations
+
+__version__ = "1.0.0"   # the dmq-mcp package's own version, not the library's
 
 import argparse
 import asyncio
@@ -489,7 +494,8 @@ def diagnose() -> dict:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="MCP server for observing a running DelegateMQ system.")
+    ap = argparse.ArgumentParser(prog="dmq-mcp", description="MCP server for observing a running DelegateMQ system.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--spy-port", type=int, default=9999, help="SpyReporter/SpyBridge port (dmq-spy's), default 9999")
     ap.add_argument("--node-port", type=int, default=9998, help="NodeReporter/NodeBridge port (dmq-monitor's), default 9998")
     ap.add_argument("--bind", default="0.0.0.0", help="address to listen on, default all")
@@ -514,7 +520,8 @@ def main() -> int:
             import dmq_mqtt
             MQTT = dmq_mqtt.MqttLink(args.mqtt_broker, args.mqtt_prefix)
         except ImportError:
-            ap.error("--mqtt-broker needs paho-mqtt: pip install -r tools/mcp/requirements.txt")
+            ap.error("--mqtt-broker needs paho-mqtt: pip install \"dmq-mcp[mqtt]\" "
+                     "(from a clone: pip install -r tools/mcp/requirements.txt)")
         except ValueError as e:
             ap.error(str(e))
         mcp.tool(annotations=READ_ONLY)(mqtt_state)
