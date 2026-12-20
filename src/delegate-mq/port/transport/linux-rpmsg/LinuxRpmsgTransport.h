@@ -479,8 +479,10 @@ public:
                     DMQ_LOG_ERR(NAME, "receive failed: errno=%d (reported once until a packet arrives)", osErr);
                     ReportRecvError(recvErr, osErr);
                 }
-                // In slices, so a Close() waiting to join this thread isn't held up
-                while (m_closing.load(std::memory_order_acquire) == 0u) {
+                // In slices, so a Close() waiting to join this thread isn't held up.
+                // IsOpen() too: a Close() that got the locks meanwhile has already
+                // released m_closing.
+                while (m_closing.load(std::memory_order_acquire) == 0u && IsOpen()) {
                     const int ms = SliceMs(deadline);
                     if (ms <= 0)
                         break;
@@ -560,7 +562,7 @@ private:
     std::atomic<uint32_t> m_recvErrors{ 0u };
     bool m_recvErrLatched = false;                // a failing poll()/read() run reported (receive lock)
 
-    /// Close(), Create() and AttachFd() calls waiting for or holding the locks:
+    /// Close(), Create() and AttachFd() calls waiting for the locks:
     /// while any is, Receive() and Send() give way within a slice. A count, so
     /// one call finishing doesn't hide another that still waits.
     std::atomic<uint32_t> m_closing{ 0u };

@@ -188,7 +188,6 @@ private:
         return n > 0 && n < static_cast<int>(MAX_NAME);
     }
 
-    /// True if process `pid` is running (access denied: it exists, another user's)
     /// True if process `pid` is running. Waits on the process handle (zero
     /// timeout): an exit code alone can't tell, since a process may exit with
     /// STILL_ACTIVE (259).
@@ -210,7 +209,7 @@ private:
         // Another user's (or an elevated) process: query its exit code instead
         const HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
         if (!q)
-            return true;    // it exists; assume it runs
+            return GetLastError() == ERROR_ACCESS_DENIED;   // still there, or gone meanwhile
         DWORD code = 0;
         const BOOL ok = GetExitCodeProcess(q, &code);
         CloseHandle(q);
