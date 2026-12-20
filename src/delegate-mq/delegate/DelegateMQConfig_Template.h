@@ -294,7 +294,7 @@
 /// fails ByteWriter's static_assert. Uncomment with a value that fits.
 // #define DMQ_MAX_MESSAGE_SIZE         65535
 
-/// UDP transports: datagram buffer size (header + payload, keep within the link
+/// UDP transports: datagram buffer size (header + payload, at most 65507; keep within the link
 /// MTU; embedded transports: lwIP, netconn, Zephyr, NetX), the PUB socket's
 /// ACK-poll receive timeout and the SUB socket's receive timeout (how often its
 /// thread can check for exit), for every UDP transport. Keep the PUB timeout
@@ -322,6 +322,16 @@
 #define DMQ_TCP_KEEPALIVE_IDLE_S        0
 #define DMQ_TCP_KEEPALIVE_INTERVAL_S    1
 #define DMQ_TCP_KEEPALIVE_COUNT         3
+
+/// NetX transports: datagrams NetX queues on a NetXUdpTransport socket before
+/// it drops new ones (raise for bursts a slow receive thread can't keep up
+/// with; each one holds a packet from the pool); connections NetX queues on a
+/// NetXTcpTransport SERVER's port before it refuses new ones; and how long a
+/// NetXTcpTransport CLIENT's Create() waits to connect (per transport:
+/// SetConnectTimeout()).
+#define DMQ_NETX_UDP_QUEUE_MAX          5
+#define DMQ_NETX_TCP_LISTEN_QUEUE       5
+#define DMQ_NETX_TCP_CONNECT_TIMEOUT_MS 2000
 
 /// Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 /// SerialTransport, any UART/USB-CDC link): RX ring buffer bytes (absorbs
