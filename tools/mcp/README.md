@@ -31,22 +31,12 @@ Verified on hardware against the Pumptron controllers (`example/pumptron`): an E
 - **Values as text.** A topic shows its stringified value; without `DataBus::RegisterStringifier()` it shows `"?"`.
 - **Repeated names.** Two boards may use the same node name (both Pumptron controllers are `Controller`): nodes and topics are listed as `name@ip`, and threads are told apart by the sender's IP address. `read_topic` takes either form.
 
-## Install
+## Install and Register
 
-Python 3.10 or newer:
-
-```shell
-pip install -r tools/mcp/requirements.txt
-```
-
-This installs `mcp` and `paho-mqtt`; the second is only needed with `--mqtt-broker`.
-
-## Register With an MCP Client
-
-Claude Code, from the repository root (use an absolute path to run it from elsewhere):
+Python 3.10 or newer. The server is on PyPI as [`dmq-mcp`](https://pypi.org/project/dmq-mcp/). With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches it on first use. Register it with Claude Code:
 
 ```shell
-claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py
+claude mcp add delegatemq -- uvx dmq-mcp
 ```
 
 Other clients take the same command in their MCP configuration, for example:
@@ -55,14 +45,31 @@ Other clients take the same command in their MCP configuration, for example:
 {
   "mcpServers": {
     "delegatemq": {
-      "command": "python",
-      "args": ["/path/to/DelegateMQ/tools/mcp/dmq_mcp.py"]
+      "command": "uvx",
+      "args": ["dmq-mcp"]
     }
   }
 }
 ```
 
-Options go after the script path:
+For `--mqtt-broker`, which needs `paho-mqtt`, take the `mqtt` extra: `uvx --from "dmq-mcp[mqtt]" dmq-mcp`. Without uv, `pip install "dmq-mcp[mqtt]"` (or plain `dmq-mcp`) installs a `dmq-mcp` command to register instead of `uvx dmq-mcp`.
+
+It is also listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.DelegateMQ/dmq-mcp`, so clients and directories that read the registry can install it from there.
+
+### From a Clone
+
+To run the copy in this repository (to change it, or to match a library version on a branch), install its dependencies and register the script; from the repository root (use an absolute path to run it from elsewhere):
+
+```shell
+pip install -r tools/mcp/requirements.txt
+claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py
+```
+
+This installs `mcp` and `paho-mqtt`; the second is only needed with `--mqtt-broker`.
+
+### Options
+
+Options go after the command (`uvx dmq-mcp`, `dmq-mcp` or the script path):
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -101,7 +108,7 @@ Values are what the application's stringifiers produce (`DataBus::RegisterString
 Started with `--mqtt-broker` and `--allow-commands`, the server adds `send_command(topic, payload, watch_seconds)`. It publishes the JSON `payload` to `<prefix>/<topic>/set`, which `MqttBridge` hands to the application's `JsonTopics::Accept<T>(topic, fromJson)` handler. It then watches for `watch_seconds` and returns what changed: MQTT topics, DataBus traffic (with the spy) and new WRN/ERR log lines. One call is a full experiment: stimulus and response.
 
 ```shell
-claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py --mqtt-broker tcp://127.0.0.1:1883 --mqtt-prefix thermo --allow-commands --command-topics "thermostat/*"
+claude mcp add delegatemq -- uvx --from "dmq-mcp[mqtt]" dmq-mcp --mqtt-broker tcp://127.0.0.1:1883 --mqtt-prefix thermo --allow-commands --command-topics "thermostat/*"
 ```
 
 Commands change a real system, which may move hardware. The limits, from the application outward:
@@ -130,3 +137,17 @@ The thermostat sample (`example/sample-projects/databus/mqtt-gateway`) is a quic
 - `dmq_mqtt.py`: the MQTT link for `mqtt_state` and `send_command`.
 - `dmq_wire.py`: decoders for the diagnostic packets (standard library only). The field order follows `SpyPacket.h`, `NodePackets.h` and `ThreadMonitorSer.h`; a change to those packets needs the same change here.
 - `test_dmq_wire.py`: decoder and broker-URI tests, `python tools/mcp/test_dmq_wire.py`.
+- `test_package.py`: package tests: the version in `dmq_mcp.py` and `server.json` match, `PYPI.md` names the registry entry, and the server starts over stdio and lists its tools, `python tools/mcp/test_package.py`.
+- `pyproject.toml`, `PYPI.md` (the PyPI page), `LICENSE` (a copy of the repository's): the `dmq-mcp` package.
+- `server.json`: the package's [MCP Registry](https://registry.modelcontextprotocol.io) entry.
+
+## Versions and Releases
+
+`dmq-mcp` has its own version, `__version__` in `dmq_mcp.py`, separate from the library's: a release of the library doesn't publish it, and it is released only when this folder changed. It reads the reporters' packets as DelegateMQ 4.0.0 and later send them; a change to those packets that it can't read the old way needs a new major version.
+
+To release it (`master` changes only through pull requests):
+
+1. In the pull request that takes the change into `master` (normally the library's release PR), set the new version in `dmq_mcp.py` and in `server.json` (both `version` fields); `test_package.py` checks they match.
+2. After it merges, tag the `master` merge commit `dmq-mcp-vX.Y.Z` and push the tag. Workflow `dmq-mcp` (`.github/workflows/dmq_mcp.yml`) tests it, publishes it to PyPI, then publishes `server.json` to the MCP Registry.
+
+The first release needs, once: a pending trusted publisher on PyPI for project `dmq-mcp` (owner `DelegateMQ`, repository `DelegateMQ`, workflow `dmq_mcp.yml`, environment `pypi`), and the environment `pypi` in the repository's settings. The registry login uses the workflow's GitHub token, which may publish under `io.github.DelegateMQ` because the repository belongs to that organization.

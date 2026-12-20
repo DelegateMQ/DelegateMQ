@@ -11,7 +11,7 @@ Branches: one `feature/<issue>-<name>` branch per GitHub issue, merged by PR int
 
 - Read `CHANGELOG.md` `[Unreleased]`. Any entry marked **Breaking**, or anything an existing application has to change to compile or keep working (include paths, a renamed or removed API, a changed default that faults where it didn't) makes it a **major** release. PlatformIO users take `^X.Y.Z`, so a breaking change in a minor release breaks them on their next build.
 - New features without a break: minor. Fixes only: patch.
-- Check the last published version: `git tag --sort=-creatordate | head -3` and `curl -s https://api.registry.platformio.org/v3/packages/endurodave/library/DelegateMQ` (the `version.name` field). A version that is in a changelog heading but has no tag was never released: fold it into this one rather than skipping a number.
+- Check the last published version: `git tag -l 'v*' --sort=-creatordate | head -3` (the library's tags; `dmq-mcp-v*` are the MCP server package's) and `curl -s https://api.registry.platformio.org/v3/packages/endurodave/library/DelegateMQ` (the `version.name` field). A version that is in a changelog heading but has no tag was never released: fold it into this one rather than skipping a number.
 
 ## 2. Bump the version everywhere
 
@@ -30,6 +30,8 @@ Replace the old version with the new one in:
 Then `git grep -n "<old version>" -- . ':!external' ':!CHANGELOG.md'` must find nothing that refers to the library's version (other packages' versions, e.g. Cereal's, stay). Comments that name the version where a breaking change happened ("pre-4.0.0 form") name the release that carries it.
 
 The Claude Code plugin (`plugins/delegatemq/.claude-plugin/plugin.json`) has its own version: bump it (minor for new guidance, patch for wording) if `plugins/` changed since the last tag (`git diff --stat v<last> -- plugins/`) and its version wasn't already bumped for that change. Installed plugins only update when it changes.
+
+The MCP server's PyPI package `dmq-mcp` (`tools/mcp/`) has its own version too, and a library release doesn't publish it. If `tools/mcp/` changed since its last release (`git diff --stat $(git describe --tags --match 'dmq-mcp-v*' --abbrev=0 origin/master) -- tools/mcp/`), offer to release it after the library: bump `__version__` and `server.json` in the release PR, then tag the release merge commit `dmq-mcp-vX.Y.Z` as well; workflow `dmq-mcp` publishes it to PyPI and the MCP Registry (`tools/mcp/README.md`, "Versions and Releases"). Ask before pushing that tag, as for the library's.
 
 ## 3. Changelog
 
