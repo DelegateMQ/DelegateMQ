@@ -348,6 +348,10 @@
 #ifndef DMQ_RPMSG_RECV_TIMEOUT_MS
     #define DMQ_RPMSG_RECV_TIMEOUT_MS       100
 #endif
+// LinuxRpmsgTransport::Send(): the most it waits for room in a full vring
+#ifndef DMQ_RPMSG_SEND_TIMEOUT_MS
+    #define DMQ_RPMSG_SEND_TIMEOUT_MS       100
+#endif
 
 // CAN / ISO-TP transport (IsoTpTransport): max payload per message (up to
 // 4085 = 4095 - 10 DmqHeader for 12-bit ISO 15765-2 length), Receive() timeout,
