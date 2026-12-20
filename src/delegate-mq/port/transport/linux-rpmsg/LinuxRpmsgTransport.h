@@ -30,9 +30,13 @@
 /// 512 - 16 RPMsg header - 10 `DmqHeader`).
 ///
 /// **Reliability.** VirtIO vrings do not drop packets in transit, so prefer
-/// `Reliability::UNRELIABLE` without `RetryMonitor`. `m_sendTransport` defaults
-/// to `nullptr` (no redundant ACKs); call `SetSendTransport(this)` and
-/// `SetTransportMonitor(&monitor)` if you explicitly want ACK tracking.
+/// `Reliability::UNRELIABLE` without `RetryMonitor`. A received message is
+/// ACKed back over this transport by default, as on every transport, so a peer
+/// that sends `RELIABLE` gets its ACKs; `SetSendTransport(nullptr)` sends none.
+///
+/// **Blocking.** Descriptors it opens are non-blocking. `Receive()` waits in
+/// slices of at most 50 ms, so `Close()` never waits long for it; `Send()`
+/// waits at most `DMQ_RPMSG_SEND_TIMEOUT_MS` for room in a full vring.
 ///
 /// @note Desktop/Linux-only (POSIX + `<linux/rpmsg.h>`), header-only and
 /// opt-in (not included by DelegateMQ.h).
@@ -92,32 +96,44 @@ public:
     LinuxRpmsgTransport& operator=(const LinuxRpmsgTransport&) = delete;
 
     /// @brief Open an existing `/dev/rpmsgX` endpoint device (Linux 5.10+
-    /// `rpmsg-raw` or pre-created `rpmsg_char` device).
-    /// @return 0 on success, RPMSG_ERR_CLOSED on failure.
+    /// `rpmsg-raw` or pre-created `rpmsg_char` device), non-blocking.
+    /// @return 0 on success, RPMSG_ERR_CLOSED on failure (logged).
     int Create(const char* devicePath)
     {
         if (!devicePath || !*devicePath)
             return RPMSG_ERR_CLOSED;
 
-        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
-        const std::lock_guard<std::mutex> sendLock(m_sendMutex);
-        CloseLocked();
-
-        const int fd = ::open(devicePath, O_RDWR | O_CLOEXEC);
-        if (fd < 0) {
-            DMQ_LOG_ERR("LinuxRpmsgTransport", "open(%s) failed: errno=%d", devicePath, errno);
+        int err = 0;
+        {
+            const Closing closing(m_closing);
+            const std::lock_guard<std::mutex> recvLock(m_recvMutex);
+            const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+            CloseLocked();
+            const int fd = ::open(devicePath, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+            if (fd < 0) {
+                err = errno;
+            } else {
+                m_fd = fd;
+                m_ownsFd = true;
+                m_recvErrLatched = false;
+            }
+        }
+        // Logged with no lock held: the log handler may use this transport
+        if (err != 0) {
+            DMQ_LOG_ERR(NAME, "open(%s) failed: errno=%d", devicePath, err);
             return RPMSG_ERR_CLOSED;
         }
-        m_fd = fd;
-        m_ownsFd = true;
         return 0;
     }
 
 #if DMQ_HAS_LINUX_RPMSG_H
     /// @brief Create a dynamic endpoint via `RPMSG_CREATE_EPT_IOCTL` on
     /// `ctrlPath` (e.g. `/dev/rpmsg_ctrl0`, Linux 4.11+) and open `devicePath`
-    /// (e.g. `/dev/rpmsg0`). Keeps `ctrlPath` open until `Close()`.
-    /// @return 0 on success, RPMSG_ERR_CLOSED on failure.
+    /// (e.g. `/dev/rpmsg0`), non-blocking. Keeps `ctrlPath` open until `Close()`.
+    /// @param serviceName Must fit the kernel's name field (31 characters); a
+    /// longer one is refused rather than cut short, which would never match
+    /// the MCU's endpoint.
+    /// @return 0 on success, RPMSG_ERR_CLOSED on failure (logged).
     int CreateEndpoint(const char* ctrlPath, const char* devicePath,
                        const char* serviceName,
                        uint32_t srcAddr = ADDR_ANY,
@@ -126,67 +142,90 @@ public:
         if (!ctrlPath || !*ctrlPath || !devicePath || !*devicePath || !serviceName || !*serviceName)
             return RPMSG_ERR_CLOSED;
 
-        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
-        const std::lock_guard<std::mutex> sendLock(m_sendMutex);
-        CloseLocked();
-
-        const int ctrlFd = ::open(ctrlPath, O_RDWR | O_CLOEXEC);
-        if (ctrlFd < 0) {
-            DMQ_LOG_ERR("LinuxRpmsgTransport", "open(%s) failed: errno=%d", ctrlPath, errno);
+        struct rpmsg_endpoint_info info{};
+        if (std::strlen(serviceName) >= sizeof(info.name)) {
+            DMQ_LOG_ERR(NAME, "service name \"%s\" is too long (at most %u characters)",
+                        serviceName, static_cast<unsigned>(sizeof(info.name) - 1u));
             return RPMSG_ERR_CLOSED;
         }
-
-        struct rpmsg_endpoint_info info{};
-        std::snprintf(info.name, sizeof(info.name), "%s", serviceName);
+        std::memcpy(info.name, serviceName, std::strlen(serviceName) + 1u);
         info.src = srcAddr;
         info.dst = dstAddr;
 
-        if (::ioctl(ctrlFd, RPMSG_CREATE_EPT_IOCTL, &info) < 0) {
-            DMQ_LOG_ERR("LinuxRpmsgTransport", "RPMSG_CREATE_EPT_IOCTL(%s) failed: errno=%d", serviceName, errno);
-            ::close(ctrlFd);
+        const char* what = nullptr;     // the step that failed, logged after the locks
+        const char* path = nullptr;
+        int err = 0;
+        {
+            const Closing closing(m_closing);
+            const std::lock_guard<std::mutex> recvLock(m_recvMutex);
+            const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+            CloseLocked();
+
+            const int ctrlFd = ::open(ctrlPath, O_RDWR | O_CLOEXEC);
+            if (ctrlFd < 0) {
+                what = "open";
+                path = ctrlPath;
+                err = errno;
+            } else if (::ioctl(ctrlFd, RPMSG_CREATE_EPT_IOCTL, &info) < 0) {
+                what = "RPMSG_CREATE_EPT_IOCTL";
+                path = serviceName;
+                err = errno;
+                (void)::close(ctrlFd);  // nothing to do about a failed close
+            } else {
+                // Retry briefly on ENOENT while udev creates the new /dev/rpmsgN node
+                int fd = -1;
+                for (int attempt = 0; attempt < 20; ++attempt) {
+                    fd = ::open(devicePath, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+                    if (fd >= 0 || errno != ENOENT)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (fd < 0) {
+                    what = "open";
+                    path = devicePath;
+                    err = errno;
+                    (void)::close(ctrlFd);
+                } else {
+                    m_ctrlFd = ctrlFd;
+                    m_fd = fd;
+                    m_ownsFd = true;
+                    m_recvErrLatched = false;
+                }
+            }
+        }
+        if (what != nullptr) {
+            DMQ_LOG_ERR(NAME, "%s(%s) failed: errno=%d", what, path, err);
             return RPMSG_ERR_CLOSED;
         }
-
-        // Retry briefly on ENOENT while udev creates the new /dev/rpmsgN node
-        int fd = -1;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            fd = ::open(devicePath, O_RDWR | O_CLOEXEC);
-            if (fd >= 0 || errno != ENOENT)
-                break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (fd < 0) {
-            DMQ_LOG_ERR("LinuxRpmsgTransport", "open(%s) failed: errno=%d", devicePath, errno);
-            ::close(ctrlFd);
-            return RPMSG_ERR_CLOSED;
-        }
-
-        m_ctrlFd = ctrlFd;
-        m_fd = fd;
-        m_ownsFd = true;
         return 0;
     }
 #endif
 
     /// @brief Attach an already-open message-oriented file descriptor (for
-    /// custom endpoint setup or hermetic `socketpair` unit tests).
+    /// custom endpoint setup or hermetic `socketpair` unit tests). Its flags
+    /// are left as they are: Send() and Receive() poll before they write or
+    /// read, so a blocking descriptor works too.
     int AttachFd(int fd, bool takeOwnership = true)
     {
         if (fd < 0)
             return RPMSG_ERR_CLOSED;
 
+        const Closing closing(m_closing);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
         CloseLocked();
         m_fd = fd;
         m_ownsFd = takeOwnership;
+        m_recvErrLatched = false;
         return 0;
     }
 
     /// @brief Close the endpoint (and control fd, if created). Safe to call
-    /// more than once. Waits for an in-flight `Receive()` (up to recv timeout).
+    /// more than once. A Receive() or Send() in progress on another thread
+    /// gives way within RECV_SLICE_MS.
     void Close()
     {
+        const Closing closing(m_closing);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
         CloseLocked();
@@ -198,8 +237,8 @@ public:
         return m_fd >= 0;
     }
 
-    /// @brief Maximum time Receive() blocks in `poll()` when no packet is
-    /// ready. 0 = non-blocking poll. Default DMQ_RPMSG_RECV_TIMEOUT_MS.
+    /// @brief Maximum time Receive() waits for a packet when none is ready.
+    /// 0 = check once without waiting. Default DMQ_RPMSG_RECV_TIMEOUT_MS.
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
         const auto ms = timeout.count();
@@ -213,8 +252,9 @@ public:
         m_transportMonitor = tm;
     }
 
-    /// @brief Where ACKs for received messages are sent. Defaults to `nullptr`
-    /// (RPMsg vrings are reliable; pass `this` only if using TransportMonitor).
+    /// @brief Where ACKs for received messages are sent: this transport by
+    /// default; nullptr sends none (the peer then mustn't send `RELIABLE`:
+    /// its messages would time out).
     void SetSendTransport(ITransport* st)
     {
         const std::lock_guard<std::mutex> lock(m_recvMutex);
@@ -235,37 +275,75 @@ public:
     uint32_t GetRecvErrorCount() const noexcept { return m_recvErrors.load(std::memory_order_relaxed); }
 
     /// @brief Encode `DmqHeader` + payload and write as one RPMsg packet.
+    /// Waits up to DMQ_RPMSG_SEND_TIMEOUT_MS for room when the vring is full
+    /// (the MCU isn't reading).
+    /// @return 0 on success, or RPMSG_ERR_BUFFER, RPMSG_ERR_CLOSED,
+    /// RPMSG_ERR_TOO_LARGE, or RPMSG_ERR_SEND_FAILED (logged).
     int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
     {
         if (os.fail())
             return RPMSG_ERR_BUFFER;
 
-        const std::lock_guard<std::mutex> lock(m_sendMutex);
-        if (m_fd < 0)
-            return RPMSG_ERR_CLOSED;
+        ssize_t written = -1;
+        size_t totalLen = 0;
+        int err = 0;
+        {
+            const std::lock_guard<std::mutex> lock(m_sendMutex);
+            if (m_fd < 0)
+                return RPMSG_ERR_CLOSED;
 
-        const size_t len = os.size();
-        if (len > MaxPayload) {
-            m_sendTooLarge.fetch_add(1u, std::memory_order_relaxed);
-            return RPMSG_ERR_TOO_LARGE;
+            const size_t len = os.size();
+            if (len > MaxPayload) {
+                m_sendTooLarge.fetch_add(1u, std::memory_order_relaxed);
+                return RPMSG_ERR_TOO_LARGE;
+            }
+
+            DmqHeader wire = header;
+            wire.SetLength(static_cast<uint16_t>(len));
+            wire.Encode(reinterpret_cast<char*>(m_txBuf));
+            if (len > 0u)
+                std::memcpy(m_txBuf + DmqHeader::HEADER_SIZE, os.data(), len);
+
+            totalLen = DmqHeader::HEADER_SIZE + len;
+            const auto deadline = std::chrono::steady_clock::now() + dmq::RPMSG_SEND_TIMEOUT;
+            for (;;) {
+                // Wait for room first: a blocking descriptor's write() would
+                // otherwise wait for good on an MCU that stopped reading
+                struct pollfd pfd{};
+                pfd.fd = m_fd;
+                pfd.events = POLLOUT;
+                const int prc = ::poll(&pfd, 1, SliceMs(deadline));
+                if (prc < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    err = errno;
+                    break;
+                }
+                if (prc > 0 && (pfd.revents & POLLOUT) != 0) {
+                    written = ::write(m_fd, m_txBuf, totalLen);
+                    if (written >= 0)
+                        break;
+                    if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        err = errno;
+                        break;
+                    }
+                } else if (prc > 0) {
+                    err = EPIPE;    // POLLERR/POLLHUP/POLLNVAL: the endpoint is gone
+                    break;
+                }
+                if (m_closing.load(std::memory_order_acquire) != 0u ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    err = ETIMEDOUT;
+                    break;
+                }
+            }
+            if (written != static_cast<ssize_t>(totalLen))
+                m_sendErrors.fetch_add(1u, std::memory_order_relaxed);
         }
 
-        DmqHeader wire = header;
-        wire.SetLength(static_cast<uint16_t>(len));
-        wire.Encode(reinterpret_cast<char*>(m_txBuf));
-        if (len > 0u)
-            std::memcpy(m_txBuf + DmqHeader::HEADER_SIZE, os.data(), len);
-
-        const size_t totalLen = DmqHeader::HEADER_SIZE + len;
-        ssize_t written = -1;
-        do {
-            written = ::write(m_fd, m_txBuf, totalLen);
-        } while (written < 0 && errno == EINTR);
-
         if (written != static_cast<ssize_t>(totalLen)) {
-            DMQ_LOG_ERR("LinuxRpmsgTransport", "write failed: written=%zd expected=%zu errno=%d",
-                        written, totalLen, errno);
-            m_sendErrors.fetch_add(1u, std::memory_order_relaxed);
+            // Logged with no lock held: the log handler may use this transport
+            DMQ_LOG_ERR(NAME, "write failed: written=%zd expected=%zu errno=%d", written, totalLen, err);
             return RPMSG_ERR_SEND_FAILED;
         }
         return 0;
@@ -274,6 +352,9 @@ public:
     /// @brief Wait up to SetRecvTimeout() for one RPMsg packet and decode it.
     /// While closed (or after the remote endpoint hangs up), sleeps one receive
     /// timeout before returning RPMSG_ERR_CLOSED so polling loops never spin.
+    /// A `poll()` or `read()` failure that isn't a hang-up keeps the endpoint
+    /// open: it is reported once per run of failures (RPMSG_ERR_READ_FAILED)
+    /// and the rest of the timeout slept out, so a polling loop doesn't spin.
     int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
         is.assign(nullptr, 0);
@@ -282,30 +363,46 @@ public:
         ITransport* ackTransport = nullptr;
         bool closedSleep = false;
         bool hasErr = false;
+        bool report = true;
+        int osErr = 0;
         RpmsgError recvErr = RPMSG_ERR_READ_FAILED;
         const int timeoutMs = m_recvTimeoutMs.load(std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
         {
             const std::lock_guard<std::mutex> recvLock(m_recvMutex);
             if (m_fd < 0) {
                 closedSleep = true;
             } else {
+                // Poll in slices against one deadline: a signal doesn't restart
+                // the wait, and Close() gets the lock within a slice
                 struct pollfd pfd{};
-                pfd.fd = m_fd;
-                pfd.events = POLLIN;
                 int prc = 0;
-                do {
-                    prc = ::poll(&pfd, 1, timeoutMs);
-                } while (prc < 0 && errno == EINTR);
+                for (;;) {
+                    if (m_closing.load(std::memory_order_acquire) != 0u)
+                        return RPMSG_ERR_CLOSED;
+                    pfd = pollfd{};
+                    pfd.fd = m_fd;
+                    pfd.events = POLLIN;
+                    prc = ::poll(&pfd, 1, SliceMs(deadline));
+                    if (prc < 0 && errno == EINTR)
+                        continue;
+                    if (prc != 0 || std::chrono::steady_clock::now() >= deadline)
+                        break;
+                }
 
                 if (prc == 0)
                     return RECEIVE_NO_DATA;
 
-                // Drain any readable data (POLLIN) before treating POLLHUP as EOF
-                if (prc < 0 || ((pfd.revents & POLLIN) == 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)) {
+                if (prc < 0) {
+                    // A failing poll() isn't a hang-up: keep the endpoint
+                    osErr = errno;
+                    hasErr = true;
+                    report = TakeRecvErrLatch();
+                } else if ((pfd.revents & POLLIN) == 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    // Drain any readable data (POLLIN) before treating POLLHUP as EOF
                     m_recvErrors.fetch_add(1u, std::memory_order_relaxed);
                     hasErr = true;
-                    recvErr = RPMSG_ERR_READ_FAILED;
                     const std::lock_guard<std::mutex> sendLock(m_sendMutex);
                     CloseLocked();
                 } else {
@@ -315,23 +412,30 @@ public:
                     } while (n < 0 && errno == EINTR);
 
                     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                        return RECEIVE_NO_DATA;
+                        return RECEIVE_NO_DATA;     // a spurious wake-up
 
                     if (n <= 0) {
                         const int readErr = (n < 0) ? errno : 0;
-                        m_recvErrors.fetch_add(1u, std::memory_order_relaxed);
                         hasErr = true;
-                        recvErr = RPMSG_ERR_READ_FAILED;
                         if (n == 0 || readErr == ENODEV || readErr == EPIPE ||
-                            readErr == EBADF || readErr == ESHUTDOWN || readErr == ENXIO) {
+                            readErr == EBADF || readErr == ESHUTDOWN || readErr == ENXIO ||
+                            readErr == ECONNRESET || readErr == ENOTCONN) {
+                            // The endpoint is gone (a peer that closed with data unread resets)
+                            m_recvErrors.fetch_add(1u, std::memory_order_relaxed);
                             const std::lock_guard<std::mutex> sendLock(m_sendMutex);
                             CloseLocked();
+                        } else {
+                            // EIO and the like: the endpoint stays; don't spin on it
+                            osErr = readErr;
+                            report = TakeRecvErrLatch();
                         }
                     } else if (static_cast<size_t>(n) < DmqHeader::HEADER_SIZE) {
                         m_recvErrors.fetch_add(1u, std::memory_order_relaxed);
                         hasErr = true;
                         recvErr = RPMSG_ERR_BAD_PACKET;
+                        m_recvErrLatched = false;
                     } else {
+                        m_recvErrLatched = false;
                         header.Decode(reinterpret_cast<const char*>(m_rxBuf));
                         payloadLen = header.GetLength();
                         if (!header.IsValid() || payloadLen != static_cast<size_t>(n) - DmqHeader::HEADER_SIZE) {
@@ -354,6 +458,18 @@ public:
         }
 
         if (hasErr) {
+            if (osErr != 0) {
+                // A failure that would fail at once again: sleep out the rest
+                // of the timeout, outside the lock, so the caller can't spin
+                if (report) {
+                    DMQ_LOG_ERR(NAME, "receive failed: errno=%d (reported once until a packet arrives)", osErr);
+                    ReportRecvError(recvErr);
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now < deadline)
+                    std::this_thread::sleep_for(deadline - now);
+                return static_cast<int>(recvErr);
+            }
             ReportRecvError(recvErr);
             return static_cast<int>(recvErr);
         }
@@ -361,11 +477,33 @@ public:
         if (payloadLen > 0u)
             is.assign(reinterpret_cast<const char*>(m_rxBuf + DmqHeader::HEADER_SIZE), payloadLen);
 
-        AckReceived(header, monitor, ackTransport, "LinuxRpmsgTransport");
+        AckReceived(header, monitor, ackTransport, NAME);
         return 0;
     }
 
 private:
+    static constexpr const char* NAME = "LinuxRpmsgTransport";
+    /// Longest single poll() wait, so Close() and Create() aren't held up
+    static constexpr int RECV_SLICE_MS = 50;
+
+    /// poll() timeout for the next slice before `deadline` (0 once it passed)
+    static int SliceMs(std::chrono::steady_clock::time_point deadline)
+    {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0)
+            return 0;
+        return left > RECV_SLICE_MS ? RECV_SLICE_MS : static_cast<int>(left);
+    }
+
+    /// Receive lock held. True if this failure starts a run (report it).
+    bool TakeRecvErrLatch()
+    {
+        m_recvErrors.fetch_add(1u, std::memory_order_relaxed);
+        const bool first = !m_recvErrLatched;
+        m_recvErrLatched = true;
+        return first;
+    }
+
     void ReportRecvError(RpmsgError err)
     {
         // Global error hook runs outside all locks
@@ -393,7 +531,7 @@ private:
     int m_ctrlFd = -1;
     bool m_ownsFd = false;
 
-    ITransport* m_sendTransport = nullptr;        // default: no ACKs over reliable RPMsg
+    ITransport* m_sendTransport = this;           // ACKs go back over this transport
     ITransportMonitor* m_transportMonitor = nullptr;
     dmq::UnicastDelegate<void(RpmsgError)> m_recvErrorHandler;
 
@@ -401,6 +539,21 @@ private:
     std::atomic<uint32_t> m_sendErrors{ 0u };
     std::atomic<uint32_t> m_sendTooLarge{ 0u };
     std::atomic<uint32_t> m_recvErrors{ 0u };
+    bool m_recvErrLatched = false;                // a failing poll()/read() run reported (receive lock)
+
+    /// Close(), Create() and AttachFd() calls waiting for or holding the locks:
+    /// while any is, Receive() and Send() give way within a slice. A count, so
+    /// one call finishing doesn't hide another that still waits.
+    std::atomic<uint32_t> m_closing{ 0u };
+
+    /// Counts the calling Close()/Create() in m_closing for its lifetime.
+    struct Closing {
+        std::atomic<uint32_t>& count;
+        explicit Closing(std::atomic<uint32_t>& c) : count(c) { count.fetch_add(1u, std::memory_order_acq_rel); }
+        ~Closing() { count.fetch_sub(1u, std::memory_order_acq_rel); }
+        Closing(const Closing&) = delete;
+        Closing& operator=(const Closing&) = delete;
+    };
 
     // Lock order: m_recvMutex, then m_sendMutex (Receive() may send ACKs)
     mutable std::mutex m_sendMutex;

@@ -19,6 +19,7 @@ Versions correspond to git tags. Changes are from the perspective of library use
 - **`RetryMonitor::SetRetryOnSendFailure()`:** a retry whose send fails uses up that attempt and waits for the next timeout instead of abandoning the message, so a short outage (a TCP reconnect, a full buffer) doesn't lose a RELIABLE message while retries remain. Off by default; `LinkNode::SetReconnect()` turns it on. A failed first send still fails at once.
 - **`DMQ_TRANSPORT_MONITOR_BATCH_SIZE`** (16): expired messages `TransportMonitor::Process()` handles per pass; it reused `DMQ_MAX_TIMER_EXPIRED`. **`DMQ_THREAD_MONITOR_PERIOD_MS`** (2000) and **`DMQ_THREAD_MONITOR_QUEUE_SIZE`** (10): `ThreadMonitor`'s publish period and queue size, which were fixed values. **`DMQ_CRC16_NO_TABLE`:** the framed-stream CRC-16 by loop instead of a 512-byte table.
 - **`NetworkContext::Ok()` and `GetError()`:** whether `WSAStartup()` succeeded (always true where there is nothing to start).
+- **`DMQ_RPMSG_SEND_TIMEOUT_MS`** (100): how long `LinuxRpmsgTransport::Send()` waits for room in the RPMsg endpoint before it fails; it blocked with no limit. **`Stm32HsemSignal::GetNotifyFailCount()`:** doorbells that couldn't be rung because the semaphore was taken (the peer still polls).
 
 ### Changed
 - **DataBus: misuse that used to be silent now faults or fails.**
@@ -47,7 +48,16 @@ Versions correspond to git tags. Changes are from the perspective of library use
 - **`TransportMonitor` and `RetryMonitor` match a pending message by sequence number alone**, as an ACK carries no remote ID: a second message with a sequence number still pending is rejected (`SEQ_COLLISION`) whatever its remote ID. With a composite key, an ACK could remove the wrong message, or none.
 - **`crc16.h`:** `Crc16CalcBlock()` takes a `size_t` length. The always-defined `USE_CRC_TABLE` macro is gone (use `DMQ_CRC16_NO_TABLE` for the loop).
 
+- **RPMsg transports send ACKs by default.** `OpenAmpRpmsgTransport` and `LinuxRpmsgTransport` start with themselves as the send transport, like the other transports, so a `RELIABLE` message over RPMsg is acknowledged without a `SetSendTransport()` call; before, every such message timed out unless the application set it. A link with no `TransportMonitor` on the other end keeps `SetSendTransport(nullptr)`, as the H755 AMP sample does. `LinuxRpmsgTransport` opens the endpoint non-blocking and waits with `poll()` in slices, so `Close()` ends a `Send()` or `Receive()` promptly.
+
 ### Fixed
+- **Shared memory and RPMsg transports: fixes from the review of `port/transport/`** ([#40](https://github.com/DelegateMQ/DelegateMQ/issues/40)).
+  - `LinuxShmTransport` and `Win32ShmTransport`: a second side A, or a side A built with another layout, reset the ring a live side A was using; it is refused while the owner is alive (its process ID is in the ring's header, written before the magic). A side B finds no live side A and fails instead of waiting on a dead one. `Win32ShmTransport` clears the owner on `Close()`.
+  - `LinuxShmTransport` and `Win32ShmTransport`: a wait that failed (not a timeout) returned at once on every call, so a receive loop spun with nothing reported; it is reported once per run (`TRANSPORT_ERR_RECV_FAILED`) and the timeout slept out.
+  - `Stm32HsemSignal`: `WaitForData()` before `Start()` faults instead of waiting on a semaphore never created; a doorbell lost to a taken semaphore is counted.
+  - `OpenAmpRpmsgTransport`: a send that went out short (`rpmsg_send()` returning fewer bytes) counted as sent.
+  - `LinuxRpmsgTransport`: a service name too long for the kernel's field was cut short silently; it is refused. A read or `poll()` error other than a hang-up closed the endpoint without a report, or spun; it is reported once and the timeout slept out, with the endpoint kept open. `ECONNRESET` and `ENOTCONN` count as a hang-up. `Close()` during `Create()` no longer leaves an endpoint open, and errors are logged after the locks are released.
+  - Unit tests: a short OpenAMP send, the ACK default, `Close()` with a stalled Linux peer, a second or mismatched side A on both platforms.
 - **Utilities: fixes from the review of `extras/util/`** ([#35](https://github.com/DelegateMQ/DelegateMQ/issues/35)).
   - `Timer::ProcessTimers()` reads the time once per call, so it returns even when callbacks run longer than their timers' periods; it could loop forever. A periodic timer serviced exactly one period late no longer fires twice. `TIMER/BATCH_CAP` counts only due timers, and its log is rate-limited.
   - `OneShotTimer`: the expiry no longer waits for a running callback, so it doesn't hold up `ProcessTimers()`, or deadlock when the callback restarts and destroys its timer. An expiry the thread rejects stops the timer; `IsRunning()` stayed true. A tick collected just before a restart no longer counts for the new `Start()` (if the thread rejected it, it disarmed the restarted timer).

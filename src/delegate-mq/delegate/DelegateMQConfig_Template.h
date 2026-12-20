@@ -355,6 +355,10 @@
 #define DMQ_RPMSG_MAX_PAYLOAD           486
 #define DMQ_RPMSG_RX_SLOTS              16
 #define DMQ_RPMSG_RECV_TIMEOUT_MS       100
+/// LinuxRpmsgTransport::Send(): the most it waits for room when the vring to
+/// the MCU is full (the MCU isn't reading); then it fails with
+/// RPMSG_ERR_SEND_FAILED instead of blocking Close() and the sender for good.
+#define DMQ_RPMSG_SEND_TIMEOUT_MS       100
 
 // CAN / ISO-TP transport (IsoTpTransport)
 #define DMQ_CAN_MAX_PAYLOAD             512

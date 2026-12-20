@@ -189,19 +189,38 @@ void ShmOs_WrongLayout_Rejected()
     std::cout << "ShmOs_WrongLayout_Rejected() complete!" << std::endl;
 }
 
-#if defined(__linux__)
-// While side A's process is alive, a second side A can't take the link over
+// While side A's process is alive, a second side A can't take the link over,
+// whatever layout it was built with (Windows checked neither; Linux only a
+// side A of the same layout)
 void ShmOs_SecondSideA_Rejected()
 {
-    OsShm a, a2;
+#if defined(_WIN32)
+    using Wrong = Win32ShmTransport<8, 128>;
+#else
+    using Wrong = LinuxShmTransport<8, 128>;
+#endif
+    OsShm a, a2, b;
     DMQ_ASSERT_TRUE(a.Create(LinkName(), OsShm::Side::A) == 0);
+    DMQ_ASSERT_TRUE(b.Create(LinkName(), OsShm::Side::B) == 0);
+    b.SetSendTransport(nullptr);
+    DMQ_ASSERT_TRUE(SendU32(a, 1, 31) == 0);
     DMQ_ASSERT_TRUE(a2.Create(LinkName(), OsShm::Side::A) == -1);
-    DMQ_ASSERT_TRUE(a.IsOpen() && ShmNameExists(LinkName()));      // untouched
+    Wrong wrongA;
+    DMQ_ASSERT_TRUE(wrongA.Create(LinkName(), Wrong::Side::A) == -1);
+#if defined(__linux__)
+    DMQ_ASSERT_TRUE(ShmNameExists(LinkName()));
+#endif
+    // Untouched: the message is still there, the pair still connected
+    uint32_t v = 0;
+    DMQ_ASSERT_TRUE(RecvU32(b, v) == 0 && v == 31);
+    DMQ_ASSERT_TRUE(a.IsOpen() && a.IsPeerOpen() && b.IsPeerOpen());
+    b.Close();
     a.Close();
     DMQ_ASSERT_TRUE(a2.Create(LinkName(), OsShm::Side::A) == 0);    // free again
     std::cout << "ShmOs_SecondSideA_Rejected() complete!" << std::endl;
 }
 
+#if defined(__linux__)
 void ShmOs_LastClose_RemovesNames()
 {
     {
@@ -240,8 +259,8 @@ void ShmOsTransportTests()
     ShmOs_Signal_WakesReceiver();
     ShmOs_SideBReopens();
     ShmOs_WrongLayout_Rejected();
-#if defined(__linux__)
     ShmOs_SecondSideA_Rejected();
+#if defined(__linux__)
     ShmOs_LastClose_RemovesNames();
 #endif
     std::cout << "ShmOsTransportTests() complete!" << std::endl;

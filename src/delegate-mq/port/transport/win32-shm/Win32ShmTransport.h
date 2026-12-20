@@ -21,6 +21,10 @@
 ///   (or template arguments); side B's Create() fails on a mismatch.
 /// - Start side A first, and don't restart it while side B runs: side A's
 ///   Create() empties the rings. Side B may close and reopen freely.
+/// - **Liveness:** side A records its process ID in the region. A second side A
+///   fails while the first is alive, instead of resetting its rings, whatever
+///   layout either was built with; side B attaches only while side A's process
+///   is alive.
 /// - `Local\` names are per login session; another session can't open them.
 ///
 /// @code
@@ -49,6 +53,7 @@
 #include <cstdio>
 #include <mutex>
 #include <new>
+#include <thread>
 
 namespace dmq::transport {
 
@@ -69,11 +74,12 @@ public:
     /// @param[in] name Link name shared by both processes (letters, digits, '-', '_').
     /// @param[in] side Side::A creates and initializes the region; Side::B opens it.
     /// @return 0 on success; -1 on failure (side B: side A not up yet, or built
-    /// with another layout; retry).
+    /// with another layout, so retry; side A: another live side A holds the link).
     int Create(const char* name, Side side)
     {
         Close();
         const std::lock_guard<std::mutex> lock(m_osMutex);
+        m_side = side;
         if (!name || !*name)
             return -1;
 
@@ -82,9 +88,12 @@ public:
             return -1;
 
         const DWORD size = static_cast<DWORD>(sizeof(ControlBlock));
+        bool existed = false;
         if (side == Side::A) {
-            // Creates the mapping, or opens the one a running side B still holds
+            // Creates the mapping, or opens one that is still held (a running
+            // side B, or another side A: checked below)
             m_mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, mapName);
+            existed = m_mapping && GetLastError() == ERROR_ALREADY_EXISTS;
         }
         else {
             m_mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, mapName);
@@ -102,6 +111,14 @@ public:
         if (VirtualQuery(view, &info, sizeof(info)) == 0 || info.RegionSize < size)
             return FailLocked();
 
+        // The header's offsets don't depend on the layout: a side A of any
+        // build that is still alive owns the region
+        const ControlBlock* existing = static_cast<const ControlBlock*>(view);
+        const bool liveA = existing->magic.load(std::memory_order_acquire) == ControlBlock::MAGIC &&
+                           IsAlive(existing->ownerA.load(std::memory_order_acquire));
+        if (side == Side::A ? (existed && liveA) : !liveA)
+            return FailLocked();
+
         // Side A constructs the block in the fresh mapping (Create() then Init()s it);
         // side B uses the one side A built
         ControlBlock* block = (side == Side::A) ? new (view) ControlBlock() : static_cast<ControlBlock*>(view);
@@ -117,9 +134,26 @@ public:
             ResetEvent(m_peerEvent);
         }
 
-        if (Base::Create(*block, side, this) != 0)
+        // Side A records its process ID before marking the block initialized
+        m_waitErrLatched = false;
+        if (Base::CreateOwned(*block, side, this, side == Side::A ? static_cast<uint32_t>(GetCurrentProcessId()) : 0u) != 0)
             return FailLocked();
         return 0;
+    }
+
+    /// @brief ShmRingTransport::Receive(), then report a failed wait for data
+    /// (TRANSPORT_ERR_RECV_FAILED, aux = the OS error), once per run of
+    /// failures, after the receive lock is released.
+    int Receive(dmq::ByteReader& is, DmqHeader& header) override
+    {
+        const int rc = Base::Receive(is, header);
+        const uint32_t err = m_waitErr.exchange(0u, std::memory_order_acq_rel);
+        if (err != 0u) {
+            DMQ_LOG_ERR(NAME, "waiting for data failed (error %u): each wait sleeps out its timeout", static_cast<unsigned>(err));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, dmq::transport::TRANSPORT_ERR_RECV_FAILED,
+                             static_cast<int>(err), 0, 0, NAME);
+        }
+        return rc;
     }
 
     /// @brief Close this side and release its handles. Safe to call more than
@@ -135,7 +169,10 @@ public:
 private:
     void CloseLocked()
     {
+        const bool wasOpen = Base::IsOpen();
         Base::Close();
+        if (wasOpen && m_view && m_side == Side::A)
+            static_cast<ControlBlock*>(m_view)->ownerA.store(0, std::memory_order_release);
         if (m_view) { UnmapViewOfFile(m_view); m_view = nullptr; }
         if (m_mapping) { CloseHandle(m_mapping); m_mapping = nullptr; }
         if (m_ownEvent) { CloseHandle(m_ownEvent); m_ownEvent = nullptr; }
@@ -148,6 +185,20 @@ private:
     {
         const int n = snprintf(out, MAX_NAME, "Local\\dmq-shm-%s%s", name, suffix);
         return n > 0 && n < static_cast<int>(MAX_NAME);
+    }
+
+    /// True if process `pid` is running (access denied: it exists, another user's)
+    static bool IsAlive(uint32_t pid)
+    {
+        if (pid == 0u)
+            return false;
+        const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (!h)
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        DWORD code = 0;
+        const BOOL ok = GetExitCodeProcess(h, &code);
+        CloseHandle(h);
+        return ok && code == STILL_ACTIVE;
     }
 
     int FailLocked()
@@ -163,9 +214,33 @@ private:
     {
         const auto ms = timeout.count();
         const DWORD wait = ms <= 0 ? 0 : (ms >= static_cast<long long>(INFINITE) ? INFINITE - 1 : static_cast<DWORD>(ms));
-        return WaitForSingleObject(m_ownEvent, wait) == WAIT_OBJECT_0;
+        const DWORD rc = WaitForSingleObject(m_ownEvent, wait);
+        if (rc == WAIT_FAILED) {
+            WaitFailed(static_cast<uint32_t>(GetLastError()), std::chrono::milliseconds(wait));
+            return false;
+        }
+        m_waitErrLatched = false;
+        return rc == WAIT_OBJECT_0;
     }
 
+    /// The wait itself failed (a broken handle): sleep out the timeout so the
+    /// caller doesn't spin, and leave the error for Receive() to report, once
+    /// per run. Called under the receive lock.
+    void WaitFailed(uint32_t err, std::chrono::milliseconds timeout)
+    {
+        if (!m_waitErrLatched) {
+            m_waitErrLatched = true;
+            m_waitErr.store(err == 0u ? 1u : err, std::memory_order_release);
+        }
+        if (timeout.count() > 0)
+            std::this_thread::sleep_for(timeout);
+    }
+
+    static constexpr const char* NAME = "Win32ShmTransport";
+
+    std::atomic<uint32_t> m_waitErr{ 0u };   // a failed wait's error, for Receive() to report
+    bool m_waitErrLatched = false;           // reported this run of failures (receive lock)
+    Side m_side = Side::A;
     std::mutex m_osMutex;               // Create()/Close(): the handles below
     HANDLE m_mapping = nullptr;
     void* m_view = nullptr;

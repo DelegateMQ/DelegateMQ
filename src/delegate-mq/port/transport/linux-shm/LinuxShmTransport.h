@@ -24,7 +24,8 @@
 /// - **Liveness:** side A records its process ID in the region. Side B attaches
 ///   only while that process is alive, so a region a crashed run left behind
 ///   isn't mistaken for a live peer; and a second side A fails while the first
-///   is alive instead of resetting its rings.
+///   is alive instead of resetting its rings, whatever layout either was built
+///   with.
 /// - Both processes must build with the same DMQ_SHM_SLOT_COUNT / DMQ_SHM_MAX_PAYLOAD
 ///   (or template arguments); side B's Create() fails on a mismatch.
 /// - Start side A first, and don't restart it while side B runs: side A's
@@ -58,6 +59,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace dmq::transport {
@@ -98,7 +100,14 @@ public:
         // Side A sizes a new object (an existing one has the same size: same
         // build). Side B: side A may not have sized it yet.
         struct stat st{};
-        bool sized = fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= size;
+        const bool statOk = fstat(fd, &st) == 0;
+        if (isA && statOk && st.st_size > 0 && HeldByLiveA(fd)) {
+            // Another side A, of this build or another, is using the region:
+            // checked before it is resized or reset
+            close(fd);
+            return FailLocked(false);
+        }
+        bool sized = statOk && static_cast<size_t>(st.st_size) >= size;
         if (isA && !sized)
             sized = ftruncate(fd, static_cast<off_t>(size)) == 0;
         void* view = sized ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
@@ -108,12 +117,7 @@ public:
         m_view = view;
 
         ControlBlock* existing = static_cast<ControlBlock*>(view);
-        if (isA) {
-            // Don't reset a region a live side A is using
-            if (existing->IsCompatible() && IsAlive(existing->ownerA.load(std::memory_order_acquire)))
-                return FailLocked(false);
-        }
-        else {
+        if (!isA) {
             // A region a crashed side A left behind still looks initialized
             if (!existing->IsCompatible() || !IsAlive(existing->ownerA.load(std::memory_order_acquire)))
                 return FailLocked(false);
@@ -139,13 +143,28 @@ public:
             while (sem_trywait(m_peerSem) == 0) {}
         }
 
-        if (Base::Create(*block, side, this) != 0)
+        // Side A records its process ID before marking the block initialized
+        m_waitErrLatched = false;
+        if (Base::CreateOwned(*block, side, this, isA ? static_cast<uint32_t>(getpid()) : 0u) != 0)
             return FailLocked(isA);
-
-        if (isA)
-            block->ownerA.store(static_cast<uint32_t>(getpid()), std::memory_order_release);
         return 0;
     }
+
+    /// @brief ShmRingTransport::Receive(), then report a failed wait for data
+    /// (TRANSPORT_ERR_RECV_FAILED, aux = the OS error), once per run of
+    /// failures, after the receive lock is released.
+    int Receive(dmq::ByteReader& is, DmqHeader& header) override
+    {
+        const int rc = Base::Receive(is, header);
+        const uint32_t err = m_waitErr.exchange(0u, std::memory_order_acq_rel);
+        if (err != 0u) {
+            DMQ_LOG_ERR(NAME, "waiting for data failed (error %u): each wait sleeps out its timeout", static_cast<unsigned>(err));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, dmq::transport::TRANSPORT_ERR_RECV_FAILED,
+                             static_cast<int>(err), 0, 0, NAME);
+        }
+        return rc;
+    }
+
 
     /// @brief Close this side and release its resources. The last side to close
     /// unlinks the names. Safe to call more than once, from any thread.
@@ -176,6 +195,23 @@ private:
     {
         const int n = snprintf(out, MAX_NAME, "/dmq-shm-%s%s", name, suffix);
         return n > 0 && n < static_cast<int>(MAX_NAME);
+    }
+
+    /// True if the object behind `fd` holds a block a live side A initialized.
+    /// Reads only the header, whose offsets don't depend on the layout, from
+    /// the first page (which exists: the object isn't empty).
+    static bool HeldByLiveA(int fd)
+    {
+        const long page = sysconf(_SC_PAGESIZE);
+        const size_t probe = page > 0 ? static_cast<size_t>(page) : 4096u;
+        void* p = mmap(nullptr, probe, PROT_READ, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED)
+            return false;   // the full mapping below reports the failure
+        const ControlBlock* b = static_cast<const ControlBlock*>(p);
+        const bool live = b->magic.load(std::memory_order_acquire) == ControlBlock::MAGIC &&
+                          IsAlive(b->ownerA.load(std::memory_order_acquire));
+        munmap(p, probe);
+        return live;
     }
 
     /// True if process `pid` exists (EPERM: exists, owned by another user)
@@ -262,13 +298,38 @@ private:
 #else
             const int rc = sem_timedwait(m_ownSem, &ts);
 #endif
-            if (rc == 0)
+            if (rc == 0) {
+                m_waitErrLatched = false;
                 return true;
-            if (errno != EINTR)
-                return false;   // ETIMEDOUT
+            }
+            if (errno == ETIMEDOUT) {
+                m_waitErrLatched = false;
+                return false;
+            }
+            if (errno != EINTR) {
+                WaitFailed(static_cast<uint32_t>(errno), std::chrono::milliseconds(ms));
+                return false;
+            }
         }
     }
 
+    /// The wait itself failed (a broken handle): sleep out the timeout so the
+    /// caller doesn't spin, and leave the error for Receive() to report, once
+    /// per run. Called under the receive lock.
+    void WaitFailed(uint32_t err, std::chrono::milliseconds timeout)
+    {
+        if (!m_waitErrLatched) {
+            m_waitErrLatched = true;
+            m_waitErr.store(err == 0u ? 1u : err, std::memory_order_release);
+        }
+        if (timeout.count() > 0)
+            std::this_thread::sleep_for(timeout);
+    }
+
+    static constexpr const char* NAME = "LinuxShmTransport";
+
+    std::atomic<uint32_t> m_waitErr{ 0u };   // a failed wait's errno, for Receive() to report
+    bool m_waitErrLatched = false;           // reported this run of failures (receive lock)
     std::mutex m_osMutex;               // Create()/Close(): the OS resources below
     void* m_view = nullptr;
     sem_t* m_ownSem = SEM_FAILED;       // posted by the peer: data for this side

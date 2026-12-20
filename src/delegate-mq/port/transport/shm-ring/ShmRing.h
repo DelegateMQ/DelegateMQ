@@ -90,20 +90,26 @@ struct ShmControlBlock
     std::atomic<uint32_t> readyB{ 0 };      ///< 1 while side B's transport is open
     std::atomic<uint32_t> ownerA{ 0 };      ///< Set by a platform layer: who holds side A (a process ID on desktop); 0 = unknown
 
+    // The fields above sit at the same offsets whatever SlotCount and
+    // MaxPayload are: a platform layer reads magic and ownerA through its own
+    // ControlBlock type to tell whether a side A of any build holds a region.
+
     Ring aToB;                              ///< Side A -> side B
     Ring bToA;                              ///< Side B -> side A
 
     /// @brief Side A: initialize the block, emptying both rings. Call before side
     /// B attaches (on a dual-core MCU, before releasing the other core). Writes
     /// the magic last, with release ordering, so a side B that sees it sees the rest.
-    void Init() {
+    /// @param owner Who holds side A (ownerA), set before the magic so a side B
+    /// that finds the block initialized also finds its owner.
+    void Init(uint32_t owner = 0) {
         magic.store(0, std::memory_order_relaxed);
         version = VERSION;
         slotCount = static_cast<uint32_t>(SlotCount);
         maxPayload = static_cast<uint32_t>(MaxPayload);
         readyA.store(0, std::memory_order_relaxed);
         readyB.store(0, std::memory_order_relaxed);
-        ownerA.store(0, std::memory_order_relaxed);
+        ownerA.store(owner, std::memory_order_relaxed);
         aToB.Reset();
         bToA.Reset();
         magic.store(MAGIC, std::memory_order_release);
