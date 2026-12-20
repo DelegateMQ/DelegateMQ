@@ -673,10 +673,63 @@ void TestListenErrorKeepsClients()
     client.Close();
     DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);   // drops the client
     const auto t0 = std::chrono::steady_clock::now();
+    const int polls = sim.GetPollCalls();
     DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
     DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 >= 40ms);
+    DMQ_ASSERT_TRUE(sim.GetPollCalls() - polls <= 2);   // slept out, not polled in a loop
     DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
     sim.SetListenError(false);
+    server.Close();
+}
+
+// A failed send leaves a connection dead (shut down) until Receive() closes
+// it. Receive() accepted before closing those, so with every slot dead a new
+// client was rejected, and a frame a dead client had sent was still delivered
+// (and ACKed into the dead socket). Dead slots are now closed first.
+void TestDeadSlotsFreedBeforeAccept()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+    ErrorCapture errors;
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5015) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
+    ArmLwipTcpTransport clients[N];
+    for (size_t i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5015) == 0);
+        (void)server.Receive(in, h);   // accepts it
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == N);
+
+    // Client 0 sends a frame the server hasn't read; then every client goes
+    ByteWriter w;
+    w.write("old", 3);
+    DMQ_ASSERT_TRUE(clients[0].Send(w, DmqHeader(80, 1)) == 0);
+    for (size_t i = 0; i < N; ++i) {
+        clients[i].Close();
+    }
+    // The server's broadcast fails on each: every slot is dead
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(81, 1)) == -1);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 0u);
+
+    // A new client gets a slot, and the dead client's frame isn't delivered
+    ArmLwipTcpTransport newcomer;
+    DMQ_ASSERT_TRUE(newcomer.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5015) == 0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_CLIENT_REJECTED) == 0);
+
+    ByteWriter w2;
+    w2.write("new", 3);
+    DMQ_ASSERT_TRUE(newcomer.Send(w2, DmqHeader(82, 1)) == 0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == 0 && h.GetId() == 82);
+
+    newcomer.Close();
     server.Close();
 }
 
@@ -697,4 +750,5 @@ void McuTcpLwipTests()
     TestSendOnClosedServer();
     TestPollFailureReportedOnce();
     TestListenErrorKeepsClients();
+    TestDeadSlotsFreedBeforeAccept();
 }

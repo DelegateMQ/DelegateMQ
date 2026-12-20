@@ -294,7 +294,7 @@
 /// fails ByteWriter's static_assert. Uncomment with a value that fits.
 // #define DMQ_MAX_MESSAGE_SIZE         65535
 
-/// UDP transports: datagram buffer size (header + payload, keep within the link
+/// UDP transports: datagram buffer size (header + payload, at most 65507; keep within the link
 /// MTU; embedded transports: lwIP, netconn, Zephyr, NetX), the PUB socket's
 /// ACK-poll receive timeout and the SUB socket's receive timeout (how often its
 /// thread can check for exit), for every UDP transport. Keep the PUB timeout

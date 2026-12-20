@@ -31,6 +31,11 @@
 #include <atomic>
 #include <cstring>
 #include <chrono>
+#include <climits>
+
+#if !LWIP_SO_RCVTIMEO
+#error "ArmLwipNetconnUdpTransport needs LWIP_SO_RCVTIMEO 1 in lwipopts.h (receive timeouts)"
+#endif
 
 namespace dmq::transport {
 
@@ -101,8 +106,7 @@ public:
     /// progress); a Receive() already waiting keeps its old timeout.
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        const auto ms = (timeout.count() <= 0) ? 0 : static_cast<int>(timeout.count());
-        m_recvTimeoutMs.store(ms, std::memory_order_relaxed);
+        m_recvTimeoutMs.store(ClampMs(timeout), std::memory_order_relaxed);
     }
 
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
@@ -223,9 +227,19 @@ private:
         // PUB: a short timeout, so polling for ACKs doesn't hang. SUB: a
         // timeout, so the receive thread can check for exit. Receive() applies it.
         const auto t = (type == Type::PUB) ? dmq::UDP_PUB_RECV_TIMEOUT : dmq::UDP_SUB_RECV_TIMEOUT;
-        m_recvTimeoutMs.store(static_cast<int>(t.count()), std::memory_order_relaxed);
+        m_recvTimeoutMs.store(ClampMs(t), std::memory_order_relaxed);
         m_appliedTimeoutMs = -1;
         return 0;
+    }
+
+    /// A timeout as the netconn takes it: 0 (poll once) for 0 or less, at
+    /// most INT_MAX ms. Never negative: -1 marks "not applied yet".
+    static int ClampMs(std::chrono::milliseconds t)
+    {
+        if (t.count() <= 0) {
+            return 0;
+        }
+        return (t.count() > INT_MAX) ? INT_MAX : static_cast<int>(t.count());
     }
 
     /// Caller holds both locks.
@@ -247,16 +261,18 @@ private:
         }
 
         // The timeout SetRecvTimeout() asked for, applied here where no
-        // netconn_recv() can be running. 0: one poll (a non-blocking netconn).
+        // netconn_recv() can be running. 0: one poll, by a per-call flag (not
+        // netconn_set_nonblocking(), which rewrites flags lwIP's thread also
+        // writes).
         const int timeoutMs = m_recvTimeoutMs.load(std::memory_order_relaxed);
         if (timeoutMs != m_appliedTimeoutMs) {
-            netconn_set_nonblocking(m_conn, timeoutMs == 0 ? 1 : 0);
             netconn_set_recvtimeout(m_conn, timeoutMs);
             m_appliedTimeoutMs = timeoutMs;
         }
 
         struct netbuf* buf = nullptr;
-        err_t err = netconn_recv(m_conn, &buf);
+        err_t err = netconn_recv_udp_raw_netbuf_flags(m_conn, &buf,
+                                                      static_cast<u8_t>(timeoutMs == 0 ? NETCONN_DONTBLOCK : 0));
 
         if (err == ERR_TIMEOUT || err == ERR_WOULDBLOCK) return RECEIVE_NO_DATA;
         if (err != ERR_OK || buf == nullptr) return -1;

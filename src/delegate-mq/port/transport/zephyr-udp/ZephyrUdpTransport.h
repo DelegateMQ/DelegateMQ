@@ -61,6 +61,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cerrno>
+#include <climits>
 
 namespace dmq::transport {
 
@@ -278,7 +279,10 @@ private:
 
         // PUB: a short timeout, so polling this socket for ACKs doesn't hang.
         // SUB: a timeout, so the receive thread can check for exit.
-        if (!SetRcvTimeo(m_socket, (type == Type::PUB) ? dmq::UDP_PUB_RECV_TIMEOUT : dmq::UDP_SUB_RECV_TIMEOUT))
+        const auto t = (type == Type::PUB) ? dmq::UDP_PUB_RECV_TIMEOUT : dmq::UDP_SUB_RECV_TIMEOUT;
+        // 0 (or less) polls once, as SetRecvTimeout(0): SO_RCVTIMEO 0 would block
+        m_noWait.store(t.count() <= 0, std::memory_order_relaxed);
+        if (t.count() > 0 && !SetRcvTimeo(m_socket, t))
         {
             why = "SO_RCVTIMEO refused";
             err = errno;
@@ -379,6 +383,9 @@ private:
 
     static bool SetRcvTimeo(int fd, std::chrono::milliseconds ms)
     {
+        if (ms.count() > INT_MAX) {
+            ms = std::chrono::milliseconds(INT_MAX);
+        }
         struct timeval tv{};
         tv.tv_sec = static_cast<long>(ms.count() / 1000);
         tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);

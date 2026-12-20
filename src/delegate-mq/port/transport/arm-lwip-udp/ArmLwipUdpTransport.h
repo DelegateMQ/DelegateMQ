@@ -34,6 +34,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cerrno>
+#include <climits>
 
 // Ensure lwIP is configured correctly
 #if !defined(LWIP_SO_RCVTIMEO) || LWIP_SO_RCVTIMEO == 0
@@ -255,8 +256,11 @@ private:
         }
 
         // PUB: a short timeout, so polling this socket for ACKs doesn't hang.
-        // SUB: a timeout, so the receive thread can check for exit.
-        if (!SetRcvTimeo(m_socket, (type == Type::PUB) ? dmq::UDP_PUB_RECV_TIMEOUT : dmq::UDP_SUB_RECV_TIMEOUT))
+        // SUB: a timeout, so the receive thread can check for exit. 0 (or
+        // less) polls once, as SetRecvTimeout(0): SO_RCVTIMEO 0 would block.
+        const auto t = (type == Type::PUB) ? dmq::UDP_PUB_RECV_TIMEOUT : dmq::UDP_SUB_RECV_TIMEOUT;
+        m_noWait.store(t.count() <= 0, std::memory_order_relaxed);
+        if (t.count() > 0 && !SetRcvTimeo(m_socket, t))
         {
             why = "SO_RCVTIMEO refused";
             err = errno;
@@ -358,6 +362,10 @@ private:
     /// the wrong way, 2 ms became tv_sec 0: no timeout at all).
     static bool SetRcvTimeo(int fd, std::chrono::milliseconds ms)
     {
+        // Capped where an int of milliseconds (or seconds) still holds it
+        if (ms.count() > INT_MAX) {
+            ms = std::chrono::milliseconds(INT_MAX);
+        }
 #if defined(LWIP_SO_SNDRCVTIMEO_NONSTANDARD) && LWIP_SO_SNDRCVTIMEO_NONSTANDARD
         int v = static_cast<int>(ms.count());
         return lwip_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &v, sizeof(v)) == 0;
