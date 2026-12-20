@@ -11,7 +11,7 @@
 /// @details
 /// Transparently segments and reassembles `DmqHeader + payload` messages over
 /// any `ICanBus` driver (Linux SocketCAN, STM32 FDCAN, STM32 bxCAN, ESP32 TWAI,
-/// Zephyr CAN, or in-memory test mocks).
+/// or in-memory test mocks).
 ///
 /// - **Classic CAN (8 B):** Every DMQ message (10 B `DmqHeader` + payload) is
 ///   segmented into First Frame (`FF`) + Consecutive Frames (`CF`) paced by
@@ -27,12 +27,18 @@
 /// - **Receive queue:** a `Send()` waiting for Flow Control reads the bus when
 ///   no `Receive()` is, and can complete incoming messages. They wait in a queue
 ///   of `RxQueueDepth` messages (`DMQ_CAN_RX_QUEUE_DEPTH`, >= 2) for `Receive()`.
-///   `Send()` stops reading while the queue is full; a message that still finds
-///   it full is dropped and reported (`CAN_ERR_RX_QUEUE_FULL`, `GetRxQueueDropCount()`).
+///   Reading goes on while the queue is full, so Flow Control still arrives:
+///   a First Frame is then answered with FC WAIT until `Receive()` frees a slot
+///   (FC CTS), or with FC OVFLW after `maxWaitFrames` WAITs. A Single Frame that
+///   finds the queue full is dropped and reported (`CAN_ERR_RX_QUEUE_FULL`,
+///   `GetRxQueueDropCount()`): ISO-TP has no flow control for it.
+/// - **Errors:** receive and protocol errors go to `dmq::ReportError()` and the
+///   handler set with `SetRecvErrorHandler()`. Frames the bus driver lost
+///   (`ICanBus::TakeFault()`) go to `dmq::ReportError()`. All are reported
+///   after the transport's locks are released.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
-#include "delegate-mq/extras/util/Error.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include "delegate-mq/port/transport/common/TransportAck.h"
@@ -75,7 +81,9 @@ public:
 
     /// @brief Attach an `ICanBus` driver and configure this ISO-TP channel.
     /// @details The caller owns `bus` and must keep it alive until `Close()`.
-    /// @return 0 on success, CAN_ERR_CLOSED on invalid configuration.
+    /// @return 0 on success, CAN_ERR_CLOSED on invalid configuration (a bus
+    /// shorter than 8 bytes, or a `txId`/`rxId` wider than 11 bits, 29 if
+    /// `isExtended`).
     int Create(ICanBus& bus, const IsoTpConfig& cfg)
     {
         Close();
@@ -85,6 +93,11 @@ public:
         const dmq::LockGuard<dmq::Mutex> pollLock(m_rxPollMutex);
         const dmq::LockGuard<dmq::Mutex> stateLock(m_stateMutex);
         const dmq::LockGuard<dmq::Mutex> txBusLock(m_txBusMutex);
+
+        const uint32_t idMax = cfg.isExtended ? 0x1FFFFFFFu : 0x7FFu;
+        if (cfg.txId > idMax || cfg.rxId > idMax) {
+            return CAN_ERR_CLOSED;
+        }
 
         uint8_t busMax = bus.MaxFrameLen();
         if (busMax < CanFrame::CLASSIC_MAX_LEN) {
@@ -104,12 +117,7 @@ public:
             m_useFd = false;
         }
 
-        ResetRxStateLocked();
-        m_cqHead = 0u;
-        m_cqCount = 0u;
-        m_recvSeen = false;
-        m_fcReady = false;
-        m_fcWaiting = false;
+        ResetSessionLocked();
 
 #if defined(DMQ_HAS_SEMAPHORE)
         if (!m_fcSem.has_value()) {
@@ -142,12 +150,7 @@ public:
         const dmq::LockGuard<dmq::Mutex> txBusLock(m_txBusMutex);
 
         m_bus = nullptr;
-        ResetRxStateLocked();
-        m_cqHead = 0u;
-        m_cqCount = 0u;
-        m_recvSeen = false;
-        m_fcReady = false;
-        m_fcWaiting = false;
+        ResetSessionLocked();
     }
 
     /// @brief True if attached to a CAN bus and not closing.
@@ -183,12 +186,15 @@ public:
     }
 
     /// @brief Optional callback for receive/protocol errors (bad frame, seq mismatch,
-    /// N_Cr timeout, overflow, aborted reassembly). Called outside the send and
-    /// receive locks, so it may Send() or Close(); it must not call
-    /// SetRecvErrorHandler() (it runs under the handler's own lock).
+    /// N_Cr timeout, overflow, aborted reassembly, bus error). Called outside the
+    /// send and receive locks, so it may Send() or Close(). An error found while
+    /// the handler itself runs (its Send() pumping the bus) is still reported to
+    /// `dmq::ReportError()` but doesn't call the handler again. The handler must
+    /// not call SetRecvErrorHandler() (asserts).
     void SetRecvErrorHandler(dmq::UnicastDelegate<void(CanError)> handler)
     {
-        const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_handlerMutex);
+        DMQ_ASSERT_TRUE(!m_inHandler);
         m_recvErrorHandler = std::move(handler);
     }
 
@@ -198,6 +204,10 @@ public:
     uint32_t GetRecvErrorCount() const { return m_recvErrors.load(std::memory_order_relaxed); }
     /// Messages dropped because DMQ_CAN_RX_QUEUE_DEPTH completed messages were already waiting
     uint32_t GetRxQueueDropCount() const { return m_rxQueueDrops.load(std::memory_order_relaxed); }
+    /// Frames on our receive ID ignored as ISO 15765-2 asks: a Consecutive Frame
+    /// with no reassembly in progress (the rest of a message already failed),
+    /// or one sent while we held the sender with FC WAIT
+    uint32_t GetRxIgnoredCount() const { return m_rxIgnored.load(std::memory_order_relaxed); }
 
     /// @brief Segment and transmit one DMQ message (DmqHeader + payload) using ISO-TP.
     int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
@@ -226,7 +236,7 @@ public:
         }
         for (size_t i = 0; i < pumpErrCount; ++i)
             ReportRecvError(pumpErrs[i]);
-        ReportRxAborts();
+        ReportDeferred();
         return rc;
     }
 
@@ -376,7 +386,7 @@ public:
     int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
         const int rc = ReceiveImpl(is, header);
-        ReportRxAborts();
+        ReportDeferred();
         return rc;
     }
 
@@ -389,6 +399,7 @@ private:
         ITransportMonitor* monitor = nullptr;
         ITransport* ackTransport = nullptr;
         bool hasError = false;
+        bool busErrFirst = false;
         CanError errCode = CAN_ERR_BAD_FRAME;
 
         {
@@ -405,7 +416,8 @@ private:
 
             // Fast path: deliver a message that completed while Send() was polling for FC
             if (TakeCompletedMessage(deliveredLen)) {
-                // Jump straight to DmqHeader validation below
+                // A slot is free: a sender held with FC WAIT may go on
+                ServiceDeferredFc(bus);
             } else {
                 const uint32_t timeoutMs = m_recvTimeoutMs.load(std::memory_order_relaxed);
                 const auto deadline = (timeoutMs > 0u)
@@ -438,6 +450,7 @@ private:
                         errCode = CAN_ERR_CF_TIMEOUT;
                         break;
                     }
+                    ServiceDeferredFc(bus);
 
                     uint32_t sliceMs = 0u;
                     if (timeoutMs > 0u) {
@@ -466,6 +479,8 @@ private:
                             return CAN_ERR_CLOSED;
                         }
                         rrc = bus->RecvFrame(frame, sliceMs);
+                        busErrFirst = NoteBusResultLocked(rrc);
+                        CollectBusFaultsLocked(bus);
                         if (rrc == 0) {
                             pumped = PumpRxFrame(bus, frame, pumpErr);
                         }
@@ -480,7 +495,15 @@ private:
                     }
                     if (rrc < 0) {
                         leaveRecv();
-                        return CAN_ERR_CLOSED;
+                        if (m_closing.load(std::memory_order_acquire)) {
+                            return CAN_ERR_CLOSED;
+                        }
+                        // A failing bus fails at once every call: wait out the
+                        // slice so a polling caller doesn't spin
+                        SleepAfterBusError(sliceMs);
+                        hasError = true;
+                        errCode = CAN_ERR_BUS;
+                        break;
                     }
 
                     if (!pumped) {
@@ -490,6 +513,7 @@ private:
                     }
 
                     if (TakeCompletedMessage(deliveredLen)) {
+                        ServiceDeferredFc(bus);
                         break;
                     }
 
@@ -500,7 +524,9 @@ private:
                     }
                 }
 
-                leaveRecv();
+                if (errCode != CAN_ERR_BUS) {
+                    leaveRecv();
+                }
             }
 
             if (!hasError) {
@@ -529,12 +555,24 @@ private:
 
         if (hasError) {
             IncRecvError();
-            ReportRecvError(errCode);
+            // A bus error is counted every time, reported once per run of them
+            if (errCode != CAN_ERR_BUS || busErrFirst) {
+                ReportRecvError(errCode);
+            }
             return errCode;
         }
 
-        // Run ACK step outside m_recvMutex so SendAck() -> Send() cannot deadlock
+        // Run ACK step outside m_recvMutex so SendAck() -> Send() cannot deadlock.
+        // While it runs this thread isn't reading the bus: the ACK's own Send()
+        // must read its Flow Control itself rather than wait for a Receive().
+        const bool acking = (ackTransport != nullptr);
+        if (acking) {
+            m_recvInAck.store(true, std::memory_order_release);
+        }
         AckReceived(header, monitor, ackTransport, "IsoTpTransport");
+        if (acking) {
+            m_recvInAck.store(false, std::memory_order_release);
+        }
         return 0;
     }
 
@@ -551,6 +589,8 @@ private:
 
     static constexpr uint32_t POLL_SLICE_MS = 5u;
     static constexpr size_t MAX_SEND_PUMP_ERRORS = 4u;   ///< Receive errors one Send() reports (local scratch)
+    static constexpr size_t MAX_PENDING_ERRORS = 4u;     ///< Errors ServiceDeferredFc() keeps for ReportDeferred() (local scratch)
+    static constexpr size_t MAX_BUS_FAULTS = 4u;         ///< Kinds of bus frame loss kept for ReportDeferred() (merged by kind)
 
     static void InitTxFrame(CanFrame& f, const IsoTpConfig& cfg, bool useFd)
     {
@@ -680,15 +720,17 @@ private:
                 const uint32_t rem = (remMs <= 0) ? 1u : static_cast<uint32_t>(remMs);
                 const uint32_t sliceMs = (rem < POLL_SLICE_MS) ? rem : POLL_SLICE_MS;
 
+                // A sender we hold with FC WAIT may go on once Receive() frees a slot
+                ServiceDeferredFc(bus);
+
+                // Reading goes on with the receive queue full: a First Frame is
+                // then held with FC WAIT (PumpRxFrame()), so our own Flow Control
+                // still gets through. Stopping instead stalled this Send() for the
+                // whole FC timeout when it was Receive()'s own ACK.
                 bool deferToRecv = m_recvActive.load(std::memory_order_acquire);
-                if (!deferToRecv) {
+                if (!deferToRecv && !m_recvInAck.load(std::memory_order_acquire)) {
                     const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-                    if (m_cqCount >= RxQueueDepth) {
-                        // Receive queue full: reading another frame could complete
-                        // a message with nowhere to go. Wait for Receive() to drain
-                        // it (with no Receive() at all this ends in FC timeout).
-                        deferToRecv = true;
-                    } else if (m_recvSeen) {
+                    if (m_recvSeen) {
                         const auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now - m_lastRecvExit).count();
                         // Give an active Receive() loop time to re-enter between calls so
@@ -711,10 +753,16 @@ private:
                     dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
 #endif
                 } else {
-                    // No Receive() thread is polling; pump the bus directly
+                    // No Receive() thread is polling: this Send() reads the bus,
+                    // and does Receive()'s N_Cr check for a reassembly it feeds
+                    if (CheckCfTimeout()) {
+                        IncRecvError();
+                        DeferSendPumpError(CAN_ERR_CF_TIMEOUT);
+                    }
                     CanFrame frame{};
                     int rrc = RECEIVE_NO_DATA;
                     bool pumped = true;
+                    bool busErrFirst = false;
                     CanError pumpErr = static_cast<CanError>(0);
                     {
                         // Read and process under one lock (see Receive())
@@ -723,6 +771,8 @@ private:
                             return CAN_ERR_CLOSED;
                         }
                         rrc = bus->RecvFrame(frame, sliceMs);
+                        busErrFirst = NoteBusResultLocked(rrc);
+                        CollectBusFaultsLocked(bus);
                         if (rrc == 0) {
                             pumped = PumpRxFrame(bus, frame, pumpErr);
                         }
@@ -733,7 +783,16 @@ private:
                             DeferSendPumpError(pumpErr);
                         }
                     } else if (rrc < 0) {
-                        return CAN_ERR_CLOSED;
+                        if (m_closing.load(std::memory_order_acquire)) {
+                            return CAN_ERR_CLOSED;
+                        }
+                        // Counted every time, reported once per run; the Flow
+                        // Control wait goes on to its timeout
+                        IncRecvError();
+                        if (busErrFirst) {
+                            DeferSendPumpError(CAN_ERR_BUS);
+                        }
+                        SleepAfterBusError(sliceMs);
                     }
                 }
             }
@@ -866,21 +925,42 @@ private:
                         outErr = CAN_ERR_BAD_FRAME;
                         return false;
                     }
-                    std::memcpy(m_rxReasmBuf, frame.data + 2u, firstDataLen);
-                    m_rxActive = true;
-                    m_rxExpectedLen = totalLen;
-                    m_rxReceived = firstDataLen;
-                    m_rxNextSeq = 1u;
-                    m_rxBlockCount = 0u;
-                    m_rxLastCfTime = dmq::Clock::now();
-                    sendFc = true;
-                    fcStatus = FC_CTS;
+                    const bool queueFull = (m_cqCount >= RxQueueDepth);
+                    if (queueFull && m_cfg.maxWaitFrames == 0u) {
+                        // No WAIT allowed: refuse the message (the sender gets
+                        // CAN_ERR_OVERFLOW), counted as a queue drop
+                        m_rxQueueDrops.store(m_rxQueueDrops.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                        sendFc = true;
+                        fcStatus = FC_OVFLW;
+                        outErr = CAN_ERR_RX_QUEUE_FULL;
+                    } else {
+                        std::memcpy(m_rxReasmBuf, frame.data + 2u, firstDataLen);
+                        m_rxActive = true;
+                        m_rxExpectedLen = totalLen;
+                        m_rxReceived = firstDataLen;
+                        m_rxNextSeq = 1u;
+                        m_rxBlockCount = 0u;
+                        m_rxLastCfTime = dmq::Clock::now();
+                        sendFc = true;
+                        fcStatus = FC_CTS;
+                        if (queueFull) {
+                            // No slot for the message yet: hold the sender with FC
+                            // WAIT; ServiceDeferredFc() sends CTS once Receive()
+                            // frees one, or WAIT again before the sender's N_Bs
+                            m_rxNeedCts = true;
+                            m_rxWaitsSent = 1u;
+                            m_rxLastWait = m_rxLastCfTime;
+                            fcStatus = FC_WAIT;
+                        }
+                    }
                 }
             } else if (pci == PCI_CF) {
-                if (!m_rxActive) {
-                    // Stray CF without an active FF
-                    outErr = CAN_ERR_SEQ_MISMATCH;
-                    return false;
+                if (!m_rxActive || m_rxNeedCts) {
+                    // ISO 15765-2: a CF with no reassembly in progress (the rest
+                    // of a message that already failed) is ignored, as is one sent
+                    // while we hold the sender with FC WAIT
+                    m_rxIgnored.store(m_rxIgnored.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                    return true;
                 }
 
                 const uint8_t seq = static_cast<uint8_t>(frame.data[0] & 0x0Fu);
@@ -926,6 +1006,8 @@ private:
         }
 
         if (sendFc) {
+            // A failed OVFLW is covered by the error already set: the sender
+            // times out either way
             const bool fcSent = SendFlowControl(bus, cfg, useFd, fcStatus);
             if (fcStatus == FC_OVFLW) {
                 return false;
@@ -948,7 +1030,8 @@ private:
     bool CheckCfTimeout()
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-        if (!m_rxActive) {
+        if (!m_rxActive || m_rxNeedCts) {
+            // Held with FC WAIT: ServiceDeferredFc() times that out
             return false;
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -997,28 +1080,180 @@ private:
             ++m_rxAbortsUnreported;
     }
 
-    /// Report aborts NoteRxAbortLocked() counted. Outside every lock.
-    void ReportRxAborts()
+    /// Report what was kept for after the locks: aborts NoteRxAbortLocked()
+    /// counted, errors ServiceDeferredFc() found, and frames the bus driver lost
+    /// (CollectBusFaultsLocked()). Outside every lock.
+    void ReportDeferred()
     {
-        uint32_t n = 0u;
+        uint32_t aborts = 0u;
+        std::array<CanError, MAX_PENDING_ERRORS> errs{};
+        size_t errCount = 0u;
+        std::array<CanBusFault, MAX_BUS_FAULTS> faults{};
+        std::array<uint32_t, MAX_BUS_FAULTS> logNum{};   // 0 = don't log
+        size_t faultCount = 0u;
         {
             const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
-            n = m_rxAbortsUnreported;
+            aborts = m_rxAbortsUnreported;
             m_rxAbortsUnreported = 0u;
-            if (n > 0u)
-                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+            if (aborts > 0u)
+                m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + aborts, std::memory_order_relaxed);
+            errCount = m_pendingErrCount;
+            for (size_t i = 0; i < errCount; ++i)
+                errs[i] = m_pendingErrs[i];
+            m_pendingErrCount = 0u;
+            faultCount = m_busFaultCount;
+            for (size_t i = 0; i < faultCount; ++i) {
+                faults[i] = m_busFaults[i];
+                // Can repeat while the bus is overloaded: log the first and every 100th
+                ++m_busFaultLogs;
+                if (m_busFaultLogs == 1u || m_busFaultLogs % 100u == 0u)
+                    logNum[i] = m_busFaultLogs;
+            }
+            m_busFaultCount = 0u;
         }
-        if (n > 0u)
-            ReportRecvError(CAN_ERR_RX_ABORTED);
+        if (aborts > 0u)
+            ReportRecvError(CAN_ERR_RX_ABORTED, static_cast<int>(aborts));
+        for (size_t i = 0; i < errCount; ++i)
+            ReportRecvError(errs[i]);
+        for (size_t i = 0; i < faultCount; ++i) {
+            const CanBusFault& f = faults[i];
+            const char* name = (f.name != nullptr) ? f.name : "IsoTpTransport";
+            if (logNum[i] != 0u)
+                DMQ_LOG_WRN("IsoTpTransport", "%s lost %u received frame(s) (error %d, report %u)",
+                            name, static_cast<unsigned>(f.count), f.code, static_cast<unsigned>(logNum[i]));
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, f.code, static_cast<int>(f.count), 0, 0, name);
+        }
+    }
+
+    /// Collect the bus driver's counted frame losses for ReportDeferred(). Caller
+    /// holds m_rxPollMutex, right after RecvFrame() (the driver's one consumer).
+    /// Merged by kind, so the list never fills.
+    void CollectBusFaultsLocked(ICanBus* bus)
+    {
+        CanBusFault f{};
+        // Bounded: a driver that keeps returning true can't hold the lock forever
+        for (size_t n = 0; n < MAX_BUS_FAULTS && bus->TakeFault(f); ++n) {
+            const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
+            size_t i = 0;
+            while (i < m_busFaultCount &&
+                   (m_busFaults[i].code != f.code || m_busFaults[i].name != f.name))
+                ++i;
+            if (i < m_busFaultCount) {
+                m_busFaults[i].count += f.count;
+            } else if (m_busFaultCount < MAX_BUS_FAULTS) {
+                m_busFaults[m_busFaultCount++] = f;
+            } else {
+                m_busFaults[MAX_BUS_FAULTS - 1u].count += f.count;   // still counted
+            }
+        }
+    }
+
+    /// Track RecvFrame() failures (caller holds m_rxPollMutex).
+    /// @return true for the first failure of a run, the one to report.
+    bool NoteBusResultLocked(int rrc)
+    {
+        if (rrc < 0) {
+            const bool first = !m_busErrLatched;
+            m_busErrLatched = true;
+            return first;
+        }
+        m_busErrLatched = false;
+        return false;
+    }
+
+    /// After a failed RecvFrame(): wait out the poll slice (at least 1 ms), so a
+    /// bus that fails at once every call doesn't turn the caller's loop into a spin.
+    void SleepAfterBusError(uint32_t sliceMs) const
+    {
+        const uint32_t ms = (sliceMs == 0u) ? POLL_SLICE_MS : sliceMs;
+        dmq::ThisThread::sleep_for(std::chrono::milliseconds(ms));
+    }
+
+    /// An error found outside Send()/Receive()'s own error path: counted here,
+    /// reported by ReportDeferred(). Caller holds m_stateMutex. Past
+    /// MAX_PENDING_ERRORS the last slot holds the newest (all are counted).
+    void DeferErrorLocked(CanError err)
+    {
+        m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        if (m_pendingErrCount < MAX_PENDING_ERRORS)
+            m_pendingErrs[m_pendingErrCount++] = err;
+        else
+            m_pendingErrs[MAX_PENDING_ERRORS - 1u] = err;
+    }
+
+    /// A First Frame held with FC WAIT (the receive queue was full): send CTS
+    /// once Receive() has freed a slot, or WAIT again before the sender's N_Bs
+    /// (half of our own fcTimeoutMs) runs out. After maxWaitFrames WAITs, give
+    /// up with FC OVFLW: the sender gets CAN_ERR_OVERFLOW, we count a queue drop
+    /// and report CAN_ERR_RX_QUEUE_FULL. Called with no lock held.
+    void ServiceDeferredFc(ICanBus* bus)
+    {
+        uint8_t fs = FC_CTS;
+        IsoTpConfig cfg{};
+        bool useFd = false;
+        {
+            const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
+            if (!m_rxActive || !m_rxNeedCts) {
+                return;
+            }
+            cfg = m_cfg;
+            useFd = m_useFd;
+            const auto now = dmq::Clock::now();
+            if (m_cqCount < RxQueueDepth) {
+                m_rxNeedCts = false;
+                m_rxLastCfTime = now;   // N_Cr runs from the CTS
+                fs = FC_CTS;
+            } else {
+                const auto sinceWait = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - m_rxLastWait).count();
+                if (sinceWait < static_cast<int64_t>(m_cfg.fcTimeoutMs / 2u)) {
+                    return;
+                }
+                if (m_rxWaitsSent >= m_cfg.maxWaitFrames) {
+                    ResetRxStateLocked();
+                    m_rxQueueDrops.store(m_rxQueueDrops.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                    DeferErrorLocked(CAN_ERR_RX_QUEUE_FULL);
+                    fs = FC_OVFLW;
+                } else {
+                    ++m_rxWaitsSent;
+                    m_rxLastWait = now;
+                    fs = FC_WAIT;
+                }
+            }
+        }
+        if (!SendFlowControl(bus, cfg, useFd, fs) && fs != FC_OVFLW) {
+            // The sender waits for this FC and will time out: end the reassembly
+            const dmq::LockGuard<dmq::Mutex> lock(m_stateMutex);
+            ResetRxStateLocked();
+            DeferErrorLocked(CAN_ERR_SEND_FAILED);
+        }
     }
 
     void ResetRxStateLocked()
     {
         m_rxActive = false;
+        m_rxNeedCts = false;
+        m_rxWaitsSent = 0u;
         m_rxExpectedLen = 0u;
         m_rxReceived = 0u;
         m_rxNextSeq = 1u;
         m_rxBlockCount = 0u;
+    }
+
+    /// Create() and Close(): forget everything about the previous session,
+    /// including what it hadn't reported yet. Caller holds every lock.
+    void ResetSessionLocked()
+    {
+        ResetRxStateLocked();
+        m_cqHead = 0u;
+        m_cqCount = 0u;
+        m_recvSeen = false;
+        m_fcReady = false;
+        m_fcWaiting = false;
+        m_rxAbortsUnreported = 0u;
+        m_pendingErrCount = 0u;
+        m_busFaultCount = 0u;
+        m_busErrLatched = false;
     }
 
     void IncSendError()
@@ -1033,11 +1268,19 @@ private:
         m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
     }
 
-    void ReportRecvError(CanError err)
+    /// Outside every lock but the handler's. A handler that Send()s can find
+    /// another error while it runs (Send() pumps the bus): that one reaches
+    /// dmq::ReportError() but not the handler again (m_handlerMutex is recursive).
+    void ReportRecvError(CanError err, int aux = 0)
     {
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), 0, 0, 0, "IsoTpTransport");
-        const dmq::LockGuard<dmq::Mutex> lock(m_handlerMutex);
-        if (m_recvErrorHandler) {
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), aux, 0, 0, "IsoTpTransport");
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_handlerMutex);
+        if (m_recvErrorHandler && !m_inHandler) {
+            struct InHandler {
+                bool& flag;
+                explicit InHandler(bool& f) : flag(f) { flag = true; }
+                ~InHandler() { flag = false; }
+            } inHandler{ m_inHandler };
             m_recvErrorHandler(err);
         }
     }
@@ -1049,6 +1292,9 @@ private:
 
     // RX reassembly state (guarded by m_stateMutex)
     bool           m_rxActive = false;
+    bool           m_rxNeedCts = false;   ///< First Frame held with FC WAIT: queue was full
+    uint8_t        m_rxWaitsSent = 0u;    ///< FC WAITs sent for the held First Frame
+    dmq::TimePoint m_rxLastWait{};
     size_t         m_rxExpectedLen = 0u;
     size_t         m_rxReceived = 0u;
     uint8_t        m_rxNextSeq = 1u;
@@ -1080,12 +1326,20 @@ private:
     std::atomic<uint32_t> m_recvTimeoutMs{ static_cast<uint32_t>(dmq::CAN_RECV_TIMEOUT.count()) };
     std::atomic<bool>     m_closing{ false };
     std::atomic<bool>     m_recvActive{ false };
+    std::atomic<bool>     m_recvInAck{ false };   ///< Receive() is sending its ACK: it isn't reading the bus
     std::atomic<uint32_t> m_txFrames{ 0u };
     std::atomic<uint32_t> m_rxFrames{ 0u };
     std::atomic<uint32_t> m_sendErrors{ 0u };
     std::atomic<uint32_t> m_recvErrors{ 0u };
     std::atomic<uint32_t> m_rxQueueDrops{ 0u };   ///< Written under m_stateMutex only
+    std::atomic<uint32_t> m_rxIgnored{ 0u };      ///< Written under m_stateMutex only
     uint32_t m_rxAbortsUnreported = 0u;           ///< NoteRxAbortLocked() (guarded by m_stateMutex)
+    std::array<CanError, MAX_PENDING_ERRORS> m_pendingErrs{};    ///< DeferErrorLocked() (guarded by m_stateMutex)
+    size_t m_pendingErrCount = 0u;                               ///< (guarded by m_stateMutex)
+    std::array<CanBusFault, MAX_BUS_FAULTS> m_busFaults{};       ///< CollectBusFaultsLocked() (guarded by m_stateMutex)
+    size_t m_busFaultCount = 0u;                                 ///< (guarded by m_stateMutex)
+    uint32_t m_busFaultLogs = 0u;                                ///< Bus losses reported, for the log's rate limit (guarded by m_stateMutex)
+    bool m_busErrLatched = false;   ///< Last RecvFrame() failed: report the next failure only after a success (guarded by m_rxPollMutex)
 
     // Lock order DAG: m_sendMutex / m_recvMutex -> m_rxPollMutex -> m_stateMutex -> m_txBusMutex
     dmq::Mutex         m_sendMutex;
@@ -1093,7 +1347,8 @@ private:
     dmq::Mutex         m_rxPollMutex;
     mutable dmq::Mutex m_stateMutex;
     dmq::Mutex         m_txBusMutex;
-    dmq::Mutex         m_handlerMutex;
+    dmq::RecursiveMutex m_handlerMutex;   ///< Held while the error handler runs; recursive so it may Send()
+    bool               m_inHandler = false;   ///< The error handler is running (guarded by m_handlerMutex)
 
     uint8_t m_txMsgBuf[MAX_FRAME_SIZE]{};     ///< Outbound DmqHeader + payload (guarded by m_sendMutex)
     std::array<CanError, MAX_SEND_PUMP_ERRORS> m_sendPumpErrs{};  ///< Deferred by Send() (guarded by m_sendMutex)

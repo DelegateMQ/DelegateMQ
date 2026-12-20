@@ -364,12 +364,15 @@
 #define DMQ_CAN_BLOCK_SIZE              8
 #define DMQ_CAN_STMIN_MS                0
 /// Completed messages IsoTpTransport holds for Receive() (>= 2). Each slot
-/// is DMQ_CAN_MAX_PAYLOAD + 10 bytes. A message that finds it full is
-/// dropped and reported (CAN_ERR_RX_QUEUE_FULL).
+/// is DMQ_CAN_MAX_PAYLOAD + 10 bytes. While it is full, a new multi-frame
+/// message is held with Flow Control WAIT; a Single Frame is dropped and
+/// reported (CAN_ERR_RX_QUEUE_FULL).
 #define DMQ_CAN_RX_QUEUE_DEPTH          2
-/// ISO-TP N_WFTmax: Flow Control WAIT frames a Send() accepts in a row (0..255).
+/// ISO-TP N_WFTmax: Flow Control WAIT frames a Send() accepts in a row, and
+/// sends while its receive queue is full before refusing with OVFLW (0..255).
 #define DMQ_CAN_MAX_WAIT_FRAMES         10
-/// How long a CAN adapter's SendFrame() waits for a free TX mailbox (ms).
+/// How long a CAN adapter's SendFrame() waits for a free TX mailbox or
+/// queue slot (ms).
 #define DMQ_CAN_TX_TIMEOUT_MS           20
 /// RX frames buffered per STM32 CAN adapter and per CanLoopbackDemux
 /// endpoint (power of 2). A full ring drops the frame and counts it.
