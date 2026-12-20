@@ -6,11 +6,15 @@
 ///
 /// Covers: the wire format byte for byte; decoding one byte at a time and in
 /// blocks; resync after noise, a stray 0xAA before a marker, a bad CRC, a bad
-/// header and an oversized length; zero-length frames (ACKs); a frame cut short
-/// (TRUNCATED, then the next frame is read); RECEIVE_NO_DATA on an idle line;
-/// ACKs clearing a TransportMonitor; the error handler and counters; a remote
+/// header and an oversized length; a frame found inside a dropped one (the
+/// rescan); a marker split across two reads; an endless 0xAA; zero-length
+/// frames (ACKs); a frame cut short (TRUNCATED, then the next frame is read);
+/// RECEIVE_NO_DATA on an idle line; ACKs clearing a TransportMonitor; the error
+/// handler and counters, and its own failure not re-entering it; a remote
 /// delegate call end to end; IsrByteStream's wake-up, timeout and overflow
-/// count; and two threads sending at once without interleaving frames.
+/// count, reported by Receive(); RS-485 echo dropped on the read side and a
+/// missing echo reported; SPI filler bytes kept inside a frame; and two
+/// threads sending at once without interleaving frames.
 ///
 /// @see https://github.com/DelegateMQ/DelegateMQ
 
@@ -182,6 +186,56 @@ std::vector<uint8_t> HandFrame(DelegateRemoteId id, uint16_t seq, const std::vec
     return frame;
 }
 
+/// Feed one byte, then the bytes a dropped frame left to search (the decoder's
+/// contract), calling on(status) for each status
+template <typename Dec, typename On>
+void Feed(Dec& dec, uint8_t b, On on)
+{
+    on(dec.Put(b));
+    while (dec.Pending())
+        on(dec.Resume());
+}
+
+/// dmq::ReportError() events, for tests that check what reached the global handler
+class GlobalErrors
+{
+public:
+    GlobalErrors() : m_prev(dmq::GetErrorHandler())
+    {
+        Clear();
+        dmq::SetErrorHandler(&Handler);
+    }
+    ~GlobalErrors() { dmq::SetErrorHandler(m_prev); }
+
+    void Clear()
+    {
+        std::lock_guard<std::mutex> lock(Mutex());
+        Events().clear();
+    }
+
+    /// Events with this source and code
+    std::vector<ErrorEvent> Find(ErrorSource source, int code)
+    {
+        std::lock_guard<std::mutex> lock(Mutex());
+        std::vector<ErrorEvent> out;
+        for (const auto& e : Events())
+            if (e.source == source && e.code == code)
+                out.push_back(e);
+        return out;
+    }
+
+private:
+    static std::mutex& Mutex() { static std::mutex m; return m; }
+    static std::vector<ErrorEvent>& Events() { static std::vector<ErrorEvent> e; return e; }
+    static void Handler(const ErrorEvent& e)
+    {
+        std::lock_guard<std::mutex> lock(Mutex());
+        Events().push_back(e);
+    }
+
+    ErrorHandler m_prev;
+};
+
 // --------------------------------------------------------------------------
 // FrameCodec
 // --------------------------------------------------------------------------
@@ -228,26 +282,133 @@ void Codec_ResyncAndErrors()
     int frames = 0, crc = 0, header = 0, large = 0;
     std::vector<uint16_t> seqs;
     for (uint8_t b : stream) {
-        switch (dec.Put(b)) {
-        case FrameStatus::FRAME:
-            frames++;
-            seqs.push_back(dec.Header().GetSeqNum());
-            if (dec.Header().GetSeqNum() == 1) {
-                DMQ_ASSERT_TRUE(dec.PayloadSize() == 3 && dec.Payload()[2] == 3);
+        Feed(dec, b, [&](FrameStatus status) {
+            switch (status) {
+            case FrameStatus::FRAME:
+                frames++;
+                seqs.push_back(dec.Header().GetSeqNum());
+                if (dec.Header().GetSeqNum() == 1) {
+                    DMQ_ASSERT_TRUE(dec.PayloadSize() == 3 && dec.Payload()[2] == 3);
+                }
+                if (dec.Header().GetSeqNum() == 5) {
+                    DMQ_ASSERT_TRUE(dec.PayloadSize() == 0 && dec.Header().GetId() == dmq::ACK_REMOTE_ID);
+                }
+                break;
+            case FrameStatus::BAD_CRC: crc++; break;
+            case FrameStatus::BAD_HEADER: header++; break;
+            case FrameStatus::TOO_LARGE: large++; break;
+            case FrameStatus::NEED_MORE: break;
             }
-            if (dec.Header().GetSeqNum() == 5) {
-                DMQ_ASSERT_TRUE(dec.PayloadSize() == 0 && dec.Header().GetId() == dmq::ACK_REMOTE_ID);
-            }
-            break;
-        case FrameStatus::BAD_CRC: crc++; break;
-        case FrameStatus::BAD_HEADER: header++; break;
-        case FrameStatus::TOO_LARGE: large++; break;
-        case FrameStatus::NEED_MORE: break;
-        }
+        });
     }
     DMQ_ASSERT_TRUE(frames == 2 && crc == 1 && header == 1 && large == 1);
     DMQ_ASSERT_TRUE(seqs.size() == 2 && seqs[0] == 1 && seqs[1] == 5);
     std::cout << "Codec_ResyncAndErrors() complete!" << std::endl;
+}
+
+/// A header whose length runs past the end of a cut-short frame swallows the
+/// next frame as payload: the CRC fails, and the rescan of the dropped bytes
+/// finds that frame, and one that starts in the dropped bytes and ends in
+/// bytes put afterwards
+void Codec_RescanFindsFrameInsideDropped()
+{
+    FrameDecoder<MAX_PAYLOAD> dec;
+    auto good1 = HandFrame(21, 1, { 0x10, 0x20, 0x30 });            // 15 bytes
+    auto good2 = HandFrame(22, 2, { 0x40, 0x50, 0x60, 0x70 });      // 16 bytes
+    auto cut = HandFrame(20, 9, std::vector<uint8_t>(20, 0x33));
+    // The cut frame's header claims 20 payload bytes + CRC (22 bytes); it got
+    // 3 of them, then good1 (15) and the first 4 bytes of good2 fill the rest
+    std::vector<uint8_t> stream(cut.begin(), cut.begin() + DmqHeader::HEADER_SIZE + 3);
+    stream.insert(stream.end(), good1.begin(), good1.end());
+    stream.insert(stream.end(), good2.begin(), good2.end());
+
+    std::vector<uint16_t> seqs;
+    std::vector<std::vector<uint8_t>> payloads;
+    int crc = 0;
+    for (uint8_t b : stream) {
+        Feed(dec, b, [&](FrameStatus status) {
+            if (status == FrameStatus::FRAME) {
+                seqs.push_back(dec.Header().GetSeqNum());
+                payloads.emplace_back(dec.Payload(), dec.Payload() + dec.PayloadSize());
+            } else if (status == FrameStatus::BAD_CRC) {
+                crc++;
+            } else {
+                DMQ_ASSERT_TRUE(status == FrameStatus::NEED_MORE);
+            }
+        });
+    }
+    DMQ_ASSERT_TRUE(crc == 1);
+    DMQ_ASSERT_TRUE(seqs.size() == 2 && seqs[0] == 1 && seqs[1] == 2);
+    DMQ_ASSERT_TRUE(payloads[0] == std::vector<uint8_t>({ 0x10, 0x20, 0x30 }));
+    DMQ_ASSERT_TRUE(payloads[1] == std::vector<uint8_t>({ 0x40, 0x50, 0x60, 0x70 }));
+    DMQ_ASSERT_TRUE(!dec.InFrame() && !dec.Pending());
+
+    // The same through a transport: Receive() reports the bad CRC once, then
+    // returns both frames
+    Link link;
+    link.b.SetSendTransport(nullptr);
+    link.aToB.Push(stream.data(), stream.size());
+    DmqHeader h;
+    ByteReader is;
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == -1);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == 0 && h.GetSeqNum() == 1 && is.size() == 3);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == 0 && h.GetSeqNum() == 2 && is.size() == 4);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(link.b.GetRecvErrorCount() == 1);
+    std::cout << "Codec_RescanFindsFrameInsideDropped() complete!" << std::endl;
+}
+
+/// A second bad frame found while rescanning the first one's bytes is dropped
+/// in turn (its bytes rejoin the queue ahead of the rest), and the good frame
+/// after it still comes out. A frame cut short by silence (TRUNCATED) is
+/// rescanned too
+void Codec_NestedFailAndTruncatedRescan()
+{
+    // cut: header claiming 30 payload bytes (+ 2 CRC = 32 bytes after it):
+    // 3 junk, a bad-CRC frame (14 bytes), a good frame (15 bytes)
+    auto cut = HandFrame(40, 9, std::vector<uint8_t>(30, 0x33));
+    auto badCrc = HandFrame(41, 1, { 9, 9 });
+    badCrc.back() ^= 0xFF;
+    auto good = HandFrame(42, 2, { 0x10, 0x20, 0x30 });
+    std::vector<uint8_t> stream(cut.begin(), cut.begin() + DmqHeader::HEADER_SIZE);
+    const uint8_t junk[] = { 0x01, 0x02, 0x03 };
+    stream.insert(stream.end(), junk, junk + 3);
+    stream.insert(stream.end(), badCrc.begin(), badCrc.end());
+    stream.insert(stream.end(), good.begin(), good.end());
+    DMQ_ASSERT_TRUE(stream.size() == DmqHeader::HEADER_SIZE + 32);
+    auto after = HandFrame(43, 3, { 0x44 });
+    stream.insert(stream.end(), after.begin(), after.end());
+
+    FrameDecoder<MAX_PAYLOAD> dec;
+    std::vector<uint16_t> seqs;
+    int crc = 0;
+    for (uint8_t b : stream) {
+        Feed(dec, b, [&](FrameStatus status) {
+            if (status == FrameStatus::FRAME)
+                seqs.push_back(dec.Header().GetSeqNum());
+            else if (status == FrameStatus::BAD_CRC)
+                crc++;
+        });
+    }
+    DMQ_ASSERT_TRUE(crc == 2);
+    DMQ_ASSERT_TRUE(seqs.size() == 2 && seqs[0] == 2 && seqs[1] == 3);
+
+    // Truncated: a header claiming 20 bytes, then only a whole good frame, then
+    // silence. Receive() reports TRUNCATED, and the next one finds the frame
+    Link link;
+    link.b.SetSendTransport(nullptr);
+    auto cut2 = HandFrame(44, 9, std::vector<uint8_t>(20, 0x33));
+    link.aToB.Push(cut2.data(), DmqHeader::HEADER_SIZE);
+    link.aToB.Push(good.data(), good.size());
+    std::vector<StreamError> errors;
+    link.b.SetRecvErrorHandler(dmq::MakeDelegate([&](StreamError e) { errors.push_back(e); }));
+    DmqHeader h;
+    ByteReader is;
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == -1);
+    DMQ_ASSERT_TRUE(errors.size() == 1 && errors[0] == StreamError::TRUNCATED);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == 0 && h.GetSeqNum() == 2 && is.size() == 3);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == ITransport::RECEIVE_NO_DATA);
+    std::cout << "Codec_NestedFailAndTruncatedRescan() complete!" << std::endl;
 }
 
 /// Reset() drops a partial frame; the next whole one decodes
@@ -467,6 +628,80 @@ void Transport_EndlessNoise_ReturnsNoData()
     std::cout << "Transport_EndlessNoise_ReturnsNoData() complete!" << std::endl;
 }
 
+/// A line sending 0xAA without end: the decoder stays on "first marker byte
+/// seen", never inside a frame, and Receive() still returns RECEIVE_NO_DATA in
+/// about its receive timeout
+void Transport_EndlessMarkerStart_ReturnsNoData()
+{
+    Link link;
+    link.b.SetSendTransport(nullptr);
+    link.b.SetRecvTimeout(50ms);
+    std::atomic<bool> stop{ false };
+    std::thread noise([&] {
+        uint8_t aa[16];
+        std::memset(aa, 0xAA, sizeof(aa));
+        while (!stop) {
+            link.aToB.Push(aa, sizeof(aa));
+            std::this_thread::sleep_for(1ms);
+        }
+    });
+    DmqHeader h;
+    uint32_t v = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int rc = RecvU32(link.b, h, v);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    stop = true;
+    noise.join();
+    DMQ_ASSERT_TRUE(rc == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(took < 1s);
+    DMQ_ASSERT_TRUE(link.b.GetRecvErrorCount() == 0);
+    std::cout << "Transport_EndlessMarkerStart_ReturnsNoData() complete!" << std::endl;
+}
+
+/// The marker's 0xAA arrives, Receive() times out, then the rest arrives: the
+/// decoder kept the 0xAA, so the next Receive() returns the frame
+void Transport_MarkerSplitAcrossReceives()
+{
+    Link link;
+    link.b.SetSendTransport(nullptr);
+    std::vector<uint8_t> p(4);
+    const uint32_t value = 0xCAFE0001u;
+    std::memcpy(p.data(), &value, 4);
+    auto frame = HandFrame(90, 3, p);
+    link.aToB.Push(frame.data(), 1);                                   // 0xAA only
+    DmqHeader h;
+    uint32_t v = 0;
+    DMQ_ASSERT_TRUE(RecvU32(link.b, h, v) == ITransport::RECEIVE_NO_DATA);
+    link.aToB.Push(frame.data() + 1, frame.size() - 1);                // 0x55 onwards
+    DMQ_ASSERT_TRUE(RecvU32(link.b, h, v) == 0 && h.GetSeqNum() == 3 && v == value);
+    DMQ_ASSERT_TRUE(link.b.GetRecvErrorCount() == 0);
+    std::cout << "Transport_MarkerSplitAcrossReceives() complete!" << std::endl;
+}
+
+/// The error handler sends, and that Send() fails too: the second failure is
+/// counted and reported globally, but doesn't call the handler again (no
+/// recursion, no deadlock on the handler's lock)
+void Transport_ErrorHandlerReentry()
+{
+    GlobalErrors global;
+    Link link;
+    std::atomic<int> calls{ 0 };
+    std::atomic<int> innerSend{ 99 };
+    link.a.SetRecvErrorHandler(dmq::MakeDelegate([&](StreamError e) {
+        DMQ_ASSERT_TRUE(e == StreamError::WRITE_FAILED);
+        calls++;
+        innerSend = SendU32(link.a, 31, 2, 2);   // fails: writes still fail
+    }));
+    link.aEnd.failWrites = true;
+    DMQ_ASSERT_TRUE(SendU32(link.a, 31, 1, 1) == -1);
+    link.aEnd.failWrites = false;
+    DMQ_ASSERT_TRUE(calls == 1);
+    DMQ_ASSERT_TRUE(innerSend == -1);
+    DMQ_ASSERT_TRUE(link.a.GetSendErrorCount() == 2);
+    DMQ_ASSERT_TRUE(global.Find(ErrorSource::TRANSPORT, static_cast<int>(StreamError::WRITE_FAILED)).size() == 2);
+    std::cout << "Transport_ErrorHandlerReentry() complete!" << std::endl;
+}
+
 /// Two threads sending at once: every frame arrives whole (Send() holds the
 /// line for a whole frame), each thread's in its own order
 void Transport_ConcurrentSenders()
@@ -619,6 +854,41 @@ void IsrStream_UnderTransport()
     DMQ_ASSERT_TRUE(end.rx.GetOverflowCount() == 0);
     DMQ_ASSERT_TRUE(t.GetRecvErrorCount() == 0);
     std::cout << "IsrStream_UnderTransport() complete!" << std::endl;
+}
+
+/// Bytes the ring dropped are reported by the transport's Receive(), outside
+/// its locks, once per batch with the count since the last report
+void IsrStream_OverflowReportedByReceive()
+{
+    GlobalErrors global;
+    struct IsrEnd : IByteStream
+    {
+        IsrByteStream<16> rx{ "IsrEnd" };
+        bool Write(const uint8_t*, size_t) override { return true; }
+        int Read(uint8_t* buf, size_t len, dmq::Duration t) override { return rx.Read(buf, len, t); }
+        bool TakeError(StreamFault& fault) override { return rx.TakeError(fault); }
+    } end;
+    TestTransport t(end);
+    t.SetSendTransport(nullptr);
+    t.SetRecvTimeout(10ms);
+
+    for (int i = 0; i < 20; i++)
+        end.rx.PutFromIsr(0x01);   // noise: 4 bytes dropped
+    ByteReader is;
+    DmqHeader h;
+    DMQ_ASSERT_TRUE(t.Receive(is, h) == ITransport::RECEIVE_NO_DATA);
+    auto events = global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_OVERFLOW);
+    DMQ_ASSERT_TRUE(events.size() == 1 && events[0].aux == 4);
+
+    // Nothing new: nothing reported. Three more: reported with 3
+    DMQ_ASSERT_TRUE(t.Receive(is, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_OVERFLOW).size() == 1);
+    for (int i = 0; i < 19; i++)
+        end.rx.PutFromIsr(0x01);
+    DMQ_ASSERT_TRUE(t.Receive(is, h) == ITransport::RECEIVE_NO_DATA);
+    events = global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_OVERFLOW);
+    DMQ_ASSERT_TRUE(events.size() == 2 && events[1].aux == 3);
+    std::cout << "IsrStream_OverflowReportedByReceive() complete!" << std::endl;
 }
 
 // --------------------------------------------------------------------------
@@ -806,6 +1076,117 @@ void Rs485_DirectionFlushEchoAndFailSafe()
     std::cout << "Rs485_DirectionFlushEchoAndFailSafe() complete!" << std::endl;
 }
 
+/// discardLocalEcho set, but the transceiver doesn't echo: once the frame has
+/// been out echoDrainTimeoutMs, Receive() gives up on the echo and reports the
+/// missing bytes; the peer's next frame is then read whole
+void Rs485_EchoMissingReported()
+{
+    GlobalErrors global;
+    Pipe aToB, bToA;
+    PipeEnd rawA(aToB, bToA);   // no echo
+    PipeEnd rawB(bToA, aToB);
+    Rs485Config cfgA{};
+    cfgA.discardLocalEcho = true;
+    cfgA.echoDrainTimeoutMs = 20u;
+    Rs485Transport<MAX_PAYLOAD> a, b;
+    DMQ_ASSERT_TRUE(a.Create(rawA, cfgA) == 0);
+    DMQ_ASSERT_TRUE(b.Create(rawB, Rs485Config{}) == 0);
+    a.SetSendTransport(nullptr);
+    b.SetSendTransport(nullptr);
+    a.SetRecvTimeout(30ms);
+    b.SetRecvTimeout(30ms);
+
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 1, 5001) == 0);
+    const size_t frameBytes = aToB.Written();
+    DmqHeader h;
+    uint32_t v = 0;
+    DMQ_ASSERT_TRUE(RecvU32(b, h, v) == 0 && v == 5001);
+
+    std::this_thread::sleep_for(30ms);
+    DMQ_ASSERT_TRUE(RecvU32(a, h, v) == ITransport::RECEIVE_NO_DATA);   // gives up on the echo
+    auto events = global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING);
+    DMQ_ASSERT_TRUE(events.size() == 1 && events[0].aux == static_cast<int>(frameBytes));
+
+    // The echo count is settled: B's reply isn't eaten as echo
+    DMQ_ASSERT_TRUE(SendU32(b, 51, 2, 5002) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(a, h, v) == 0 && h.GetSeqNum() == 2 && v == 5002);
+    DMQ_ASSERT_TRUE(a.GetRecvErrorCount() == 0);
+
+    // A reply that arrives after echoDrainTimeoutMs, while A's Receive() is
+    // already waiting: the echo is given up on first, so the reply is whole
+    global.Clear();
+    a.SetRecvTimeout(200ms);
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 3, 5003) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(b, h, v) == 0 && v == 5003);
+    std::thread late([&] {
+        std::this_thread::sleep_for(60ms);
+        DMQ_ASSERT_TRUE(SendU32(b, 51, 4, 5004) == 0);
+    });
+    const int lateRc = RecvU32(a, h, v);
+    late.join();
+    DMQ_ASSERT_TRUE(lateRc == 0 && h.GetSeqNum() == 4 && v == 5004);
+    DMQ_ASSERT_TRUE(global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING).size() == 1);
+
+    // A failed frame, then a good one: only the good frame's missing echo is
+    // reported (the failure was reported by Send())
+    global.Clear();
+    a.SetRecvTimeout(30ms);
+    rawA.failWrites = true;
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 5, 5005) == -1);
+    rawA.failWrites = false;
+    const size_t before = aToB.Written();
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 6, 5006) == 0);
+    const size_t goodBytes = aToB.Written() - before;
+    DMQ_ASSERT_TRUE(RecvU32(b, h, v) == 0 && v == 5006);
+    std::this_thread::sleep_for(30ms);
+    DMQ_ASSERT_TRUE(RecvU32(a, h, v) == ITransport::RECEIVE_NO_DATA);
+    events = global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING);
+    DMQ_ASSERT_TRUE(events.size() == 1 && events[0].aux == static_cast<int>(goodBytes));
+
+    // An echoing line: a failed frame (nothing sent, nothing echoed), then a
+    // good one whose echo comes back. Nothing is reported missing, and the
+    // peer's reply is read whole
+    struct EchoEnd : IByteStream
+    {
+        Pipe& tx;
+        Pipe& rx;
+        std::atomic<bool> failWrites{ false };
+        EchoEnd(Pipe& t, Pipe& r) : tx(t), rx(r) {}
+        bool Write(const uint8_t* data, size_t len) override
+        {
+            if (failWrites)
+                return false;
+            tx.Push(data, len);
+            rx.Push(data, len);   // the local echo
+            return true;
+        }
+        int Read(uint8_t* buf, size_t len, dmq::Duration t) override { return rx.Pop(buf, len, t); }
+    };
+    Pipe eToB, bToE;
+    EchoEnd rawE(eToB, bToE);
+    PipeEnd rawF(bToE, eToB);
+    Rs485Transport<MAX_PAYLOAD> e, f;
+    DMQ_ASSERT_TRUE(e.Create(rawE, cfgA) == 0);
+    DMQ_ASSERT_TRUE(f.Create(rawF, Rs485Config{}) == 0);
+    e.SetSendTransport(nullptr);
+    f.SetSendTransport(nullptr);
+    e.SetRecvTimeout(30ms);
+    f.SetRecvTimeout(30ms);
+    global.Clear();
+    rawE.failWrites = true;
+    DMQ_ASSERT_TRUE(SendU32(e, 60, 1, 6001) == -1);
+    rawE.failWrites = false;
+    DMQ_ASSERT_TRUE(SendU32(e, 60, 2, 6002) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(f, h, v) == 0 && h.GetSeqNum() == 2 && v == 6002);
+    std::this_thread::sleep_for(30ms);
+    DMQ_ASSERT_TRUE(RecvU32(e, h, v) == ITransport::RECEIVE_NO_DATA);   // echo dropped, rest given up on
+    DMQ_ASSERT_TRUE(SendU32(f, 61, 3, 6003) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(e, h, v) == 0 && h.GetSeqNum() == 3 && v == 6003);
+    DMQ_ASSERT_TRUE(global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING).empty());
+    DMQ_ASSERT_TRUE(e.GetRecvErrorCount() == 0);
+    std::cout << "Rs485_EchoMissingReported() complete!" << std::endl;
+}
+
 // ---------------------------------------------------------------------------
 // STM32 USB-CDC adapter: single-packet coalescing, USBD_BUSY retries, USBD_FAIL
 // abort, and OnRxFromIsr round-trip.
@@ -824,6 +1205,7 @@ void Stm32UsbCdc_BusyRetryAndRoundTrip()
         int txCalls = 0;
         int okCalls = 0;
         bool hardFail = false;
+        const uint8_t* lastOk = nullptr;   ///< The buffer the "USB" last took (may still be sending)
 
         static uint8_t TxFn(uint8_t* buf, uint16_t len, void* ctx)
         {
@@ -837,6 +1219,7 @@ void Stm32UsbCdc_BusyRetryAndRoundTrip()
                 return Stm32UsbCdcTransport<MAX_PAYLOAD>::STATUS_BUSY;
             }
             ++h->okCalls;
+            h->lastOk = buf;
             if (h->peer) {
                 h->peer->OnRxFromIsr(buf, len);
             }
@@ -873,6 +1256,18 @@ void Stm32UsbCdc_BusyRetryAndRoundTrip()
     hostA.txCalls = 0;
     DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(202, 8)) == -1);
     DMQ_ASSERT_TRUE(hostA.txCalls == 1);
+
+    // The next frame isn't built in the buffer the USB last took (seq 7's,
+    // possibly still going out), also after the failed frame between them
+    const uint8_t* sending = hostA.lastOk;
+    hostA.hardFail = false;
+    DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(203, 9)) == 0);
+    DMQ_ASSERT_TRUE(hostA.lastOk != nullptr && hostA.lastOk != sending);
+    sending = hostA.lastOk;
+    DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(204, 10)) == 0);
+    DMQ_ASSERT_TRUE(hostA.lastOk != sending);
+    for (uint16_t seq = 9; seq <= 10; seq++)
+        DMQ_ASSERT_TRUE(devB.Receive(br, hdr) == 0 && hdr.GetSeqNum() == seq);
 
     devA.Close();
     devB.Close();
@@ -992,6 +1387,30 @@ void Spi_FullDuplexMasterSlaveAndIdleSkipping()
     DMQ_ASSERT_TRUE(brM.size() == sizeof(pat));
     DMQ_ASSERT_TRUE(std::memcmp(brM.data(), pat, sizeof(pat)) == 0);
 
+    // 2b. A payload with a run of filler bytes longer than a poll: the master's
+    // polls inside the frame clock in nothing but 0xFF, and every one is kept
+    {
+        SpiTransportConfig mSmall = mCfg;
+        mSmall.rxPollChunk = 8u;
+        DMQ_ASSERT_TRUE(master.Create(masterLink, mSmall) == 0);
+        master.SetSendTransport(nullptr);
+        master.SetRecvTimeout(100ms);
+        std::vector<uint8_t> ff(40, 0xFFu);
+        ff[39] = 0x42;
+        ByteWriter bwFF;
+        bwFF.write(reinterpret_cast<const char*>(ff.data()), ff.size());
+        DMQ_ASSERT_TRUE(slave.Send(bwFF, DmqHeader(303, 13)) == 0);
+        ByteReader brFF;
+        DmqHeader hFF;
+        DMQ_ASSERT_TRUE(master.Receive(brFF, hFF) == 0);
+        DMQ_ASSERT_TRUE(hFF.GetSeqNum() == 13 && brFF.size() == ff.size());
+        DMQ_ASSERT_TRUE(std::memcmp(brFF.data(), ff.data(), ff.size()) == 0);
+        DMQ_ASSERT_TRUE(master.GetRecvErrorCount() == 0);
+        DMQ_ASSERT_TRUE(master.Create(masterLink, mCfg) == 0);
+        master.SetSendTransport(nullptr);
+        master.SetRecvTimeout(100ms);
+    }
+
 #if defined(DMQ_DATABUS) && defined(DMQ_HAS_THREADING)
     // 3. End-to-end LinkNode + DataBus + ServiceLink RPC over SpiTransport
     {
@@ -1074,17 +1493,24 @@ void FramedStreamTransportTests()
     TransportAck_Helpers();
     Codec_WireFormat();
     Codec_ResyncAndErrors();
+    Codec_RescanFindsFrameInsideDropped();
+    Codec_NestedFailAndTruncatedRescan();
     Codec_ResetDropsPartial();
     Transport_SendReceive_BothDirections();
     Transport_PayloadLimit();
     Transport_ErrorsReported();
     Transport_Ack_TransportMonitor();
     Transport_EndlessNoise_ReturnsNoData();
+    Transport_EndlessMarkerStart_ReturnsNoData();
+    Transport_MarkerSplitAcrossReceives();
+    Transport_ErrorHandlerReentry();
     Transport_ConcurrentSenders();
     Transport_RemoteDelegate_EndToEnd();
     IsrStream_WakeTimeoutOverflow();
     IsrStream_UnderTransport();
+    IsrStream_OverflowReportedByReceive();
     Rs485_DirectionFlushEchoAndFailSafe();
+    Rs485_EchoMissingReported();
     Stm32UsbCdc_BusyRetryAndRoundTrip();
     Spi_FullDuplexMasterSlaveAndIdleSkipping();
     std::cout << "FramedStreamTransportTests() complete!" << std::endl;

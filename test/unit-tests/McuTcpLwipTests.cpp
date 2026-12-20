@@ -10,6 +10,8 @@
 /// - Targeted ACK back only to the sending client (not broadcast)
 /// - Oversized payload rejection, invalid IP rejection, disconnect (-2) cleanup
 /// - Close() interrupting a blocked Receive() promptly
+/// - Send() on a SERVER not created or closed, a connection that failed a
+///   send, poll() failing and a listen socket in error (reported once, no spin)
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/util/Fault.h"
@@ -18,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -27,6 +30,42 @@ using namespace dmq::transport;
 using namespace std::chrono_literals;
 
 namespace {
+
+/// Records dmq::ReportError() events while alive; restores the previous
+/// handler (the test app's own) after.
+class ErrorCapture
+{
+public:
+    ErrorCapture() : m_prev(dmq::GetErrorHandler()) { Clear(); dmq::SetErrorHandler(&OnError); }
+    ~ErrorCapture() { dmq::SetErrorHandler(m_prev); }
+    ErrorCapture(const ErrorCapture&) = delete;
+    ErrorCapture& operator=(const ErrorCapture&) = delete;
+
+    static void Clear()
+    {
+        std::lock_guard<std::mutex> lock(Mtx());
+        Codes().clear();
+    }
+    static size_t Count(int code)
+    {
+        std::lock_guard<std::mutex> lock(Mtx());
+        size_t n = 0;
+        for (int c : Codes())
+            if (c == code) ++n;
+        return n;
+    }
+
+private:
+    static void OnError(const dmq::ErrorEvent& e)
+    {
+        std::lock_guard<std::mutex> lock(Mtx());
+        Codes().push_back(e.code);
+    }
+    static std::mutex& Mtx() { static std::mutex m; return m; }
+    static std::vector<int>& Codes() { static std::vector<int> v; return v; }
+
+    dmq::ErrorHandler m_prev;
+};
 
 struct CountingMonitor : public ITransportMonitor {
     std::atomic<int> removedCount{ 0 };
@@ -446,6 +485,13 @@ void TestSendStalledPeerDropped()
     DMQ_ASSERT_TRUE(elapsed >= dmq::TCP_SEND_TIMEOUT - 100ms);
     DMQ_ASSERT_TRUE(elapsed < dmq::TCP_SEND_TIMEOUT + 1s);
 
+    // The failed connection counts as gone at once, and a second Send()
+    // fails without waiting out the send timeout again
+    DMQ_ASSERT_TRUE(!client.IsConnected());
+    const auto t1 = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(client.Send(w, DmqHeader(61, 2)) == -1);
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t1 < 100ms);
+
     // Receive() sees the shut-down connection and drops it
     ByteReader in;
     DmqHeader h;
@@ -521,6 +567,207 @@ void TestRecvTimeoutRefused()
     server.Close();
 }
 
+// A SERVER that was never created, or was closed, fails Send(); one that is
+// open with no client returns 0 (a broadcast to nobody, documented).
+void TestSendOnClosedServer()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    ArmLwipTcpTransport server;
+    ByteWriter w;
+    w.write("x", 1);
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(70, 1)) == -1);    // never created
+
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5012) == 0);
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(70, 2)) == 0);     // open, no client
+    server.Close();
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(70, 3)) == -1);    // closed
+
+    // A failed ByteWriter fails even with no client to send to
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5012) == 0);
+    ByteWriter bad;
+    bad.setfail();
+    DMQ_ASSERT_TRUE(server.Send(bad, DmqHeader(70, 4)) == -1);
+    server.Close();
+}
+
+// poll() failing fails at once on every call: Receive() reports it once,
+// sleeps out a slice each time (no busy loop), and works again once poll does.
+void TestPollFailureReportedOnce()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+    ErrorCapture errors;
+
+    ArmLwipTcpTransport server;
+    ArmLwipTcpTransport client;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5013) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5013) == 0);
+    server.SetRecvTimeout(50ms);
+    client.SetRecvTimeout(50ms);
+
+    sim.SetPollError(EIO);
+    ByteReader in;
+    DmqHeader h;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5; ++i) {
+        DMQ_ASSERT_TRUE(server.Receive(in, h) == -1);
+        DMQ_ASSERT_TRUE(client.Receive(in, h) == -1);
+    }
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 >= 90ms);   // 10 calls x 10 ms slice
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_RECV_FAILED) == 2u);    // once per transport
+    DMQ_ASSERT_TRUE(client.IsConnected());
+
+    // poll() works again: the server accepts and the message gets through
+    sim.SetPollError(0);
+    ByteWriter w;
+    w.write("hi", 2);
+    DMQ_ASSERT_TRUE(client.Send(w, DmqHeader(71, 1)) == 0);
+    int rc = ITransport::RECEIVE_NO_DATA;
+    for (int i = 0; i < 5 && rc != 0; ++i) {
+        rc = server.Receive(in, h);
+    }
+    DMQ_ASSERT_TRUE(rc == 0 && h.GetId() == 71);
+
+    // A second failure run is reported again
+    sim.SetPollError(EIO);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == -1);
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_RECV_FAILED) == 3u);
+    sim.SetPollError(0);
+
+    client.Close();
+    server.Close();
+}
+
+// A listen socket in error: reported once, the server backs off from it and
+// keeps serving its connected client.
+void TestListenErrorKeepsClients()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+    ErrorCapture errors;
+
+    ArmLwipTcpTransport server;
+    ArmLwipTcpTransport client;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5014) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5014) == 0);
+    server.SetRecvTimeout(50ms);
+    ByteReader in;
+    DmqHeader h;
+    (void)server.Receive(in, h);   // accept
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+
+    sim.SetListenError(true);
+    for (int i = 0; i < 3; ++i) {
+        DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    }
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
+
+    ByteWriter w;
+    w.write("ok", 2);
+    DMQ_ASSERT_TRUE(client.Send(w, DmqHeader(72, 1)) == 0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == 0 && h.GetId() == 72);
+
+    // No clients left: Receive() still waits out its timeout, no spin
+    sim.SetListenError(true);
+    client.Close();
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);   // drops the client
+    const auto t0 = std::chrono::steady_clock::now();
+    const int polls = sim.GetPollCalls();
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 >= 40ms);
+    DMQ_ASSERT_TRUE(sim.GetPollCalls() - polls <= 2);   // slept out, not polled in a loop
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
+    sim.SetListenError(false);
+    server.Close();
+}
+
+// A failed send leaves a connection dead (shut down) until Receive() closes
+// it. Receive() accepted before closing those, so with every slot dead a new
+// client was rejected, and a frame a dead client had sent was still delivered
+// (and ACKed into the dead socket). Dead slots are now closed first.
+void TestDeadSlotsFreedBeforeAccept()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+    ErrorCapture errors;
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5015) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
+    ArmLwipTcpTransport clients[N];
+    for (size_t i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5015) == 0);
+        (void)server.Receive(in, h);   // accepts it
+    }
+    DMQ_ASSERT_TRUE(server.GetClientCount() == N);
+
+    // Client 0 sends a frame the server hasn't read; then every client goes
+    ByteWriter w;
+    w.write("old", 3);
+    DMQ_ASSERT_TRUE(clients[0].Send(w, DmqHeader(80, 1)) == 0);
+    for (size_t i = 0; i < N; ++i) {
+        clients[i].Close();
+    }
+    // The server's broadcast fails on each: every slot is dead
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(81, 1)) == -1);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 0u);
+
+    // A new client gets a slot, and the dead client's frame isn't delivered
+    ArmLwipTcpTransport newcomer;
+    DMQ_ASSERT_TRUE(newcomer.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5015) == 0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_CLIENT_REJECTED) == 0);
+
+    ByteWriter w2;
+    w2.write("new", 3);
+    DMQ_ASSERT_TRUE(newcomer.Send(w2, DmqHeader(82, 1)) == 0);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == 0 && h.GetId() == 82);
+
+    newcomer.Close();
+    server.Close();
+}
+
+// One Receive() that closes every dead slot and finds the listen socket in
+// error reports the error. Reports used to queue in a 4-entry list that the
+// closed slots filled, so the error was latched but never reported.
+void TestReportsKeptWhenSlotsReaped()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+    ErrorCapture errors;
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5016) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
+    ArmLwipTcpTransport clients[N];
+    for (size_t i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5016) == 0);
+        (void)server.Receive(in, h);   // accepts it
+    }
+    for (size_t i = 0; i < N; ++i) {
+        clients[i].Close();
+    }
+    ByteWriter w;
+    w.write("x", 1);
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(83, 1)) == -1);   // every slot dead
+
+    sim.SetListenError(true);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
+    sim.SetListenError(false);
+    server.Close();
+}
+
 } // namespace
 
 void McuTcpLwipTests()
@@ -535,4 +782,9 @@ void McuTcpLwipTests()
     TestSendStalledPeerDropped();
     TestAcceptFailureBacksOff();
     TestRecvTimeoutRefused();
+    TestSendOnClosedServer();
+    TestPollFailureReportedOnce();
+    TestListenErrorKeepsClients();
+    TestDeadSlotsFreedBeforeAccept();
+    TestReportsKeptWhenSlotsReaped();
 }

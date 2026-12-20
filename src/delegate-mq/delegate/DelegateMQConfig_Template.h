@@ -294,7 +294,7 @@
 /// fails ByteWriter's static_assert. Uncomment with a value that fits.
 // #define DMQ_MAX_MESSAGE_SIZE         65535
 
-/// UDP transports: datagram buffer size (header + payload, keep within the link
+/// UDP transports: datagram buffer size (header + payload, at most 65507; keep within the link
 /// MTU; embedded transports: lwIP, netconn, Zephyr, NetX), the PUB socket's
 /// ACK-poll receive timeout and the SUB socket's receive timeout (how often its
 /// thread can check for exit), for every UDP transport. Keep the PUB timeout
@@ -323,6 +323,16 @@
 #define DMQ_TCP_KEEPALIVE_INTERVAL_S    1
 #define DMQ_TCP_KEEPALIVE_COUNT         3
 
+/// NetX transports: datagrams NetX queues on a NetXUdpTransport socket before
+/// it drops new ones (raise for bursts a slow receive thread can't keep up
+/// with; each one holds a packet from the pool); connections NetX queues on a
+/// NetXTcpTransport SERVER's port before it refuses new ones; and how long a
+/// NetXTcpTransport CLIENT's Create() waits to connect (per transport:
+/// SetConnectTimeout()).
+#define DMQ_NETX_UDP_QUEUE_MAX          5
+#define DMQ_NETX_TCP_LISTEN_QUEUE       5
+#define DMQ_NETX_TCP_CONNECT_TIMEOUT_MS 2000
+
 /// Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 /// SerialTransport, any UART/USB-CDC link): RX ring buffer bytes (absorbs
 /// bursts between reads), max payload per frame (both ends must agree),
@@ -335,6 +345,10 @@
 #define DMQ_UART_TX_TIMEOUT_MS          500
 #define DMQ_UART_FRAME_TIMEOUT_MS       100
 #define DMQ_UART_RECV_TIMEOUT_MS        100
+
+/// PC serial port transport (SerialTransport): max payload per frame. Both ends
+/// must agree: a larger frame from the peer is dropped and counted.
+#define DMQ_SERIAL_MAX_PAYLOAD          4096
 
 /// Shared-memory ring transport (ShmRingTransport, two cores or two processes):
 /// slots per direction (a power of 2; a full ring fails Send()), max payload
@@ -368,12 +382,15 @@
 #define DMQ_CAN_BLOCK_SIZE              8
 #define DMQ_CAN_STMIN_MS                0
 /// Completed messages IsoTpTransport holds for Receive() (>= 2). Each slot
-/// is DMQ_CAN_MAX_PAYLOAD + 10 bytes. A message that finds it full is
-/// dropped and reported (CAN_ERR_RX_QUEUE_FULL).
+/// is DMQ_CAN_MAX_PAYLOAD + 10 bytes. While it is full, a new multi-frame
+/// message is held with Flow Control WAIT; a Single Frame is dropped and
+/// reported (CAN_ERR_RX_QUEUE_FULL).
 #define DMQ_CAN_RX_QUEUE_DEPTH          2
-/// ISO-TP N_WFTmax: Flow Control WAIT frames a Send() accepts in a row (0..255).
+/// ISO-TP N_WFTmax: Flow Control WAIT frames a Send() accepts in a row, and
+/// sends while its receive queue is full before refusing with OVFLW (0..255).
 #define DMQ_CAN_MAX_WAIT_FRAMES         10
-/// How long a CAN adapter's SendFrame() waits for a free TX mailbox (ms).
+/// How long a CAN adapter's SendFrame() waits for a free TX mailbox or
+/// queue slot (ms).
 #define DMQ_CAN_TX_TIMEOUT_MS           20
 /// RX frames buffered per STM32 CAN adapter and per CanLoopbackDemux
 /// endpoint (power of 2). A full ring drops the frame and counts it.
