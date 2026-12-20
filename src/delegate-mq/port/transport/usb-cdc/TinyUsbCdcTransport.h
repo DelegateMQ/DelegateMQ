@@ -40,7 +40,14 @@ template <size_t MaxPayload = dmq::UART_MAX_PAYLOAD>
 class TinyUsbCdcTransport : public FramedStreamTransport<MaxPayload>, private IByteStream
 {
 public:
-    TinyUsbCdcTransport() = default;
+    TinyUsbCdcTransport()
+    {
+        this->SetReportName("TinyUsbCdcTransport");
+#if defined(DMQ_HAS_SEMAPHORE)
+        // Here, not in Create(): tud_cdc_rx_cb() may call OnRxCallback() at any time
+        m_rxSem.emplace();
+#endif
+    }
     ~TinyUsbCdcTransport() { Close(); }
 
     TinyUsbCdcTransport(const TinyUsbCdcTransport&) = delete;
@@ -50,20 +57,20 @@ public:
     /// @param itf          TinyUSB CDC interface index (default 0).
     /// @param txTimeoutMs  Max time (ms) `Write()` waits for TX FIFO space.
     /// @param requireConn  If true, `Write()` fails when host DTR is not asserted (`!tud_cdc_n_connected`).
-    /// @return 0 on success.
+    /// @return 0 on success, -1 if `itf` is not below `CFG_TUD_CDC`.
     int Create(uint8_t itf = 0u,
                uint32_t txTimeoutMs = static_cast<uint32_t>(dmq::UART_TX_TIMEOUT.count()),
                bool requireConn = false)
     {
         Close();
+        if (itf >= CFG_TUD_CDC) {
+            return -1;   // TinyUSB indexes its interfaces without a check
+        }
         m_itf = itf;
         m_txTimeoutMs = txTimeoutMs;
         m_requireConn = requireConn;
 #if defined(DMQ_HAS_SEMAPHORE)
-        if (!m_rxSem.has_value()) {
-            m_rxSem.emplace();
-        }
-        while (m_rxSem->Wait(std::chrono::milliseconds(0))) {}
+        while (m_rxSem->Wait(std::chrono::milliseconds(0))) {}   // stale wake-ups
 #endif
         m_open.store(true, std::memory_order_release);
         this->SetStream(this);
@@ -125,12 +132,16 @@ private:
                 const uint32_t wrote = tud_cdc_n_write(m_itf, data + offset, toWrite);
                 offset += wrote;
                 if (offset < len) {
+                    // The return is the bytes queued for the host; none is no failure
                     (void)tud_cdc_n_write_flush(m_itf);
                 }
-                continue;
+                if (wrote > 0u) {
+                    continue;
+                }
+            } else {
+                (void)tud_cdc_n_write_flush(m_itf);
             }
-
-            (void)tud_cdc_n_write_flush(m_itf);
+            // No room, or nothing taken: wait, within the frame's deadline
             if (dmq::Clock::now() >= deadline) {
                 return false;
             }
@@ -177,9 +188,9 @@ private:
             if (now >= deadline) {
                 return 0;
             }
+            // Short steps: without OnRxCallback() nothing else wakes this
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-            const auto step = (rem.count() <= 1) ? std::chrono::milliseconds(1)
-                                                 : std::chrono::milliseconds(rem.count() < 2 ? rem.count() : 2);
+            const auto step = (rem.count() >= 2) ? std::chrono::milliseconds(2) : std::chrono::milliseconds(1);
 #if defined(DMQ_HAS_SEMAPHORE)
             if (m_rxSem.has_value()) {
                 (void)m_rxSem->Wait(step);

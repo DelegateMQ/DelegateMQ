@@ -37,7 +37,7 @@ template <size_t MaxPayload = dmq::UART_MAX_PAYLOAD>
 class Esp32UsbSerialJtagTransport : public FramedStreamTransport<MaxPayload>, private IByteStream
 {
 public:
-    Esp32UsbSerialJtagTransport() = default;
+    Esp32UsbSerialJtagTransport() { this->SetReportName("Esp32UsbSerialJtagTransport"); }
     ~Esp32UsbSerialJtagTransport() { Close(); }
 
     Esp32UsbSerialJtagTransport(const Esp32UsbSerialJtagTransport&) = delete;
@@ -69,7 +69,9 @@ private:
             return 0;
         }
         const uint64_t ticks = (static_cast<uint64_t>(ms) * static_cast<uint64_t>(configTICK_RATE_HZ) + 999u) / 1000u;
-        return (ticks == 0u) ? 1 : static_cast<TickType_t>(ticks);
+        // Below portMAX_DELAY, which would mean "forever"
+        const uint64_t maxTicks = static_cast<uint64_t>(portMAX_DELAY) - 1u;
+        return (ticks == 0u) ? 1 : static_cast<TickType_t>(ticks > maxTicks ? maxTicks : ticks);
     }
 
     bool Write(const uint8_t* data, size_t len) override
@@ -78,12 +80,18 @@ private:
             return false;
         }
         size_t offset = 0u;
-        const TickType_t ticks = MsToTicks(static_cast<int64_t>(m_txTimeoutMs));
+        // One deadline for the whole write, not txTimeoutMs per chunk
+        const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(m_txTimeoutMs);
         while (offset < len) {
             if (!m_open.load(std::memory_order_acquire)) {
                 return false;
             }
-            const int wrote = usb_serial_jtag_write_bytes(data + offset, len - offset, ticks);
+            const auto now = dmq::Clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            const int64_t remMs = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+            const int wrote = usb_serial_jtag_write_bytes(data + offset, len - offset, MsToTicks(remMs));
             if (wrote <= 0) {
                 return false;
             }
@@ -100,7 +108,8 @@ private:
         if (len == 0u) {
             return 0;
         }
-        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
+        // Rounded up: a wait under 1 ms still waits
+        const int64_t ms = std::chrono::ceil<std::chrono::milliseconds>(timeout).count();
         const int n = usb_serial_jtag_read_bytes(buf, static_cast<uint32_t>(len), MsToTicks(ms));
         return (n < 0) ? -1 : n;
     }

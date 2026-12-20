@@ -3,6 +3,7 @@
 
 /// @file FramedStreamTransport.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
 ///
 /// @brief DelegateMQ messages over any byte stream: a UART, USB-CDC, RS-485,
 /// a BLE serial service, a PC serial port. The frame (FrameCodec.h), the
@@ -14,6 +15,9 @@
 /// - Read(): return what has arrived, up to len bytes, waiting at most
 ///   timeout for the first. An interrupt-driven UART can use IsrByteStream
 ///   (IsrByteStream.h) for this: the receive interrupt calls PutFromIsr().
+/// - TakeError() (optional): receive problems Read() counted (dropped bytes,
+///   UART errors). Read() runs under the receive lock, so it doesn't report
+///   them itself: Receive() takes them after unlocking and reports them.
 /// Stm32UartTransport (STM32 HAL) and SerialTransport (libserialport) are
 /// such adapters, about 50 lines each.
 ///
@@ -27,8 +31,10 @@
 /// truncated frame or a failed read returns -1, is counted
 /// (GetRecvErrorCount()) and is reported to SetRecvErrorHandler(), with the
 /// kind. Bytes between frames (line noise, a peer starting up) are skipped,
-/// within the same receive timeout: endless noise still returns
-/// RECEIVE_NO_DATA in time.
+/// within the same receive timeout: endless noise, even endless 0xAA, still
+/// returns RECEIVE_NO_DATA in time. A dropped frame's bytes are searched for the
+/// next marker (FrameCodec.h), so a corrupted length doesn't swallow the frames
+/// behind it.
 ///
 /// **ACKs.** As on the other transports: a received message other than an ACK
 /// is ACKed through the send transport (this one by default), and a received
@@ -74,6 +80,13 @@ public:
     /// @return the number of bytes read; 0 if none arrived in time; negative
     /// if the stream failed or is closed
     virtual int Read(uint8_t* buf, size_t len, dmq::Duration timeout) = 0;
+
+    /// A receive problem counted since the last call (bytes dropped from a full
+    /// ring, UART errors), or false if none. Receive() calls it after each
+    /// Read() loop, outside its locks, and reports what it returns: Read() runs
+    /// under the receive lock, so it must not call dmq::ReportError() or log
+    /// itself. Called from the receiving thread only.
+    virtual bool TakeError(StreamFault& fault) { (void)fault; return false; }
 };
 
 /// Why Receive() dropped a frame or failed, or Send() failed (SetRecvErrorHandler()).
@@ -146,6 +159,7 @@ public:
         StreamError error = StreamError::READ_FAILED;
         ITransportMonitor* monitor = nullptr;
         ITransport* ackTransport = nullptr;
+        IByteStream* stream = nullptr;
         int result;
         {
             const dmq::LockGuard<dmq::Mutex> lock(m_recvLock);
@@ -156,12 +170,15 @@ public:
                 m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             monitor = m_transportMonitor;
             ackTransport = m_sendTransport;
+            stream = m_stream;
         }
 
         // Everything below runs outside the receive lock: the error handler,
         // TransportMonitor::Remove() (it fires OnSendStatus) and the ACK's
         // Send() (which may report an error) can all call back into this
         // transport. `is` views the decoder's buffer, kept until the next Receive().
+        // The stream is the adapter's own (it outlives a SetStream(nullptr)).
+        ReportStreamFaults(stream);
         if (result == -1) {
             ReportError(error);
             return -1;
@@ -170,7 +187,7 @@ public:
             return result;   // RECEIVE_NO_DATA
 
         // ACK step (common/TransportAck.h)
-        AckReceived(header, monitor, ackTransport, "FramedStreamTransport");
+        AckReceived(header, monitor, ackTransport, m_name);
         return 0;
     }
 
@@ -200,11 +217,13 @@ public:
     }
 
     /// Called with each receive or send failure's kind, on the thread that hit
-    /// it, outside the send and receive locks (so it may Send()). It must not
-    /// call SetRecvErrorHandler(): it runs under the handler's own lock.
+    /// it, outside the send and receive locks (so it may Send() or Close()). A
+    /// failure inside the handler (its Send() failing) is counted and goes to
+    /// dmq::ReportError(), but doesn't call the handler again. It must not call
+    /// SetRecvErrorHandler(): it runs under the handler's own lock.
     void SetRecvErrorHandler(dmq::UnicastDelegate<void(StreamError)> handler)
     {
-        const dmq::LockGuard<dmq::Mutex> lock(m_handlerLock);
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_handlerLock);
         m_errorHandler = std::move(handler);
     }
 
@@ -215,6 +234,17 @@ public:
     uint32_t GetSendErrorCount() const { return m_sendErrors.load(); }
 
 protected:
+    /// The name reports and logs carry (`ErrorEvent::name`), normally the
+    /// adapter's class name. A string literal: not copied. Set it in the
+    /// adapter's constructor.
+    void SetReportName(const char* name) { m_name = name; }
+
+    /// Inside a frame: bytes taken from the stream so far started one and it
+    /// isn't finished. For an adapter's Read() (it runs under the receive lock,
+    /// after everything read before was decoded), e.g. to drop idle filler only
+    /// between frames.
+    bool InFrame() const { return m_decoder.InFrame() || m_decoder.Pending(); }
+
     /// Attach the stream (an adapter's Create()) or detach it (nullptr, its
     /// Close()). Waits for a Send() or Receive() in progress, so the old
     /// stream can be closed once this returns.
@@ -237,11 +267,34 @@ private:
     void ReportError(StreamError error)
     {
         // Global error hook runs outside m_handlerLock so it cannot invert locks
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(error), 0, 0, 0, "FramedStreamTransport");
-        // Called under m_handlerLock, not a copy: copying a delegate may allocate
-        const dmq::LockGuard<dmq::Mutex> lock(m_handlerLock);
-        if (m_errorHandler)
-            m_errorHandler(error);
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(error), 0, 0, 0, m_name);
+        // Called under m_handlerLock, not a copy: copying a delegate may allocate.
+        // Recursive, so the handler's own failing Send() comes back here on the
+        // same thread: it is reported above, but the handler isn't re-entered
+        // (another thread waits on the lock instead)
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_handlerLock);
+        if (!m_errorHandler || m_inHandler)
+            return;
+        m_inHandler = true;
+        m_errorHandler(error);
+        m_inHandler = false;
+    }
+
+    // Outside the locks: report what the stream counted inside Read(). Bounded,
+    // in case a stream keeps finding new ones
+    void ReportStreamFaults(IByteStream* stream)
+    {
+        if (stream == nullptr)
+            return;
+        StreamFault fault;
+        for (int i = 0; i < 4 && stream->TakeError(fault); i++) {
+            const char* name = fault.name ? fault.name : m_name;
+            if (fault.what != nullptr) {
+                DMQ_LOG_WRN(name, "%s: %u", fault.what, static_cast<unsigned>(fault.count));
+            }
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, fault.code, static_cast<int>(fault.count), 0, 0, name);
+            fault = StreamFault{};
+        }
     }
 
     // Under m_recvLock. Returns 0, RECEIVE_NO_DATA, or -1 with error set.
@@ -249,47 +302,51 @@ private:
     {
         // One receive timeout for the whole wait for a frame to start, not per
         // byte: a line that never stops sending noise (a floating RX pin,
-        // another protocol) must still return RECEIVE_NO_DATA in time, so the
-        // calling thread can check for exit and Close() isn't blocked
+        // another protocol, endless 0xAA) must still return RECEIVE_NO_DATA in
+        // time, so the calling thread can check for exit and Close() isn't blocked
         const auto syncDeadline = dmq::Clock::now() + std::chrono::milliseconds(m_recvTimeout.load());
         bool readOnce = false;
         for (;;) {
-            if (m_rxPos == m_rxLen) {
-                // Inside a frame (or after its first marker byte) the rest must
-                // follow within the frame timeout; otherwise wait for one to
-                // start, until the receive timeout runs out
-                const bool started = m_decoder.InFrame() || m_decoder.AfterMarkerStart();
-                dmq::Duration wait = std::chrono::milliseconds(m_frameTimeout.load());
-                if (!started) {
-                    const auto now = dmq::Clock::now();
-                    if (readOnce && now >= syncDeadline) {
-                        m_decoder.Reset();
-                        return RECEIVE_NO_DATA;
+            FrameStatus status;
+            if (m_decoder.Pending()) {
+                // A dropped frame's bytes, searched for the next marker first
+                status = m_decoder.Resume();
+            } else {
+                if (m_rxPos == m_rxLen) {
+                    // Inside a frame the rest must follow within the frame
+                    // timeout. Otherwise wait for one to start, until the receive
+                    // timeout runs out: also after a marker's first byte (0xAA),
+                    // which the decoder keeps for the next call, so a marker split
+                    // across two reads still syncs
+                    dmq::Duration wait = std::chrono::milliseconds(m_frameTimeout.load());
+                    if (!m_decoder.InFrame()) {
+                        const auto now = dmq::Clock::now();
+                        if (readOnce && now >= syncDeadline)
+                            return RECEIVE_NO_DATA;
+                        wait = (syncDeadline > now) ? std::chrono::duration_cast<dmq::Duration>(syncDeadline - now)
+                                                    : dmq::Duration::zero();
                     }
-                    wait = (syncDeadline > now) ? std::chrono::duration_cast<dmq::Duration>(syncDeadline - now)
-                                                : dmq::Duration::zero();
-                }
-                const int n = m_stream->Read(m_rx, sizeof(m_rx), wait);
-                readOnce = true;
-                if (n < 0) {
-                    m_decoder.Reset();
-                    error = StreamError::READ_FAILED;
-                    return -1;
-                }
-                if (n == 0) {
-                    const bool truncated = m_decoder.InFrame();
-                    m_decoder.Reset();   // a lone 0xAA is just a stray byte
-                    if (truncated) {
-                        error = StreamError::TRUNCATED;
+                    const int n = m_stream->Read(m_rx, sizeof(m_rx), wait);
+                    readOnce = true;
+                    if (n < 0) {
+                        m_decoder.Reset();
+                        error = StreamError::READ_FAILED;
                         return -1;
                     }
-                    return RECEIVE_NO_DATA;
+                    if (n == 0) {
+                        if (m_decoder.InFrame()) {
+                            m_decoder.Reset();
+                            error = StreamError::TRUNCATED;
+                            return -1;
+                        }
+                        return RECEIVE_NO_DATA;
+                    }
+                    m_rxPos = 0;
+                    m_rxLen = static_cast<size_t>(n);
                 }
-                m_rxPos = 0;
-                m_rxLen = static_cast<size_t>(n);
+                status = m_decoder.Put(m_rx[m_rxPos++]);
             }
 
-            const FrameStatus status = m_decoder.Put(m_rx[m_rxPos++]);
             switch (status) {
             case FrameStatus::NEED_MORE:
                 continue;
@@ -314,8 +371,10 @@ private:
 
     dmq::Mutex m_sendLock;      ///< Send(): one frame on the line at a time
     dmq::Mutex m_recvLock;      ///< Receive(): the decoder and m_rx
-    dmq::Mutex m_handlerLock;   ///< m_errorHandler
+    dmq::RecursiveMutex m_handlerLock;   ///< m_errorHandler, m_inHandler
     dmq::UnicastDelegate<void(StreamError)> m_errorHandler;
+    bool m_inHandler = false;            ///< The handler is running (under m_handlerLock)
+    const char* m_name = "FramedStreamTransport";   ///< SetReportName()
 
     FrameDecoder<MaxPayload> m_decoder;
     uint8_t m_rx[64] = {};      ///< Bytes read but not yet decoded (a fixed scratch buffer)

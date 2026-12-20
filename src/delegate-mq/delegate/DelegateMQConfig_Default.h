@@ -303,6 +303,12 @@
     #define DMQ_UART_RECV_TIMEOUT_MS        100
 #endif
 
+// PC serial port transport (SerialTransport): max payload per frame (both
+// ends must agree; an MCU peer's DMQ_UART_MAX_PAYLOAD must not exceed it).
+#ifndef DMQ_SERIAL_MAX_PAYLOAD
+    #define DMQ_SERIAL_MAX_PAYLOAD          4096
+#endif
+
 // Shared-memory ring transport (ShmRingTransport): slots per direction (a
 // power of 2), max payload bytes per message (both sides must agree), and the
 // most Receive() waits for data when an IShmSignal is set.
