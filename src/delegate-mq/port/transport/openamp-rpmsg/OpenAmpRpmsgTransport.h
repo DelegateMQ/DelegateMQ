@@ -37,9 +37,10 @@
 /// **Reliability.** RPMsg over VirtIO vrings does not drop frames in transit
 /// (the only send failure is TX buffer exhaustion, which `Send()` reports
 /// immediately as `RPMSG_ERR_SEND_FAILED`). Prefer `Reliability::UNRELIABLE`
-/// without `RetryMonitor` to avoid redundant ACK traffic; `m_sendTransport`
-/// defaults to `nullptr` (no ACKs sent). Call `SetSendTransport(this)` and
-/// `SetTransportMonitor(&monitor)` if you explicitly want ACK tracking.
+/// without `RetryMonitor`. A received message is ACKed back over this
+/// transport by default, as on every transport, so a peer that sends
+/// `RELIABLE` gets its ACKs; `SetSendTransport(nullptr)` sends none (then
+/// the peer must not use `RELIABLE`).
 ///
 /// **Setup order:** call `transport.Create(&ept)` **before** `rpmsg_create_ept()`
 /// so the internal RX semaphore is initialized before OpenAMP can invoke
@@ -138,6 +139,8 @@ public:
 
     /// @brief Detach from the OpenAMP endpoint. Safe to call more than once.
     /// Does not call `rpmsg_destroy_ept()`.
+    /// @note Waits for a Receive() in progress on another thread, which can be
+    /// waiting for data for up to the receive timeout.
     void Close()
     {
         const dmq::LockGuard<dmq::Mutex> recvLock(m_recvMutex);
@@ -175,8 +178,9 @@ public:
         m_transportMonitor = tm;
     }
 
-    /// @brief Where ACKs for received messages are sent. Defaults to `nullptr`
-    /// (RPMsg vrings are reliable; pass `this` only if using TransportMonitor).
+    /// @brief Where ACKs for received messages are sent: this transport by
+    /// default; nullptr sends none (the peer then mustn't send `RELIABLE`:
+    /// its messages would time out).
     void SetSendTransport(ITransport* st)
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_recvMutex);
@@ -258,7 +262,9 @@ public:
             ? rpmsg_send(m_ept, m_txBuf, totalLen)
             : rpmsg_trysend(m_ept, m_txBuf, totalLen);
 
-        if (rc < 0) {
+        // OpenAMP returns the bytes sent: anything else (an error, or a short
+        // send) failed
+        if (rc != totalLen) {
             m_sendErrors.store(m_sendErrors.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
             return RPMSG_ERR_SEND_FAILED;
         }
@@ -414,7 +420,7 @@ private:
     }
 
     struct rpmsg_endpoint* m_ept = nullptr;
-    ITransport* m_sendTransport = nullptr;        // default: no ACKs over reliable RPMsg
+    ITransport* m_sendTransport = this;           // ACKs go back over this transport
     ITransportMonitor* m_transportMonitor = nullptr;
     dmq::UnicastDelegate<void(RpmsgError)> m_recvErrorHandler;
 

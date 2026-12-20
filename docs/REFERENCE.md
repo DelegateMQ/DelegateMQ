@@ -128,6 +128,7 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_SERVICE_MAX_PENDING` / `_SERVICES` / `_ROUTES` | `8` / `8` / `4` | Fixed `ServiceLink` table capacities |
 | `DMQ_SHM_SLOT_COUNT` / `_MAX_PAYLOAD` | `16` / `256` | `ShmRingTransport` ring depth and slot payload bytes |
 | `DMQ_RPMSG_MAX_PAYLOAD` / `_RX_SLOTS` | `486` / `16` | `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` max payload (512 - 16 - 10) and MCU RX ring depth |
+| `DMQ_RPMSG_SEND_TIMEOUT_MS` | `100` | How long `LinuxRpmsgTransport::Send()` waits for room in the endpoint before it fails |
 | `DMQ_UART_RX_RING_SIZE` / `_MAX_PAYLOAD` | `1024` / `512` | Framed UART/serial RX ring and max frame payload |
 | `DMQ_RETRY_MONITOR_MAX_RETRIES` / `DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC` | `3` / `2` | Default reliable-delivery retry count and ACK timeout (s) |
 | `DMQ_LOG_LEVEL` / `DMQ_LOG_LINE_SIZE` | `3` (INF) / `128` | Compiled-in log verbosity (0–4) and stack line buffer |

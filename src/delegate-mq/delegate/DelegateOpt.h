@@ -701,6 +701,10 @@ namespace dmq
     inline constexpr size_t RPMSG_MAX_PAYLOAD = DMQ_RPMSG_MAX_PAYLOAD;
     inline constexpr size_t RPMSG_RX_SLOTS = DMQ_RPMSG_RX_SLOTS;
     inline constexpr std::chrono::milliseconds RPMSG_RECV_TIMEOUT{ DMQ_RPMSG_RECV_TIMEOUT_MS };
+    /// @brief LinuxRpmsgTransport::Send()'s wait for room in a full vring.
+    /// Override via DMQ_RPMSG_SEND_TIMEOUT_MS.
+    inline constexpr std::chrono::milliseconds RPMSG_SEND_TIMEOUT{ DMQ_RPMSG_SEND_TIMEOUT_MS };
+    static_assert(DMQ_RPMSG_SEND_TIMEOUT_MS >= 0, "DMQ_RPMSG_SEND_TIMEOUT_MS must not be negative");
     static_assert(DMQ_RPMSG_MAX_PAYLOAD > 0 && DMQ_RPMSG_MAX_PAYLOAD <= 65535,
         "DMQ_RPMSG_MAX_PAYLOAD must be 1 to 65535");
     static_assert(DMQ_RPMSG_RX_SLOTS >= 2 && (DMQ_RPMSG_RX_SLOTS & (DMQ_RPMSG_RX_SLOTS - 1)) == 0,
