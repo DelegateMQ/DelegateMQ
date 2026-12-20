@@ -3,6 +3,7 @@
 
 /// @file IsrByteStream.h
 /// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
 ///
 /// @brief The receive side of an interrupt-driven UART (or USB-CDC, or any
 /// driver that delivers bytes in a callback), for an IByteStream adapter: the
@@ -12,11 +13,12 @@
 /// A single-producer, single-consumer ring: one interrupt (or driver callback)
 /// puts, one thread reads. No locks between them, so PutFromIsr() is safe in an
 /// interrupt. A full ring drops the byte and counts it (GetOverflowCount()):
-/// the frame it belonged to then fails its CRC. The next Read() reports the
-/// drops to the error hook (`TRANSPORT/TRANSPORT_ERR_RX_OVERFLOW`, aux = bytes
-/// since the last report, name = SetName()). Non-zero means
-/// DMQ_UART_RX_RING_SIZE is too small for the bursts, or the receiving thread
-/// doesn't keep up.
+/// the frame it belonged to then fails its CRC. The adapter's
+/// IByteStream::TakeError() hands the drops to FramedStreamTransport through
+/// TakeError() here, which reports them to the error hook once outside its locks
+/// (`TRANSPORT/TRANSPORT_ERR_RX_OVERFLOW`, aux = bytes since the last report,
+/// name = SetName()). Non-zero means DMQ_UART_RX_RING_SIZE is too small for the
+/// bursts, or the receiving thread doesn't keep up.
 ///
 /// Read() sleeps on a dmq::Semaphore, which every RTOS port gives from an
 /// interrupt. Bare metal (DMQ_THREAD_NONE) has none, so Read() polls there
@@ -72,7 +74,6 @@ public:
     /// @return the number of bytes read, 0 if none arrived in time
     int Read(uint8_t* buf, size_t len, dmq::Duration timeout)
     {
-        ReportOverflows();
         if (len == 0)
             return 0;
         // Clock::now() + Duration::max() would overflow: cap "forever" at 1000
@@ -112,33 +113,38 @@ public:
     /// quiet (its interrupt off), e.g. when (re)starting reception.
     void Clear() { m_tail.store(m_head.load()); }
 
+    /// No bytes wait to be read. The reader's thread only.
+    bool IsEmpty() const
+    {
+        return m_tail.load(std::memory_order_relaxed) == m_head.load(std::memory_order_acquire);
+    }
+
     /// Bytes dropped because the ring was full.
     uint32_t GetOverflowCount() const { return m_overflows.load(std::memory_order_relaxed); }
+
+    /// Bytes the interrupt dropped since the last call, as a
+    /// TRANSPORT_ERR_RX_OVERFLOW fault, or false if none. For the adapter's
+    /// IByteStream::TakeError(); the reader's thread only.
+    bool TakeError(StreamFault& fault)
+    {
+        const uint32_t overflows = m_overflows.load(std::memory_order_relaxed);
+        if (overflows == m_overflowsReported)
+            return false;
+        fault.code = TRANSPORT_ERR_RX_OVERFLOW;
+        fault.count = overflows - m_overflowsReported;
+        fault.name = m_name ? m_name : "IsrByteStream";
+        // Logged once: the hook gets every report
+        fault.what = (m_overflowsReported == 0)
+            ? "receive ring full: bytes dropped (DMQ_UART_RX_RING_SIZE too small?)" : nullptr;
+        m_overflowsReported = overflows;
+        return true;
+    }
 
     /// The name its overflow reports carry (`ErrorEvent::name`), normally the
     /// owning transport's. Not copied: a string literal, or one that outlives this.
     void SetName(const char* name) { m_name = name; }
 
 private:
-    // Reader side: report bytes the interrupt dropped since the last call
-    void ReportOverflows()
-    {
-        const uint32_t overflows = m_overflows.load(std::memory_order_relaxed);
-        if (overflows != m_overflowsReported) {
-            const uint32_t delta = overflows - m_overflowsReported;
-            const bool first = (m_overflowsReported == 0);
-            m_overflowsReported = overflows;
-            // Logged once: the hook gets every report
-            if (first) {
-                DMQ_LOG_WRN(m_name ? m_name : "IsrByteStream",
-                            "receive ring full: %u byte(s) dropped (DMQ_UART_RX_RING_SIZE too small?)",
-                            static_cast<unsigned>(delta));
-            }
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_OVERFLOW,
-                             static_cast<int>(delta), 0, 0, m_name ? m_name : "IsrByteStream");
-        }
-    }
-
     void Push(uint8_t b)
     {
         const uint32_t head = m_head.load(std::memory_order_relaxed);

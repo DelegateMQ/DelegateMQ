@@ -33,6 +33,16 @@
 /// Returns `0` (`USBD_OK`), `1` (`USBD_BUSY` — retried up to `txTimeoutMs`),
 /// or `2` (`USBD_FAIL` — aborts immediately). Coalesces each frame into one
 /// USB transfer via `BeginWrite()` / `EndWrite()` for minimal USB packet count.
+///
+/// `CDC_Transmit_FS()` returns `USBD_OK` as soon as the transfer starts; the
+/// USB peripheral reads the buffer afterwards. Frames are therefore built in
+/// two buffers in turn: the next frame goes into the other one, and is handed
+/// over only once `USBD_BUSY` clears, so a buffer is never rewritten while the
+/// USB still sends it. The last frame's buffer stays in use until its transfer
+/// ends: destroy the transport only once the USB is idle (or stopped). With USB
+/// HS DMA on a Cortex-M7 with the D-cache on, the transmit function must clean
+/// the cache over the buffer it is given (or the transport must live in
+/// non-cacheable RAM).
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
@@ -62,7 +72,7 @@ public:
 
     using TransmitFn = uint8_t (*)(uint8_t* buf, uint16_t len, void* ctx);
 
-    Stm32UsbCdcTransport() = default;
+    Stm32UsbCdcTransport() { this->SetReportName("Stm32UsbCdcTransport"); }
     ~Stm32UsbCdcTransport() { Close(); }
 
     Stm32UsbCdcTransport(const Stm32UsbCdcTransport&) = delete;
@@ -115,6 +125,9 @@ public:
 private:
     void BeginWrite() override
     {
+        // Not the buffer the USB last took: it may still be going out. (A
+        // failed frame's buffer is reused: the USB never took it)
+        m_txIndex = static_cast<uint8_t>(m_txSent ^ 1u);
         m_txLen = 0u;
         m_txOverflow = false;
     }
@@ -129,7 +142,7 @@ private:
             return false;
         }
         if (len > 0u) {
-            std::memcpy(m_txBuf + m_txLen, data, len);
+            std::memcpy(m_txBuf[m_txIndex] + m_txLen, data, len);
             m_txLen += len;
         }
         return true;
@@ -149,14 +162,18 @@ private:
         const size_t total = m_txLen;
         m_txLen = 0u;
 
+        uint8_t* const frame = m_txBuf[m_txIndex];
         size_t offset = 0u;
         const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(m_txTimeoutMs);
         while (offset < total) {
             const size_t rem = total - offset;
             const uint16_t chunk = (rem > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(rem);
             for (;;) {
-                const uint8_t rc = m_txFn(m_txBuf + offset, chunk, m_ctx);
+                // USBD_BUSY until the previous transfer (the other buffer, or this
+                // frame's previous chunk) is out
+                const uint8_t rc = m_txFn(frame + offset, chunk, m_ctx);
                 if (rc == STATUS_OK) {
+                    m_txSent = m_txIndex;
                     offset += chunk;
                     break;
                 }
@@ -177,12 +194,17 @@ private:
         return m_rx.Read(buf, len, timeout);
     }
 
+    // Bytes the ring dropped, reported by FramedStreamTransport outside its locks
+    bool TakeError(StreamFault& fault) override { return m_rx.TakeError(fault); }
+
     TransmitFn m_txFn = nullptr;
     void*      m_ctx = nullptr;
     uint32_t   m_txTimeoutMs = static_cast<uint32_t>(dmq::UART_TX_TIMEOUT.count());
     size_t     m_txLen = 0u;
     bool       m_txOverflow = false;
-    uint8_t    m_txBuf[MAX_WIRE_FRAME]{};
+    uint8_t    m_txBuf[2][MAX_WIRE_FRAME]{};   ///< Used in turn (see the file comment)
+    uint8_t    m_txIndex = 0u;                 ///< The buffer of the frame being built
+    uint8_t    m_txSent = 1u;                  ///< The buffer the USB last took (may be sending)
     IsrByteStream<RxRingSize> m_rx{ "Stm32UsbCdcTransport" };
 };
 

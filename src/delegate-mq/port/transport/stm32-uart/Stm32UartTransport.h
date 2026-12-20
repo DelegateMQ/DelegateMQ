@@ -2,6 +2,9 @@
 #define STM32_UART_TRANSPORT_H
 
 /// @file Stm32UartTransport.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief STM32 HAL UART transport for DelegateMQ, on any RTOS port.
 ///
 /// @details
@@ -26,10 +29,17 @@
 ///   receive-to-idle (HAL_UART_RECEPTION_TOIDLE: STM32Cube F4 1.26+, H7 1.10+).
 ///   On a Cortex-M7 with the D-cache on, the transport keeps the DMA buffers
 ///   coherent; the receive buffer must be 32-byte aligned and a multiple of 32
-///   bytes, in RAM the DMA can reach (not DTCM).
+///   bytes, in RAM the DMA can reach (not DTCM). With TX DMA, the DMA reads the
+///   frame where Send() finds it: the header and CRC on the sending task's
+///   stack and the payload in the ByteWriter's buffer, so task stacks and the
+///   heap must be in RAM the DMA can reach too (on an STM32H7, not DTCM for
+///   DMA1/DMA2); otherwise leave hdmatx unlinked and send by interrupt.
+///   Keep the DMA half-transfer interrupt on, and its latency under the time
+///   half the buffer takes to fill: a missed half-transfer event looks the
+///   same as no new data, and a whole buffer of bytes is lost uncounted.
 /// - **Reception never stays off:** if re-arming the receive interrupt fails
 ///   (HAL_BUSY: the interrupt landed while a Transmit call held the HAL's
-///   handle lock), the next Send() or Receive() re-arms it.
+///   handle lock), the next Receive() re-arms it.
 ///
 /// Receive() returns RECEIVE_NO_DATA after DMQ_UART_RECV_TIMEOUT_MS with no
 /// frame (SetRecvTimeout()). Sizes and timeouts: DMQ_UART_* in
@@ -90,8 +100,8 @@ namespace dmq::transport {
 class Stm32UartTransport : public FramedStreamTransport<dmq::UART_MAX_PAYLOAD>, private IByteStream
 {
 public:
-    Stm32UartTransport() = default;
-    explicit Stm32UartTransport(UART_HandleTypeDef* huart) : m_huart(huart) {}
+    Stm32UartTransport() { SetReportName("Stm32UartTransport"); }
+    explicit Stm32UartTransport(UART_HandleTypeDef* huart) : m_huart(huart) { SetReportName("Stm32UartTransport"); }
 
     ~Stm32UartTransport() { Close(); }
 
@@ -195,12 +205,20 @@ public:
     /// @brief Stop: Send() and Receive() fail from here on, and reception
     /// stops. Waits for a Send() or Receive() in progress. Does nothing to a
     /// UART this transport never started (a handle given only to the constructor).
+    /// Task context: waits for the DMA stream to stop, so a Create() right
+    /// after finds the UART ready.
     void Close()
     {
         SetStream(nullptr);
-        if (m_receiving && m_huart)
-            HAL_UART_AbortReceive_IT(m_huart);
+        if (m_receiving && m_huart) {
+            // Blocking abort: with DMA, the _IT variant leaves RxState busy until
+            // its callback, and an immediate CreateDma() would get HAL_BUSY.
+            // Its only failure is a DMA abort timeout, after which the HAL has
+            // still reset the UART's receive state
+            (void)HAL_UART_AbortReceive(m_huart);
+        }
         m_receiving = false;
+        m_rxRearm.store(false, std::memory_order_release);
         if (g_uartTransportInstance == this)
             g_uartTransportInstance = nullptr;
     }
@@ -212,7 +230,7 @@ public:
             return;
         m_rx.PutFromIsr(m_rxByte);   // wakes Receive()
         if (HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
-            m_rxRearm.store(true, std::memory_order_release);   // Send()/Receive() retry it
+            m_rxRearm.store(true, std::memory_order_release);   // the next Receive() retries it
         }
     }
 
@@ -247,6 +265,15 @@ public:
                 TakeDmaBytes(static_cast<uint16_t>(m_dmaLen - remaining));
         }
 #endif
+#if defined(DMQ_HAS_SEMAPHORE)
+        // A transmit DMA error also ends here, with the transmit over (gState
+        // READY): latch it for Write() before a receive restart clears ErrorCode
+        if ((m_huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U && m_txDmaBusy.load(std::memory_order_acquire) &&
+            m_huart->gState == HAL_UART_STATE_READY) {
+            m_txDmaError.store(true, std::memory_order_release);
+            m_txDone.Signal();
+        }
+#endif
         m_uartErrors.store(m_uartErrors.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
         __HAL_UART_CLEAR_OREFLAG(m_huart);
         __HAL_UART_CLEAR_NEFLAG(m_huart);
@@ -264,7 +291,7 @@ public:
     /// @brief UART errors reported to OnRxError() (noise, framing, overrun).
     /// With CreateDma() each one aborts and restarts the DMA reception (the
     /// bytes received so far are kept); the byte in error may fail its frame.
-    /// Each new error is also reported to the error hook from the next Read()
+    /// Each new error is also reported to the error hook by the next Receive()
     /// (`TRANSPORT/TRANSPORT_ERR_RX_HW_ERROR`, aux = errors since the last report).
     uint32_t GetUartErrorCount() const { return m_uartErrors.load(std::memory_order_relaxed); }
 
@@ -278,24 +305,37 @@ private:
             const uint16_t chunk = static_cast<uint16_t>(len > 0xFFFF ? 0xFFFF : len);
             while (m_txDone.Wait(std::chrono::milliseconds(0))) {}   // a stale completion
             HAL_StatusTypeDef rc;
-            if (m_huart->hdmatx != nullptr) {
+            const bool dma = (m_huart->hdmatx != nullptr);
+            if (dma) {
                 CleanTxCache(data, chunk);
+                m_txDmaError.store(false, std::memory_order_relaxed);
+                m_txDmaBusy.store(true, std::memory_order_release);
                 rc = HAL_UART_Transmit_DMA(m_huart, const_cast<uint8_t*>(data), chunk);
             } else {
                 rc = HAL_UART_Transmit_IT(m_huart, const_cast<uint8_t*>(data), chunk);
             }
-            RearmRxIfNeeded();
-            if (rc != HAL_OK)
+            if (rc != HAL_OK) {
+                m_txDmaBusy.store(false, std::memory_order_release);
                 return false;
+            }
             // Sleep until the frame is out: OnTxCplt() wakes this at once;
             // without it, the HAL's state is checked every 1 ms
             while (m_huart->gState != HAL_UART_STATE_READY) {
                 if (dmq::Clock::now() >= deadline) {
+                    // Gives up anyway: the frame is reported lost either way
                     (void)HAL_UART_AbortTransmit(m_huart);
+                    m_txDmaBusy.store(false, std::memory_order_release);
                     return false;
                 }
                 (void)m_txDone.Wait(std::chrono::milliseconds(1));
             }
+            // A DMA error also ends the transfer with gState READY: not sent.
+            // OnRxError() latched it (a receive restart may since have cleared
+            // ErrorCode)
+            m_txDmaBusy.store(false, std::memory_order_release);
+            if (dma && (m_txDmaError.load(std::memory_order_acquire) ||
+                        (m_huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U))
+                return false;
             data += chunk;
             len -= chunk;
         }
@@ -306,7 +346,6 @@ private:
         while (len > 0) {
             const uint16_t chunk = static_cast<uint16_t>(len > 0xFFFF ? 0xFFFF : len);
             const HAL_StatusTypeDef rc = HAL_UART_Transmit(m_huart, const_cast<uint8_t*>(data), chunk, timeout);
-            RearmRxIfNeeded();
             if (rc != HAL_OK)
                 return false;
             data += chunk;
@@ -319,23 +358,27 @@ private:
     int Read(uint8_t* buf, size_t len, dmq::Duration timeout) override
     {
         RearmRxIfNeeded();
-        ReportUartErrors();
         return m_rx.Read(buf, len, timeout);
     }
 
-    // Task context: report the UART errors OnRxError() counted since the last call
-    void ReportUartErrors()
+    // The receiving thread, outside the transport's locks: bytes the ring
+    // dropped, then the UART errors OnRxError() counted since the last call
+    bool TakeError(StreamFault& fault) override
     {
+        if (m_rx.TakeError(fault))
+            return true;
         const uint32_t errors = m_uartErrors.load(std::memory_order_relaxed);
-        if (errors != m_uartErrorsReported) {
-            const uint32_t delta = errors - m_uartErrorsReported;
-            m_uartErrorsReported = errors;
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
-                             static_cast<int>(delta), 0, 0, "Stm32UartTransport");
-        }
+        if (errors == m_uartErrorsReported)
+            return false;
+        fault.code = TRANSPORT_ERR_RX_HW_ERROR;
+        fault.count = errors - m_uartErrorsReported;
+        fault.name = "Stm32UartTransport";
+        m_uartErrorsReported = errors;
+        return true;
     }
 
-    /// @brief Re-arm reception that an interrupt couldn't (HAL_BUSY). Task context.
+    /// @brief Re-arm reception that an interrupt couldn't (HAL_BUSY). The
+    /// receiving thread only (Read()), so two tasks never arm it at once.
     void RearmRxIfNeeded()
     {
         if (m_rxRearm.load(std::memory_order_acquire) && m_receiving && m_huart) {
@@ -413,6 +456,8 @@ private:
     uint32_t m_uartErrorsReported = 0;          ///< m_uartErrors at the last report (Read() only)
 #if defined(DMQ_HAS_SEMAPHORE)
     dmq::Semaphore m_txDone;   ///< OnTxCplt() -> Write()
+    std::atomic<bool> m_txDmaBusy{ false };    ///< Write() has a DMA transmit going
+    std::atomic<bool> m_txDmaError{ false };   ///< OnRxError() saw it end in a DMA error
 #endif
 };
 

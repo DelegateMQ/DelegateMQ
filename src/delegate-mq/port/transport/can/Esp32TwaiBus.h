@@ -20,7 +20,13 @@
 ///   causing the TWAI controller to echo it straight back into its own RX queue.
 ///
 /// ESP-IDF's TWAI driver already maintains ISR-driven FreeRTOS TX/RX queues,
-/// so no extra software ring buffer is required here.
+/// so no extra software ring buffer is required here. Frames the driver lost
+/// (RX queue full, controller overrun) are handed to the caller by
+/// `TakeFault()`; `IsoTpTransport` reports them.
+///
+/// @note Call `Attach()`/`AttachV2()` while no `SendFrame()` or `RecvFrame()`
+/// runs (before `IsoTpTransport::Create()`). `Detach()` only marks the bus
+/// detached, so calls already running finish with the handle they started with.
 
 #include "driver/twai.h"
 #include "freertos/FreeRTOS.h"
@@ -76,11 +82,11 @@ public:
     }
 
     /// @brief Detach from the TWAI driver (does not stop or uninstall the driver).
+    /// @details Leaves the handle in place: a SendFrame() or RecvFrame() that
+    /// already passed its attached check still uses a valid one.
     void Detach()
     {
         m_attached.store(false, std::memory_order_release);
-        m_handle = nullptr;
-        m_useV2 = false;
     }
 
     bool IsAttached() const
@@ -122,7 +128,6 @@ public:
         if (!m_attached.load(std::memory_order_acquire)) {
             return -1;
         }
-        ReportRxLoss();
 
         // One deadline for the call: skipped RTR frames must not restart the
         // wait, or a steady stream of them keeps RecvFrame() from returning
@@ -170,6 +175,30 @@ public:
         }
     }
 
+    /// Frames the driver lost since the last call: RX queue full or controller
+    /// FIFO overrun. Checked at most every RX_LOSS_CHECK_MS so a busy bus doesn't
+    /// query per frame. RecvFrame()'s task.
+    bool TakeFault(CanBusFault& fault) override
+    {
+        static constexpr uint32_t RX_LOSS_CHECK_MS = 100;
+        if (!m_attached.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const TickType_t now = xTaskGetTickCount();
+        if (static_cast<TickType_t>(now - m_rxLossCheckTick) < pdMS_TO_TICKS(RX_LOSS_CHECK_MS))
+            return false;
+        m_rxLossCheckTick = now;
+        const uint32_t lost = ReadRxLoss();
+        if (lost == m_rxLossReported) {
+            return false;
+        }
+        fault.code = TRANSPORT_ERR_RX_HW_ERROR;
+        fault.count = lost - m_rxLossReported;   // wrap-safe
+        fault.name = "Esp32TwaiBus";
+        m_rxLossReported = lost;
+        return true;
+    }
+
 private:
     // Frames the driver lost: RX queue full (rx_missed_count) or the
     // controller's FIFO overran (rx_overrun_count). Cumulative since install.
@@ -180,24 +209,6 @@ private:
             ? twai_get_status_info_v2(m_handle, &status)
             : twai_get_status_info(&status);
         return (err == ESP_OK) ? (status.rx_missed_count + status.rx_overrun_count) : m_rxLossReported;
-    }
-
-    // RecvFrame()'s task: report frames lost since the last report, checked
-    // at most every RX_LOSS_CHECK_MS so a busy bus doesn't query per frame
-    void ReportRxLoss()
-    {
-        static constexpr uint32_t RX_LOSS_CHECK_MS = 100;
-        const TickType_t now = xTaskGetTickCount();
-        if (static_cast<TickType_t>(now - m_rxLossCheckTick) < pdMS_TO_TICKS(RX_LOSS_CHECK_MS))
-            return;
-        m_rxLossCheckTick = now;
-        const uint32_t lost = ReadRxLoss();
-        if (lost != m_rxLossReported) {
-            const uint32_t delta = lost - m_rxLossReported;
-            m_rxLossReported = lost;
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
-                             static_cast<int>(delta), 0, 0, "Esp32TwaiBus");
-        }
     }
 
     static TickType_t MsToTicks(uint32_t ms) noexcept
@@ -214,7 +225,7 @@ private:
     bool              m_selfReception = false;
     uint32_t          m_txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS;
     std::atomic<bool> m_attached{ false };
-    uint32_t          m_rxLossReported = 0;    // RecvFrame()'s task only (and Attach())
+    uint32_t          m_rxLossReported = 0;    // TakeFault() (RecvFrame()'s task) and Attach()
     TickType_t        m_rxLossCheckTick = 0;
 };
 

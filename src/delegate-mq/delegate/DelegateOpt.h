@@ -632,6 +632,10 @@ namespace dmq
     inline constexpr size_t UDP_BUFFER_SIZE = DMQ_UDP_BUFFER_SIZE;
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
+    // 65507: the largest IPv4 UDP payload (65535 less the IP and UDP
+    // headers); a datagram's size also fits lwIP's u16_t netbuf length
+    static_assert(DMQ_UDP_BUFFER_SIZE > 10 && DMQ_UDP_BUFFER_SIZE <= 65507,
+        "DMQ_UDP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit one IPv4 UDP datagram (65507 bytes)");
 
     /// @brief TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
     /// NetXTcpTransport, LinuxTcpTransport, Win32TcpTransport): frame buffer size (header + payload), max simultaneous
@@ -655,6 +659,18 @@ namespace dmq
     static_assert(DMQ_TCP_MAX_CLIENTS >= 1,
         "DMQ_TCP_MAX_CLIENTS must be at least 1");
 
+    /// @brief NetX transports: datagrams queued per NetXUdpTransport socket
+    /// (DMQ_NETX_UDP_QUEUE_MAX), connections queued on a NetXTcpTransport
+    /// SERVER's port (DMQ_NETX_TCP_LISTEN_QUEUE), and a NetXTcpTransport
+    /// CLIENT's connect timeout (DMQ_NETX_TCP_CONNECT_TIMEOUT_MS).
+    inline constexpr unsigned NETX_UDP_QUEUE_MAX = DMQ_NETX_UDP_QUEUE_MAX;
+    inline constexpr unsigned NETX_TCP_LISTEN_QUEUE = DMQ_NETX_TCP_LISTEN_QUEUE;
+    inline constexpr std::chrono::milliseconds NETX_TCP_CONNECT_TIMEOUT{ DMQ_NETX_TCP_CONNECT_TIMEOUT_MS };
+    static_assert(DMQ_NETX_UDP_QUEUE_MAX >= 1 && DMQ_NETX_TCP_LISTEN_QUEUE >= 1,
+        "DMQ_NETX_UDP_QUEUE_MAX and DMQ_NETX_TCP_LISTEN_QUEUE must be at least 1");
+    static_assert(DMQ_NETX_TCP_CONNECT_TIMEOUT_MS >= 1,
+        "DMQ_NETX_TCP_CONNECT_TIMEOUT_MS must be at least 1 (0 would make Create() fail at once)");
+
     /// @brief Framed stream (UART) transport sizes and timeouts.
     /// Override via DMQ_UART_RX_RING_SIZE / DMQ_UART_MAX_PAYLOAD /
     /// DMQ_UART_TX_TIMEOUT_MS / DMQ_UART_FRAME_TIMEOUT_MS /
@@ -664,6 +680,10 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UART_TX_TIMEOUT{ DMQ_UART_TX_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UART_FRAME_TIMEOUT{ DMQ_UART_FRAME_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UART_RECV_TIMEOUT{ DMQ_UART_RECV_TIMEOUT_MS };
+
+    /// @brief SerialTransport's max payload per frame. Override via
+    /// DMQ_SERIAL_MAX_PAYLOAD in delegatemqconfig.h.
+    inline constexpr size_t SERIAL_MAX_PAYLOAD = DMQ_SERIAL_MAX_PAYLOAD;
 
     /// @brief Shared-memory ring transport (ShmRingTransport) defaults: slots per
     /// direction, max payload per message, and the receive wait with a doorbell.

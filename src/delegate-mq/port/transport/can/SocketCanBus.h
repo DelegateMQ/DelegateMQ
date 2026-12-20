@@ -27,6 +27,9 @@
 /// cfg.txId = 0x100; cfg.rxId = 0x101; cfg.useFd = true;
 /// transport.Create(bus, cfg);
 /// @endcode
+///
+/// Frames the kernel dropped on this socket (receive buffer full) are counted
+/// and handed to the caller by `TakeFault()`; `IsoTpTransport` reports them.
 
 #if !defined(__linux__)
     #error "SocketCanBus.h requires Linux (SocketCAN)"
@@ -50,6 +53,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <thread>
 
 namespace dmq::transport {
 
@@ -63,22 +67,29 @@ public:
     SocketCanBus& operator=(const SocketCanBus&) = delete;
 
     /// @brief Open and bind a SocketCAN interface (e.g. "vcan0", "can0").
-    /// @param ifName Linux network interface name.
+    /// @param ifName Linux network interface name (shorter than IFNAMSIZ).
     /// @param enableFd Enable CAN-FD frames if the interface supports them
     ///        (MTU 72); on a classic interface the bus stays classic, and
     ///        MaxFrameLen() reports 8.
     /// @param recvOwnMsgs Enable CAN_RAW_RECV_OWN_MSGS (useful for single-socket loopback tests).
-    /// @return 0 on success, -1 on failure.
-    int Open(const char* ifName, bool enableFd = false, bool recvOwnMsgs = false)
+    /// @param enableBrs Set the bit rate switch on CAN-FD frames: the data phase
+    ///        then runs at the interface's data bit rate (`ip link ... dbitrate`),
+    ///        which must be configured. Off by default, as in `Stm32FdcanBus`.
+    /// @return 0 on success, -1 on failure (bad name, no such interface, a
+    ///         requested socket option refused, bind failed).
+    int Open(const char* ifName, bool enableFd = false, bool recvOwnMsgs = false, bool enableBrs = false)
     {
-        if (ifName == nullptr || ifName[0] == '\0') {
+        if (ifName == nullptr || ifName[0] == '\0' || std::strlen(ifName) >= IFNAMSIZ) {
             return -1;
         }
 
-        Close();
-
+        // Close and open under the locks Close() takes, in its order: two
+        // Open()s at once can't both open a descriptor (one would leak)
+        const Closing closing(m_closing);
+        const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> lock(m_mutex);
-        m_closing.store(false, std::memory_order_release);
+        CloseLocked();
 
         const int fd = ::socket(PF_CAN, SOCK_RAW, CAN_RAW);
         if (fd < 0) {
@@ -109,13 +120,17 @@ public:
         }
 
         if (recvOwnMsgs) {
+            // Asked for: a loopback test without it would wait for frames that never come
             int own = 1;
-            (void)::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &own, sizeof(own));
+            if (::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_RECV_OWN_MSGS, &own, sizeof(own)) != 0) {
+                ::close(fd);
+                return -1;
+            }
         }
 
         // Ask the kernel for its count of frames dropped on this socket
-        // (receive buffer full), delivered with each read: RecvFrame() reports
-        // new drops. Optional: without it nothing is reported.
+        // (receive buffer full), delivered with each read: TakeFault() hands
+        // out new drops. Optional: without it nothing is counted.
         {
             int ovfl = 1;
             (void)::setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &ovfl, sizeof(ovfl));
@@ -129,9 +144,9 @@ public:
             return -1;
         }
 
+        m_isFd.store(fdEnabled, std::memory_order_relaxed);
+        m_enableBrs = enableBrs;
         m_fd = fd;
-        m_isFd = fdEnabled;
-        m_rxDropsReported = 0;
         return 0;
     }
 
@@ -154,38 +169,59 @@ public:
     }
 
     /// @brief Close the SocketCAN descriptor.
+    /// @details Waits for a SendFrame() or RecvFrame() in progress to return
+    /// first (RecvFrame() checks for Close() every RECV_SLICE_MS), so neither
+    /// ever uses a descriptor number the process has reused for something else.
     void Close()
     {
-        m_closing.store(true, std::memory_order_release);
+        const Closing closing(m_closing);
+        const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_fd >= 0) {
-            ::close(m_fd);
-            m_fd = -1;
-        }
-        m_isFd = false;
+        CloseLocked();
     }
 
+private:
+    /// Caller holds m_sendMutex, m_recvMutex and m_mutex (no call is using m_fd).
+    void CloseLocked()
+    {
+        if (m_fd >= 0) {
+            (void)::close(m_fd);   // nothing to do about a failed close
+            m_fd = -1;
+        }
+        m_isFd.store(false, std::memory_order_relaxed);
+        m_rxDropsSeen = 0;      // the kernel counts per socket: a new one starts at 0
+        m_rxDropsTaken = 0;
+    }
+
+public:
     bool IsOpen() const
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
-        return (m_fd >= 0) && !m_closing.load(std::memory_order_acquire);
+        return (m_fd >= 0) && (m_closing.load(std::memory_order_acquire) == 0u);
     }
 
     uint8_t MaxFrameLen() const override
     {
-        return m_isFd ? CanFrame::FD_MAX_LEN : CanFrame::CLASSIC_MAX_LEN;
+        return m_isFd.load(std::memory_order_relaxed) ? CanFrame::FD_MAX_LEN : CanFrame::CLASSIC_MAX_LEN;
     }
 
+    /// @details A full interface queue (`ENOBUFS`, txqueuelen frames waiting)
+    /// is waited out, up to DMQ_CAN_TX_TIMEOUT_MS, like the other adapters wait
+    /// for a free hardware mailbox: an ISO-TP burst of Consecutive Frames fills it.
     int SendFrame(const CanFrame& frame) override
     {
+        const std::lock_guard<std::mutex> sendLock(m_sendMutex);
         int fd = -1;
         bool isFdBus = false;
+        bool brs = false;
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             fd = m_fd;
-            isFdBus = m_isFd;
+            isFdBus = m_isFd.load(std::memory_order_relaxed);
+            brs = m_enableBrs;
         }
-        if (fd < 0 || m_closing.load(std::memory_order_acquire)) {
+        if (fd < 0 || m_closing.load(std::memory_order_acquire) != 0u) {
             return -1;
         }
 
@@ -200,58 +236,46 @@ public:
             struct canfd_frame raw{};
             raw.can_id = canId;
             raw.len = frame.len;
-            raw.flags = CANFD_BRS;
+            raw.flags = brs ? CANFD_BRS : 0u;
             if (frame.len > 0u) {
                 std::memcpy(raw.data, frame.data, frame.len);
             }
-            ssize_t w = -1;
-            do {
-                w = ::write(fd, &raw, sizeof(raw));
-            } while (w < 0 && errno == EINTR);
-            return (w == static_cast<ssize_t>(sizeof(raw))) ? 0 : -1;
-        } else {
-            if (frame.len > CAN_MAX_DLEN) {
-                return -1;
-            }
-            struct can_frame raw{};
-            raw.can_id = canId;
-            raw.can_dlc = frame.len;
-            if (frame.len > 0u) {
-                std::memcpy(raw.data, frame.data, frame.len);
-            }
-            ssize_t w = -1;
-            do {
-                w = ::write(fd, &raw, sizeof(raw));
-            } while (w < 0 && errno == EINTR);
-            return (w == static_cast<ssize_t>(sizeof(raw))) ? 0 : -1;
+            return WriteFrame(fd, &raw, sizeof(raw));
         }
+        if (frame.len > CAN_MAX_DLEN) {
+            return -1;
+        }
+        struct can_frame raw{};
+        raw.can_id = canId;
+        raw.can_dlc = frame.len;
+        if (frame.len > 0u) {
+            std::memcpy(raw.data, frame.data, frame.len);
+        }
+        return WriteFrame(fd, &raw, sizeof(raw));
     }
 
     int RecvFrame(CanFrame& frame, uint32_t timeoutMs) override
     {
+        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         int fd = -1;
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             fd = m_fd;
         }
-        if (fd < 0 || m_closing.load(std::memory_order_acquire)) {
+        if (fd < 0 || m_closing.load(std::memory_order_acquire) != 0u) {
             return -1;
         }
 
-        // One deadline for the call: skipped frames (RTR, error) must not
-        // restart the wait, or a steady stream of them keeps RecvFrame() from
-        // ever returning
+        // One deadline for the call: skipped frames (RTR, error), signals and
+        // the Close() check slices must not restart the wait
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
         bool first = true;
 
         for (;;) {
-            if (m_closing.load(std::memory_order_acquire)) {
+            if (m_closing.load(std::memory_order_acquire) != 0u) {
                 return -1;
             }
 
-            struct pollfd pfd{};
-            pfd.fd = fd;
-            pfd.events = POLLIN;
             int pollTimeout = 0;
             if (timeoutMs > 0u) {
                 const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -259,24 +283,34 @@ public:
                 if (rem <= 0 && !first) {
                     return ITransport::RECEIVE_NO_DATA;
                 }
-                pollTimeout = (rem <= 0) ? 0 : ((rem > 0x7FFFFFFF) ? 0x7FFFFFFF : static_cast<int>(rem));
-            }
-            first = false;
-            int prc = 0;
-            do {
-                prc = ::poll(&pfd, 1, pollTimeout);
-            } while (prc < 0 && errno == EINTR);
-
-            if (prc == 0) {
+                pollTimeout = (rem <= 0) ? 0
+                    : ((rem > static_cast<long long>(RECV_SLICE_MS)) ? static_cast<int>(RECV_SLICE_MS) : static_cast<int>(rem));
+            } else if (!first) {
                 return ITransport::RECEIVE_NO_DATA;
             }
-            if (prc < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int prc = ::poll(&pfd, 1, pollTimeout);
+            if (prc < 0) {
+                if (errno == EINTR) {
+                    continue;   // a signal isn't an attempt: poll again (the deadline still holds)
+                }
+                return -1;
+            }
+            first = false;
+            if (prc == 0) {
+                continue;       // slice over: check Close() and the deadline
+            }
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                 return -1;
             }
 
             struct canfd_frame raw{};
             // recvmsg(), not read(): the kernel's drop count (SO_RXQ_OVFL)
-            // comes as ancillary data
+            // comes as ancillary data. MSG_DONTWAIT: a spurious wakeup must
+            // not block past the deadline.
             struct iovec iov{};
             iov.iov_base = &raw;
             iov.iov_len = sizeof(raw);
@@ -286,25 +320,21 @@ public:
             mh.msg_iovlen = 1;
             mh.msg_control = ctrl;
             mh.msg_controllen = sizeof(ctrl);
-            ssize_t n = -1;
-            do {
-                n = ::recvmsg(fd, &mh, 0);
-            } while (n < 0 && errno == EINTR);
-            if (n >= 0)
-                ReportKernelDrops(mh);
-
+            const ssize_t n = ::recvmsg(fd, &mh, MSG_DONTWAIT);
             if (n < 0) {
+                if (errno == EINTR) {
+                    first = true;   // interrupted, not empty: read again, even for a 0 ms poll
+                    continue;
+                }
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    return ITransport::RECEIVE_NO_DATA;
+                    continue;
                 }
                 return -1;
             }
+            NoteKernelDrops(mh);
 
             // Ignore remote transmission requests and kernel error frames
             if ((raw.can_id & (CAN_RTR_FLAG | CAN_ERR_FLAG)) != 0u) {
-                if (timeoutMs == 0u) {
-                    return ITransport::RECEIVE_NO_DATA;
-                }
                 continue;
             }
 
@@ -329,30 +359,84 @@ public:
         }
     }
 
+    /// Frames the kernel dropped on this socket since the last call
+    /// (`TRANSPORT_ERR_RX_HW_ERROR`).
+    bool TakeFault(CanBusFault& fault) override
+    {
+        const std::lock_guard<std::mutex> recvLock(m_recvMutex);
+        if (m_rxDropsSeen == m_rxDropsTaken) {
+            return false;
+        }
+        fault.code = TRANSPORT_ERR_RX_HW_ERROR;
+        fault.count = m_rxDropsSeen - m_rxDropsTaken;   // wrap-safe
+        fault.name = "SocketCanBus";
+        m_rxDropsTaken = m_rxDropsSeen;
+        return true;
+    }
+
 private:
-    // The kernel's cumulative drop count for this socket, from SO_RXQ_OVFL
-    // ancillary data: report what's new since the last frame
-    void ReportKernelDrops(struct msghdr& mh)
+    /// Longest RecvFrame() waits in poll() before checking for Close()
+    static constexpr uint32_t RECV_SLICE_MS = 50u;
+
+    /// Write one frame; wait out a full interface queue up to DMQ_CAN_TX_TIMEOUT_MS.
+    int WriteFrame(int fd, const void* raw, size_t size)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(dmq::CAN_TX_TIMEOUT_MS);
+        for (;;) {
+            const ssize_t w = ::write(fd, raw, size);
+            if (w == static_cast<ssize_t>(size)) {
+                return 0;
+            }
+            if (w >= 0) {
+                return -1;   // a raw CAN socket writes whole frames or none
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if ((errno != ENOBUFS && errno != EAGAIN && errno != EWOULDBLOCK) ||
+                m_closing.load(std::memory_order_acquire) != 0u ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return -1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    /// The kernel's cumulative drop count for this socket, from SO_RXQ_OVFL
+    /// ancillary data. RecvFrame() (m_recvMutex held).
+    void NoteKernelDrops(struct msghdr& mh)
     {
         for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c != nullptr; c = CMSG_NXTHDR(&mh, c)) {
             if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SO_RXQ_OVFL)
                 continue;
             uint32_t drops = 0;
             std::memcpy(&drops, CMSG_DATA(c), sizeof(drops));
-            if (drops != m_rxDropsReported) {
-                const uint32_t delta = drops - m_rxDropsReported;
-                m_rxDropsReported = drops;
-                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
-                                 static_cast<int>(delta), 0, 0, "SocketCanBus");
-            }
+            m_rxDropsSeen = drops;
         }
     }
 
-    mutable std::mutex m_mutex;
+    mutable std::mutex m_mutex;     ///< m_fd, m_enableBrs
+    std::mutex m_sendMutex;         ///< Held across SendFrame(): Close() waits for it
+    std::mutex m_recvMutex;         ///< Held across RecvFrame(): Close() waits for it
     int m_fd = -1;
-    uint32_t m_rxDropsReported = 0;   // RecvFrame()'s thread only (and Open())
-    bool m_isFd = false;
-    std::atomic<bool> m_closing{ false };
+    bool m_enableBrs = false;
+    uint32_t m_rxDropsSeen = 0;     ///< Kernel's count at the last read (guarded by m_recvMutex)
+    uint32_t m_rxDropsTaken = 0;    ///< Part of it TakeFault() handed out (guarded by m_recvMutex)
+    std::atomic<bool> m_isFd{ false };
+    /// Open() and Close() calls waiting for or holding the locks: while any
+    /// is, RecvFrame() and SendFrame() give way within a slice. A count, not a
+    /// flag, so one call finishing doesn't hide another that still waits.
+    std::atomic<uint32_t> m_closing{ 0u };
+
+    /// Counts the calling Open()/Close() in m_closing for its lifetime.
+    /// Linux only (SocketCAN), so the atomic read-modify-write is fine here.
+    struct Closing {
+        std::atomic<uint32_t>& count;
+        explicit Closing(std::atomic<uint32_t>& c) : count(c) { count.fetch_add(1u, std::memory_order_acq_rel); }  // dmq-allow: atomic-rmw (Linux-only SocketCAN)
+        ~Closing() { count.fetch_sub(1u, std::memory_order_acq_rel); }  // dmq-allow: atomic-rmw (Linux-only SocketCAN)
+        Closing(const Closing&) = delete;
+        Closing& operator=(const Closing&) = delete;
+    };
 };
 
 } // namespace dmq::transport
