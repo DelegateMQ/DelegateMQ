@@ -33,7 +33,7 @@
 #include <chrono>
 #include <climits>
 
-#if !LWIP_SO_RCVTIMEO
+#if !defined(LWIP_SO_RCVTIMEO) || LWIP_SO_RCVTIMEO == 0
 #error "ArmLwipNetconnUdpTransport needs LWIP_SO_RCVTIMEO 1 in lwipopts.h (receive timeouts)"
 #endif
 

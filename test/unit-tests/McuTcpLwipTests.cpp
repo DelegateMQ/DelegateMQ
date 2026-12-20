@@ -733,6 +733,41 @@ void TestDeadSlotsFreedBeforeAccept()
     server.Close();
 }
 
+// One Receive() that closes every dead slot and finds the listen socket in
+// error reports the error. Reports used to queue in a 4-entry list that the
+// closed slots filled, so the error was latched but never reported.
+void TestReportsKeptWhenSlotsReaped()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+    ErrorCapture errors;
+
+    ArmLwipTcpTransport server;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5016) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
+    ArmLwipTcpTransport clients[N];
+    for (size_t i = 0; i < N; ++i) {
+        DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5016) == 0);
+        (void)server.Receive(in, h);   // accepts it
+    }
+    for (size_t i = 0; i < N; ++i) {
+        clients[i].Close();
+    }
+    ByteWriter w;
+    w.write("x", 1);
+    DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(83, 1)) == -1);   // every slot dead
+
+    sim.SetListenError(true);
+    DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
+    sim.SetListenError(false);
+    server.Close();
+}
+
 } // namespace
 
 void McuTcpLwipTests()
@@ -751,4 +786,5 @@ void McuTcpLwipTests()
     TestPollFailureReportedOnce();
     TestListenErrorKeepsClients();
     TestDeadSlotsFreedBeforeAccept();
+    TestReportsKeptWhenSlotsReaped();
 }

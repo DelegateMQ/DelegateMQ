@@ -115,6 +115,10 @@ struct NX_TCP_SOCKET {
     /// on the first accept(), SYN or not) and ESTABLISHED. Unaccept refuses
     /// SYN_RECEIVED and ESTABLISHED, relisten and delete need CLOSED, as on NetX.
     UINT nx_tcp_socket_state = NX_TCP_CLOSED;
+    /// NetX reset a handshake on it: back in LISTEN, but no longer the port's
+    /// listen socket, so accept() never completes (NetX sends its SYN-ACKs to
+    /// 0.0.0.0) until unaccept and relisten.
+    bool orphaned = false;
     NX_TCP_SOCKET* peer = nullptr;
 };
 
@@ -153,6 +157,13 @@ inline std::atomic<UINT>& AcceptFailure() {
 /// socket waiting in SYN_RECEIVED first reset it to LISTEN, as NetX does when
 /// a handshake's SYN-ACK retries run out.
 inline std::atomic<int>& HandshakeResets() {
+    static std::atomic<int> count{ 0 };
+    return count;
+}
+/// Like HandshakeResets(), but done by the next nx_tcp_socket_receive() on
+/// another socket of the port: NetX resets the spare while the connection
+/// waits for data, after the transport last checked the spare.
+inline std::atomic<int>& HandshakeResetsDuringReceive() {
     static std::atomic<int> count{ 0 };
     return count;
 }
@@ -253,6 +264,7 @@ inline UINT nx_tcp_server_socket_listen(NX_IP* ip, UINT port, NX_TCP_SOCKET* s, 
     std::lock_guard<std::mutex> lock(ip->mtx);
     s->port = port;
     s->listening = true;
+    s->orphaned = false;
     s->nx_tcp_socket_state = NX_TCP_LISTEN_STATE;
     ip->listeners[port] = s;
     return NX_SUCCESS;
@@ -268,6 +280,7 @@ inline UINT nx_tcp_server_socket_relisten(NX_IP* ip, UINT port, NX_TCP_SOCKET* s
         return NX_NOT_CLOSED;   // NetX: the socket must be CLOSED
     }
     s->nx_tcp_socket_state = NX_TCP_LISTEN_STATE;
+    s->orphaned = false;
     s->port = port;
     s->listening = true;
     s->connected = false;
@@ -288,6 +301,7 @@ inline UINT nx_tcp_server_socket_unaccept(NX_TCP_SOCKET* s) {
         return NX_NOT_LISTEN_STATE;   // NetX: not disconnected yet, nothing changed
     }
     s->nx_tcp_socket_state = NX_TCP_CLOSED;
+    s->orphaned = false;
     if (s->peer) {
         s->peer->peerClosed = true;
         s->peer->peer = nullptr;
@@ -313,6 +327,12 @@ inline UINT nx_tcp_server_socket_unlisten(NX_IP* ip, UINT port) {
 }
 
 namespace dmq_netx_mock {
+/// NetX gives up a half-open handshake: the socket goes back to LISTEN,
+/// orphaned. Under ip->mtx.
+inline void ResetHandshake(NX_TCP_SOCKET* s) {
+    s->nx_tcp_socket_state = NX_TCP_LISTEN_STATE;
+    s->orphaned = true;
+}
 /// Connect a listening server socket and a client (NetX's handshake). Under ip->mtx.
 inline void Pair(NX_TCP_SOCKET* server, NX_TCP_SOCKET* client) {
     server->peer = client;
@@ -345,6 +365,13 @@ inline UINT nx_tcp_server_socket_accept(NX_TCP_SOCKET* s, ULONG waitTicks) {
     }
     s->nx_tcp_socket_state = NX_TCP_SYN_RECEIVED;
     auto& pending = s->ip->pendingClients[s->port];
+    if (s->orphaned) {
+        // Never completes: NetX answers no client on it
+        if (waitTicks != NX_NO_WAIT) {
+            s->ip->cv.wait_for(lock, std::chrono::milliseconds(waitTicks), [&]() { return !s->listening; });
+        }
+        return NX_IN_PROGRESS;
+    }
     auto pred = [&]() { return s->connected || !pending.empty() || !s->listening; };
     if (!pred()) {
         if (waitTicks == NX_NO_WAIT) return NX_IN_PROGRESS;
@@ -370,7 +397,7 @@ inline UINT nx_tcp_socket_info_get(NX_TCP_SOCKET* s, ULONG*, ULONG*, ULONG*, ULO
     if (s->nx_tcp_socket_state == NX_TCP_SYN_RECEIVED && !s->connected &&
         dmq_netx_mock::HandshakeResets().load() > 0) {
         dmq_netx_mock::HandshakeResets().store(dmq_netx_mock::HandshakeResets().load() - 1);
-        s->nx_tcp_socket_state = NX_TCP_LISTEN_STATE;
+        dmq_netx_mock::ResetHandshake(s);
     }
     if (state) *state = s->nx_tcp_socket_state;
     return NX_SUCCESS;
@@ -407,7 +434,7 @@ inline UINT nx_tcp_client_socket_connect(NX_TCP_SOCKET* client, ULONG, UINT serv
 
     // A listener whose accept() is waiting answers at once (NetX's IP thread)
     NX_TCP_SOCKET* listener = it->second;
-    if (listener->listening && listener->nx_tcp_socket_state == NX_TCP_SYN_RECEIVED &&
+    if (listener->listening && !listener->orphaned && listener->nx_tcp_socket_state == NX_TCP_SYN_RECEIVED &&
         !listener->connected && listener->peer == nullptr) {
         dmq_netx_mock::Pair(listener, client);
         return NX_SUCCESS;
@@ -476,6 +503,14 @@ inline UINT nx_tcp_socket_receive(NX_TCP_SOCKET* s, NX_PACKET** pkt_ptr, ULONG w
     if (!s || !s->ip || !pkt_ptr) return 1;
     *pkt_ptr = nullptr;
     std::unique_lock<std::mutex> lock(s->ip->mtx);
+    if (dmq_netx_mock::HandshakeResetsDuringReceive().load() > 0) {
+        auto it = s->ip->listeners.find(s->port);
+        NX_TCP_SOCKET* spare = (it != s->ip->listeners.end()) ? it->second : nullptr;
+        if (spare && spare != s && spare->nx_tcp_socket_state == NX_TCP_SYN_RECEIVED && !spare->connected) {
+            dmq_netx_mock::HandshakeResetsDuringReceive().fetch_sub(1);
+            dmq_netx_mock::ResetHandshake(spare);
+        }
+    }
     auto pred = [&]() { return !s->ip->rx[s].empty() || s->peerClosed || !s->connected; };
     if (!pred()) {
         if (waitTicks == NX_NO_WAIT) return NX_NO_PACKET;

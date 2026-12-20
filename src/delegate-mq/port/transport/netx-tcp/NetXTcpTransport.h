@@ -67,7 +67,6 @@
 #endif
 
 #include <atomic>
-#include <cstdarg>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -267,13 +266,13 @@ public:
     {
         is.assign(nullptr, 0);
 
-        Deferred deferred;
+        Deferred deferred;      // on this call's stack; m_deferred points at it
         int result = -1;
         {
             const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
-            m_deferred = Deferred{};
+            m_deferred = &deferred;
             result = ReceiveLocked(is, header);
-            deferred = m_deferred;
+            m_deferred = nullptr;
         }
         // Reported with m_recvMutex released (the error handler may call back in)
         deferred.Emit(header.GetSeqNum());
@@ -303,49 +302,46 @@ private:
         int ackRc = 0;                  ///< A failed ACK send's result
         UINT acceptErr = NX_SUCCESS;    ///< accept() failed (first of a run)
         UINT spareErr = NX_SUCCESS;     ///< The spare couldn't listen
-
-        /// Log lines and error reports from the rest of the receive path
-        static constexpr size_t MAX_NOTES = 4;
-        struct Note
-        {
-            int level;          // 1: info, 2: warning, 3: error
-            int code;           // TRANSPORT_ERR_*, or 0 for a log line only
-            int aux;
-            char text[80];
-        };
-        Note notes[MAX_NOTES];
-        size_t noteCount = 0;
-        unsigned notesDropped = 0;
-
-        void Add(int level, int code, int aux, const char* fmt, ...)
-        {
-            if (noteCount >= MAX_NOTES) {
-                ++notesDropped;
-                return;
-            }
-            Note& n = notes[noteCount++];
-            n.level = level;
-            n.code = code;
-            n.aux = aux;
-            va_list args;
-            va_start(args, fmt);
-            (void)std::vsnprintf(n.text, sizeof(n.text), fmt, args);
-            va_end(args);
-        }
+        uint16_t badHeader = 0;         ///< Frames with an invalid header
+        uint16_t tooLarge = 0;          ///< Frames over BUFFER_SIZE; tooLargeLen the last one's length
+        unsigned tooLargeLen = 0;
+        uint16_t stalled = 0;           ///< Frames that stalled; stalledGot/stalledLen the last one
+        unsigned stalledGot = 0;
+        unsigned stalledLen = 0;
+        uint32_t takeover = 0;          ///< A new peer replaced the connection: the takeover count
+        bool disconnected = false;      ///< The peer went; listeningAgain: a SERVER accepts again
+        bool listeningAgain = false;
+        UINT relistenErr = NX_SUCCESS;  ///< Relisten after a disconnect failed
 
         void Emit(uint16_t seqNum) const
         {
-            for (size_t i = 0; i < noteCount; ++i) {
-                const Note& n = notes[i];
-                if (n.level == 1) { DMQ_LOG_INF(NAME, "%s", n.text); }
-                else if (n.level == 2) { DMQ_LOG_WRN(NAME, "%s", n.text); }
-                else if (n.level == 3) { DMQ_LOG_ERR(NAME, "%s", n.text); }
-                if (n.code != 0) {
-                    dmq::ReportError(dmq::ErrorSource::TRANSPORT, n.code, n.aux, 0, 0, NAME);
-                }
+            if (badHeader > 0) {
+                DMQ_LOG_WRN(NAME, "invalid frame header, dropping connection");
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, NAME);
             }
-            if (notesDropped > 0) {
-                DMQ_LOG_WRN(NAME, "%u more receive-path reports not shown", notesDropped);
+            if (tooLarge > 0) {
+                DMQ_LOG_WRN(NAME, "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
+                            tooLargeLen, static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(tooLargeLen), 0, 0, NAME);
+            }
+            if (stalled > 0) {
+                DMQ_LOG_WRN(NAME, "frame stalled (%u of %u bytes in %u ms), dropping connection",
+                            stalledGot, stalledLen, static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(stalledGot), 0, 0, NAME);
+            }
+            if (takeover > 0) {
+                DMQ_LOG_WRN(NAME, "new peer connected, replacing the previous connection");
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CONN_REPLACED, static_cast<int>(takeover), 0, 0, NAME);
+            }
+            if (disconnected) {
+                DMQ_LOG_WRN(NAME, "peer disconnected%s", listeningAgain ? ", listening again" : "");
+            }
+            if (relistenErr != NX_SUCCESS) {
+                // The server accepts no new peer until Create() runs again
+                DMQ_LOG_ERR(NAME, "relisten failed (status 0x%x): not accepting connections until Create()",
+                            static_cast<unsigned>(relistenErr));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED,
+                                 static_cast<int>(relistenErr), 0, 0, NAME);
             }
             if (ackRc != 0) {
                 ReportAckFailed(seqNum, ackRc, NAME);
@@ -570,7 +566,7 @@ private:
                     m_acceptErrLatched = false;
                     const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                     m_connected = true;
-                    m_deferred.spareErr = ArmSpareLocked();
+                    m_deferred->spareErr = ArmSpareLocked();
                     break;
                 }
                 // NX_NOT_CONNECTED: no peer within step; NX_IN_PROGRESS: a
@@ -580,7 +576,7 @@ private:
                 if (ret != NX_NOT_CONNECTED && ret != NX_IN_PROGRESS) {
                     if (!m_acceptErrLatched) {
                         m_acceptErrLatched = true;
-                        m_deferred.acceptErr = ret;
+                        m_deferred->acceptErr = ret;
                     }
                     SleepTicks(remaining);
                     return -1;
@@ -620,7 +616,7 @@ private:
 
         header.Decode(headerBuf);
         if (!header.IsValid()) {
-            m_deferred.Add(2, TRANSPORT_ERR_BAD_FRAME, 0, "invalid frame header, dropping connection");
+            ++m_deferred->badHeader;
             return HandleDisconnect();
         }
 
@@ -628,9 +624,8 @@ private:
         const uint16_t payloadSize = header.GetLength();
         if (payloadSize > 0) {
             if (payloadSize > BUFFER_SIZE) {
-                m_deferred.Add(2, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize),
-                               "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
-                               static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                ++m_deferred->tooLarge;
+                m_deferred->tooLargeLen = payloadSize;
                 return HandleDisconnect();
             }
             rs = ReadExact(m_recvBuffer, payloadSize, false, 0, frameWait);
@@ -651,7 +646,7 @@ private:
                     rc = SendFrameLocked(ackBuf, DmqHeader::HEADER_SIZE, nullptr, 0);
                 }
             }
-            m_deferred.ackRc = rc;  // reported by Receive() with m_recvMutex released
+            m_deferred->ackRc = rc;  // reported by Receive() with m_recvMutex released
         }
 
         return 0;
@@ -692,10 +687,9 @@ private:
                         if (!started) {
                             return ReadStatus::NO_FRAME;
                         }
-                        m_deferred.Add(2, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(copied),
-                                       "frame stalled (%u of %u bytes in %u ms), dropping connection",
-                                       static_cast<unsigned>(copied), static_cast<unsigned>(len),
-                                       static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
+                        ++m_deferred->stalled;
+                        m_deferred->stalledGot = static_cast<unsigned>(copied);
+                        m_deferred->stalledLen = static_cast<unsigned>(len);
                         return ReadStatus::DISCONNECTED;
                     }
                     remainingWait -= step;
@@ -808,14 +802,23 @@ private:
             // The old peer is being dropped: a failed disconnect changes nothing
             (void)nx_tcp_socket_disconnect(old, MsToTicks(DISCONNECT_TIMEOUT_MS));
             (void)nx_tcp_server_socket_unaccept(old);
-            m_deferred.spareErr = ArmSpareLocked();
+            m_deferred->spareErr = ArmSpareLocked();
         }
 
         // One writer (the receive thread): plain load/store, no atomic RMW
         const uint32_t n = m_takeovers.load(std::memory_order_relaxed) + 1u;
         m_takeovers.store(n, std::memory_order_relaxed);
-        m_deferred.Add(2, TRANSPORT_ERR_CONN_REPLACED, static_cast<int>(n),
-                       "new peer connected, replacing the previous connection");
+        m_deferred->takeover = n;
+    }
+
+    /// @brief The spare's accept() is still waiting (SYN_RECEIVED) or has
+    /// its peer (ESTABLISHED), as NetX reports it.
+    bool SpareWaitingOrConnected()
+    {
+        ULONG state = 0;
+        const UINT ret = nx_tcp_socket_info_get(m_spare, NX_NULL, NX_NULL, NX_NULL, NX_NULL, NX_NULL,
+                                                NX_NULL, NX_NULL, &state, NX_NULL, NX_NULL, NX_NULL);
+        return ret == NX_SUCCESS && (state == NX_TCP_SYN_RECEIVED || state == NX_TCP_ESTABLISHED);
     }
 
     /// @brief The spare's handshake failed or its peer left before a
@@ -828,7 +831,7 @@ private:
         (void)nx_tcp_socket_disconnect(m_spare, NX_NO_WAIT);
         (void)nx_tcp_server_socket_unaccept(m_spare);
         m_spareListening = false;
-        m_deferred.spareErr = ArmSpareLocked();
+        m_deferred->spareErr = ArmSpareLocked();
     }
 
     /// @brief Tear down a broken peer connection; SERVER automatically relistens.
@@ -851,6 +854,15 @@ private:
             if (m_type == Type::SERVER) {
                 server = true;
                 (void)nx_tcp_server_socket_unaccept(m_active);
+                if (m_spareListening && m_spareInProgress && !SpareWaitingOrConnected()) {
+                    // NetX gave up a handshake on it, or its peer came and
+                    // went, since CheckSpareTakeover() last looked: promoted,
+                    // it would never accept again. Free it; m_active listens.
+                    (void)nx_tcp_socket_disconnect(m_spare, NX_NO_WAIT);   // a failure shows in its next relisten
+                    (void)nx_tcp_server_socket_unaccept(m_spare);          // likewise
+                    m_spareListening = false;
+                    m_spareInProgress = false;
+                }
                 if (m_spareListening) {
                     // The spare already listens (and may hold a new peer):
                     // it becomes the socket Receive() accepts on
@@ -874,15 +886,10 @@ private:
 
         // Reported by Receive() once m_recvMutex is released too
         if (report) {
-            m_deferred.Add(2, 0, 0, "peer disconnected%s",
-                           (server && relistenStatus == NX_SUCCESS) ? ", listening again" : "");
+            m_deferred->disconnected = true;
+            m_deferred->listeningAgain = server && relistenStatus == NX_SUCCESS;
         }
-        if (relistenStatus != NX_SUCCESS) {
-            // The server accepts no new peer until Create() runs again
-            m_deferred.Add(3, TRANSPORT_ERR_ACCEPT_FAILED, static_cast<int>(relistenStatus),
-                           "relisten failed (status 0x%x): not accepting connections until Create()",
-                           static_cast<unsigned>(relistenStatus));
-        }
+        m_deferred->relistenErr = relistenStatus;
         if (relistenStatus != NX_SUCCESS)
             return -1;
         return server ? RECEIVE_NO_DATA : -2;
@@ -915,7 +922,8 @@ private:
     bool m_relistenFailed = false;   ///< Relisten after a disconnect failed: no socket to accept on
     bool m_connected = false;
     bool m_acceptErrLatched = false;   ///< accept() error reported; under m_recvMutex
-    Deferred m_deferred;               ///< What Receive() reports once unlocked; under m_recvMutex
+    /// The running Receive()'s record (on its stack), or nullptr; under m_recvMutex
+    Deferred* m_deferred = nullptr;
 
     std::atomic<ULONG> m_recvTimeoutTicks{ 1 };
     std::atomic<bool> m_closing{ false };

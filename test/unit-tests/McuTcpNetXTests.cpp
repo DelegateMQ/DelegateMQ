@@ -595,6 +595,64 @@ void TestNetXIdleSpareKeepsListening()
     dmq_netx_mock::ActivePool() = nullptr;
 }
 
+// NetX gives up a handshake on the spare while the connection waits for data,
+// then the peer leaves. The disconnect promoted the spare without checking it:
+// left in LISTEN but no longer the port's listen socket, it never accepted
+// again. It is now freed, and the old socket listens instead.
+void TestNetXSpareResetBeforeDisconnect()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+    ErrorCapture errs;
+
+    NetXTcpTransport server(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7016) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    NetXTcpTransport c1(&ip, &pool);
+    std::atomic<int> rc1{ -1 };
+    std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7016)); });
+    (void)server.Receive(in, h);
+    t1.join();
+    DMQ_ASSERT_TRUE(rc1.load() == 0 && server.IsConnected());
+    (void)server.Receive(in, h);   // the spare's accept(): it waits in SYN_RECEIVED
+
+    dmq_netx_mock::HandshakeResetsDuringReceive() = 1;
+    c1.Close();
+    for (int i = 0; i < 5 && server.IsConnected(); ++i) {
+        (void)server.Receive(in, h);
+    }
+    DMQ_ASSERT_TRUE(!server.IsConnected());
+    DMQ_ASSERT_TRUE(dmq_netx_mock::HandshakeResetsDuringReceive().load() == 0);
+
+    // A new peer still gets in
+    NetXTcpTransport c2(&ip, &pool);
+    std::atomic<bool> done{ false };
+    std::atomic<int> rc2{ -1 };
+    std::thread t2([&]() {
+        rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7016));
+        done.store(true);
+    });
+    while (!done.load()) {
+        (void)server.Receive(in, h);
+    }
+    t2.join();
+    DMQ_ASSERT_TRUE(rc2.load() == 0);
+    for (int i = 0; i < 5 && !server.IsConnected(); ++i) {
+        (void)server.Receive(in, h);
+    }
+    DMQ_ASSERT_TRUE(server.IsConnected());
+    DMQ_ASSERT_TRUE(errs.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 0);
+
+    c2.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
 // Close() disconnected the active socket only when a peer was connected. A
 // SERVER that had polled accept() left it in SYN_RECEIVED, so unaccept and
 // delete failed (NX_NOT_CLOSED) and Close() memset a socket NetX still linked.
@@ -722,6 +780,7 @@ void McuTcpNetXTests()
     TestNetXNewPeerReplacesStaleConnection();
     TestNetXAcceptErrorReportedOnce();
     TestNetXIdleSpareKeepsListening();
+    TestNetXSpareResetBeforeDisconnect();
     TestNetXCloseWhileAccepting();
     TestNetXStrictAddress();
 }

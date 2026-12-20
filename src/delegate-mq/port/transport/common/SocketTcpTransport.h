@@ -240,13 +240,13 @@ public:
     {
         is.assign(nullptr, 0);
 
-        RecvReports reports;
+        RecvReports reports;    // on this call's stack; m_reports points at it
         int rc = -1;
         {
             const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            m_reports = &reports;
             rc = ReceiveLocked(is, header);
-            reports = m_reports;
-            m_reports.Clear();
+            m_reports = nullptr;
         }
         reports.Emit();
         return rc;
@@ -332,57 +332,6 @@ private:
         }
     };
 
-    /// Log lines and error reports the receive path made under m_recvMutex,
-    /// written by Receive() once it is released. A few per call at most; more
-    /// than fit are counted and noted.
-    struct RecvReports
-    {
-        static constexpr size_t CAPACITY = 4;
-        struct Entry
-        {
-            int level;          // 1: info, 2: warning, 3: error
-            int code;           // TRANSPORT_ERR_*, or 0 for a log line only
-            int aux;
-            char text[80];
-        };
-        Entry entries[CAPACITY];
-        size_t count = 0;
-        unsigned dropped = 0;
-
-        void Clear() { count = 0; dropped = 0; }
-
-        void Add(int level, int code, int aux, const char* fmt, ...)
-        {
-            if (count >= CAPACITY) {
-                ++dropped;
-                return;
-            }
-            Entry& e = entries[count++];
-            e.level = level;
-            e.code = code;
-            e.aux = aux;
-            va_list args;
-            va_start(args, fmt);
-            (void)std::vsnprintf(e.text, sizeof(e.text), fmt, args);
-            va_end(args);
-        }
-        void Emit() const
-        {
-            for (size_t i = 0; i < count; ++i) {
-                const Entry& e = entries[i];
-                if (e.level == 1) { DMQ_LOG_INF(Api::NAME, "%s", e.text); }
-                else if (e.level == 2) { DMQ_LOG_WRN(Api::NAME, "%s", e.text); }
-                else if (e.level == 3) { DMQ_LOG_ERR(Api::NAME, "%s", e.text); }
-                if (e.code != 0) {
-                    dmq::ReportError(dmq::ErrorSource::TRANSPORT, e.code, e.aux, 0, 0, Api::NAME);
-                }
-            }
-            if (dropped > 0) {
-                DMQ_LOG_WRN(Api::NAME, "%u more receive-path reports not shown", dropped);
-            }
-        }
-    };
-
     /// Why a frame couldn't be written (WriteAll()), logged after m_mutex is
     /// released. A broadcast keeps the first failure and counts the rest.
     struct SendFailure
@@ -402,34 +351,118 @@ private:
                 len = l;
             }
         }
-        void Emit() const
+        /// @param what "send", or "ACK send" for an ACK written by Receive()
+        void Emit(const char* what = "send") const
         {
             if (kind == STALLED) {
-                DMQ_LOG_WRN(Api::NAME, "send stalled (%u of %u bytes in %u ms), dropping connection%s",
+                DMQ_LOG_WRN(Api::NAME, "%s stalled (%u of %u bytes in %u ms), dropping connection%s", what,
                             static_cast<unsigned>(done), static_cast<unsigned>(len),
                             static_cast<unsigned>(dmq::TCP_SEND_TIMEOUT.count()),
                             (count > 1) ? " (and other clients)" : "");
-            } else if (kind == FAILED) {
-                DMQ_LOG_WRN(Api::NAME, "send error %d, dropping connection%s", err,
-                            (count > 1) ? " (and other clients)" : "");
-            }
-            if (kind == STALLED) {
                 dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_SEND_STALLED, static_cast<int>(count), 0, 0, Api::NAME);
             } else if (kind == FAILED) {
+                DMQ_LOG_WRN(Api::NAME, "%s error %d, dropping connection%s", what, err,
+                            (count > 1) ? " (and other clients)" : "");
                 dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_SEND_FAILED, err, 0, 0, Api::NAME);
             }
         }
-        /// The same, queued for Receive() to write (an ACK's failure)
-        void DeferTo(RecvReports& reports) const
+    };
+
+    /// What one Receive() found to log and report, recorded under m_recvMutex
+    /// and written by Receive() once it is released (an error handler or log
+    /// sink may use this transport). One field per kind of event, counted, so
+    /// nothing is ever dropped; each kind is logged and reported once per call.
+    /// Lives on Receive()'s stack (about 100 bytes).
+    struct RecvReports
+    {
+        int pollErr = 0;                ///< poll() failed (first of a run); pollFailed set
+        bool pollFailed = false;
+        bool listenError = false;       ///< Listen socket in error (first of a run)
+        uint16_t acceptFails = 0;       ///< accept() failures this call
+        int acceptErr = 0;              ///< The last one's error
+        uint32_t acceptLogN = 0;        ///< Total failures when one was due a log line (1st, every 100th)
+        uint16_t rcvtimeoRefused = 0;   ///< Connections rejected: SO_RCVTIMEO refused
+        int rcvtimeoErr = 0;
+        const char* keepaliveRefused = nullptr;   ///< Option refused on an accepted connection
+        int keepaliveErr = 0;
+        uint16_t accepted = 0;          ///< Clients accepted; acceptedSlot the last one's slot
+        int acceptedSlot = -1;
+        uint16_t rejectedFull = 0;      ///< Rejected: every slot in use
+        uint16_t disconnected = 0;      ///< Clients dropped (closed, bad stream); lastSlot the last
+        int disconnectedSlot = -1;
+        uint16_t reaped = 0;            ///< Dead connections (failed send) closed
+        uint16_t badHeader = 0;
+        uint16_t tooLarge = 0;          ///< Frames over BUFFER_SIZE; tooLargeLen the last one's length
+        unsigned tooLargeLen = 0;
+        uint16_t stalled = 0;           ///< Frames that stalled; stalledGot/stalledLen the last one
+        unsigned stalledGot = 0;
+        unsigned stalledLen = 0;
+        uint16_t recvErrors = 0;        ///< recv() errors; recvErr the last one
+        int recvErr = 0;
+        SendFailure ack;                ///< A failed ACK
+
+        void Emit() const
         {
-            if (kind == STALLED) {
-                reports.Add(2, TRANSPORT_ERR_SEND_STALLED, static_cast<int>(count),
-                            "ACK send stalled (%u of %u bytes in %u ms), dropping connection",
-                            static_cast<unsigned>(done), static_cast<unsigned>(len),
-                            static_cast<unsigned>(dmq::TCP_SEND_TIMEOUT.count()));
-            } else if (kind == FAILED) {
-                reports.Add(2, TRANSPORT_ERR_SEND_FAILED, err, "ACK send error %d, dropping connection", err);
+            if (pollFailed) {
+                DMQ_LOG_ERR(Api::NAME, "poll failed (%d): Receive() fails until it recovers", pollErr);
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RECV_FAILED, pollErr, 0, 0, Api::NAME);
             }
+            if (listenError) {
+                DMQ_LOG_ERR(Api::NAME, "listen socket in error: accepting no connections, retrying every %d ms",
+                            ACCEPT_RETRY_MS);
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED, 0, 0, 0, Api::NAME);
+            }
+            if (acceptFails > 0) {
+                if (acceptLogN > 0) {
+                    DMQ_LOG_WRN(Api::NAME, "accept failed (%d), retrying every %d ms (%u failures; descriptor table full?)",
+                                acceptErr, ACCEPT_RETRY_MS, static_cast<unsigned>(acceptLogN));
+                }
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED, acceptErr, 0, 0, Api::NAME);
+            }
+            if (rcvtimeoRefused > 0) {
+                DMQ_LOG_ERR(Api::NAME, "SO_RCVTIMEO refused (%d), rejected %u connection(s): check the stack's receive-timeout option",
+                            rcvtimeoErr, static_cast<unsigned>(rcvtimeoRefused));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CLIENT_REJECTED, rcvtimeoErr, 0, 0, Api::NAME);
+            }
+            if (keepaliveRefused) {
+                DMQ_LOG_WRN(Api::NAME, "client accepted, but %s refused (%d): a dead peer goes unnoticed",
+                            keepaliveRefused, keepaliveErr);
+            }
+            if (accepted > 0) {
+                DMQ_LOG_INF(Api::NAME, "accepted client connection (slot %d%s)", acceptedSlot,
+                            (accepted > 1) ? ", and others" : "");
+            }
+            if (rejectedFull > 0) {
+                DMQ_LOG_WRN(Api::NAME, "max clients (%u) reached, rejected %u connection(s)",
+                            static_cast<unsigned>(MAX_CLIENTS), static_cast<unsigned>(rejectedFull));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CLIENT_REJECTED, 0, 0, 0, Api::NAME);
+            }
+            if (reaped > 0) {
+                DMQ_LOG_WRN(Api::NAME, "closed %u connection(s) a send found dead", static_cast<unsigned>(reaped));
+            }
+            if (badHeader > 0) {
+                DMQ_LOG_WRN(Api::NAME, "invalid frame header, dropping connection");
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, Api::NAME);
+            }
+            if (tooLarge > 0) {
+                DMQ_LOG_WRN(Api::NAME, "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
+                            tooLargeLen, static_cast<unsigned>(BUFFER_SIZE));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(tooLargeLen), 0, 0, Api::NAME);
+            }
+            if (stalled > 0) {
+                DMQ_LOG_WRN(Api::NAME, "frame stalled (%u of %u bytes in %u ms), dropping connection",
+                            stalledGot, stalledLen, static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(stalledGot), 0, 0, Api::NAME);
+            }
+            if (recvErrors > 0) {
+                DMQ_LOG_WRN(Api::NAME, "recv error %d, dropping connection", recvErr);
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RECV_FAILED, recvErr, 0, 0, Api::NAME);
+            }
+            if (disconnected > 0) {
+                DMQ_LOG_WRN(Api::NAME, "client disconnected (slot %d%s)", disconnectedSlot,
+                            (disconnected > 1) ? ", and others" : "");
+            }
+            ack.Emit("ACK send");
         }
     };
 
@@ -516,11 +549,12 @@ private:
     /// every call: report it once per run (the receive thread only), and
     /// sleep out a slice so the caller's receive loop can't spin.
     /// @return -1, for the caller to return
-    int PollFailed(const char* what, int code, int err)
+    int PollFailed(int err)
     {
         if (!m_pollErrLatched) {
             m_pollErrLatched = true;
-            m_reports.Add(3, code, err, "%s (%d): Receive() fails until it recovers", what, err);
+            m_reports->pollFailed = true;
+            m_reports->pollErr = err;
         }
         SleepInterruptible(std::chrono::milliseconds(POLL_SLICE_MS));
         return -1;
@@ -590,7 +624,7 @@ private:
             uint8_t rev = 0;
             const int ready = Api::Poll(&fd, &rev, 1, sliceMs);
             if (ready < 0) {
-                return PollFailed("poll failed", TRANSPORT_ERR_RECV_FAILED, Api::Errno());
+                return PollFailed(Api::Errno());
             }
             m_pollErrLatched = false;
             if (ready > 0) {
@@ -650,7 +684,7 @@ private:
                         Api::Close(m_clients[i]);
                         m_clients[i] = -1;
                         m_dead[i] = false;
-                        m_reports.Add(2, 0, 0, "client dropped after a failed send (slot %u)", static_cast<unsigned>(i));
+                        ++m_reports->reaped;
                     }
                 }
                 for (size_t i = 0; i < MAX_CLIENTS; ++i) {
@@ -670,7 +704,7 @@ private:
             if (count > 0) {
                 ready = Api::Poll(fds, revents, count, sliceMs);
                 if (ready < 0) {
-                    return PollFailed("poll failed", TRANSPORT_ERR_RECV_FAILED, Api::Errno());
+                    return PollFailed(Api::Errno());
                 }
                 m_pollErrLatched = false;
                 // A listen socket in error is never readable, so a poll on it
@@ -684,9 +718,7 @@ private:
                         m_acceptRetryAt = dmq::Clock::now() + std::chrono::milliseconds(ACCEPT_RETRY_MS);
                         if (!m_listenErrLatched) {
                             m_listenErrLatched = true;
-                            m_reports.Add(3, TRANSPORT_ERR_ACCEPT_FAILED, 0,
-                                          "listen socket in error: accepting no connections, retrying every %d ms",
-                                          ACCEPT_RETRY_MS);
+                            m_reports->listenError = true;
                         }
                         if (clientCount == 0) {
                             // Nothing else to wait on: sleep out the slice
@@ -761,9 +793,11 @@ private:
             m_acceptFailures.store(n, std::memory_order_relaxed);   // only this thread writes it
             // Reported on every failure (rate-limited by the back-off), logged
             // on the first and every 100th
-            m_reports.Add((n == 1u || n % 100u == 0u) ? 2 : 0, TRANSPORT_ERR_ACCEPT_FAILED, err,
-                          "accept failed (%d), retrying every %d ms (%u failures; descriptor table full?)",
-                          err, ACCEPT_RETRY_MS, static_cast<unsigned>(n));
+            ++m_reports->acceptFails;
+            m_reports->acceptErr = err;
+            if (n == 1u || n % 100u == 0u) {
+                m_reports->acceptLogN = n;
+            }
             return;
         }
 
@@ -772,14 +806,14 @@ private:
             const int err = Api::Errno();
             Api::Shutdown(client);
             Api::Close(client);
-            m_reports.Add(3, TRANSPORT_ERR_CLIENT_REJECTED, err,
-                          "SO_RCVTIMEO refused (%d), rejecting connection: check the stack's receive-timeout option", err);
+            ++m_reports->rcvtimeoRefused;
+            m_reports->rcvtimeoErr = err;
             return;
         }
         // The connection still works
         if (const char* keepaliveRefused = Api::SetKeepalive(client)) {
-            m_reports.Add(2, 0, 0, "client accepted, but %s refused (%d): a dead peer goes unnoticed",
-                          keepaliveRefused, Api::Errno());
+            m_reports->keepaliveRefused = keepaliveRefused;
+            m_reports->keepaliveErr = Api::Errno();
         }
 
         int slot = -1;
@@ -801,13 +835,13 @@ private:
         }
 
         if (slot >= 0) {
-            m_reports.Add(1, 0, 0, "accepted client connection (slot %d)", slot);
+            ++m_reports->accepted;
+            m_reports->acceptedSlot = slot;
             return;
         }
         Api::Close(client);
         if (!closing) {
-            m_reports.Add(2, TRANSPORT_ERR_CLIENT_REJECTED, 0, "max clients (%u) reached, rejecting connection",
-                          static_cast<unsigned>(MAX_CLIENTS));
+            ++m_reports->rejectedFull;
         }
     }
 
@@ -828,7 +862,8 @@ private:
             }
         }
         if (slot >= 0) {
-            m_reports.Add(2, 0, 0, "client disconnected (slot %d)", slot);
+            ++m_reports->disconnected;
+            m_reports->disconnectedSlot = slot;
         }
     }
 
@@ -849,7 +884,7 @@ private:
 
         header.Decode(headerBuf);
         if (!header.IsValid()) {
-            m_reports.Add(2, TRANSPORT_ERR_BAD_FRAME, 0, "invalid frame header, dropping connection");
+            ++m_reports->badHeader;
             return -2;
         }
 
@@ -857,9 +892,8 @@ private:
         const uint16_t payloadSize = header.GetLength();
         if (payloadSize > 0) {
             if (payloadSize > BUFFER_SIZE) {
-                m_reports.Add(2, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize),
-                              "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
-                              static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
+                ++m_reports->tooLarge;
+                m_reports->tooLargeLen = payloadSize;
                 return -2;
             }
             if (!ReadExact(fd, m_recvBuffer, payloadSize, deadline)) {
@@ -879,7 +913,9 @@ private:
                     MarkDeadLocked(fd);     // recorded in fail, reported by Receive()
                 }
             }
-            fail.DeferTo(m_reports);
+            if (fail.kind != SendFailure::NONE) {
+                m_reports->ack = fail;      // written by Receive() once unlocked
+            }
         }
 
         return 0;
@@ -970,13 +1006,13 @@ private:
                 if (dmq::Clock::now() < deadline) {
                     continue;   // one slice with no data: keep waiting
                 }
-                m_reports.Add(2, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(total),
-                              "frame stalled (%u of %u bytes in %u ms), dropping connection",
-                              static_cast<unsigned>(total), static_cast<unsigned>(len),
-                              static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
+                ++m_reports->stalled;
+                m_reports->stalledGot = static_cast<unsigned>(total);
+                m_reports->stalledLen = static_cast<unsigned>(len);
                 return false;
             }
-            m_reports.Add(2, TRANSPORT_ERR_RECV_FAILED, err, "recv error %d, dropping connection", err);
+            ++m_reports->recvErrors;
+            m_reports->recvErr = err;
             return false;
         }
         return true;
@@ -992,7 +1028,8 @@ private:
     size_t m_roundRobin = 0;            ///< Under m_recvMutex
     bool m_pollErrLatched = false;      ///< Poll failure reported; under m_recvMutex
     bool m_listenErrLatched = false;    ///< Listen socket error reported; under m_recvMutex
-    RecvReports m_reports;              ///< Queued by the receive path; under m_recvMutex
+    /// The running Receive()'s record (on its stack), or nullptr; under m_recvMutex
+    RecvReports* m_reports = nullptr;
 
     // Accept back-off, under m_recvMutex (the receive thread)
     bool m_acceptBackoff = false;

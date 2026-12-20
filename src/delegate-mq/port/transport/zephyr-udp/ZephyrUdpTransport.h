@@ -149,8 +149,8 @@ public:
             }
         }
         if (!ok) {
-            DMQ_LOG_ERR(NAME, "SetRecvTimeout(%d ms): SO_RCVTIMEO refused (%d)",
-                        static_cast<int>(timeout.count()), err);
+            DMQ_LOG_ERR(NAME, "SetRecvTimeout(%lld ms): SO_RCVTIMEO refused (%d)",
+                        static_cast<long long>(timeout.count()), err);
         }
         return ok;
     }
