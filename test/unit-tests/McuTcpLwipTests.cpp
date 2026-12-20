@@ -17,6 +17,7 @@
 #include "delegate-mq/extras/util/Fault.h"
 #include "delegate-mq/port/transport/arm-lwip-tcp/ArmLwipTcpTransport.h"
 
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -94,8 +95,8 @@ void TestBasicRoundTripAndAck()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ArmLwipTcpTransport server;
-    ArmLwipTcpTransport client;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     CountingMonitor clientMon;
     client.SetTransportMonitor(&clientMon);
 
@@ -167,8 +168,8 @@ void TestFragmentedReadsAndShortWrites()
     // Force 3-byte short writes and 1-byte fragmented reads!
     dmq_tcp_sim::Simulator::Instance().SetChunkLimits(3, 1);
 
-    ArmLwipTcpTransport server;
-    ArmLwipTcpTransport client;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5001) == 0);
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5001) == 0);
     server.SetRecvTimeout(50ms);
@@ -225,7 +226,7 @@ void TestMultiClientCapAndDisconnect()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5002) == 0);
     server.SetRecvTimeout(20ms);
 
@@ -244,7 +245,7 @@ void TestMultiClientCapAndDisconnect()
     DMQ_ASSERT_TRUE(server.GetClientCount() == N);
 
     // Client #(N+1) exceeds MAX_CLIENTS: server accepts & immediately closes it
-    ArmLwipTcpTransport extra;
+    auto extraHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& extra = *extraHeap;
     DMQ_ASSERT_TRUE(extra.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5002) == 0);
     extra.SetRecvTimeout(20ms);
     {
@@ -297,8 +298,8 @@ void TestCloseUnblocksReceive()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ArmLwipTcpTransport server;
-    ArmLwipTcpTransport client;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5003) == 0);
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5003) == 0);
     client.SetRecvTimeout(2000ms); // long timeout
@@ -343,7 +344,7 @@ void TestMidFrameStallWithinFrameTimeout()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5004) == 0);
     server.SetRecvTimeout(20ms);
     const int fd = ConnectRawSocket(5004);
@@ -385,7 +386,7 @@ void TestMidFrameStallBeyondFrameTimeoutDrops()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5005) == 0);
     server.SetRecvTimeout(20ms);
     const int fd = ConnectRawSocket(5005);
@@ -422,7 +423,7 @@ void TestSendWaitsForSlowPeer()
     dmq_tcp_sim::Simulator::Instance().Reset();
     dmq_tcp_sim::Simulator::Instance().SetSendCapacity(64);   // peer buffer: 64 bytes
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5006) == 0);
     server.SetRecvTimeout(20ms);
     const int fd = ConnectRawSocket(5006);
@@ -471,8 +472,8 @@ void TestSendStalledPeerDropped()
     dmq_tcp_sim::Simulator::Instance().Reset();
     dmq_tcp_sim::Simulator::Instance().SetSendCapacity(64);
 
-    ArmLwipTcpTransport client;
-    ArmLwipTcpTransport server;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5007) == 0);
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5007) == 0);
     client.SetRecvTimeout(20ms);
@@ -513,8 +514,8 @@ void TestAcceptFailureBacksOff()
     auto& sim = dmq_tcp_sim::Simulator::Instance();
     sim.Reset();
 
-    ArmLwipTcpTransport server;
-    ArmLwipTcpTransport client;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5010) == 0);
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5010) == 0);
 
@@ -545,17 +546,17 @@ void TestRecvTimeoutRefused()
     auto& sim = dmq_tcp_sim::Simulator::Instance();
     sim.Reset();
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5011) == 0);
 
     sim.SetRcvTimeoFails(true);
-    ArmLwipTcpTransport refused;
+    auto refusedHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& refused = *refusedHeap;
     DMQ_ASSERT_TRUE(refused.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5011) == -1);
     DMQ_ASSERT_TRUE(!refused.IsConnected());
 
     // The server side: the client connects, then the server's option fails
     sim.SetRcvTimeoFails(false);
-    ArmLwipTcpTransport client;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5011) == 0);
     sim.SetRcvTimeoFails(true);
     server.SetRecvTimeout(50ms);
@@ -575,7 +576,7 @@ void TestSendOnClosedServer()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     ByteWriter w;
     w.write("x", 1);
     DMQ_ASSERT_TRUE(server.Send(w, DmqHeader(70, 1)) == -1);    // never created
@@ -601,8 +602,8 @@ void TestPollFailureReportedOnce()
     sim.Reset();
     ErrorCapture errors;
 
-    ArmLwipTcpTransport server;
-    ArmLwipTcpTransport client;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5013) == 0);
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5013) == 0);
     server.SetRecvTimeout(50ms);
@@ -649,8 +650,8 @@ void TestListenErrorKeepsClients()
     sim.Reset();
     ErrorCapture errors;
 
-    ArmLwipTcpTransport server;
-    ArmLwipTcpTransport client;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5014) == 0);
     DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5014) == 0);
     server.SetRecvTimeout(50ms);
@@ -694,14 +695,16 @@ void TestDeadSlotsFreedBeforeAccept()
     sim.Reset();
     ErrorCapture errors;
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5015) == 0);
     server.SetRecvTimeout(20ms);
     ByteReader in;
     DmqHeader h;
 
     constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
-    ArmLwipTcpTransport clients[N];
+    // Heap: with the desktop defaults each transport is ~131 KB
+    auto clientsHeap = std::make_unique<ArmLwipTcpTransport[]>(N);
+    ArmLwipTcpTransport* const clients = clientsHeap.get();
     for (size_t i = 0; i < N; ++i) {
         DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5015) == 0);
         (void)server.Receive(in, h);   // accepts it
@@ -720,7 +723,7 @@ void TestDeadSlotsFreedBeforeAccept()
     DMQ_ASSERT_TRUE(server.GetClientCount() == 0u);
 
     // A new client gets a slot, and the dead client's frame isn't delivered
-    ArmLwipTcpTransport newcomer;
+    auto newcomerHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& newcomer = *newcomerHeap;
     DMQ_ASSERT_TRUE(newcomer.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5015) == 0);
     DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
     DMQ_ASSERT_TRUE(server.GetClientCount() == 1u);
@@ -744,14 +747,16 @@ void TestReportsKeptWhenSlotsReaped()
     sim.Reset();
     ErrorCapture errors;
 
-    ArmLwipTcpTransport server;
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, nullptr, 5016) == 0);
     server.SetRecvTimeout(20ms);
     ByteReader in;
     DmqHeader h;
 
     constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
-    ArmLwipTcpTransport clients[N];
+    // Heap: with the desktop defaults each transport is ~131 KB
+    auto clientsHeap = std::make_unique<ArmLwipTcpTransport[]>(N);
+    ArmLwipTcpTransport* const clients = clientsHeap.get();
     for (size_t i = 0; i < N; ++i) {
         DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5016) == 0);
         (void)server.Receive(in, h);   // accepts it

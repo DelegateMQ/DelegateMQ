@@ -22,6 +22,7 @@
 #include "delegate-mq/extras/util/Fault.h"
 #include "delegate-mq/port/transport/netx-tcp/NetXTcpTransport.h"
 
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -110,8 +111,8 @@ void TestNetXRoundTripAndZeroByteAckSafety()
     NX_PACKET_POOL pool;
     dmq_netx_mock::ActivePool() = &pool;
 
-    NetXTcpTransport server(&ip, &pool);
-    NetXTcpTransport client(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& client = *clientHeap;
     CountingMonitor mon;
     client.SetTransportMonitor(&mon);
 
@@ -175,8 +176,8 @@ void TestNetXFragmentedAndCoalescedPackets()
     // Split every sent packet into 3-byte NX_PACKET chunks!
     ip.rxSplitSize = 3;
 
-    NetXTcpTransport server(&ip, &pool);
-    NetXTcpTransport client(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& client = *clientHeap;
     server.SetSendTransport(nullptr); // disable auto-ACK for clean stream test
     client.SetSendTransport(nullptr);
 
@@ -258,13 +259,13 @@ void TestNetXServerAutoRelisten()
     NX_PACKET_POOL pool;
     dmq_netx_mock::ActivePool() = &pool;
 
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7002) == 0);
     server.SetRecvTimeout(50ms);
 
     // Client #1 connects, disconnects -> server detects EOF & auto-relistens
     {
-        NetXTcpTransport c1(&ip, &pool);
+        auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
         std::atomic<int> rc1{ -1 };
         std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7002)); });
         ByteReader in;
@@ -282,7 +283,7 @@ void TestNetXServerAutoRelisten()
 
     // Client #2 connects to the SAME server without recreating server!
     {
-        NetXTcpTransport c2(&ip, &pool);
+        auto c2Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c2 = *c2Heap;
         std::atomic<int> rc2{ -1 };
         std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7002)); });
         ByteReader in;
@@ -319,7 +320,7 @@ void TestNetXRelistenFailureNoSpin()
     dmq_netx_mock::ActivePool() = &pool;
 
     ErrorCapture errors;
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7005) == 0);
     server.SetRecvTimeout(50ms);
 
@@ -327,7 +328,7 @@ void TestNetXRelistenFailureNoSpin()
     // connects, so the disconnect has to relisten the main socket, which fails
     dmq_netx_mock::RelistenFailure() = NX_NOT_ENABLED;
     {
-        NetXTcpTransport c1(&ip, &pool);
+        auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
         std::atomic<int> rc1{ -1 };
         std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7005)); });
         ByteReader in;
@@ -372,7 +373,7 @@ void TestNetXRelistenFailureNoSpin()
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7005) == 0);
     server.SetRecvTimeout(50ms);
     {
-        NetXTcpTransport c2(&ip, &pool);
+        auto c2Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c2 = *c2Heap;
         std::atomic<int> rc2{ -1 };
         std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7005)); });
         ByteReader in;
@@ -399,8 +400,8 @@ void TestNetXMidFrameStallWithinFrameTimeout()
     NX_PACKET_POOL pool;
     dmq_netx_mock::ActivePool() = &pool;
 
-    NetXTcpTransport server(&ip, &pool);
-    NetXTcpTransport client(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7003) == 0);
     server.SetRecvTimeout(20ms);
 
@@ -468,14 +469,14 @@ void TestNetXNewPeerReplacesStaleConnection()
     NX_PACKET_POOL pool;
     dmq_netx_mock::ActivePool() = &pool;
 
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7010) == 0);
     server.SetRecvTimeout(20ms);
     ByteReader in;
     DmqHeader h;
 
     // Client #1 connects, then goes silent (never closes: a stale peer)
-    NetXTcpTransport c1(&ip, &pool);
+    auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
     std::atomic<int> rc1{ -1 };
     std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
     (void)server.Receive(in, h);
@@ -483,7 +484,7 @@ void TestNetXNewPeerReplacesStaleConnection()
     DMQ_ASSERT_TRUE(rc1.load() == 0 && server.IsConnected());
 
     // Client #2 connects while #1 still holds the connection
-    NetXTcpTransport c2(&ip, &pool);
+    auto c2Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c2 = *c2Heap;
     std::atomic<int> rc2{ -1 };
     std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
     for (int i = 0; i < 100 && server.GetTakeoverCount() == 0; ++i) {
@@ -505,7 +506,7 @@ void TestNetXNewPeerReplacesStaleConnection()
     DMQ_ASSERT_TRUE(c1.Receive(in, h) == -2);
 
     // The server goes on listening: #3 replaces #2 the same way
-    NetXTcpTransport c3(&ip, &pool);
+    auto c3Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c3 = *c3Heap;
     std::atomic<int> rc3{ -1 };
     std::thread t3([&]() { rc3.store(c3.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
     for (int i = 0; i < 100 && server.GetTakeoverCount() == 1; ++i) {
@@ -535,13 +536,13 @@ void TestNetXIdleSpareKeepsListening()
     dmq_netx_mock::ActivePool() = &pool;
     ErrorCapture errs;
 
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7014) == 0);
     server.SetRecvTimeout(20ms);
     ByteReader in;
     DmqHeader h;
 
-    NetXTcpTransport c1(&ip, &pool);
+    auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
     std::atomic<int> rc1{ -1 };
     std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7014)); });
     (void)server.Receive(in, h);
@@ -559,7 +560,7 @@ void TestNetXIdleSpareKeepsListening()
     DMQ_ASSERT_TRUE(server.IsConnected());
 
     // A new peer takes over
-    NetXTcpTransport c2(&ip, &pool);
+    auto c2Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c2 = *c2Heap;
     std::atomic<int> rc2{ -1 };
     std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7014)); });
     for (int i = 0; i < 100 && server.GetTakeoverCount() == 0; ++i) {
@@ -578,7 +579,7 @@ void TestNetXIdleSpareKeepsListening()
     DMQ_ASSERT_TRUE(errs.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 0);
 
     // and a new peer still takes over
-    NetXTcpTransport c3(&ip, &pool);
+    auto c3Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c3 = *c3Heap;
     std::atomic<int> rc3{ -1 };
     std::thread t3([&]() { rc3.store(c3.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7014)); });
     for (int i = 0; i < 100 && server.GetTakeoverCount() == 1; ++i) {
@@ -606,13 +607,13 @@ void TestNetXSpareResetBeforeDisconnect()
     dmq_netx_mock::ActivePool() = &pool;
     ErrorCapture errs;
 
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7016) == 0);
     server.SetRecvTimeout(20ms);
     ByteReader in;
     DmqHeader h;
 
-    NetXTcpTransport c1(&ip, &pool);
+    auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
     std::atomic<int> rc1{ -1 };
     std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7016)); });
     (void)server.Receive(in, h);
@@ -629,7 +630,7 @@ void TestNetXSpareResetBeforeDisconnect()
     DMQ_ASSERT_TRUE(dmq_netx_mock::HandshakeResetsDuringReceive().load() == 0);
 
     // A new peer still gets in
-    NetXTcpTransport c2(&ip, &pool);
+    auto c2Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c2 = *c2Heap;
     std::atomic<bool> done{ false };
     std::atomic<int> rc2{ -1 };
     std::thread t2([&]() {
@@ -663,7 +664,7 @@ void TestNetXCloseWhileAccepting()
     dmq_netx_mock::ActivePool() = &pool;
     const int refused = dmq_netx_mock::DeleteRefused().load();
 
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7015) == 0);
     server.SetRecvTimeout(0ms);
     ByteReader in;
@@ -675,7 +676,7 @@ void TestNetXCloseWhileAccepting()
     // The server comes back on the same port and accepts
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7015) == 0);
     server.SetRecvTimeout(20ms);
-    NetXTcpTransport c1(&ip, &pool);
+    auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
     std::atomic<int> rc1{ -1 };
     std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7015)); });
     for (int i = 0; i < 20 && !server.IsConnected(); ++i) {
@@ -702,7 +703,7 @@ void TestNetXAcceptErrorReportedOnce()
     dmq_netx_mock::ActivePool() = &pool;
     ErrorCapture errors;
 
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7010) == 0);
     server.SetRecvTimeout(50ms);
 
@@ -717,7 +718,7 @@ void TestNetXAcceptErrorReportedOnce()
     DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
     dmq_netx_mock::AcceptFailure() = 0;
 
-    NetXTcpTransport c1(&ip, &pool);
+    auto c1Heap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& c1 = *c1Heap;
     std::atomic<int> rc1{ -1 };
     std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
     for (int i = 0; i < 20 && !server.IsConnected(); ++i) {
@@ -743,14 +744,14 @@ void TestNetXStrictAddress()
     dmq_netx_mock::ActivePool() = &pool;
 
     // A server waiting in accept(), so an address parsed leniently would connect
-    NetXTcpTransport server(&ip, &pool);
+    auto serverHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7011) == 0);
     server.SetRecvTimeout(0ms);
     ByteReader in;
     DmqHeader h;
     DMQ_ASSERT_TRUE(server.Receive(in, h) == ITransport::RECEIVE_NO_DATA);
 
-    NetXTcpTransport client(&ip, &pool);
+    auto clientHeap = std::make_unique<NetXTcpTransport>(&ip, &pool); NetXTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1junk", 7011) == -1);
     DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.256", 7011) == -1);
     DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, nullptr, 7011) == -1);
@@ -759,7 +760,7 @@ void TestNetXStrictAddress()
     DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7011) == 0);
     DMQ_ASSERT_TRUE(client.IsConnected());
 
-    NetXTcpTransport nullIp(nullptr, &pool);
+    auto nullIpHeap = std::make_unique<NetXTcpTransport>(nullptr, &pool); NetXTcpTransport& nullIp = *nullIpHeap;
     DMQ_ASSERT_TRUE(nullIp.Create(NetXTcpTransport::Type::SERVER, nullptr, 7011) == -1);
 
     client.Close();
