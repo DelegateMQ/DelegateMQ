@@ -17,7 +17,8 @@
 ///   (IsrByteStream.h) for this: the receive interrupt calls PutFromIsr().
 /// - TakeError() (optional): receive problems Read() counted (dropped bytes,
 ///   UART errors). Read() runs under the receive lock, so it doesn't report
-///   them itself: Receive() takes them after unlocking and reports them.
+///   them itself: Receive() takes them under that lock and reports them after
+///   unlocking.
 /// Stm32UartTransport (STM32 HAL) and SerialTransport (libserialport) are
 /// such adapters, about 50 lines each.
 ///
@@ -83,9 +84,11 @@ public:
 
     /// A receive problem counted since the last call (bytes dropped from a full
     /// ring, UART errors), or false if none. Receive() calls it after each
-    /// Read() loop, outside its locks, and reports what it returns: Read() runs
-    /// under the receive lock, so it must not call dmq::ReportError() or log
-    /// itself. Called from the receiving thread only.
+    /// Read() loop, still under the receive lock (so the stream can't be
+    /// detached meanwhile), and reports what it returns once unlocked. Like
+    /// Read(), it must not log, call dmq::ReportError() or call back into the
+    /// transport; the strings it sets must outlive the stream (literals).
+    /// Called from the receiving thread only.
     virtual bool TakeError(StreamFault& fault) { (void)fault; return false; }
 };
 

@@ -25,7 +25,8 @@
 /// bytes it took for that frame (from the one after its marker) for the next
 /// marker before taking new ones: a corrupted length field doesn't swallow the
 /// frames behind it. Time is the caller's: a frame cut short by lost bytes is
-/// dropped by calling Reset() when the next byte doesn't come in time.
+/// dropped by calling DropPartial() when the next byte doesn't come in time
+/// (its bytes are searched the same way); Reset() drops everything.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"

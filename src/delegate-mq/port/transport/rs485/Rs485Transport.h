@@ -114,9 +114,11 @@ public:
         m_txActive.store(false, std::memory_order_release);
         m_txGen.store(0u, std::memory_order_relaxed);
         m_echoQueued.store(0u, std::memory_order_relaxed);
-        m_failMark.store(0u, std::memory_order_relaxed);
+        m_failBytes.store(0u, std::memory_order_relaxed);
         m_frameFailed = false;
+        m_frameStart = 0u;
         m_echoTaken = 0u;
+        m_failAccounted = 0u;
         m_echoMissing = 0u;
         if (m_cfg.setTxEnable != nullptr) {
             m_cfg.setTxEnable(false, m_cfg.ctx);
@@ -126,6 +128,7 @@ public:
     void BeginWrite() override
     {
         m_frameFailed = false;
+        m_frameStart = m_echoQueued.load(std::memory_order_relaxed);
         // Odd while a frame goes out (one writer: no read-modify-write)
         m_txGen.store(m_txGen.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
@@ -170,9 +173,10 @@ public:
             m_frameFailed = true;   // DE dropped before the last bytes were out
         }
         if (m_frameFailed) {
-            // Echo due up to here belongs to failed frames (Send() reports
-            // them): given up on silently
-            m_failMark.store(m_echoQueued.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            // This frame's echo may not all come: Send() reported the failure,
+            // so as many missing bytes are given up on silently
+            const uint32_t frameBytes = m_echoQueued.load(std::memory_order_relaxed) - m_frameStart;
+            m_failBytes.store(m_failBytes.load(std::memory_order_relaxed) + frameBytes, std::memory_order_relaxed);
         }
         m_txDoneMs.store(NowMs(), std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
@@ -218,6 +222,9 @@ public:
                                                                      : static_cast<size_t>(n);
             if (drop > 0u) {
                 m_echoTaken += static_cast<uint32_t>(drop);
+                if (drop == pending) {
+                    RetireFailBudget();   // all echo in: nothing left to excuse
+                }
                 n -= static_cast<int>(drop);
                 if (n > 0) {
                     std::memmove(buf, buf + drop, static_cast<size_t>(n));
@@ -262,7 +269,7 @@ private:
 
     // A consistent view of the sending side, from the receiving thread: false
     // while a frame goes out (or one started meanwhile; try again later)
-    struct TxView { uint32_t queued; uint32_t failMark; uint32_t doneMs; };
+    struct TxView { uint32_t queued; uint32_t failBytes; uint32_t doneMs; };
     bool ReadTxView(TxView& v) const
     {
         const uint32_t gen = m_txGen.load(std::memory_order_relaxed);
@@ -271,7 +278,7 @@ private:
             return false;
         }
         v.queued = m_echoQueued.load(std::memory_order_relaxed);
-        v.failMark = m_failMark.load(std::memory_order_relaxed);
+        v.failBytes = m_failBytes.load(std::memory_order_relaxed);
         v.doneMs = m_txDoneMs.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         return m_txGen.load(std::memory_order_relaxed) == gen;
@@ -301,14 +308,29 @@ private:
             return;
         }
         const uint32_t pending = v.queued - m_echoTaken;
-        if (pending == 0u || NowMs() - v.doneMs < m_cfg.echoDrainTimeoutMs) {
+        if (pending == 0u) {
+            m_failAccounted = v.failBytes;
             return;
         }
-        // Bytes of failed frames (reported by Send()) are given up on silently
-        const uint32_t failedAhead = v.failMark - m_echoTaken;   // modular
-        const uint32_t silent = (failedAhead <= pending) ? failedAhead : 0u;
+        if (NowMs() - v.doneMs < m_cfg.echoDrainTimeoutMs) {
+            return;
+        }
+        // Up to the failed frames' bytes (reported by Send()) are given up on
+        // silently; any more is missing echo
+        const uint32_t failBudget = v.failBytes - m_failAccounted;
+        const uint32_t silent = (failBudget < pending) ? failBudget : pending;
+        m_failAccounted = v.failBytes;
         m_echoTaken += pending;
         m_echoMissing += pending - silent;
+    }
+
+    // All echo due has come back: failed frames' bytes no longer excuse any
+    void RetireFailBudget()
+    {
+        TxView v{};
+        if (ReadTxView(v) && v.queued == m_echoTaken) {
+            m_failAccounted = v.failBytes;
+        }
     }
 
     void DelayUs(uint32_t us) const
@@ -330,10 +352,12 @@ private:
     std::atomic<uint32_t> m_echoQueued{ 0u };   ///< Echo bytes due (written by the sending thread, free-running)
     std::atomic<uint32_t> m_txDoneMs{ 0u };     ///< When the last frame went out (EndWrite())
     std::atomic<uint32_t> m_txGen{ 0u };        ///< Odd while a frame goes out (ReadTxView())
-    std::atomic<uint32_t> m_failMark{ 0u };     ///< m_echoQueued at the end of the last failed frame
+    std::atomic<uint32_t> m_failBytes{ 0u };    ///< Bytes of failed frames (free-running)
     bool         m_frameFailed = false;   ///< The frame going out failed (sending thread only)
+    uint32_t     m_frameStart = 0u;       ///< m_echoQueued when it started (sending thread only)
     uint32_t     m_echoTaken = 0u;     ///< Echo bytes dropped or given up on (receiving thread only)
     uint32_t     m_echoMissing = 0u;   ///< Given up on since the last TakeError() (receiving thread only)
+    uint32_t     m_failAccounted = 0u; ///< m_failBytes already used or retired (receiving thread only)
     bool         m_echoMissingLogged = false;
 };
 

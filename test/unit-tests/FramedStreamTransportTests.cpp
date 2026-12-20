@@ -1142,6 +1142,48 @@ void Rs485_EchoMissingReported()
     DMQ_ASSERT_TRUE(RecvU32(a, h, v) == ITransport::RECEIVE_NO_DATA);
     events = global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING);
     DMQ_ASSERT_TRUE(events.size() == 1 && events[0].aux == static_cast<int>(goodBytes));
+
+    // An echoing line: a failed frame (nothing sent, nothing echoed), then a
+    // good one whose echo comes back. Nothing is reported missing, and the
+    // peer's reply is read whole
+    struct EchoEnd : IByteStream
+    {
+        Pipe& tx;
+        Pipe& rx;
+        std::atomic<bool> failWrites{ false };
+        EchoEnd(Pipe& t, Pipe& r) : tx(t), rx(r) {}
+        bool Write(const uint8_t* data, size_t len) override
+        {
+            if (failWrites)
+                return false;
+            tx.Push(data, len);
+            rx.Push(data, len);   // the local echo
+            return true;
+        }
+        int Read(uint8_t* buf, size_t len, dmq::Duration t) override { return rx.Pop(buf, len, t); }
+    };
+    Pipe eToB, bToE;
+    EchoEnd rawE(eToB, bToE);
+    PipeEnd rawF(bToE, eToB);
+    Rs485Transport<MAX_PAYLOAD> e, f;
+    DMQ_ASSERT_TRUE(e.Create(rawE, cfgA) == 0);
+    DMQ_ASSERT_TRUE(f.Create(rawF, Rs485Config{}) == 0);
+    e.SetSendTransport(nullptr);
+    f.SetSendTransport(nullptr);
+    e.SetRecvTimeout(30ms);
+    f.SetRecvTimeout(30ms);
+    global.Clear();
+    rawE.failWrites = true;
+    DMQ_ASSERT_TRUE(SendU32(e, 60, 1, 6001) == -1);
+    rawE.failWrites = false;
+    DMQ_ASSERT_TRUE(SendU32(e, 60, 2, 6002) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(f, h, v) == 0 && h.GetSeqNum() == 2 && v == 6002);
+    std::this_thread::sleep_for(30ms);
+    DMQ_ASSERT_TRUE(RecvU32(e, h, v) == ITransport::RECEIVE_NO_DATA);   // echo dropped, rest given up on
+    DMQ_ASSERT_TRUE(SendU32(f, 61, 3, 6003) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(e, h, v) == 0 && h.GetSeqNum() == 3 && v == 6003);
+    DMQ_ASSERT_TRUE(global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING).empty());
+    DMQ_ASSERT_TRUE(e.GetRecvErrorCount() == 0);
     std::cout << "Rs485_EchoMissingReported() complete!" << std::endl;
 }
 
