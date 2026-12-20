@@ -359,17 +359,19 @@
 #endif
 // Completed messages an IsoTpTransport holds for Receive() (at least 2: a
 // Send() waiting for Flow Control and Receive() can each complete one).
-// Each slot is DMQ_CAN_MAX_PAYLOAD + 10 bytes.
+// Each slot is DMQ_CAN_MAX_PAYLOAD + 10 bytes. While it is full, a new
+// multi-frame message is held with Flow Control WAIT.
 #ifndef DMQ_CAN_RX_QUEUE_DEPTH
     #define DMQ_CAN_RX_QUEUE_DEPTH          2
 #endif
 // ISO-TP N_WFTmax: consecutive Flow Control WAIT frames a Send() accepts
-// before giving up (CAN_ERR_FC_TIMEOUT). 0..255.
+// before giving up (CAN_ERR_FC_TIMEOUT), and that a receiver with a full
+// queue sends before refusing with OVFLW. 0..255.
 #ifndef DMQ_CAN_MAX_WAIT_FRAMES
     #define DMQ_CAN_MAX_WAIT_FRAMES         10
 #endif
-// CAN bus adapters (Stm32FdcanBus, Stm32BxcanBus, Esp32TwaiBus): how long
-// SendFrame() waits for a free hardware TX mailbox / queue slot.
+// CAN bus adapters (Stm32FdcanBus, Stm32BxcanBus, Esp32TwaiBus, SocketCanBus):
+// how long SendFrame() waits for a free hardware TX mailbox / queue slot.
 #ifndef DMQ_CAN_TX_TIMEOUT_MS
     #define DMQ_CAN_TX_TIMEOUT_MS           20
 #endif

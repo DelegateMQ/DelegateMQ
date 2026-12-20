@@ -313,7 +313,7 @@ extern "C" void HAL_CAN_MspInit(CAN_HandleTypeDef* hcan)
 extern "C" void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef* hcan)
 {
     if (s_bxcanBus && hcan->Instance == CAN1) {
-        s_bxcanBus->OnRxFifoCallbackFromIsr();
+        s_bxcanBus->OnRxFifoCallbackFromIsr(hcan);
     }
 }
 
