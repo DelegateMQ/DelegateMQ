@@ -102,12 +102,14 @@ struct ShmControlBlock
     /// the magic last, with release ordering, so a side B that sees it sees the rest.
     /// @param owner Who holds side A (ownerA), set before the magic so a side B
     /// that finds the block initialized also finds its owner.
-    void Init(uint32_t owner = 0) {
+    /// @param ready Mark side A open (readyA) before the magic too, so a side B
+    /// that attaches never sees side A closed. ShmRingTransport passes true.
+    void Init(uint32_t owner = 0, bool ready = false) {
         magic.store(0, std::memory_order_relaxed);
         version = VERSION;
         slotCount = static_cast<uint32_t>(SlotCount);
         maxPayload = static_cast<uint32_t>(MaxPayload);
-        readyA.store(0, std::memory_order_relaxed);
+        readyA.store(ready ? 1u : 0u, std::memory_order_relaxed);
         readyB.store(0, std::memory_order_relaxed);
         ownerA.store(owner, std::memory_order_relaxed);
         aToB.Reset();

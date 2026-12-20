@@ -49,6 +49,7 @@
 #include <windows.h>
 
 #include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <mutex>
@@ -188,16 +189,31 @@ private:
     }
 
     /// True if process `pid` is running (access denied: it exists, another user's)
+    /// True if process `pid` is running. Waits on the process handle (zero
+    /// timeout): an exit code alone can't tell, since a process may exit with
+    /// STILL_ACTIVE (259).
+    /// @note Only the process ID is checked: once a crashed side A's ID is
+    /// reused by another process, the region reads as held. Close side B (the
+    /// last handle out removes the region) to recover.
     static bool IsAlive(uint32_t pid)
     {
         if (pid == 0u)
             return false;
-        const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-        if (!h)
-            return GetLastError() == ERROR_ACCESS_DENIED;
+        const HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        if (h) {
+            const DWORD rc = WaitForSingleObject(h, 0);
+            CloseHandle(h);
+            return rc == WAIT_TIMEOUT;
+        }
+        if (GetLastError() != ERROR_ACCESS_DENIED)
+            return false;   // no such process
+        // Another user's (or an elevated) process: query its exit code instead
+        const HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (!q)
+            return true;    // it exists; assume it runs
         DWORD code = 0;
-        const BOOL ok = GetExitCodeProcess(h, &code);
-        CloseHandle(h);
+        const BOOL ok = GetExitCodeProcess(q, &code);
+        CloseHandle(q);
         return ok && code == STILL_ACTIVE;
     }
 

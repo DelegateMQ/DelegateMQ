@@ -278,7 +278,6 @@ void OpenAmpRpmsg_RemoteChannel_And_BlockingWake()
                 ackCount.fetch_add(1);
         }));
     link.a.SetTransportMonitor(&monitor);
-    link.b.SetSendTransport(&link.b);
     link.a.SetRecvTimeout(0ms);
     link.b.SetRecvTimeout(0ms);
     {
@@ -355,16 +354,20 @@ void LinuxRpmsg_CloseAndStalledPeer()
         DMQ_ASSERT_TRUE(b.AttachFd(fds[1], true) == 0);
         b.SetRecvTimeout(5000ms);
         std::atomic<int> rc{ 1 };
+        std::atomic<bool> started{ false };
         std::thread rx([&] {
             ByteReader is;
             DmqHeader hdr;
+            started = true;
             rc = b.Receive(is, hdr);
         });
-        std::this_thread::sleep_for(50ms);
+        while (!started.load())
+            std::this_thread::yield();
+        std::this_thread::sleep_for(50ms);     // inside its poll()
         const auto t0 = std::chrono::steady_clock::now();
         b.Close();
-        const auto took = std::chrono::steady_clock::now() - t0;
         rx.join();
+        const auto took = std::chrono::steady_clock::now() - t0;
         DMQ_ASSERT_TRUE(took < 1000ms);
         DMQ_ASSERT_TRUE(rc.load() == RPMSG_ERR_CLOSED);
         ::close(fds[0]);
@@ -384,6 +387,7 @@ void LinuxRpmsg_CloseAndStalledPeer()
         for (; sent < 100000 && rc == 0; ++sent)
             rc = a.Send(os, DmqHeader(1, static_cast<uint16_t>(sent)));
         DMQ_ASSERT_TRUE(rc == RPMSG_ERR_SEND_FAILED);
+        DMQ_ASSERT_TRUE(sent > 1);      // some fit before the socket filled
         DMQ_ASSERT_TRUE(a.GetSendErrorCount() == 1u);
         DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 < 5000ms);
         a.Close();
@@ -420,6 +424,28 @@ void LinuxRpmsg_Socketpair_Tests()
     is.read(got, sizeof(got));
     DMQ_ASSERT_TRUE(std::memcmp(got, msg, sizeof(msg)) == 0);
 
+    // b ACKed it back to a by default; with SetSendTransport(nullptr), none
+    struct CountingMonitor : ITransportMonitor {
+        int acked = 0;
+        bool Add(uint16_t, dmq::DelegateRemoteId) override { return true; }
+        void Remove(uint16_t seq) override { if (seq == 7) ++acked; }
+    } monitor;
+    a.SetTransportMonitor(&monitor);
+    DMQ_ASSERT_TRUE(a.Receive(is, hdr) == 0 && monitor.acked == 1);
+    b.SetSendTransport(nullptr);
+    DMQ_ASSERT_TRUE(a.Send(os, DmqHeader(42, 10)) == 0);
+    DMQ_ASSERT_TRUE(b.Receive(is, hdr) == 0);
+    DMQ_ASSERT_TRUE(a.Receive(is, hdr) == ITransport::RECEIVE_NO_DATA);
+    a.SetTransportMonitor(nullptr);
+
+#if DMQ_HAS_LINUX_RPMSG_H
+    // A service name the kernel would cut short is refused before any open()
+    LinuxRpmsgTransport<32> named;
+    DMQ_ASSERT_TRUE(named.CreateEndpoint("/dev/null", "/dev/null",
+                                         "a-service-name-of-32-characters!") == RPMSG_ERR_CLOSED);
+    DMQ_ASSERT_TRUE(!named.IsOpen());
+#endif
+
     // Oversized payload fails with RPMSG_ERR_TOO_LARGE
     char big[33]{};
     ByteWriter bigOs;
@@ -439,6 +465,8 @@ void LinuxRpmsg_Socketpair_Tests()
 
     // Peer hangup closes the transport; subsequent Receive() waits one timeout (no CPU spin)
     a.Close();
+    // A send to the hung-up peer fails (seen as a hang-up before any write())
+    DMQ_ASSERT_TRUE(b.Send(os, DmqHeader(42, 11)) == RPMSG_ERR_SEND_FAILED);
     b.SetRecvTimeout(30ms);
     const auto tStart = std::chrono::steady_clock::now();
     const int rcAfterClose = b.Receive(is, hdr);

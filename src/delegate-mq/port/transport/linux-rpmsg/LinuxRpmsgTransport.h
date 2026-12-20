@@ -95,7 +95,7 @@ public:
     LinuxRpmsgTransport(const LinuxRpmsgTransport&) = delete;
     LinuxRpmsgTransport& operator=(const LinuxRpmsgTransport&) = delete;
 
-    /// @brief Open an existing `/dev/rpmsgX` endpoint device (Linux 5.10+
+    /// @brief Open an existing `/dev/rpmsgX` endpoint device (Linux 5.18+
     /// `rpmsg-raw` or pre-created `rpmsg_char` device), non-blocking.
     /// @return 0 on success, RPMSG_ERR_CLOSED on failure (logged).
     int Create(const char* devicePath)
@@ -105,9 +105,10 @@ public:
 
         int err = 0;
         {
-            const Closing closing(m_closing);
+            Closing closing(m_closing);
             const std::lock_guard<std::mutex> recvLock(m_recvMutex);
             const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+            closing.Release();
             CloseLocked();
             const int fd = ::open(devicePath, O_RDWR | O_CLOEXEC | O_NONBLOCK);
             if (fd < 0) {
@@ -156,9 +157,10 @@ public:
         const char* path = nullptr;
         int err = 0;
         {
-            const Closing closing(m_closing);
+            Closing closing(m_closing);
             const std::lock_guard<std::mutex> recvLock(m_recvMutex);
             const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+            closing.Release();
             CloseLocked();
 
             const int ctrlFd = ::open(ctrlPath, O_RDWR | O_CLOEXEC);
@@ -210,9 +212,10 @@ public:
         if (fd < 0)
             return RPMSG_ERR_CLOSED;
 
-        const Closing closing(m_closing);
+        Closing closing(m_closing);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        closing.Release();
         CloseLocked();
         m_fd = fd;
         m_ownsFd = takeOwnership;
@@ -222,12 +225,13 @@ public:
 
     /// @brief Close the endpoint (and control fd, if created). Safe to call
     /// more than once. A Receive() or Send() in progress on another thread
-    /// gives way within RECV_SLICE_MS.
+    /// gives way within 50 ms.
     void Close()
     {
-        const Closing closing(m_closing);
+        Closing closing(m_closing);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        closing.Release();
         CloseLocked();
     }
 
@@ -287,6 +291,7 @@ public:
         ssize_t written = -1;
         size_t totalLen = 0;
         int err = 0;
+        bool closing = false;
         {
             const std::lock_guard<std::mutex> lock(m_sendMutex);
             if (m_fd < 0)
@@ -307,6 +312,10 @@ public:
             totalLen = DmqHeader::HEADER_SIZE + len;
             const auto deadline = std::chrono::steady_clock::now() + dmq::RPMSG_SEND_TIMEOUT;
             for (;;) {
+                if (m_closing.load(std::memory_order_acquire) != 0u) {
+                    closing = true;     // Close() or Create() waits for the lock
+                    break;
+                }
                 // Wait for room first: a blocking descriptor's write() would
                 // otherwise wait for good on an MCU that stopped reading
                 struct pollfd pfd{};
@@ -319,6 +328,13 @@ public:
                     err = errno;
                     break;
                 }
+                // Checked before POLLOUT: a hung-up socket reports both, and
+                // the write would only fail (or, on a pipe or stream socket,
+                // raise SIGPIPE)
+                if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    err = EPIPE;    // the endpoint is gone
+                    break;
+                }
                 if (prc > 0 && (pfd.revents & POLLOUT) != 0) {
                     written = ::write(m_fd, m_txBuf, totalLen);
                     if (written >= 0)
@@ -327,16 +343,14 @@ public:
                         err = errno;
                         break;
                     }
-                } else if (prc > 0) {
-                    err = EPIPE;    // POLLERR/POLLHUP/POLLNVAL: the endpoint is gone
-                    break;
                 }
-                if (m_closing.load(std::memory_order_acquire) != 0u ||
-                    std::chrono::steady_clock::now() >= deadline) {
+                if (std::chrono::steady_clock::now() >= deadline) {
                     err = ETIMEDOUT;
                     break;
                 }
             }
+            if (closing)
+                return RPMSG_ERR_CLOSED;
             if (written != static_cast<ssize_t>(totalLen))
                 m_sendErrors.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -463,14 +477,18 @@ public:
                 // of the timeout, outside the lock, so the caller can't spin
                 if (report) {
                     DMQ_LOG_ERR(NAME, "receive failed: errno=%d (reported once until a packet arrives)", osErr);
-                    ReportRecvError(recvErr);
+                    ReportRecvError(recvErr, osErr);
                 }
-                const auto now = std::chrono::steady_clock::now();
-                if (now < deadline)
-                    std::this_thread::sleep_for(deadline - now);
+                // In slices, so a Close() waiting to join this thread isn't held up
+                while (m_closing.load(std::memory_order_acquire) == 0u) {
+                    const int ms = SliceMs(deadline);
+                    if (ms <= 0)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                }
                 return static_cast<int>(recvErr);
             }
-            ReportRecvError(recvErr);
+            ReportRecvError(recvErr, osErr);
             return static_cast<int>(recvErr);
         }
 
@@ -504,10 +522,11 @@ private:
         return first;
     }
 
-    void ReportRecvError(RpmsgError err)
+    /// @param aux The errno behind it, if any
+    void ReportRecvError(RpmsgError err, int aux = 0)
     {
         // Global error hook runs outside all locks
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), 0, 0, 0, "LinuxRpmsgTransport");
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), aux, 0, 0, NAME);
         // Dedicated handler mutex (matching FramedStreamTransport): no copy/heap
         const std::lock_guard<std::mutex> lock(m_handlerMutex);
         if (m_recvErrorHandler)
@@ -546,11 +565,22 @@ private:
     /// one call finishing doesn't hide another that still waits.
     std::atomic<uint32_t> m_closing{ 0u };
 
-    /// Counts the calling Close()/Create() in m_closing for its lifetime.
+    /// Counts the calling Close()/Create() in m_closing until it holds both
+    /// locks (Release()): from then on no Receive() or Send() is inside its
+    /// wait, and one that gets the locks next must not see the call as
+    /// still closing. The destructor releases it on an early exit.
     struct Closing {
         std::atomic<uint32_t>& count;
+        bool active = true;
         explicit Closing(std::atomic<uint32_t>& c) : count(c) { count.fetch_add(1u, std::memory_order_acq_rel); }
-        ~Closing() { count.fetch_sub(1u, std::memory_order_acq_rel); }
+        void Release()
+        {
+            if (active) {
+                active = false;
+                count.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        }
+        ~Closing() { Release(); }
         Closing(const Closing&) = delete;
         Closing& operator=(const Closing&) = delete;
     };

@@ -346,8 +346,11 @@ protected:
         const dmq::LockGuard<dmq::Mutex> sendLock(m_sendMutex);
         CloseLocked();
 
+        // Side A is marked open inside Init(), before the magic: a side B that
+        // attached in between would otherwise find it closed (and on Linux
+        // could unlink the region as the last one out)
         if (side == Side::A)
-            block.Init(owner);
+            block.Init(owner, true);
         else if (!block.IsCompatible())
             return SHM_ERR_CLOSED;
 
@@ -356,7 +359,8 @@ protected:
         m_signal = signal;
         m_tx = (side == Side::A) ? &block.aToB : &block.bToA;
         m_rx = (side == Side::A) ? &block.bToA : &block.aToB;
-        ReadyFlag(side).store(1, std::memory_order_release);
+        if (side == Side::B)
+            ReadyFlag(side).store(1, std::memory_order_release);
         return 0;
     }
 

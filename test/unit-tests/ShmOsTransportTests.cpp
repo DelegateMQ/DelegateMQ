@@ -214,9 +214,14 @@ void ShmOs_SecondSideA_Rejected()
     uint32_t v = 0;
     DMQ_ASSERT_TRUE(RecvU32(b, v) == 0 && v == 31);
     DMQ_ASSERT_TRUE(a.IsOpen() && a.IsPeerOpen() && b.IsPeerOpen());
-    b.Close();
+    // Side A closes first, so side B keeps the region: A's close must clear
+    // its owner there, or a new side B would attach and a new side A be refused
     a.Close();
+    OsShm b2;
+    DMQ_ASSERT_TRUE(b2.Create(LinkName(), OsShm::Side::B) == -1);   // no side A
     DMQ_ASSERT_TRUE(a2.Create(LinkName(), OsShm::Side::A) == 0);    // free again
+    a2.Close();
+    b.Close();
     std::cout << "ShmOs_SecondSideA_Rejected() complete!" << std::endl;
 }
 

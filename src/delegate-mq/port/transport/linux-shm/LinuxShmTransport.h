@@ -101,9 +101,10 @@ public:
         // build). Side B: side A may not have sized it yet.
         struct stat st{};
         const bool statOk = fstat(fd, &st) == 0;
-        if (isA && statOk && st.st_size > 0 && HeldByLiveA(fd)) {
-            // Another side A, of this build or another, is using the region:
-            // checked before it is resized or reset
+        if (isA && (!statOk || HeldByLiveA(fd, st.st_size))) {
+            // Another side A, of this build or another, is using the region
+            // (checked before it is resized or reset), or it can't be told:
+            // fail rather than risk wiping a live one
             close(fd);
             return FailLocked(false);
         }
@@ -197,16 +198,20 @@ private:
         return n > 0 && n < static_cast<int>(MAX_NAME);
     }
 
-    /// True if the object behind `fd` holds a block a live side A initialized.
-    /// Reads only the header, whose offsets don't depend on the layout, from
-    /// the first page (which exists: the object isn't empty).
-    static bool HeldByLiveA(int fd)
+    /// True if the object behind `fd` (`size` bytes) holds a block a live side
+    /// A initialized, or if that can't be read (fail closed). Reads only the
+    /// header, whose offsets don't depend on the layout, from the first page.
+    static bool HeldByLiveA(int fd, off_t size)
     {
+        // magic, version, slotCount, maxPayload, readyA, readyB, ownerA
+        constexpr off_t HEADER_BYTES = static_cast<off_t>(7u * sizeof(uint32_t));
+        if (size < HEADER_BYTES)
+            return false;   // new (empty) or too short to hold a block
         const long page = sysconf(_SC_PAGESIZE);
         const size_t probe = page > 0 ? static_cast<size_t>(page) : 4096u;
         void* p = mmap(nullptr, probe, PROT_READ, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED)
-            return false;   // the full mapping below reports the failure
+            return true;    // can't tell: don't resize or reset it
         const ControlBlock* b = static_cast<const ControlBlock*>(p);
         const bool live = b->magic.load(std::memory_order_acquire) == ControlBlock::MAGIC &&
                           IsAlive(b->ownerA.load(std::memory_order_acquire));
@@ -215,11 +220,15 @@ private:
     }
 
     /// True if process `pid` exists (EPERM: exists, owned by another user)
+    /// @note Only the process ID is checked: a side A that crashed reads as
+    /// alive while it is an unreaped zombie, or once another process reuses
+    /// its ID. Close side B (the last one out unlinks the region) to recover.
     static bool IsAlive(uint32_t pid)
     {
-        if (pid == 0)
-            return false;
-        return kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+        const pid_t p = static_cast<pid_t>(pid);
+        if (p <= 0)
+            return false;   // 0: unknown; negative would probe a process group (-1: every process)
+        return kill(p, 0) == 0 || errno == EPERM;
     }
 
     void CloseLocked()
