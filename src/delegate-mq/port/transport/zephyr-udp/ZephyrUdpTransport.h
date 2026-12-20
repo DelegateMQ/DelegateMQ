@@ -14,6 +14,7 @@
 /// **Prerequisites:**
 /// * Enable BSD Sockets: `CONFIG_NET_SOCKETS=y`
 /// * Enable IPv4: `CONFIG_NET_IPV4=y`
+/// * Receive timeouts: `CONFIG_NET_CONTEXT_RCVTIMEO=y` (checked at build time)
 /// * A network interface: on `native_sim` the loopback interface
 ///   (`CONFIG_NET_LOOPBACK=y`, needs `CONFIG_NET_DRIVERS=y`) is enough for
 ///   same-process testing with no host-side setup -- see
@@ -49,6 +50,13 @@
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>
 
+#if !defined(CONFIG_NET_CONTEXT_RCVTIMEO)
+    // Without it setsockopt(SO_RCVTIMEO) fails, so Create() can't succeed, and
+    // a recvfrom() would block with no bound
+    #error "ZephyrUdpTransport needs CONFIG_NET_CONTEXT_RCVTIMEO=y in prj.conf"
+#endif
+
+#include <atomic>
 #include <cstring>
 #include <chrono>
 #include <cstdlib>
@@ -79,6 +87,7 @@ public:
 
     /// @brief Open the socket. PUB sends to addr:port (and drains ACKs); SUB binds
     /// port and receives.
+    /// @return 0 on success, -1 on failure (logged).
     /// @note Receive() blocks up to the receive timeout when nothing arrives:
     /// DMQ_UDP_PUB_RECV_TIMEOUT_MS (2 ms) for PUB, DMQ_UDP_SUB_RECV_TIMEOUT_MS (2 s)
     /// for SUB. A thread that polls a SUB socket between other work (a timer, a
@@ -86,66 +95,19 @@ public:
     /// SetRecvTimeout() with a short timeout after Create().
     int Create(Type type, const char* addr, uint16_t port)
     {
-        const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
-        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        Close();    // a second Create() replaces the socket instead of leaking it
-        m_type = type;
-
-        // Create UDP socket. zsock_* (not the bare BSD names) so this
-        // compiles without CONFIG_POSIX_API -- see the class doc comment.
-        m_socket = zsock_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (m_socket < 0)
+        const char* why = nullptr;
+        int err = 0;
+        int rc = -1;
         {
-            // printk("Socket creation failed: %d\n", errno);
-            return -1;
+            const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            rc = CreateLocked(type, addr, port, why, err);
         }
-
-        memset(&m_addr, 0, sizeof(m_addr));
-        m_addr.sin_family = AF_INET;
-        m_addr.sin_port = htons(port);
-
-        if (type == Type::PUB)
-        {
-            if (addr == nullptr || zsock_inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
-            {
-                // printk("Invalid IP address format.\n");
-                Close();
-                return -1;
-            }
-
-            // Short timeout so polling this socket for ACKs doesn't hang.
-            struct timeval timeout = ToTimeval(dmq::UDP_PUB_RECV_TIMEOUT);
-
-            if (zsock_setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
-            {
-                // printk("setsockopt(SO_RCVTIMEO) failed\n");
-                Close();
-                return -1;
-            }
+        // Logged with the locks released: a log sink may send over this transport
+        if (rc != 0) {
+            DMQ_LOG_ERR(NAME, "Create() failed: %s (%d)", why ? why : "?", err);
         }
-        else if (type == Type::SUB)
-        {
-            m_addr.sin_addr.s_addr = INADDR_ANY;
-
-            if (zsock_bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
-            {
-                // printk("Bind failed: %d\n", errno);
-                Close();
-                return -1;
-            }
-
-            // Receive timeout, so the receive thread can check for exit
-            struct timeval timeout = ToTimeval(dmq::UDP_SUB_RECV_TIMEOUT);
-
-            if (zsock_setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
-            {
-                // printk("setsockopt(SO_RCVTIMEO) failed\n");
-                Close();
-                return -1;
-            }
-        }
-
-        return 0;
+        return rc;
     }
 
     /// @details Waits for a Receive() in progress on another thread to return
@@ -155,23 +117,41 @@ public:
     {
         const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_socket >= 0)
-        {
-            // Receive() has returned (m_recvMutex is held), so nothing is blocked on it
-            zsock_shutdown(m_socket, ZSOCK_SHUT_RDWR);
-            zsock_close(m_socket);
-            m_socket = -1;
-        }
+        CloseLocked();
     }
 
-    void SetRecvTimeout(std::chrono::milliseconds timeout)
+    /// @brief Change how long Receive() waits for a datagram (after Create();
+    /// Create() sets DMQ_UDP_PUB_RECV_TIMEOUT_MS or DMQ_UDP_SUB_RECV_TIMEOUT_MS).
+    /// A thread that polls this socket between other work wants a short one.
+    /// @param timeout 0 (or negative): each Receive() polls once and returns
+    /// RECEIVE_NO_DATA at once when nothing is waiting.
+    /// @return false if the socket isn't open or Zephyr refused the timeout
+    /// (logged); the previous timeout then stays in effect.
+    bool SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_socket >= 0)
+        int err = 0;
+        bool ok = false;
         {
-            struct timeval tv = ToTimeval(timeout);
-            zsock_setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_socket < 0) {
+                return false;
+            }
+            if (timeout.count() <= 0) {
+                m_noWait.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            ok = SetRcvTimeo(m_socket, timeout);
+            if (ok) {
+                m_noWait.store(false, std::memory_order_relaxed);
+            } else {
+                err = errno;
+            }
         }
+        if (!ok) {
+            DMQ_LOG_ERR(NAME, "SetRecvTimeout(%d ms): SO_RCVTIMEO refused (%d)",
+                        static_cast<int>(timeout.count()), err);
+        }
+        return ok;
     }
 
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
@@ -197,7 +177,7 @@ public:
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
 
-        // Convert to Network Byte Order (Big Endian)
+        // Convert header fields to Network Byte Order (Big Endian)
         DmqHeader wireHeader = header;
         wireHeader.SetLength(payloadLen);
         wireHeader.Encode(m_sendBuffer);
@@ -210,6 +190,7 @@ public:
 
         ssize_t sent = zsock_sendto(m_socket, m_sendBuffer, totalSize, 0,
             reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr));
+
         if (sent != static_cast<ssize_t>(totalSize)) return -1;
 
         return 0;
@@ -218,29 +199,135 @@ public:
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
         is.assign(nullptr, 0);   // nothing until a message arrives
-        // m_recvMutex, not m_mutex: a Send() on another thread (e.g. a PUB socket
-        // that also drains its ACKs here) isn't held up for the receive timeout.
-        const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+        int ackRc = 0;
+        int rc = -1;
+        {
+            // m_recvMutex, not m_mutex: a Send() on another thread (e.g. a PUB socket
+            // that also drains its ACKs here) isn't held up for the receive timeout.
+            const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            rc = ReceiveLocked(is, header, ackRc);
+        }
+        // Reported with m_recvMutex released (the error handler may call back in)
+        if (ackRc != 0) {
+            ReportAckFailed(header.GetSeqNum(), ackRc, NAME);
+        }
+        return rc;
+    }
+
+    void SetTransportMonitor(ITransportMonitor* transportMonitor)
+    {
+        m_transportMonitor = transportMonitor;
+    }
+
+    void SetSendTransport(ITransport* sendTransport)
+    {
+        m_sendTransport = sendTransport;
+    }
+
+    void SetRecvTransport(ITransport* recvTransport)
+    {
+        m_recvTransport = recvTransport;
+    }
+
+private:
+    static constexpr const char* NAME = "ZephyrUdpTransport";
+
+    /// Create() body; caller holds both locks. On failure sets why and err
+    /// for the caller to log once the locks are released.
+    int CreateLocked(Type type, const char* addr, uint16_t port, const char*& why, int& err)
+    {
+        CloseLocked();    // a second Create() replaces the socket instead of leaking it
+        m_type = type;
+        m_noWait.store(false, std::memory_order_relaxed);
+
+        // zsock_* (not the bare BSD names) so this compiles without
+        // CONFIG_POSIX_API -- see the file comment.
+        m_socket = zsock_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (m_socket < 0)
+        {
+            why = "socket";
+            err = errno;
+            return -1;
+        }
+
+        memset(&m_addr, 0, sizeof(m_addr));
+        m_addr.sin_family = AF_INET;
+        m_addr.sin_port = htons(port);
+
+        if (type == Type::PUB)
+        {
+            if (addr == nullptr || zsock_inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
+            {
+                why = "invalid IP address";
+                CloseLocked();
+                return -1;
+            }
+        }
+        else
+        {
+            m_addr.sin_addr.s_addr = INADDR_ANY;
+
+            if (zsock_bind(m_socket, reinterpret_cast<struct sockaddr*>(&m_addr), sizeof(m_addr)) < 0)
+            {
+                why = "bind";
+                err = errno;
+                CloseLocked();
+                return -1;
+            }
+        }
+
+        // PUB: a short timeout, so polling this socket for ACKs doesn't hang.
+        // SUB: a timeout, so the receive thread can check for exit.
+        if (!SetRcvTimeo(m_socket, (type == Type::PUB) ? dmq::UDP_PUB_RECV_TIMEOUT : dmq::UDP_SUB_RECV_TIMEOUT))
+        {
+            why = "SO_RCVTIMEO refused";
+            err = errno;
+            CloseLocked();
+            return -1;
+        }
+
+        return 0;
+    }
+
+    /// Caller holds both locks.
+    void CloseLocked()
+    {
+        if (m_socket >= 0)
+        {
+            // Receive() has returned (m_recvMutex is held), so nothing is blocked on it
+            (void)zsock_shutdown(m_socket, ZSOCK_SHUT_RDWR);   // nothing to do about a failure here
+            (void)zsock_close(m_socket);
+            m_socket = -1;
+        }
+    }
+
+    /// Receive() body; caller holds m_recvMutex. ackRc is the failed ACK send's
+    /// result, for the caller to report after releasing it.
+    int ReceiveLocked(dmq::ByteReader& is, DmqHeader& header, int& ackRc)
+    {
         if (m_recvTransport != this || m_socket < 0) {
             return -1;
         }
 
         sockaddr_in fromAddr;
         socklen_t addrLen = sizeof(fromAddr);
-        
-        ssize_t size = zsock_recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0,
+
+        // SetRecvTimeout(0): one poll, no wait
+        const int flags = m_noWait.load(std::memory_order_relaxed) ? ZSOCK_MSG_DONTWAIT : 0;
+        ssize_t size = zsock_recvfrom(m_socket, m_buffer, sizeof(m_buffer), flags,
             reinterpret_cast<struct sockaddr*>(&fromAddr), &addrLen);
 
         if (size < 0)
         {
-            // Zephyr uses standard errno values
+            // Explicit check for timeout vs real error
             if (errno == EWOULDBLOCK || errno == EAGAIN)
                 return RECEIVE_NO_DATA;
 
+            // Real socket error (Zephyr uses standard errno values)
             return -1;
         }
 
-        if (static_cast<size_t>(size) < DmqHeader::HEADER_SIZE) {
+        if (static_cast<size_t>(size) < DmqHeader::HEADER_SIZE) {  // size >= 0 here (checked above)
             return -1;
         }
 
@@ -249,7 +336,7 @@ public:
 
         if (!header.IsValid())
         {
-            return -1; // Invalid marker
+            return -1; // Sync marker mismatch
         }
 
         // 2. Extract Payload. One datagram is one message, so the header length
@@ -271,44 +358,31 @@ public:
         }
 
         // ACK step (common/TransportAck.h): clear a received ACK in the monitor,
-        // or ACK the message back through the send transport
-        AckReceived(header, m_transportMonitor, m_sendTransport, "ZephyrUdpTransport");
+        // or ACK the message back through the send transport. Sent here, so a
+        // SUB's ACK goes to this datagram's sender; a failure is reported by
+        // Receive() once m_recvMutex is released.
+        if (!HandleAck(header, m_transportMonitor) && m_sendTransport) {
+            ackRc = SendAck(*m_sendTransport, header.GetSeqNum());
+        }
 
         return 0;
     }
 
-    void SetTransportMonitor(ITransportMonitor* transportMonitor)
-    {
-        m_transportMonitor = transportMonitor;
-    }
-
-    void SetSendTransport(ITransport* sendTransport)
-    {
-        m_sendTransport = sendTransport;
-    }
-
-    void SetRecvTransport(ITransport* recvTransport)
-    {
-        m_recvTransport = recvTransport;
-    }
-
-private:
     int m_socket = -1;
     sockaddr_in m_addr{};
     Type m_type = Type::PUB;
+    std::atomic<bool> m_noWait{ false };   ///< SetRecvTimeout(0): poll once (MSG_DONTWAIT)
 
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;
     ITransportMonitor* m_transportMonitor = nullptr;
 
-    static struct timeval ToTimeval(std::chrono::milliseconds ms)
+    static bool SetRcvTimeo(int fd, std::chrono::milliseconds ms)
     {
         struct timeval tv{};
-        if (ms.count() > 0) {
-            tv.tv_sec = static_cast<long>(ms.count() / 1000);
-            tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
-        }
-        return tv;
+        tv.tv_sec = static_cast<long>(ms.count() / 1000);
+        tv.tv_usec = static_cast<long>((ms.count() % 1000) * 1000);
+        return zsock_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
     }
 
     // Datagram buffer (header + payload): DMQ_UDP_BUFFER_SIZE, default the
@@ -319,6 +393,7 @@ private:
     dmq::RecursiveMutex m_mutex;        ///< Socket open/close and Send() state (m_addr)
     dmq::RecursiveMutex m_recvMutex;    ///< Held by Receive(); taken before m_mutex
 };
+
 
 /// @brief Backward-compatible name: application code (e.g. the sender.h/
 /// receiver.h pattern shared by every *-udp-serializer sample) references

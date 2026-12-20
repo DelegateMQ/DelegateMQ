@@ -632,6 +632,8 @@ namespace dmq
     inline constexpr size_t UDP_BUFFER_SIZE = DMQ_UDP_BUFFER_SIZE;
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
+    static_assert(DMQ_UDP_BUFFER_SIZE > 10 && DMQ_UDP_BUFFER_SIZE <= 65545,
+        "DMQ_UDP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit 16-bit payload length");
 
     /// @brief MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
     /// NetXTcpTransport): frame buffer size (header + payload), max simultaneous
@@ -654,6 +656,16 @@ namespace dmq
         "DMQ_TCP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit 16-bit payload length");
     static_assert(DMQ_TCP_MAX_CLIENTS >= 1,
         "DMQ_TCP_MAX_CLIENTS must be at least 1");
+
+    /// @brief NetX transports: datagrams queued per NetXUdpTransport socket
+    /// (DMQ_NETX_UDP_QUEUE_MAX), connections queued on a NetXTcpTransport
+    /// SERVER's port (DMQ_NETX_TCP_LISTEN_QUEUE), and a NetXTcpTransport
+    /// CLIENT's connect timeout (DMQ_NETX_TCP_CONNECT_TIMEOUT_MS).
+    inline constexpr unsigned NETX_UDP_QUEUE_MAX = DMQ_NETX_UDP_QUEUE_MAX;
+    inline constexpr unsigned NETX_TCP_LISTEN_QUEUE = DMQ_NETX_TCP_LISTEN_QUEUE;
+    inline constexpr std::chrono::milliseconds NETX_TCP_CONNECT_TIMEOUT{ DMQ_NETX_TCP_CONNECT_TIMEOUT_MS };
+    static_assert(DMQ_NETX_UDP_QUEUE_MAX >= 1 && DMQ_NETX_TCP_LISTEN_QUEUE >= 1,
+        "DMQ_NETX_UDP_QUEUE_MAX and DMQ_NETX_TCP_LISTEN_QUEUE must be at least 1");
 
     /// @brief Framed stream (UART) transport sizes and timeouts.
     /// Override via DMQ_UART_RX_RING_SIZE / DMQ_UART_MAX_PAYLOAD /

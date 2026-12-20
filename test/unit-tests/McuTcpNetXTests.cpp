@@ -11,6 +11,8 @@
 /// - SERVER automatic relisten after client #1 disconnects so client #2 connects
 /// - A new peer replaces a stale connection (SERVER spare socket)
 /// - Zero NX_PACKET leaks across all paths (normal RX, disconnect, Close)
+/// - Accept and spare-relisten errors reported once, without spinning
+/// - Strict IPv4 parsing (no trailing characters)
 
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
@@ -23,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -32,6 +35,42 @@ using namespace dmq::transport;
 using namespace std::chrono_literals;
 
 namespace {
+
+/// Records dmq::ReportError() events while alive; restores the previous
+/// handler (the test app's own) after.
+class ErrorCapture
+{
+public:
+    ErrorCapture() : m_prev(dmq::GetErrorHandler()) { Clear(); dmq::SetErrorHandler(&OnError); }
+    ~ErrorCapture() { dmq::SetErrorHandler(m_prev); }
+    ErrorCapture(const ErrorCapture&) = delete;
+    ErrorCapture& operator=(const ErrorCapture&) = delete;
+
+    static void Clear()
+    {
+        std::lock_guard<std::mutex> lock(Mtx());
+        Codes().clear();
+    }
+    static size_t Count(int code)
+    {
+        std::lock_guard<std::mutex> lock(Mtx());
+        size_t n = 0;
+        for (int c : Codes())
+            if (c == code) ++n;
+        return n;
+    }
+
+private:
+    static void OnError(const dmq::ErrorEvent& e)
+    {
+        std::lock_guard<std::mutex> lock(Mtx());
+        Codes().push_back(e.code);
+    }
+    static std::mutex& Mtx() { static std::mutex m; return m; }
+    static std::vector<int>& Codes() { static std::vector<int> v; return v; }
+
+    dmq::ErrorHandler m_prev;
+};
 
 struct CountingMonitor : public ITransportMonitor {
     std::atomic<int> removedCount{ 0 };
@@ -279,6 +318,7 @@ void TestNetXRelistenFailureNoSpin()
     NX_PACKET_POOL pool;
     dmq_netx_mock::ActivePool() = &pool;
 
+    ErrorCapture errors;
     NetXTcpTransport server(&ip, &pool);
     DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7005) == 0);
     server.SetRecvTimeout(50ms);
@@ -296,10 +336,13 @@ void TestNetXRelistenFailureNoSpin()
         t1.join();
         DMQ_ASSERT_TRUE(rc1.load() == 0);
         DMQ_ASSERT_TRUE(server.IsConnected());
+        // The spare couldn't listen: reported (the server works on)
+        DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
 
         c1.Close();
         DMQ_ASSERT_TRUE(server.Receive(in, h) == -1);   // the failure, reported once
         DMQ_ASSERT_TRUE(!server.IsConnected());
+        DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 2u);
 
         // Later calls wait out the receive timeout instead of returning at once
         const auto start = std::chrono::steady_clock::now();
@@ -308,6 +351,7 @@ void TestNetXRelistenFailureNoSpin()
         }
         const auto elapsed = std::chrono::steady_clock::now() - start;
         DMQ_ASSERT_TRUE(elapsed >= 120ms);   // 3 x 50 ms, with margin
+        DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 2u);
 
         // Close() isn't held up by that wait: it wakes a Receive() waiting out
         // a long timeout within a poll slice, not after the whole timeout
@@ -478,6 +522,122 @@ void TestNetXNewPeerReplacesStaleConnection()
     dmq_netx_mock::ActivePool() = nullptr;
 }
 
+// accept() failing at once (not a timeout) used to be taken for a timed-out
+// slice: the accept loop spun through the timeout in no time and the error
+// was swallowed. Now it is reported once per run, each Receive() sleeps out
+// its timeout, and the server accepts again once accept() works.
+// A spare whose handshake never finished (a stray or retransmitted SYN, seen
+// on the ThreadX Linux sample) was unaccepted without a disconnect: NetX
+// refuses that from SYN_RECEIVED, the relisten failed with NX_NOT_CLOSED, and
+// the server ran on without takeover. It now resets the spare and listens again.
+void TestNetXSpareStrayHandshake()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+    ErrorCapture errs;
+
+    NetXTcpTransport server(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7014) == 0);
+    server.SetRecvTimeout(20ms);
+    ByteReader in;
+    DmqHeader h;
+
+    NetXTcpTransport c1(&ip, &pool);
+    std::atomic<int> rc1{ -1 };
+    std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7014)); });
+    (void)server.Receive(in, h);
+    t1.join();
+    DMQ_ASSERT_TRUE(rc1.load() == 0 && server.IsConnected());
+
+    // The spare answers a SYN that never completes; poll past its handshake limit
+    dmq_netx_mock::StrayHandshakes() = 1;
+    const auto end = std::chrono::steady_clock::now() + 2600ms;
+    while (std::chrono::steady_clock::now() < end) {
+        (void)server.Receive(in, h);
+    }
+    DMQ_ASSERT_TRUE(dmq_netx_mock::StrayHandshakes().load() == 0);
+    DMQ_ASSERT_TRUE(errs.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 0);
+    DMQ_ASSERT_TRUE(server.IsConnected());
+
+    // The spare listens again: a new peer still takes over
+    NetXTcpTransport c2(&ip, &pool);
+    std::atomic<int> rc2{ -1 };
+    std::thread t2([&]() { rc2.store(c2.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7014)); });
+    for (int i = 0; i < 100 && server.GetTakeoverCount() == 0; ++i) {
+        (void)server.Receive(in, h);
+    }
+    t2.join();
+    DMQ_ASSERT_TRUE(rc2.load() == 0 && server.GetTakeoverCount() == 1u);
+
+    c1.Close();
+    c2.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
+void TestNetXAcceptErrorReportedOnce()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+    ErrorCapture errors;
+
+    NetXTcpTransport server(&ip, &pool);
+    DMQ_ASSERT_TRUE(server.Create(NetXTcpTransport::Type::SERVER, nullptr, 7010) == 0);
+    server.SetRecvTimeout(50ms);
+
+    dmq_netx_mock::AcceptFailure() = NX_NOT_ENABLED;
+    ByteReader in;
+    DmqHeader h;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) {
+        DMQ_ASSERT_TRUE(server.Receive(in, h) == -1);
+    }
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 >= 120ms);   // 3 x 50 ms, no spin
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
+    dmq_netx_mock::AcceptFailure() = 0;
+
+    NetXTcpTransport c1(&ip, &pool);
+    std::atomic<int> rc1{ -1 };
+    std::thread t1([&]() { rc1.store(c1.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1", 7010)); });
+    for (int i = 0; i < 20 && !server.IsConnected(); ++i) {
+        (void)server.Receive(in, h);
+    }
+    t1.join();
+    DMQ_ASSERT_TRUE(rc1.load() == 0);
+    DMQ_ASSERT_TRUE(server.IsConnected());
+    DMQ_ASSERT_TRUE(errors.Count(TRANSPORT_ERR_ACCEPT_FAILED) == 1u);
+
+    c1.Close();
+    server.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
+// An address with anything after the fourth number is rejected (sscanf
+// alone accepted "127.0.0.1junk"), as are a missing one and out-of-range parts.
+void TestNetXStrictAddress()
+{
+    NX_IP ip;
+    NX_PACKET_POOL pool;
+    dmq_netx_mock::ActivePool() = &pool;
+
+    NetXTcpTransport client(&ip, &pool);
+    DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.1junk", 7011) == -1);
+    DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, "127.0.0.256", 7011) == -1);
+    DMQ_ASSERT_TRUE(client.Create(NetXTcpTransport::Type::CLIENT, nullptr, 7011) == -1);
+    DMQ_ASSERT_TRUE(!client.IsConnected());
+
+    NetXTcpTransport nullIp(nullptr, &pool);
+    DMQ_ASSERT_TRUE(nullIp.Create(NetXTcpTransport::Type::SERVER, nullptr, 7011) == -1);
+
+    client.Close();
+    DMQ_ASSERT_TRUE(pool.allocated.load() == 0);
+    dmq_netx_mock::ActivePool() = nullptr;
+}
+
 } // namespace
 
 void McuTcpNetXTests()
@@ -488,4 +648,7 @@ void McuTcpNetXTests()
     TestNetXRelistenFailureNoSpin();
     TestNetXMidFrameStallWithinFrameTimeout();
     TestNetXNewPeerReplacesStaleConnection();
+    TestNetXAcceptErrorReportedOnce();
+    TestNetXSpareStrayHandshake();
+    TestNetXStrictAddress();
 }

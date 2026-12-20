@@ -123,6 +123,7 @@ public:
             Api::Close(m_clientFd);
             m_clientFd = -1;
         }
+        m_clientDead = false;
 
         for (size_t i = 0; i < MAX_CLIENTS; ++i) {
             if (m_clients[i] >= 0) {
@@ -130,6 +131,7 @@ public:
                 Api::Close(m_clients[i]);
                 m_clients[i] = -1;
             }
+            m_dead[i] = false;
         }
 
         if (m_listenFd >= 0) {
@@ -151,6 +153,8 @@ public:
     }
 
     /// @brief Returns true if CLIENT is connected or SERVER has at least one client.
+    /// @details A connection whose send failed counts as gone at once (it is
+    /// shut down, and closed by the next Receive()).
     bool IsConnected()
     {
         return GetClientCount() > 0u;
@@ -161,11 +165,11 @@ public:
     {
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_type == Type::CLIENT) {
-            return (m_clientFd >= 0) ? 1u : 0u;
+            return (m_clientFd >= 0 && !m_clientDead) ? 1u : 0u;
         }
         size_t count = 0;
         for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-            if (m_clients[i] >= 0) {
+            if (m_clients[i] >= 0 && !m_dead[i]) {
                 ++count;
             }
         }
@@ -178,6 +182,13 @@ public:
 
     /// @brief Send a framed DelegateMQ message over TCP.
     /// @details In SERVER mode, broadcasts to all connected clients.
+    /// @return 0 on success; -1 if the frame couldn't be sent: a failed
+    /// ByteWriter, a payload over DMQ_TCP_BUFFER_SIZE, a CLIENT not connected,
+    /// a SERVER not created (or closed), or a client's send failing (that
+    /// connection is then dropped and skipped by later sends).
+    /// @note A SERVER with no client connected returns 0: a broadcast to
+    /// nobody, as a publisher does. The message is lost, so a RELIABLE sender
+    /// (RetryMonitor) sees it time out; check IsConnected() to wait for a peer.
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
     {
         if (os.fail()) {
@@ -194,10 +205,23 @@ public:
         {
             const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             if (m_type == Type::CLIENT) {
-                rc = SendToSocketLocked(m_clientFd, os, header, fail);
+                if (m_clientDead) {
+                    rc = -1;    // already failed; Receive() closes it
+                } else {
+                    rc = SendToSocketLocked(m_clientFd, os, header, fail);
+                    if (rc != 0 && m_clientFd >= 0) {
+                        m_clientDead = true;
+                    }
+                }
+            } else if (m_listenFd < 0) {
+                rc = -1;        // never created, or closed
             } else {
                 for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-                    if (m_clients[i] >= 0 && SendToSocketLocked(m_clients[i], os, header, fail) != 0) {
+                    if (m_clients[i] < 0 || m_dead[i]) {
+                        continue;
+                    }
+                    if (SendToSocketLocked(m_clients[i], os, header, fail) != 0) {
+                        m_dead[i] = true;   // shut down: Receive() drops it
                         rc = -1;
                     }
                 }
@@ -245,6 +269,7 @@ public:
                 Api::Shutdown(m_clientFd);
                 Api::Close(m_clientFd);
                 m_clientFd = -1;
+                m_clientDead = false;
             }
         }
         return result;
@@ -324,7 +349,6 @@ private:
     int CreateLocked(Type type, const char* addr, uint16_t port, LogNote& note)
     {
         m_closing.store(false, std::memory_order_release);
-        m_type = type;
 
         if ((addr == nullptr || addr[0] == '\0') && type != Type::SERVER) {
             note.Set(3, "CLIENT needs a server address");
@@ -353,9 +377,12 @@ private:
                 Api::Close(fd);
                 return -1;
             }
+            m_type = type;
             m_listenFd = fd;
             m_roundRobin = 0;
             m_acceptBackoff = false;
+            m_pollErrLatched = false;
+            m_listenErrLatched = false;
             note.Set(1, "server listening on %u", static_cast<unsigned>(port));
             return 0;
         }
@@ -368,6 +395,7 @@ private:
             }
             Api::SetNoDelay(fd);
             if (Api::Connect(fd, sa) < 0) {
+                note.Set(3, "connect to %s:%u failed (%d)", addr, static_cast<unsigned>(port), Api::Errno());
                 Api::Close(fd);
                 return -1;
             }
@@ -382,7 +410,10 @@ private:
             // Asked for with DMQ_TCP_KEEPALIVE_IDLE_S: without it a dead peer goes
             // unnoticed, so a refusal is a warning (the connection still works)
             const char* keepaliveRefused = Api::SetKeepalive(fd);
+            m_type = type;
             m_clientFd = fd;
+            m_clientDead = false;
+            m_pollErrLatched = false;
             if (keepaliveRefused)
                 note.Set(2, "client connected to %s:%u; %s refused (%d): dead peer undetected",
                          addr, static_cast<unsigned>(port), keepaliveRefused, Api::Errno());
@@ -391,6 +422,21 @@ private:
             return 0;
         }
 
+        return -1;
+    }
+
+    /// A poll that fails, or a listen socket in error, fails again at once on
+    /// every call: report it once per run (the receive thread only), and
+    /// sleep out a slice so the caller's receive loop can't spin.
+    /// @return -1, for the caller to return
+    int PollFailed(const char* what, int code, int err)
+    {
+        if (!m_pollErrLatched) {
+            m_pollErrLatched = true;
+            DMQ_LOG_ERR(Api::NAME, "%s (%d): Receive() fails until it recovers", what, err);
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, code, err, 0, 0, Api::NAME);
+        }
+        SleepInterruptible(std::chrono::milliseconds(POLL_SLICE_MS));
         return -1;
     }
 
@@ -458,8 +504,9 @@ private:
             uint8_t rev = 0;
             const int ready = Api::Poll(&fd, &rev, 1, sliceMs);
             if (ready < 0) {
-                return -1;
+                return PollFailed("poll failed", TRANSPORT_ERR_RECV_FAILED, Api::Errno());
             }
+            m_pollErrLatched = false;
             if (ready > 0) {
                 if ((rev & detail::SOCK_POLL_ERR) != 0) {
                     return -2;
@@ -525,7 +572,31 @@ private:
             if (count > 0) {
                 ready = Api::Poll(fds, revents, count, sliceMs);
                 if (ready < 0) {
-                    return -1;
+                    return PollFailed("poll failed", TRANSPORT_ERR_RECV_FAILED, Api::Errno());
+                }
+                m_pollErrLatched = false;
+                // A listen socket in error is never readable, so a poll on it
+                // returns at once and the loop would spin until the deadline:
+                // back off from it as after a failed accept(), reported once
+                // per run, and keep serving the connected clients
+                if (pollListen) {
+                    if ((revents[0] & (detail::SOCK_POLL_ERR | detail::SOCK_POLL_HUP)) != 0) {
+                        revents[0] = 0;
+                        m_acceptBackoff = true;
+                        m_acceptRetryAt = dmq::Clock::now() + std::chrono::milliseconds(ACCEPT_RETRY_MS);
+                        if (!m_listenErrLatched) {
+                            m_listenErrLatched = true;
+                            DMQ_LOG_ERR(Api::NAME, "listen socket in error: accepting no connections, retrying every %d ms",
+                                        ACCEPT_RETRY_MS);
+                            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED, 0, 0, 0, Api::NAME);
+                        }
+                        if (clientCount == 0) {
+                            // Nothing else to wait on: sleep out the slice
+                            SleepInterruptible(std::chrono::milliseconds(sliceMs > 0 ? sliceMs : 1));
+                        }
+                    } else {
+                        m_listenErrLatched = false;
+                    }
                 }
             } else {
                 SleepInterruptible(std::chrono::milliseconds(sliceMs > 0 ? sliceMs : 1));
@@ -623,6 +694,7 @@ private:
                 for (size_t i = 0; i < MAX_CLIENTS; ++i) {
                     if (m_clients[i] < 0) {
                         m_clients[i] = client;
+                        m_dead[i] = false;
                         slot = static_cast<int>(i);
                         break;
                     }
@@ -652,6 +724,7 @@ private:
                     Api::Shutdown(fd);
                     Api::Close(fd);
                     m_clients[i] = -1;
+                    m_dead[i] = false;
                     slot = static_cast<int>(i);
                     break;
                 }
@@ -706,12 +779,32 @@ private:
             SendFailure fail;
             {
                 const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-                (void)WriteAll(fd, ackBuf, DmqHeader::HEADER_SIZE, fail);
+                if (!WriteAll(fd, ackBuf, DmqHeader::HEADER_SIZE, fail)) {
+                    MarkDeadLocked(fd);     // recorded in fail, emitted below
+                }
             }
             fail.Emit();
         }
 
         return 0;
+    }
+
+    /// The connection on fd failed a send and is shut down: skipped by later
+    /// sends and not counted as connected. Caller holds m_mutex.
+    void MarkDeadLocked(int fd)
+    {
+        if (m_type == Type::CLIENT) {
+            if (fd == m_clientFd) {
+                m_clientDead = true;
+            }
+            return;
+        }
+        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+            if (m_clients[i] == fd) {
+                m_dead[i] = true;
+                return;
+            }
+        }
     }
 
     /// @brief Write a whole frame within DMQ_TCP_SEND_TIMEOUT_MS: non-blocking
@@ -796,7 +889,13 @@ private:
     int m_listenFd = -1;
     int m_clientFd = -1;
     int m_clients[MAX_CLIENTS];
+    /// A send to that connection failed (it is shut down): skipped by Send(),
+    /// not counted by GetClientCount(), until Receive() closes it. Under m_mutex.
+    bool m_dead[MAX_CLIENTS] = {};
+    bool m_clientDead = false;          ///< The same for CLIENT's m_clientFd
     size_t m_roundRobin = 0;            ///< Under m_recvMutex
+    bool m_pollErrLatched = false;      ///< Poll failure reported; under m_recvMutex
+    bool m_listenErrLatched = false;    ///< Listen socket error reported; under m_recvMutex
 
     // Accept back-off, under m_recvMutex (the receive thread)
     bool m_acceptBackoff = false;

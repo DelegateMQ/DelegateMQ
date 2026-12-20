@@ -40,7 +40,8 @@
 ///   retransmitting: forever on a server that only receives, unless keepalive
 ///   is on. Costs a second `NX_TCP_SOCKET`.
 /// - **Full-duplex & deadlock-free**: Separate `m_recvMutex` and `m_mutex`
-///   (lock order `m_recvMutex` -> `m_mutex`).
+///   (`dmq::RecursiveMutex`, lock order `m_recvMutex` -> `m_mutex`). Errors
+///   found under `m_mutex` are logged and reported once it is released.
 /// - **Two timeouts**: `SetRecvTimeout()` (`DMQ_TCP_RECV_TIMEOUT_MS`) is how long
 ///   `Receive()` waits for a frame to start. Once one has, the rest of it may
 ///   take up to `DMQ_TCP_FRAME_TIMEOUT_MS`. A frame that stalls longer drops the
@@ -109,9 +110,6 @@ public:
         , m_sendTransport(this)
         , m_recvTransport(this)
     {
-        // Lock order: m_recvMutex, then m_mutex (never reversed).
-        tx_mutex_create(&m_mutex, const_cast<CHAR*>("NetXTcpMutex"), TX_NO_INHERIT);
-        tx_mutex_create(&m_recvMutex, const_cast<CHAR*>("NetXTcpRecvMutex"), TX_NO_INHERIT);
         std::memset(m_sockets, 0, sizeof(m_sockets));
         SetRecvTimeout(dmq::TCP_RECV_TIMEOUT);
     }
@@ -119,8 +117,6 @@ public:
     ~NetXTcpTransport()
     {
         Close();
-        tx_mutex_delete(&m_recvMutex);
-        tx_mutex_delete(&m_mutex);
     }
 
     NetXTcpTransport(const NetXTcpTransport&) = delete;
@@ -130,117 +126,32 @@ public:
     /// @param type     SERVER (listen on port; accepts in Receive()) or CLIENT (connect to addr_str:port).
     /// @param addr_str IPv4 address string (required for CLIENT; ignored for SERVER).
     /// @param port     TCP port number (host byte order).
-    /// @return 0 on success, -1 on failure.
+    /// @return 0 on success, -1 on failure (logged).
     /// @note A SERVER completes a connection only while Receive() is being
     ///       polled: NetX sends the SYN-ACK from nx_tcp_server_socket_accept(),
     ///       which Receive() calls. Start polling before a peer connects, or
     ///       the peer's connect can time out (a NetX CLIENT gives up after
-    ///       SetConnectTimeout(), 2 s by default).
+    ///       SetConnectTimeout(), DMQ_NETX_TCP_CONNECT_TIMEOUT_MS by default).
     int Create(Type type, const char* addr_str, uint16_t port)
     {
         Close();
 
-        tx_mutex_get(&m_recvMutex, TX_WAIT_FOREVER);
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
-
-        m_closing.store(false, std::memory_order_release);
-        m_type = type;
-        m_port = port;
-
-        if (m_ip == nullptr || m_pool == nullptr) {
-            tx_mutex_put(&m_mutex);
-            tx_mutex_put(&m_recvMutex);
-            return -1;
-        }
-
-        ULONG targetIp = 0;
-        if (type == Type::CLIENT) {
-            unsigned int a = 0, b = 0, c = 0, d = 0;
-            if (addr_str == nullptr ||
-                std::sscanf(addr_str, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
-                a > 255u || b > 255u || c > 255u || d > 255u) {
-                tx_mutex_put(&m_mutex);
-                tx_mutex_put(&m_recvMutex);
-                return -1;
-            }
-            targetIp = (static_cast<ULONG>(a) << 24) |
-                       (static_cast<ULONG>(b) << 16) |
-                       (static_cast<ULONG>(c) << 8)  |
-                       static_cast<ULONG>(d);
-        }
-
-        if (m_windowSize > MAX_WINDOW) {
-            tx_mutex_put(&m_mutex);
-            tx_mutex_put(&m_recvMutex);
-            DMQ_LOG_ERR("NetXTcpTransport", "window %lu over %lu (needs NX_ENABLE_TCP_WINDOW_SCALING)",
-                        static_cast<unsigned long>(m_windowSize), static_cast<unsigned long>(MAX_WINDOW));
-            return -1;
-        }
-
-        m_active = &m_sockets[0];
-        m_spare = &m_sockets[1];
-        UINT ret = nx_tcp_socket_create(m_ip, m_active, const_cast<CHAR*>("DelegateMQ_Tcp"),
-                                        NX_IP_NORMAL, NX_FRAGMENT_OKAY, 0x80u, m_windowSize,
-                                        NX_NULL, NX_NULL);
-        if (ret != NX_SUCCESS) {
-            tx_mutex_put(&m_mutex);
-            tx_mutex_put(&m_recvMutex);
-            return -1;
-        }
-        m_socketCreated = true;
-
+        const char* why = nullptr;
+        UINT status = NX_SUCCESS;
         bool noSpare = false;
-        if (type == Type::SERVER) {
-            ret = nx_tcp_server_socket_listen(m_ip, port, m_active, 5u, NX_NULL);
-            if (ret != NX_SUCCESS) {
-                (void)nx_tcp_socket_delete(m_active);
-                std::memset(m_active, 0, sizeof(*m_active));
-                m_socketCreated = false;
-                tx_mutex_put(&m_mutex);
-                tx_mutex_put(&m_recvMutex);
-                return -1;
-            }
-            m_listening = true;
-            m_relistenFailed = false;
-            m_connected = false;
-            // The spare listens while m_active is connected (see the file comment)
-            m_spareCreated = nx_tcp_socket_create(m_ip, m_spare, const_cast<CHAR*>("DelegateMQ_TcpSpare"),
-                                                  NX_IP_NORMAL, NX_FRAGMENT_OKAY, 0x80u, m_windowSize,
-                                                  NX_NULL, NX_NULL) == NX_SUCCESS;
-            m_spareListening = false;
-            m_spareInProgress = false;
-            noSpare = !m_spareCreated;
-        } else {
-            ret = nx_tcp_client_socket_bind(m_active, NX_ANY_PORT, NX_WAIT_FOREVER);
-            if (ret != NX_SUCCESS) {
-                (void)nx_tcp_socket_delete(m_active);
-                std::memset(m_active, 0, sizeof(*m_active));
-                m_socketCreated = false;
-                tx_mutex_put(&m_mutex);
-                tx_mutex_put(&m_recvMutex);
-                return -1;
-            }
-
-            const ULONG connectTicks = MsToTicks(m_connectTimeoutMs);
-            ret = nx_tcp_client_socket_connect(m_active, targetIp, port, connectTicks);
-            if (ret != NX_SUCCESS) {
-                (void)nx_tcp_client_socket_unbind(m_active);
-                (void)nx_tcp_socket_delete(m_active);
-                std::memset(m_active, 0, sizeof(*m_active));
-                m_socketCreated = false;
-                tx_mutex_put(&m_mutex);
-                tx_mutex_put(&m_recvMutex);
-                return -1;
-            }
-            m_connected = true;
+        int rc = -1;
+        {
+            const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            rc = CreateLocked(type, addr_str, port, why, status, noSpare);
         }
-
-        tx_mutex_put(&m_mutex);
-        tx_mutex_put(&m_recvMutex);
-        if (noSpare) {
-            DMQ_LOG_WRN("NetXTcpTransport", "no spare socket: a reconnecting peer waits until the old connection fails");
+        // Logged with the locks released: a log sink may send over this transport
+        if (rc != 0) {
+            DMQ_LOG_ERR(NAME, "Create() failed: %s (status 0x%x)", why ? why : "?", static_cast<unsigned>(status));
+        } else if (noSpare) {
+            DMQ_LOG_WRN(NAME, "no spare socket: a reconnecting peer waits until the old connection fails");
         }
-        return 0;
+        return rc;
     }
 
     /// @brief Disconnect, release any buffered RX packet, and delete the NetX TCP socket.
@@ -248,8 +159,8 @@ public:
     {
         m_closing.store(true, std::memory_order_release);
 
-        tx_mutex_get(&m_recvMutex, TX_WAIT_FOREVER);
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
+        const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
 
         ReleaseRxPacket();
 
@@ -286,9 +197,6 @@ public:
         }
 
         m_closing.store(false, std::memory_order_release);
-
-        tx_mutex_put(&m_mutex);
-        tx_mutex_put(&m_recvMutex);
     }
 
     /// @brief Set how long Receive() waits for a frame to start (0 = poll once).
@@ -300,22 +208,21 @@ public:
         m_recvTimeoutTicks.store(MsToTicks(static_cast<uint64_t>(ms)), std::memory_order_relaxed);
     }
 
-    /// @brief Set how long a CLIENT's Create() waits to connect (default 2000 ms).
+    /// @brief Set how long a CLIENT's Create() waits to connect (default
+    /// DMQ_NETX_TCP_CONNECT_TIMEOUT_MS, 2000 ms; 0 or less: 100 ms).
     /// @note Sends wait up to `DMQ_TCP_SEND_TIMEOUT_MS` for the TCP window,
     ///       whatever this is set to.
     void SetConnectTimeout(std::chrono::milliseconds timeout)
     {
         const auto ms = (timeout.count() <= 0) ? 100 : timeout.count();
-        m_connectTimeoutMs = static_cast<uint64_t>(ms);
+        m_connectTimeoutMs.store(static_cast<uint32_t>(ms), std::memory_order_relaxed);
     }
 
     /// @brief Returns true if a peer TCP connection is currently established.
     bool IsConnected()
     {
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
-        const bool connected = m_socketCreated && m_connected;
-        tx_mutex_put(&m_mutex);
-        return connected;
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        return m_socketCreated && m_connected;
     }
 
     /// @brief Returns 1 when connected, 0 otherwise.
@@ -330,15 +237,13 @@ public:
     /// @brief Send a framed DelegateMQ message over the NetX TCP socket.
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
     {
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
 
         if (os.fail() || !m_socketCreated || !m_connected) {
-            tx_mutex_put(&m_mutex);
             return -1;
         }
 
         if (os.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            tx_mutex_put(&m_mutex);
             return -1;
         }
 
@@ -348,11 +253,8 @@ public:
         UCHAR headerBuf[DmqHeader::HEADER_SIZE];
         wireHeader.Encode(headerBuf);
 
-        const int result = SendFrameLocked(headerBuf, DmqHeader::HEADER_SIZE,
-                                           os.size() > 0 ? os.data() : nullptr, os.size());
-
-        tx_mutex_put(&m_mutex);
-        return result;
+        return SendFrameLocked(headerBuf, DmqHeader::HEADER_SIZE,
+                               os.size() > 0 ? os.data() : nullptr, os.size());
     }
 
     /// @brief Receive one DelegateMQ frame over TCP.
@@ -361,9 +263,14 @@ public:
     {
         is.assign(nullptr, 0);
 
-        tx_mutex_get(&m_recvMutex, TX_WAIT_FOREVER);
-        const int result = ReceiveLocked(is, header);
-        tx_mutex_put(&m_recvMutex);
+        Deferred deferred;
+        int result = -1;
+        {
+            const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+            result = ReceiveLocked(is, header, deferred);
+        }
+        // Reported with m_recvMutex released (the error handler may call back in)
+        deferred.Emit(header.GetSeqNum());
         return result;
     }
 
@@ -372,6 +279,7 @@ public:
     void SetRecvTransport(ITransport* rt) { m_recvTransport = rt; }
 
 private:
+    static constexpr const char* NAME = "NetXTcpTransport";
     static constexpr uint64_t POLL_SLICE_MS = 10;
     static constexpr uint64_t DISCONNECT_TIMEOUT_MS = 200;
     static constexpr uint64_t SPARE_HANDSHAKE_MS = 2000;   ///< Spare's handshake must finish in this
@@ -382,6 +290,130 @@ private:
         NO_FRAME,
         DISCONNECTED
     };
+
+    /// What a Receive() found under m_recvMutex that it logs and reports
+    /// once the lock is released.
+    struct Deferred
+    {
+        int ackRc = 0;                  ///< A failed ACK send's result
+        UINT acceptErr = NX_SUCCESS;    ///< accept() failed (first of a run)
+        UINT spareErr = NX_SUCCESS;     ///< The spare couldn't listen
+
+        void Emit(uint16_t seqNum) const
+        {
+            if (ackRc != 0) {
+                ReportAckFailed(seqNum, ackRc, NAME);
+            }
+            if (acceptErr != NX_SUCCESS) {
+                DMQ_LOG_ERR(NAME, "accept failed (status 0x%x)", static_cast<unsigned>(acceptErr));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED,
+                                 static_cast<int>(acceptErr), 0, 0, NAME);
+            }
+            if (spareErr != NX_SUCCESS) {
+                DMQ_LOG_WRN(NAME, "spare socket can't listen (status 0x%x): a reconnecting peer waits until the old connection fails",
+                            static_cast<unsigned>(spareErr));
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED,
+                                 static_cast<int>(spareErr), 0, 0, NAME);
+            }
+        }
+    };
+
+    /// Dotted IPv4 ("192.168.1.10", nothing after it) to a host-order ULONG.
+    static bool ParseIpv4(const char* str, ULONG& out)
+    {
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        char extra = 0;
+        if (str == nullptr ||
+            std::sscanf(str, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4 ||
+            a > 255u || b > 255u || c > 255u || d > 255u) {
+            return false;
+        }
+        out = (static_cast<ULONG>(a) << 24) | (static_cast<ULONG>(b) << 16) |
+              (static_cast<ULONG>(c) << 8) | static_cast<ULONG>(d);
+        return true;
+    }
+
+    /// Create() body; caller holds both locks. On failure sets why and
+    /// status for the caller to log once the locks are released.
+    int CreateLocked(Type type, const char* addr_str, uint16_t port, const char*& why, UINT& status, bool& noSpare)
+    {
+        m_closing.store(false, std::memory_order_release);
+        m_type = type;
+        m_port = port;
+
+        if (m_ip == nullptr || m_pool == nullptr) {
+            why = "no NX_IP or NX_PACKET_POOL";
+            return -1;
+        }
+
+        ULONG targetIp = 0;
+        if (type == Type::CLIENT && !ParseIpv4(addr_str, targetIp)) {
+            why = "invalid IP address";
+            return -1;
+        }
+
+        if (m_windowSize > MAX_WINDOW) {
+            why = "window size over the maximum (65535 without NX_ENABLE_TCP_WINDOW_SCALING)";
+            return -1;
+        }
+
+        m_active = &m_sockets[0];
+        m_spare = &m_sockets[1];
+        status = nx_tcp_socket_create(m_ip, m_active, const_cast<CHAR*>("DelegateMQ_Tcp"),
+                                      NX_IP_NORMAL, NX_FRAGMENT_OKAY, 0x80u, m_windowSize,
+                                      NX_NULL, NX_NULL);
+        if (status != NX_SUCCESS) {
+            why = "nx_tcp_socket_create";
+            return -1;
+        }
+        m_socketCreated = true;
+
+        if (type == Type::SERVER) {
+            status = nx_tcp_server_socket_listen(m_ip, port, m_active, dmq::NETX_TCP_LISTEN_QUEUE, NX_NULL);
+            if (status != NX_SUCCESS) {
+                why = "nx_tcp_server_socket_listen";
+                (void)nx_tcp_socket_delete(m_active);   // failure path: nothing more to undo
+                std::memset(m_active, 0, sizeof(*m_active));
+                m_socketCreated = false;
+                return -1;
+            }
+            m_listening = true;
+            m_relistenFailed = false;
+            m_acceptErrLatched = false;
+            m_connected = false;
+            // The spare listens while m_active is connected (see the file comment)
+            m_spareCreated = nx_tcp_socket_create(m_ip, m_spare, const_cast<CHAR*>("DelegateMQ_TcpSpare"),
+                                                  NX_IP_NORMAL, NX_FRAGMENT_OKAY, 0x80u, m_windowSize,
+                                                  NX_NULL, NX_NULL) == NX_SUCCESS;
+            m_spareListening = false;
+            m_spareInProgress = false;
+            noSpare = !m_spareCreated;
+        } else {
+            status = nx_tcp_client_socket_bind(m_active, NX_ANY_PORT, NX_WAIT_FOREVER);
+            if (status != NX_SUCCESS) {
+                why = "nx_tcp_client_socket_bind";
+                (void)nx_tcp_socket_delete(m_active);   // failure path: nothing more to undo
+                std::memset(m_active, 0, sizeof(*m_active));
+                m_socketCreated = false;
+                return -1;
+            }
+
+            const ULONG connectTicks = MsToTicks(m_connectTimeoutMs.load(std::memory_order_relaxed));
+            status = nx_tcp_client_socket_connect(m_active, targetIp, port, connectTicks);
+            if (status != NX_SUCCESS) {
+                why = "connect";
+                (void)nx_tcp_client_socket_unbind(m_active);   // failure path: nothing more to undo
+                (void)nx_tcp_socket_delete(m_active);
+                std::memset(m_active, 0, sizeof(*m_active));
+                m_socketCreated = false;
+                return -1;
+            }
+            m_connected = true;
+        }
+
+        return 0;
+    }
+
 
     static ULONG MsToTicks(uint64_t ms)
     {
@@ -446,8 +478,21 @@ private:
         return 0;
     }
 
-    /// @brief Receive() body; caller holds m_recvMutex.
-    int ReceiveLocked(dmq::ByteReader& is, DmqHeader& header)
+    /// @brief Sleep up to ticks in POLL_SLICE_MS steps, ending early on Close().
+    void SleepTicks(ULONG ticks)
+    {
+        const ULONG sliceTicks = MsToTicks(POLL_SLICE_MS);
+        ULONG remaining = (ticks > 0) ? ticks : 1;
+        while (remaining > 0 && !m_closing.load(std::memory_order_acquire)) {
+            const ULONG step = (remaining > sliceTicks) ? sliceTicks : remaining;
+            tx_thread_sleep(step);
+            remaining -= step;
+        }
+    }
+
+    /// @brief Receive() body; caller holds m_recvMutex. What it finds to log
+    /// or report goes in deferred, for Receive() to emit unlocked.
+    int ReceiveLocked(dmq::ByteReader& is, DmqHeader& header, Deferred& deferred)
     {
         if (m_closing.load(std::memory_order_acquire) || !m_socketCreated) {
             return -1;
@@ -464,16 +509,8 @@ private:
                 // spin. Wait out the timeout as if no peer came, until
                 // Close() and Create() set the server up again. Sleep in slices
                 // so Close(), which waits for m_recvMutex, isn't held up.
-                ULONG remaining = (totalWaitTicks > 0) ? totalWaitTicks : 1;
-                while (remaining > 0) {
-                    if (m_closing.load(std::memory_order_acquire)) {
-                        return -1;
-                    }
-                    const ULONG step = (remaining > sliceTicks) ? sliceTicks : remaining;
-                    tx_thread_sleep(step);
-                    remaining -= step;
-                }
-                return RECEIVE_NO_DATA;
+                SleepTicks(totalWaitTicks);
+                return m_closing.load(std::memory_order_acquire) ? -1 : RECEIVE_NO_DATA;
             }
             ULONG remaining = totalWaitTicks;
             for (;;) {
@@ -484,11 +521,23 @@ private:
                                                     : ((remaining > sliceTicks) ? sliceTicks : remaining);
                 UINT ret = nx_tcp_server_socket_accept(m_active, step);
                 if (ret == NX_SUCCESS) {
-                    tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
+                    m_acceptErrLatched = false;
+                    const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                     m_connected = true;
-                    ArmSpareLocked();
-                    tx_mutex_put(&m_mutex);
+                    deferred.spareErr = ArmSpareLocked();
                     break;
+                }
+                // NX_NOT_CONNECTED: no peer within step; NX_IN_PROGRESS: a
+                // handshake under way. Anything else is an error that would
+                // fail at once on every call: reported once per run, and the
+                // rest of the timeout slept out so a polling loop can't spin.
+                if (ret != NX_NOT_CONNECTED && ret != NX_IN_PROGRESS) {
+                    if (!m_acceptErrLatched) {
+                        m_acceptErrLatched = true;
+                        deferred.acceptErr = ret;
+                    }
+                    SleepTicks(remaining);
+                    return -1;
                 }
                 if (remaining <= step) {
                     return RECEIVE_NO_DATA;
@@ -499,18 +548,12 @@ private:
 
         // SERVER: a peer that connected to the spare replaces this connection
         if (m_type == Type::SERVER && m_connected) {
-            CheckSpareTakeover();
+            CheckSpareTakeover(deferred);
         }
 
         if (!m_connected) {
             // Dropped CLIENT connection: sleep briefly to avoid spinning a polling loop
-            const ULONG sleepTicks = (totalWaitTicks > 0) ? totalWaitTicks : sliceTicks;
-            ULONG remaining = sleepTicks;
-            while (remaining > 0 && !m_closing.load(std::memory_order_acquire)) {
-                const ULONG step = (remaining > sliceTicks) ? sliceTicks : remaining;
-                tx_thread_sleep(step);
-                remaining -= step;
-            }
+            SleepTicks((totalWaitTicks > 0) ? totalWaitTicks : sliceTicks);
             return -1;
         }
 
@@ -530,8 +573,8 @@ private:
 
         header.Decode(headerBuf);
         if (!header.IsValid()) {
-            DMQ_LOG_WRN("NetXTcpTransport", "invalid frame header, dropping connection");
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, "NetXTcpTransport");
+            DMQ_LOG_WRN(NAME, "invalid frame header, dropping connection");
+            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, 0, 0, 0, NAME);
             return HandleDisconnect();
         }
 
@@ -539,9 +582,9 @@ private:
         const uint16_t payloadSize = header.GetLength();
         if (payloadSize > 0) {
             if (payloadSize > BUFFER_SIZE) {
-                DMQ_LOG_WRN("NetXTcpTransport", "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
+                DMQ_LOG_WRN(NAME, "frame payload %u exceeds DMQ_TCP_BUFFER_SIZE %u, dropping connection",
                             static_cast<unsigned>(payloadSize), static_cast<unsigned>(BUFFER_SIZE));
-                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, "NetXTcpTransport");
+                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_BAD_FRAME, static_cast<int>(payloadSize), 0, 0, NAME);
                 return HandleDisconnect();
             }
             rs = ReadExact(m_recvBuffer, payloadSize, false, 0, frameWait);
@@ -556,13 +599,13 @@ private:
             uint8_t ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
             int rc = -1;    // not connected: no ACK goes out
-            tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
-            if (m_socketCreated && m_connected) {
-                rc = SendFrameLocked(ackBuf, DmqHeader::HEADER_SIZE, nullptr, 0);
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (m_socketCreated && m_connected) {
+                    rc = SendFrameLocked(ackBuf, DmqHeader::HEADER_SIZE, nullptr, 0);
+                }
             }
-            tx_mutex_put(&m_mutex);
-            if (rc != 0)
-                ReportAckFailed(header.GetSeqNum(), rc, "NetXTcpTransport");
+            deferred.ackRc = rc;    // reported by Receive() with m_recvMutex released
         }
 
         return 0;
@@ -603,10 +646,10 @@ private:
                         if (!started) {
                             return ReadStatus::NO_FRAME;
                         }
-                        DMQ_LOG_WRN("NetXTcpTransport", "frame stalled (%u of %u bytes in %u ms), dropping connection",
+                        DMQ_LOG_WRN(NAME, "frame stalled (%u of %u bytes in %u ms), dropping connection",
                                     static_cast<unsigned>(copied), static_cast<unsigned>(len),
                                     static_cast<unsigned>(dmq::TCP_FRAME_TIMEOUT.count()));
-                        dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(copied), 0, 0, "NetXTcpTransport");
+                        dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_FRAME_STALLED, static_cast<int>(copied), 0, 0, NAME);
                         return ReadStatus::DISCONNECTED;
                     }
                     remainingWait -= step;
@@ -653,20 +696,23 @@ private:
 
     /// @brief SERVER, just connected: let the spare listen for a peer that
     /// would replace this connection. Caller holds m_mutex.
-    void ArmSpareLocked()
+    /// @return NX_SUCCESS, or the relisten's failure for the caller to report
+    /// once its locks are released (the server works on, without takeover).
+    UINT ArmSpareLocked()
     {
         if (!m_spareCreated || m_spareListening || !m_listening) {
-            return;
+            return NX_SUCCESS;
         }
         const UINT ret = nx_tcp_server_socket_relisten(m_ip, m_port, m_spare);
         m_spareListening = (ret == NX_SUCCESS || ret == NX_CONNECTION_PENDING);
         m_spareInProgress = false;
+        return m_spareListening ? NX_SUCCESS : ret;
     }
 
     /// @brief SERVER, connected: has a peer connected to the spare? The link
     /// is 1:1, so a new peer means the current one is gone (or going), and the
     /// new connection replaces it. Caller holds m_recvMutex.
-    void CheckSpareTakeover()
+    void CheckSpareTakeover(Deferred& deferred)
     {
         if (!m_spareListening) {
             return;
@@ -685,33 +731,38 @@ private:
         } else if (nx_tcp_socket_state_wait(m_spare, NX_TCP_ESTABLISHED, NX_NO_WAIT) == NX_SUCCESS) {
             established = true;
         } else if (static_cast<ULONG>(tx_time_get() - m_spareProgressStart) > MsToTicks(SPARE_HANDSHAKE_MS)) {
-            // The handshake never finished: listen afresh
-            tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
-            (void)nx_tcp_server_socket_unaccept(m_spare);
+            // The handshake never finished (a stray or retransmitted SYN):
+            // listen afresh. Unaccept frees a socket only once it is
+            // disconnected: from SYN_RECEIVED it fails and leaves it as it is,
+            // and the relisten then fails with NX_NOT_CLOSED.
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            (void)nx_tcp_socket_disconnect(m_spare, NX_NO_WAIT);   // a failure shows in the relisten
+            (void)nx_tcp_server_socket_unaccept(m_spare);          // likewise
             m_spareListening = false;
-            ArmSpareLocked();
-            tx_mutex_put(&m_mutex);
+            deferred.spareErr = ArmSpareLocked();
         }
         if (!established) {
             return;
         }
 
         ReleaseRxPacket();     // the rest of the old stream is no use
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
-        NX_TCP_SOCKET* old = m_active;
-        m_active = m_spare;
-        m_spare = old;
-        m_spareListening = false;
-        m_spareInProgress = false;
-        (void)nx_tcp_socket_disconnect(old, MsToTicks(DISCONNECT_TIMEOUT_MS));
-        (void)nx_tcp_server_socket_unaccept(old);
-        ArmSpareLocked();
-        tx_mutex_put(&m_mutex);
+        {
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            NX_TCP_SOCKET* old = m_active;
+            m_active = m_spare;
+            m_spare = old;
+            m_spareListening = false;
+            m_spareInProgress = false;
+            // The old peer is being dropped: a failed disconnect changes nothing
+            (void)nx_tcp_socket_disconnect(old, MsToTicks(DISCONNECT_TIMEOUT_MS));
+            (void)nx_tcp_server_socket_unaccept(old);
+            deferred.spareErr = ArmSpareLocked();
+        }
 
         // One writer (the receive thread): plain load/store, no atomic RMW
         m_takeovers.store(m_takeovers.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-        DMQ_LOG_WRN("NetXTcpTransport", "new peer connected, replacing the previous connection");
-        dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CONN_REPLACED, static_cast<int>(m_takeovers.load(std::memory_order_relaxed)), 0, 0, "NetXTcpTransport");
+        DMQ_LOG_WRN(NAME, "new peer connected, replacing the previous connection");
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_CONN_REPLACED, static_cast<int>(m_takeovers.load(std::memory_order_relaxed)), 0, 0, NAME);
     }
 
     /// @brief Tear down a broken peer connection; SERVER automatically relistens.
@@ -722,7 +773,8 @@ private:
         bool report = false;
         bool server = false;
         UINT relistenStatus = NX_SUCCESS;
-        tx_mutex_get(&m_mutex, TX_WAIT_FOREVER);
+        {
+        const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_socketCreated) {
             report = m_connected && !m_closing.load(std::memory_order_acquire);
             const ULONG discTicks = MsToTicks(DISCONNECT_TIMEOUT_MS);
@@ -751,19 +803,19 @@ private:
                 }
             }
         }
-        tx_mutex_put(&m_mutex);
+        }   // m_mutex released
 
         // Logged with m_mutex released (a log sink may lock or dispatch)
         if (report) {
-            DMQ_LOG_WRN("NetXTcpTransport", "peer disconnected%s",
+            DMQ_LOG_WRN(NAME, "peer disconnected%s",
                         (server && relistenStatus == NX_SUCCESS) ? ", listening again" : "");
         }
         if (relistenStatus != NX_SUCCESS) {
             // The server accepts no new peer until Create() runs again
-            DMQ_LOG_ERR("NetXTcpTransport", "relisten failed (status 0x%x): not accepting connections until Create()",
+            DMQ_LOG_ERR(NAME, "relisten failed (status 0x%x): not accepting connections until Create()",
                         static_cast<unsigned>(relistenStatus));
             dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_ACCEPT_FAILED,
-                             static_cast<int>(relistenStatus), 0, 0, "NetXTcpTransport");
+                             static_cast<int>(relistenStatus), 0, 0, NAME);
         }
         if (relistenStatus != NX_SUCCESS)
             return -1;
@@ -782,8 +834,8 @@ private:
     ULONG m_spareProgressStart = 0;
     std::atomic<uint32_t> m_takeovers{ 0 };
 
-    TX_MUTEX m_mutex{};
-    TX_MUTEX m_recvMutex{};
+    dmq::RecursiveMutex m_mutex;       ///< Sockets, connection state and Send()
+    dmq::RecursiveMutex m_recvMutex;   ///< Held by Receive(); taken before m_mutex
 
     NX_PACKET* m_rxPacket = nullptr;
     ULONG m_rxOffset = 0;
@@ -797,10 +849,11 @@ private:
     bool m_listening = false;
     bool m_relistenFailed = false;   ///< Relisten after a disconnect failed: no socket to accept on
     bool m_connected = false;
+    bool m_acceptErrLatched = false;   ///< accept() error reported; under m_recvMutex
 
     std::atomic<ULONG> m_recvTimeoutTicks{ 1 };
     std::atomic<bool> m_closing{ false };
-    uint64_t m_connectTimeoutMs = 2000;
+    std::atomic<uint32_t> m_connectTimeoutMs{ static_cast<uint32_t>(dmq::NETX_TCP_CONNECT_TIMEOUT.count()) };
 
     ITransport* m_sendTransport = nullptr;
     ITransport* m_recvTransport = nullptr;

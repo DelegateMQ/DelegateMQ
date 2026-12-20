@@ -281,6 +281,20 @@
     #define DMQ_TCP_KEEPALIVE_COUNT         3
 #endif
 
+// NetX transports: datagrams NetX queues on a NetXUdpTransport socket before
+// it drops new ones; connections NetX queues on a NetXTcpTransport SERVER's
+// port before it refuses new ones; how long a NetXTcpTransport CLIENT's
+// Create() waits to connect (SetConnectTimeout() changes it per transport).
+#ifndef DMQ_NETX_UDP_QUEUE_MAX
+    #define DMQ_NETX_UDP_QUEUE_MAX          5
+#endif
+#ifndef DMQ_NETX_TCP_LISTEN_QUEUE
+    #define DMQ_NETX_TCP_LISTEN_QUEUE       5
+#endif
+#ifndef DMQ_NETX_TCP_CONNECT_TIMEOUT_MS
+    #define DMQ_NETX_TCP_CONNECT_TIMEOUT_MS 2000
+#endif
+
 // Framed stream transports (FramedStreamTransport: Stm32UartTransport,
 // SerialTransport, any UART/USB-CDC link): RX ring buffer bytes
 // (IsrByteStream), max payload per frame, blocking transmit timeout per frame,
