@@ -16,7 +16,8 @@
 /// Two RX modes are supported:
 /// - **ISR-driven (`isrDriven = true`, default):** Enable `CAN_IT_RX_FIFO0_MSG_PENDING`
 ///   and call `bus.OnRxFifoCallbackFromIsr(hcan)` from `HAL_CAN_RxFifo0MsgPendingCallback`
-///   (or FIFO1), passing the callback's handle. Frames are buffered in a lock-free `SpscRing<CanFrame, RxSlots>`.
+///   (from `HAL_CAN_RxFifo1MsgPendingCallback`: `OnRxFifoCallbackFromIsr(hcan, CAN_RX_FIFO1)`),
+///   passing the callback's handle. Frames are buffered in a lock-free `SpscRing<CanFrame, RxSlots>`.
 /// - **Polled (`isrDriven = false`):** `RecvFrame()` drains the hardware RX FIFO
 ///   directly without requiring NVIC interrupts.
 ///
@@ -83,7 +84,7 @@ public:
     /// @brief Attach an initialized and started `CAN_HandleTypeDef`.
     /// @param hcan        Initialized STM32 bxCAN handle (caller owns lifetime).
     /// @param rxFifo      `CAN_RX_FIFO0` (default) or `CAN_RX_FIFO1`.
-    /// @param isrDriven   true = RX fed via `OnRxFifoCallbackFromIsr()`; false = polled in `RecvFrame()`.
+    /// @param isrDriven   true = RX fed via `OnRxFifoCallbackFromIsr(hcan, rxFifo)`; false = polled in `RecvFrame()`.
     /// @param txTimeoutMs Max ms `SendFrame()` waits for a free TX mailbox (bxCAN has 3 mailboxes).
     /// @return 0 on success, -1 if `hcan == nullptr`.
     int Attach(CAN_HandleTypeDef* hcan,
@@ -131,11 +132,15 @@ public:
 
     /// @brief Call from `HAL_CAN_RxFifo0MsgPendingCallback` (or FIFO1) ISR to
     /// drain hardware RX FIFO into the lock-free software ring and wake `RecvFrame()`.
-    /// @param hcan The callback's handle. While no handle is attached
+    /// @param hcan   The callback's handle. While no handle is attached
     /// (before `Attach()`, during it, after `Detach()`) the FIFO is read from
     /// it and the frames discarded: the interrupt is level-triggered and would
     /// otherwise re-enter at once, forever.
-    void OnRxFifoCallbackFromIsr(CAN_HandleTypeDef* hcan = nullptr)
+    /// @param rxFifo The FIFO whose callback this is (`CAN_RX_FIFO1` from
+    /// `HAL_CAN_RxFifo1MsgPendingCallback`): the one drained while no handle is
+    /// attached, before `Attach()` has said which. Once attached, the FIFO
+    /// given to `Attach()` is read.
+    void OnRxFifoCallbackFromIsr(CAN_HandleTypeDef* hcan = nullptr, uint32_t rxFifo = CAN_RX_FIFO0)
     {
         CAN_HandleTypeDef* h = m_hcan.load(std::memory_order_acquire);
         if (h == nullptr) {
@@ -143,8 +148,8 @@ public:
                 // Not attached: no session to lose them from
                 CAN_RxHeaderTypeDef rxHdr{};
                 uint8_t discard[CanFrame::CLASSIC_MAX_LEN];
-                while (HAL_CAN_GetRxFifoFillLevel(hcan, m_rxFifo) > 0u &&
-                       HAL_CAN_GetRxMessage(hcan, m_rxFifo, &rxHdr, discard) == HAL_OK) {
+                while (HAL_CAN_GetRxFifoFillLevel(hcan, rxFifo) > 0u &&
+                       HAL_CAN_GetRxMessage(hcan, rxFifo, &rxHdr, discard) == HAL_OK) {
                 }
             }
             return;

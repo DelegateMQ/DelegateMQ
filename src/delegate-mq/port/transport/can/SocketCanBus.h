@@ -85,16 +85,11 @@ public:
 
         // Close and open under the locks Close() takes, in its order: two
         // Open()s at once can't both open a descriptor (one would leak)
-        m_closing.store(true, std::memory_order_release);
+        const Closing closing(m_closing);
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> lock(m_mutex);
         CloseLocked();
-        // Open or not, nothing is closing once this returns
-        struct ClearClosing {
-            std::atomic<bool>& flag;
-            ~ClearClosing() { flag.store(false, std::memory_order_release); }
-        } clearClosing{ m_closing };
 
         const int fd = ::socket(PF_CAN, SOCK_RAW, CAN_RAW);
         if (fd < 0) {
@@ -179,7 +174,7 @@ public:
     /// ever uses a descriptor number the process has reused for something else.
     void Close()
     {
-        m_closing.store(true, std::memory_order_release);
+        const Closing closing(m_closing);
         const std::lock_guard<std::mutex> sendLock(m_sendMutex);
         const std::lock_guard<std::mutex> recvLock(m_recvMutex);
         const std::lock_guard<std::mutex> lock(m_mutex);
@@ -203,7 +198,7 @@ public:
     bool IsOpen() const
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
-        return (m_fd >= 0) && !m_closing.load(std::memory_order_acquire);
+        return (m_fd >= 0) && (m_closing.load(std::memory_order_acquire) == 0u);
     }
 
     uint8_t MaxFrameLen() const override
@@ -226,7 +221,7 @@ public:
             isFdBus = m_isFd.load(std::memory_order_relaxed);
             brs = m_enableBrs;
         }
-        if (fd < 0 || m_closing.load(std::memory_order_acquire)) {
+        if (fd < 0 || m_closing.load(std::memory_order_acquire) != 0u) {
             return -1;
         }
 
@@ -267,7 +262,7 @@ public:
             const std::lock_guard<std::mutex> lock(m_mutex);
             fd = m_fd;
         }
-        if (fd < 0 || m_closing.load(std::memory_order_acquire)) {
+        if (fd < 0 || m_closing.load(std::memory_order_acquire) != 0u) {
             return -1;
         }
 
@@ -277,7 +272,7 @@ public:
         bool first = true;
 
         for (;;) {
-            if (m_closing.load(std::memory_order_acquire)) {
+            if (m_closing.load(std::memory_order_acquire) != 0u) {
                 return -1;
             }
 
@@ -399,7 +394,7 @@ private:
                 continue;
             }
             if ((errno != ENOBUFS && errno != EAGAIN && errno != EWOULDBLOCK) ||
-                m_closing.load(std::memory_order_acquire) ||
+                m_closing.load(std::memory_order_acquire) != 0u ||
                 std::chrono::steady_clock::now() >= deadline) {
                 return -1;
             }
@@ -428,7 +423,20 @@ private:
     uint32_t m_rxDropsSeen = 0;     ///< Kernel's count at the last read (guarded by m_recvMutex)
     uint32_t m_rxDropsTaken = 0;    ///< Part of it TakeFault() handed out (guarded by m_recvMutex)
     std::atomic<bool> m_isFd{ false };
-    std::atomic<bool> m_closing{ false };
+    /// Open() and Close() calls waiting for or holding the locks: while any
+    /// is, RecvFrame() and SendFrame() give way within a slice. A count, not a
+    /// flag, so one call finishing doesn't hide another that still waits.
+    std::atomic<uint32_t> m_closing{ 0u };
+
+    /// Counts the calling Open()/Close() in m_closing for its lifetime.
+    /// Linux only (SocketCAN), so the atomic read-modify-write is fine here.
+    struct Closing {
+        std::atomic<uint32_t>& count;
+        explicit Closing(std::atomic<uint32_t>& c) : count(c) { count.fetch_add(1u, std::memory_order_acq_rel); }  // dmq-allow: atomic-rmw (Linux-only SocketCAN)
+        ~Closing() { count.fetch_sub(1u, std::memory_order_acq_rel); }  // dmq-allow: atomic-rmw (Linux-only SocketCAN)
+        Closing(const Closing&) = delete;
+        Closing& operator=(const Closing&) = delete;
+    };
 };
 
 } // namespace dmq::transport

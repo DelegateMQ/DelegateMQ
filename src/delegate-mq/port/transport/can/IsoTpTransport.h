@@ -1188,7 +1188,7 @@ private:
     /// once Receive() has freed a slot, or WAIT again before the sender's N_Bs
     /// (half of our own fcTimeoutMs) runs out. After maxWaitFrames WAITs, give
     /// up with FC OVFLW: the sender gets CAN_ERR_OVERFLOW, we count a queue drop
-    /// and report CAN_ERR_RX_QUEUE_FULL. Called with no lock held; takes
+    /// and report CAN_ERR_RX_QUEUE_FULL. Called with no poll or state lock held; takes
     /// m_rxPollMutex, as PumpRxFrame() runs under it, so a Flow Control from
     /// here and one from PumpRxFrame() (a First Frame's WAIT, a new message's
     /// FC) can't interleave or go out in the wrong order.
