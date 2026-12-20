@@ -38,8 +38,10 @@
 
 #if defined(__GNUC__) || defined(__clang__)
     #define DMQ_DEFERRED_LOG_FORMAT __attribute__((format(__printf__, 2, 3)))
+    #define DMQ_DEFERRED_LOG_VFORMAT __attribute__((format(__printf__, 3, 0)))
 #else
     #define DMQ_DEFERRED_LOG_FORMAT
+    #define DMQ_DEFERRED_LOG_VFORMAT
 #endif
 
 namespace dmq::transport {
@@ -115,7 +117,7 @@ public:
 private:
     enum : uint8_t { LEVEL_INF, LEVEL_WRN, LEVEL_ERR };
 
-    void Add(uint8_t level, const char* fmt, va_list args)
+    DMQ_DEFERRED_LOG_VFORMAT void Add(uint8_t level, const char* fmt, va_list args)
     {
         if (m_count >= MaxLines) {
             ++m_lost;
@@ -141,5 +143,6 @@ private:
 } // namespace dmq::transport
 
 #undef DMQ_DEFERRED_LOG_FORMAT
+#undef DMQ_DEFERRED_LOG_VFORMAT
 
 #endif // DMQ_TRANSPORT_DEFERRED_LOG_H
