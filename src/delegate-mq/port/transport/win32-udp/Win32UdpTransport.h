@@ -17,11 +17,11 @@
 ///    arguments and framing headers.
 /// 2. **Reliability Support**: Integrates with `TransportMonitor` to track outgoing 
 ///    sequence numbers and process incoming ACKs to detect packet loss.
-/// 3. **Socket Management**: Use WinsockConnect class in main() for `WSAStartup` and 
-///    socket creation/cleanup.
+/// 3. **Socket Management**: a `dmq::util::NetworkContext` (`extras/util/NetworkConnect.h`)
+///    must be alive for `WSAStartup`/`WSACleanup`.
 /// 
-/// @note This implementation uses blocking sockets with timeouts (`SO_RCVTIMEO`) to 
-/// prevent indefinite blocking during receive operations.
+/// @note Receive() waits in WSAPoll() slices up to the receive timeout (0 = check
+/// once without waiting), so it never blocks indefinitely and Close() wakes it.
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #error This code must be compiled as a Win32 or Win64 application.
@@ -36,11 +36,13 @@
 #include "delegate-mq/port/transport/common/TransportAck.h"
 #include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/DeferredLog.h"
 #include <windows.h>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <mutex>
+#include <vector>
 
 namespace dmq::transport {
 
@@ -76,18 +78,20 @@ public:
     /// SetRecvTimeout() with a short timeout after Create().
     int Create(Type type, LPCSTR addr, USHORT port)
     {
-        Close();    // a second Create() replaces the socket instead of leaking it
-
+        DeferredLog<> log("Win32UdpTransport");   // first: logs and reports after the locks are released
+        m_closing.store(true, std::memory_order_release);   // wakes a Receive() in progress
         const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        Close();    // a second Create() replaces the socket instead of leaking it
         m_closing.store(false, std::memory_order_release);
+        m_sendOnlyLatched = false;
         m_type = type;
 
         // Create a UDP socket
         m_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (m_socket == INVALID_SOCKET)
         {
-            DMQ_LOG_ERR("Win32UdpTransport", "socket creation failed (%d)", WSAGetLastError());
+            log.Err("socket creation failed (%d)", WSAGetLastError());
             return -1;
         }
 
@@ -108,7 +112,7 @@ public:
             // Convert IP address string to binary form
             if (addr == nullptr || inet_pton(AF_INET, addr, &m_addr.sin_addr) != 1)
             {
-                DMQ_LOG_ERR("Win32UdpTransport", "invalid IP address format: %s", addr ? addr : "");
+                log.Err("invalid IP address format: %s", addr ? addr : "");
                 Close();
                 return -1;
             }
@@ -118,11 +122,8 @@ public:
             // than short SO_RCVTIMEO (Windows afd.sys drops UDP datagrams that
             // race an SO_RCVTIMEO IRP cancellation); keep a generous SO_RCVTIMEO
             // floor only as a safety net against spurious wakeups.
-            const uint32_t pubMs = static_cast<uint32_t>(dmq::UDP_PUB_RECV_TIMEOUT.count());
-            m_recvTimeoutMs.store(pubMs, std::memory_order_relaxed);
             m_bound.store(false, std::memory_order_release);
-            DWORD safetyTimeout = (pubMs < 1000u) ? 1000u : pubMs;
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout));
+            SetRecvTimeoutLocked(dmq::UDP_PUB_RECV_TIMEOUT, log);
         }
         else if (type == Type::SUB)
         {
@@ -137,24 +138,15 @@ public:
             if (err == SOCKET_ERROR)
             {
                 int wsaErr = WSAGetLastError();
-                DMQ_LOG_ERR("Win32UdpTransport", "bind failed on port %u (error %d)", static_cast<unsigned>(port), wsaErr);
+                log.Err("bind failed on port %u (error %d)", static_cast<unsigned>(port), wsaErr);
                 Close();
                 return -1;
             }
 
             // DMQ_UDP_SUB_RECV_TIMEOUT_MS: Receive() returns RECEIVE_NO_DATA after
             // it, so the receiving thread can check for exit.
-            const uint32_t subMs = static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count());
-            m_recvTimeoutMs.store(subMs, std::memory_order_relaxed);
             m_bound.store(true, std::memory_order_release);
-            DWORD safetyTimeout = (subMs < 1000u) ? 1000u : subMs;
-            err = setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout));
-            if (err == SOCKET_ERROR)
-            {
-                DMQ_LOG_ERR("Win32UdpTransport", "setsockopt(SO_RCVTIMEO) failed (%d)", WSAGetLastError());
-                Close();
-                return -1;
-            }
+            SetRecvTimeoutLocked(dmq::UDP_SUB_RECV_TIMEOUT, log);
         }
 
         return 0;
@@ -176,25 +168,20 @@ public:
     }
 
     /// @brief Change how long Receive() waits for a datagram.
-    /// @note 0 waits indefinitely (matching SO_RCVTIMEO and LinuxUdpTransport).
+    /// @note 0 checks once without waiting (it used to wait indefinitely).
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        const auto raw = timeout.count();
-        const uint32_t ms = raw <= 0 ? 0u : (raw > 0x7FFFFFFFLL ? 0x7FFFFFFFu : static_cast<uint32_t>(raw));
-        m_recvTimeoutMs.store(ms, std::memory_order_relaxed);
+        DeferredLog<> log("Win32UdpTransport");   // first: logs after the lock is released
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_socket != INVALID_SOCKET)
-        {
-            DWORD safetyTimeout = (ms < 1000u) ? 1000u : ms;
-            setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout));
-        }
+        SetRecvTimeoutLocked(timeout, log);
     }
 
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
     {
+        DeferredLog<> log("Win32UdpTransport");   // first: logs and reports after the locks are released
         const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
         if (os.fail()) {
-            DMQ_LOG_ERR("Win32UdpTransport", "ByteWriter is in a failed state");
+            log.Err("ByteWriter is in a failed state");
             return -1;
         }
         if (m_socket == INVALID_SOCKET) {
@@ -202,19 +189,19 @@ public:
         }
 
         if (m_type == Type::SUB && header.GetId() != dmq::ACK_REMOTE_ID) {
-            DMQ_LOG_ERR("Win32UdpTransport", "cannot send non-ACK on SUB socket");
+            log.Err("cannot send non-ACK on SUB socket");
             return -1;
         }
 
         if (m_sendTransport != this) {
-            DMQ_LOG_ERR("Win32UdpTransport", "transport is receive-only");
+            log.Err("transport is receive-only");
             return -1;
         }
 
         // Get payload data without string copy if possible
         const dmq::ByteWriter& payload = os;
         if (payload.size() > (BUFFER_SIZE - DmqHeader::HEADER_SIZE)) {
-            DMQ_LOG_ERR("Win32UdpTransport", "payload too large for static buffer");
+            log.Err("payload too large for static buffer");
             return -1;
         }
         uint16_t payloadLen = static_cast<uint16_t>(payload.size());
@@ -222,19 +209,19 @@ public:
         // Prepare header values in Network Byte Order
         DmqHeader wireHeader = header;
         wireHeader.SetLength(payloadLen);
-        wireHeader.Encode(m_sendBuffer);
+        wireHeader.Encode(m_sendBuffer.data());
 
         // Copy payload after header
         if (payloadLen > 0) {
-            memcpy(m_sendBuffer + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
+            memcpy(m_sendBuffer.data() + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
         }
 
         int totalSize = DmqHeader::HEADER_SIZE + payloadLen;
 
-        int err = sendto(m_socket, m_sendBuffer, totalSize, 0, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr));
+        int err = sendto(m_socket, m_sendBuffer.data(), totalSize, 0, reinterpret_cast<sockaddr*>(&m_addr), sizeof(m_addr));
 
         if (err == SOCKET_ERROR) {
-            DMQ_LOG_ERR("Win32UdpTransport", "sendto failed (%d)", WSAGetLastError());
+            log.Err("sendto failed (%d)", WSAGetLastError());
         } else {
             // A PUB socket is implicitly bound by Winsock on its first sendto().
             m_bound.store(true, std::memory_order_release);
@@ -245,44 +232,42 @@ public:
 
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
+        DeferredLog<> log("Win32UdpTransport");   // first: logs and reports after the locks are released
         is.assign(nullptr, 0);   // nothing until a message arrives
         // m_recvMutex, not m_mutex: a Send() on another thread (e.g. a PUB socket
         // that also drains its ACKs here) isn't held up for the receive timeout.
-        const std::lock_guard<dmq::RecursiveMutex> recvLock(m_recvMutex);
+        std::unique_lock<dmq::RecursiveMutex> recvLock(m_recvMutex);
         if (m_recvTransport != this) {
-            DMQ_LOG_ERR("Win32UdpTransport", "transport is send-only");
+            // Every call fails: log once, and wait out the timeout so a polling
+            // loop can't spin
+            if (!m_sendOnlyLatched) {
+                m_sendOnlyLatched = true;
+                log.Err("Receive() on a send-only transport (another receive transport is set)");
+            }
+            const auto ms = m_recvTimeoutMs.load(std::memory_order_relaxed);
+            WaitOutFor(std::chrono::milliseconds(ms));
             return -1;
         }
         if (m_socket == INVALID_SOCKET)
             return -1;
 
-        // A PUB socket that has not sent yet is unbound; nothing can arrive on it.
+        const uint32_t ms = m_recvTimeoutMs.load(std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+
+        // A PUB socket that has not sent yet is unbound; nothing can arrive on
+        // it. Wait out the timeout all the same, so a polling loop can't spin.
         if (!m_bound.load(std::memory_order_acquire))
-            return RECEIVE_NO_DATA;
+            return WaitOut(deadline, true);
 
         // Wait for readability with WSAPoll() in bounded slices so Close() never
-        // blocks for a long or infinite (0 ms) receive timeout. Using WSAPoll()
+        // waits out a long receive timeout; 0 checks once. Using WSAPoll()
         // before recvfrom() also avoids Windows afd.sys dropping UDP datagrams
         // that race a short SO_RCVTIMEO IRP cancellation.
-        const uint32_t ms = m_recvTimeoutMs.load(std::memory_order_relaxed);
-        const auto deadline = (ms > 0u)
-            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(ms))
-            : std::chrono::steady_clock::time_point{};
-
         for (;;)
         {
             if (m_closing.load(std::memory_order_acquire))
                 return -1;
-
-            INT sliceMs = POLL_SLICE_MS;
-            if (ms > 0u) {
-                auto now = std::chrono::steady_clock::now();
-                if (now >= deadline)
-                    return RECEIVE_NO_DATA;
-                auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                if (remMs <= 0) remMs = 1;
-                sliceMs = (remMs < POLL_SLICE_MS) ? static_cast<INT>(remMs) : POLL_SLICE_MS;
-            }
+            const INT sliceMs = SliceMs(deadline);
 
             WSAPOLLFD pfd{};
             pfd.fd = m_socket;
@@ -293,15 +278,26 @@ public:
             if (ready == SOCKET_ERROR)
             {
                 const int err = WSAGetLastError();
+                // WSAEINVAL: not bound after all; nothing to read
                 if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINVAL)
-                    return RECEIVE_NO_DATA;
+                    return WaitOut(deadline);
+                // Would fail again at once: log the first of a run, and wait
+                // out the timeout so a polling loop can't spin
+                if (!m_pollErrLatched) {
+                    m_pollErrLatched = true;
+                    log.Err("WSAPoll() failed (%d)", err);
+                }
+                (void)WaitOut(deadline);   // -1 is returned either way
                 return -1;
             }
+            m_pollErrLatched = false;
+            if (sliceMs == 0)
+                return RECEIVE_NO_DATA;
         }
 
         sockaddr_in fromAddr{};
         int addrLen = sizeof(fromAddr);
-        int size = recvfrom(m_socket, m_buffer, sizeof(m_buffer), 0, reinterpret_cast<sockaddr*>(&fromAddr), &addrLen);
+        int size = recvfrom(m_socket, m_buffer.data(), static_cast<int>(m_buffer.size()), 0, reinterpret_cast<sockaddr*>(&fromAddr), &addrLen);
         if (size == SOCKET_ERROR)
         {
             const int err = WSAGetLastError();
@@ -310,7 +306,9 @@ public:
             // next recvfrom. Treat it like no data rather than a transport fault.
             if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAECONNRESET)
                 return RECEIVE_NO_DATA;
-            return -1;  // includes WSAEMSGSIZE: datagram larger than the buffer
+            if (err == WSAEMSGSIZE)
+                log.Wrn("datagram exceeds the %u-byte buffer, dropped", static_cast<unsigned>(m_buffer.size()));
+            return -1;
         }
         if (size < static_cast<int>(DmqHeader::HEADER_SIZE))
         {
@@ -318,7 +316,7 @@ public:
         }
 
         // 1. Read Header directly from m_buffer (Network Byte Order)
-        header.Decode(m_buffer);
+        header.Decode(m_buffer.data());
 
         if (!header.IsValid()) {
             return -1;
@@ -340,18 +338,27 @@ public:
         }
 
         if (payloadSize > 0) {
-            is.assign(m_buffer + DmqHeader::HEADER_SIZE, payloadSize);
+            is.assign(m_buffer.data() + DmqHeader::HEADER_SIZE, payloadSize);
         }
 
         // 3. Handle Acknowledgment
         // ACK step (common/TransportAck.h). A SUB socket ACKs straight back to the
         // sender's address (recvfrom()'s)
-        if (!HandleAck(header, m_transportMonitor) && m_sendTransport && m_type == Type::SUB)
+        if (header.GetId() == dmq::ACK_REMOTE_ID)
+        {
+            // An ACK (no payload): clear it in the monitor after the lock,
+            // whose OnSendStatus subscribers run application code
+            ITransportMonitor* const monitor = m_transportMonitor;
+            recvLock.unlock();
+            (void)HandleAck(header, monitor);   // true: it is an ACK
+            return 0;
+        }
+        if (m_sendTransport && m_type == Type::SUB)
         {
             char ackBuf[DmqHeader::HEADER_SIZE];
             EncodeAck(header.GetSeqNum(), ackBuf);
             if (sendto(m_socket, ackBuf, static_cast<int>(DmqHeader::HEADER_SIZE), 0, reinterpret_cast<sockaddr*>(&fromAddr), sizeof(fromAddr)) == SOCKET_ERROR)
-                ReportAckFailed(header.GetSeqNum(), WSAGetLastError(), "Win32UdpTransport");
+                log.AckFailed(header.GetSeqNum(), WSAGetLastError());
         }
 
         return 0;
@@ -378,6 +385,8 @@ private:
     sockaddr_in m_addr{};
 
     Type m_type = Type::PUB;
+    bool m_pollErrLatched = false;     ///< A failing WSAPoll() run was logged (m_recvMutex)
+    bool m_sendOnlyLatched = false;     ///< "send-only" was logged (m_recvMutex)
     std::atomic<uint32_t> m_recvTimeoutMs{ static_cast<uint32_t>(dmq::UDP_SUB_RECV_TIMEOUT.count()) };
     std::atomic<bool>     m_bound{ false };
     std::atomic<bool>     m_closing{ false };
@@ -389,11 +398,60 @@ private:
     /// @note UDP datagrams larger than the network MTU (typically 1500 bytes) will be 
     /// fragmented by the IP layer. If any fragment is lost, the entire message is 
     /// discarded. For maximum reliability, keep serialized messages under 1400 bytes.
-    /// Messages exceeding BUFFER_SIZE will be truncated and discarded by the OS.
+    /// A datagram larger than BUFFER_SIZE is dropped (Receive() returns -1).
     static constexpr INT POLL_SLICE_MS = 20;
-    static constexpr size_t BUFFER_SIZE = 4096;
-    char m_buffer[BUFFER_SIZE] = { 0 };
-    char m_sendBuffer[BUFFER_SIZE] = { 0 };
+    /// A whole message (DMQ_MAX_MESSAGE_SIZE) plus header, at most the largest UDP payload
+    static constexpr size_t BUFFER_SIZE = (dmq::MAX_MESSAGE_SIZE + DmqHeader::HEADER_SIZE < 65507u)
+        ? dmq::MAX_MESSAGE_SIZE + DmqHeader::HEADER_SIZE : 65507u;
+    std::vector<char> m_buffer = std::vector<char>(BUFFER_SIZE);       // heap: desktop only
+    std::vector<char> m_sendBuffer = std::vector<char>(BUFFER_SIZE);
+
+    /// WSAPoll() timeout for the next slice before `deadline` (0 once it passed)
+    static INT SliceMs(std::chrono::steady_clock::time_point deadline)
+    {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0)
+            return 0;
+        return (left < POLL_SLICE_MS) ? static_cast<INT>(left) : POLL_SLICE_MS;
+    }
+
+    /// SetRecvTimeout() under m_mutex; a refused option goes to `log`.
+    void SetRecvTimeoutLocked(std::chrono::milliseconds timeout, DeferredLog<>& log)
+    {
+        const auto raw = timeout.count();
+        const uint32_t ms = raw <= 0 ? 0u : (raw > 0x7FFFFFFFLL ? 0x7FFFFFFFu : static_cast<uint32_t>(raw));
+        m_recvTimeoutMs.store(ms, std::memory_order_relaxed);
+        if (m_socket != INVALID_SOCKET)
+        {
+            // Only a safety net: Receive() waits in WSAPoll(), so recvfrom()
+            // finds a datagram ready
+            DWORD safetyTimeout = (ms < 1000u) ? 1000u : ms;
+            if (setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&safetyTimeout), sizeof(safetyTimeout)) == SOCKET_ERROR)
+                log.Wrn("SO_RCVTIMEO refused (%d)", WSAGetLastError());
+        }
+    }
+
+    /// Nothing can arrive: sleep until `deadline` in slices (Close() cuts it
+    /// short), then report no data. Receive lock held.
+    /// @param untilBound also return (RECEIVE_NO_DATA) once a Send() binds
+    /// the socket, so the next Receive() can read its ACK
+    int WaitOut(std::chrono::steady_clock::time_point deadline, bool untilBound = false)
+    {
+        for (INT ms = SliceMs(deadline); ms > 0; ms = SliceMs(deadline)) {
+            if (m_closing.load(std::memory_order_acquire))
+                return -1;
+            if (untilBound && m_bound.load(std::memory_order_acquire))
+                return RECEIVE_NO_DATA;
+            Sleep(static_cast<DWORD>(ms));
+        }
+        return RECEIVE_NO_DATA;
+    }
+
+    /// Sleep for `dur` in slices (Close() cuts it short).
+    void WaitOutFor(std::chrono::milliseconds dur)
+    {
+        (void)WaitOut(std::chrono::steady_clock::now() + dur);   // -1 or RECEIVE_NO_DATA: the caller fails either way
+    }
     dmq::RecursiveMutex m_mutex;        ///< Socket open/close and Send() state (m_addr)
     dmq::RecursiveMutex m_recvMutex;    ///< Held by Receive(); taken before m_mutex
 };

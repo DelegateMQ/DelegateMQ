@@ -78,10 +78,13 @@ void TestRoundTrip()
     DMQ_ASSERT_TRUE(h.GetId() == 21 && in.size() == sizeof(up));
     DMQ_ASSERT_TRUE(std::memcmp(in.data(), up, sizeof(up)) == 0);
 
-    // A large frame (beyond the old 4 KB desktop buffer) the other way
-    std::vector<char> big(20000, 'b');
+    // A large frame the other way: a whole DMQ_MAX_MESSAGE_SIZE message, up to
+    // 20000 bytes (beyond the old 4 KB desktop buffer; 4096 with DMQ_ALLOCATOR)
+    const size_t bigLen = (dmq::MAX_MESSAGE_SIZE < 20000u) ? dmq::MAX_MESSAGE_SIZE : 20000u;
+    std::vector<char> big(bigLen, 'b');
     ByteWriter wb;
     wb.write(big.data(), big.size());
+    DMQ_ASSERT_TRUE(!wb.fail());
     DMQ_ASSERT_TRUE(server->Send(wb, DmqHeader(22, 1)) == 0);
     DMQ_ASSERT_TRUE(ReceiveFrame(*client, in, h) == 0);
     DMQ_ASSERT_TRUE(h.GetId() == 22 && in.size() == big.size());
@@ -112,8 +115,11 @@ void TestTimeoutAndCloseWakesReceive()
 
     client->SetRecvTimeout(10s);
     std::atomic<int> rc{ 99 };
-    std::thread rx([&]() { rc.store(client->Receive(in, h)); });
-    std::this_thread::sleep_for(100ms);
+    std::atomic<bool> started{ false };
+    std::thread rx([&]() { started = true; rc.store(client->Receive(in, h)); });
+    while (!started.load())
+        std::this_thread::yield();
+    std::this_thread::sleep_for(100ms);     // inside its wait
     t0 = std::chrono::steady_clock::now();
     client->Close();
     rx.join();
@@ -135,13 +141,18 @@ void TestSendToStalledPeerIsBounded()
     server->SetSendTransport(nullptr);
     DMQ_ASSERT_TRUE(AcceptClients(*server, 1));
 
-    // The client never reads: fill the socket buffers until a send fails
-    std::vector<char> chunk(60000, 's');
+    // The client never reads: fill the socket buffers until a send fails.
+    // Chunks as large as a message may be (4096 bytes with DMQ_ALLOCATOR),
+    // up to about 120 MB in all: more than any loopback buffer holds.
+    const size_t chunkLen = (dmq::MAX_MESSAGE_SIZE < 60000u) ? dmq::MAX_MESSAGE_SIZE : 60000u;
+    std::vector<char> chunk(chunkLen, 's');
     ByteWriter w;
     w.write(chunk.data(), chunk.size());
+    DMQ_ASSERT_TRUE(!w.fail());
+    const int maxSends = static_cast<int>(120000000u / chunkLen);
     int rc = 0;
     auto lastStart = std::chrono::steady_clock::now();
-    for (int i = 0; i < 2000 && rc == 0; ++i) {
+    for (int i = 0; i < maxSends && rc == 0; ++i) {
         lastStart = std::chrono::steady_clock::now();
         rc = server->Send(w, DmqHeader(23, static_cast<uint16_t>(i)));
     }

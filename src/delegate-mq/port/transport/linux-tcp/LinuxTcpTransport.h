@@ -31,12 +31,13 @@
 /// (`[10-byte DmqHeader][payload]`).
 
 #if !defined(__linux__)
-#error LinuxTcpTransport needs Linux (accept4, MSG_NOSIGNAL, POLLRDHUP).
+#error LinuxTcpTransport needs Linux (accept4, MSG_NOSIGNAL).
 #endif
 
 #include "delegate-mq/port/transport/common/SocketTcpTransport.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -72,14 +73,43 @@ struct PosixSocketApi
 
     static int Socket() { return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP); }
     static int Bind(int fd, const Addr& sa) { return ::bind(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)); }
-    static int Listen(int fd, int backlog) { return ::listen(fd, backlog); }
+    /// Non-blocking listen socket: a connection reset between poll() and
+    /// accept() makes accept() fail with EAGAIN (ignored) instead of blocking
+    /// Receive(), and so Close(). Accepted sockets stay blocking (accept4()
+    /// doesn't inherit O_NONBLOCK).
+    static int Listen(int fd, int backlog)
+    {
+        if (::listen(fd, backlog) != 0)
+            return -1;
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        return (flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) ? 0 : -1;
+    }
     static int Connect(int fd, const Addr& sa)
     {
-        int rc = 0;
+        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) == 0)
+            return 0;
+        if (errno != EINTR)
+            return -1;
+        // Interrupted: the connect carries on in the background (calling
+        // connect() again would fail with EALREADY). Wait for it to finish.
+        struct pollfd p{};
+        p.fd = fd;
+        p.events = POLLOUT;
+        int ready = 0;
         do {
-            rc = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa));
-        } while (rc < 0 && errno == EINTR);
-        return rc;
+            ready = ::poll(&p, 1, -1);      // a blocking connect() would wait as long
+        } while (ready < 0 && errno == EINTR);
+        if (ready < 0)
+            return -1;
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+            return -1;
+        if (err != 0) {
+            errno = err;
+            return -1;
+        }
+        return 0;
     }
     static int Accept(int fd) { return ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC); }
     static void Shutdown(int fd) { (void)::shutdown(fd, SHUT_RDWR); }   // ENOTCONN on a dead socket: harmless
@@ -153,7 +183,7 @@ struct PosixSocketApi
         for (size_t i = 0; i < n; ++i) {
             uint8_t r = 0;
             if ((pfds[i].revents & POLLIN) != 0) r |= SOCK_POLL_IN;
-            if ((pfds[i].revents & (POLLHUP | POLLRDHUP)) != 0) r |= SOCK_POLL_HUP;
+            if ((pfds[i].revents & POLLHUP) != 0) r |= SOCK_POLL_HUP;
             if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) r |= SOCK_POLL_ERR;
             revents[i] = r;
         }

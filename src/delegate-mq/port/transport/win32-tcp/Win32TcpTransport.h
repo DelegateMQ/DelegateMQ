@@ -86,7 +86,17 @@ struct WinsockSocketApi
 
     static int Socket() { return FromSocket(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)); }
     static int Bind(int fd, const Addr& sa) { return ::bind(S(fd), reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) == 0 ? 0 : -1; }
-    static int Listen(int fd, int backlog) { return ::listen(S(fd), backlog) == 0 ? 0 : -1; }
+    /// Non-blocking listen socket: a connection reset between WSAPoll() and
+    /// accept() makes accept() fail with WSAEWOULDBLOCK (ignored) instead of
+    /// blocking Receive(), and so Close(). Accepted sockets inherit it, which
+    /// SetRecvSlice() sets on them anyway.
+    static int Listen(int fd, int backlog)
+    {
+        if (::listen(S(fd), backlog) != 0)
+            return -1;
+        u_long nonBlocking = 1;
+        return ::ioctlsocket(S(fd), FIONBIO, &nonBlocking) == 0 ? 0 : -1;
+    }
     static int Connect(int fd, const Addr& sa) { return ::connect(S(fd), reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) == 0 ? 0 : -1; }
     static int Accept(int fd) { return FromSocket(::accept(S(fd), nullptr, nullptr)); }
     static void Shutdown(int fd) { (void)::shutdown(S(fd), SD_BOTH); }   // WSAENOTCONN on a dead socket: harmless

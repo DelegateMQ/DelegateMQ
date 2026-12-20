@@ -300,7 +300,7 @@ Who calls `Receive()` is the last layer. `LinkNode` offers three ways:
 | `RecvMode` | Receive thread | Idle cost | Use for |
 | :--- | :--- | :--- | :--- |
 | `INTERNAL_BLOCKING` | sleeps inside `Receive()` until data | none, beyond the transport's receive timeout | transports in the table above whose `Receive()` waits: the default choice on an RTOS |
-| `INTERNAL_THREAD` | a timer posts a `Poll()` every `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms) | a wake-up every 5 ms | transports whose `Receive()` returns at once (desktop `Win32TcpTransport`, `ShmRingTransport` without a signal); a receive thread that must also run other queued work or keep a watchdog |
+| `INTERNAL_THREAD` | a timer posts a `Poll()` every `DMQ_LINK_NODE_RECV_POLL_PERIOD_MS` (5 ms) | a wake-up every 5 ms | transports whose `Receive()` returns at once (`ShmRingTransport` without a signal, any transport with `SetRecvTimeout(0)`); a receive thread that must also run other queued work or keep a watchdog |
 | `EXTERNAL_POLL` | none: your task loops on `Poll()` | yours to choose | a task you already have, or one with its own stack, priority and watchdog |
 
 Rules that keep the layers working:

@@ -633,8 +633,8 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
 
-    /// @brief MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
-    /// NetXTcpTransport): frame buffer size (header + payload), max simultaneous
+    /// @brief TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
+    /// NetXTcpTransport, LinuxTcpTransport, Win32TcpTransport): frame buffer size (header + payload), max simultaneous
     /// SERVER clients (fixed-size array, zero heap), default Receive() timeout
     /// (wait for a frame to start), and the longest a started frame may stall
     /// before the connection is dropped. Override via DMQ_TCP_BUFFER_SIZE /
@@ -644,9 +644,9 @@ namespace dmq
     inline constexpr size_t TCP_MAX_CLIENTS = DMQ_TCP_MAX_CLIENTS;
     inline constexpr std::chrono::milliseconds TCP_RECV_TIMEOUT{ DMQ_TCP_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds TCP_FRAME_TIMEOUT{ DMQ_TCP_FRAME_TIMEOUT_MS };
-    /// @brief MCU TCP send window wait before the peer is treated as dead (DMQ_TCP_SEND_TIMEOUT_MS).
+    /// @brief TCP send window wait before the peer is treated as dead (DMQ_TCP_SEND_TIMEOUT_MS).
     inline constexpr std::chrono::milliseconds TCP_SEND_TIMEOUT{ DMQ_TCP_SEND_TIMEOUT_MS };
-    /// @brief MCU TCP keepalive (DMQ_TCP_KEEPALIVE_IDLE_S, 0 = off; _INTERVAL_S; _COUNT).
+    /// @brief TCP keepalive (DMQ_TCP_KEEPALIVE_IDLE_S, 0 = off; _INTERVAL_S; _COUNT).
     inline constexpr int TCP_KEEPALIVE_IDLE_S = DMQ_TCP_KEEPALIVE_IDLE_S;
     inline constexpr int TCP_KEEPALIVE_INTERVAL_S = DMQ_TCP_KEEPALIVE_INTERVAL_S;
     inline constexpr int TCP_KEEPALIVE_COUNT = DMQ_TCP_KEEPALIVE_COUNT;

@@ -304,8 +304,10 @@
 #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 
 /// TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport,
-/// and on the desktop LinuxTcpTransport, Win32TcpTransport, whose defaults
-/// there are DMQ_MAX_MESSAGE_SIZE + 10 and 16):
+/// LinuxTcpTransport, Win32TcpTransport; on Windows or Linux without an RTOS
+/// port, DMQ_TCP_BUFFER_SIZE defaults to DMQ_MAX_MESSAGE_SIZE + 10 and
+/// DMQ_TCP_MAX_CLIENTS to 16, which makes a transport about 131 KB: create it
+/// on the heap or as a static, not on a small thread stack):
 /// frame buffer size (header + payload), max simultaneous SERVER clients
 /// (fixed-size slot array, zero heap), default Receive() timeout (wait for a
 /// frame to start), and how long a started frame may stall mid-way before the

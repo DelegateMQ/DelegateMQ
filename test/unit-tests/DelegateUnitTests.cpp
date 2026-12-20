@@ -1321,6 +1321,7 @@ extern void McuTcpLwipTests();
 extern void McuTcpZephyrTests();
 extern void McuTcpNetXTests();
 extern void DesktopTcpTests();
+extern void DesktopIpcTests();
 extern void LogTests();
 extern void ErrorTests();
 extern void OneShotTimerTests();
@@ -1364,6 +1365,7 @@ static const NamedUnitTest s_unitTests[] = {
 	{ "McuTcpZephyr", McuTcpZephyrTests },
 	{ "McuTcpNetX", McuTcpNetXTests },
 	{ "DesktopTcp", DesktopTcpTests },
+	{ "DesktopIpc", DesktopIpcTests },
 	{ "Log", LogTests },
 	{ "Error", ErrorTests },
 	{ "OneShotTimer", OneShotTimerTests },
