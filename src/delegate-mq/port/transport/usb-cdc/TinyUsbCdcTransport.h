@@ -24,7 +24,6 @@
 #include "delegate-mq/port/transport/framed-stream/FramedStreamTransport.h"
 #if defined(DMQ_HAS_SEMAPHORE)
 #include "delegate-mq/delegate/Semaphore.h"
-#include <optional>
 #endif
 
 #include <atomic>
@@ -43,10 +42,6 @@ public:
     TinyUsbCdcTransport()
     {
         this->SetReportName("TinyUsbCdcTransport");
-#if defined(DMQ_HAS_SEMAPHORE)
-        // Here, not in Create(): tud_cdc_rx_cb() may call OnRxCallback() at any time
-        m_rxSem.emplace();
-#endif
     }
     ~TinyUsbCdcTransport() { Close(); }
 
@@ -70,7 +65,7 @@ public:
         m_txTimeoutMs = txTimeoutMs;
         m_requireConn = requireConn;
 #if defined(DMQ_HAS_SEMAPHORE)
-        while (m_rxSem->Wait(std::chrono::milliseconds(0))) {}   // stale wake-ups
+        while (m_rxSem.Wait(std::chrono::milliseconds(0))) {}   // stale wake-ups
 #endif
         m_open.store(true, std::memory_order_release);
         this->SetStream(this);
@@ -82,9 +77,7 @@ public:
     {
         m_open.store(false, std::memory_order_release);
 #if defined(DMQ_HAS_SEMAPHORE)
-        if (m_rxSem.has_value()) {
-            (void)m_rxSem->Signal();
-        }
+        (void)m_rxSem.Signal();   // wake a waiting Read(); a give that's already given is harmless
 #endif
         this->SetStream(nullptr);
     }
@@ -97,9 +90,7 @@ public:
             return;
         }
 #if defined(DMQ_HAS_SEMAPHORE)
-        if (m_rxSem.has_value()) {
-            (void)m_rxSem->Signal();
-        }
+        (void)m_rxSem.Signal();   // a give that's already given is harmless
 #endif
     }
 
@@ -192,11 +183,7 @@ private:
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
             const auto step = (rem.count() >= 2) ? std::chrono::milliseconds(2) : std::chrono::milliseconds(1);
 #if defined(DMQ_HAS_SEMAPHORE)
-            if (m_rxSem.has_value()) {
-                (void)m_rxSem->Wait(step);
-            } else {
-                dmq::ThisThread::sleep_for(step);
-            }
+            (void)m_rxSem.Wait(step);   // a timeout is the normal case
 #else
             dmq::ThisThread::sleep_for(step);
 #endif
@@ -208,7 +195,7 @@ private:
     bool              m_requireConn = false;
     std::atomic<bool> m_open{ false };
 #if defined(DMQ_HAS_SEMAPHORE)
-    std::optional<dmq::Semaphore> m_rxSem;
+    dmq::Semaphore m_rxSem;   ///< Exists from construction: tud_cdc_rx_cb() may call OnRxCallback() at any time
 #endif
 };
 

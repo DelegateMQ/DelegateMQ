@@ -86,11 +86,13 @@ private:
             if (!m_open.load(std::memory_order_acquire)) {
                 return false;
             }
+            // The first chunk is tried even with no time left (txTimeoutMs 0)
             const auto now = dmq::Clock::now();
-            if (now >= deadline) {
+            if (offset > 0u && now >= deadline) {
                 return false;
             }
-            const int64_t remMs = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+            const int64_t remMs = (deadline > now)
+                ? std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count() : 0;
             const int wrote = usb_serial_jtag_write_bytes(data + offset, len - offset, MsToTicks(remMs));
             if (wrote <= 0) {
                 return false;

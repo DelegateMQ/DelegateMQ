@@ -358,6 +358,59 @@ void Codec_RescanFindsFrameInsideDropped()
     std::cout << "Codec_RescanFindsFrameInsideDropped() complete!" << std::endl;
 }
 
+/// A second bad frame found while rescanning the first one's bytes is dropped
+/// in turn (its bytes rejoin the queue ahead of the rest), and the good frame
+/// after it still comes out. A frame cut short by silence (TRUNCATED) is
+/// rescanned too
+void Codec_NestedFailAndTruncatedRescan()
+{
+    // cut: header claiming 30 payload bytes (+ 2 CRC = 32 bytes after it):
+    // 3 junk, a bad-CRC frame (14 bytes), a good frame (15 bytes)
+    auto cut = HandFrame(40, 9, std::vector<uint8_t>(30, 0x33));
+    auto badCrc = HandFrame(41, 1, { 9, 9 });
+    badCrc.back() ^= 0xFF;
+    auto good = HandFrame(42, 2, { 0x10, 0x20, 0x30 });
+    std::vector<uint8_t> stream(cut.begin(), cut.begin() + DmqHeader::HEADER_SIZE);
+    const uint8_t junk[] = { 0x01, 0x02, 0x03 };
+    stream.insert(stream.end(), junk, junk + 3);
+    stream.insert(stream.end(), badCrc.begin(), badCrc.end());
+    stream.insert(stream.end(), good.begin(), good.end());
+    DMQ_ASSERT_TRUE(stream.size() == DmqHeader::HEADER_SIZE + 32);
+    auto after = HandFrame(43, 3, { 0x44 });
+    stream.insert(stream.end(), after.begin(), after.end());
+
+    FrameDecoder<MAX_PAYLOAD> dec;
+    std::vector<uint16_t> seqs;
+    int crc = 0;
+    for (uint8_t b : stream) {
+        Feed(dec, b, [&](FrameStatus status) {
+            if (status == FrameStatus::FRAME)
+                seqs.push_back(dec.Header().GetSeqNum());
+            else if (status == FrameStatus::BAD_CRC)
+                crc++;
+        });
+    }
+    DMQ_ASSERT_TRUE(crc == 2);
+    DMQ_ASSERT_TRUE(seqs.size() == 2 && seqs[0] == 2 && seqs[1] == 3);
+
+    // Truncated: a header claiming 20 bytes, then only a whole good frame, then
+    // silence. Receive() reports TRUNCATED, and the next one finds the frame
+    Link link;
+    link.b.SetSendTransport(nullptr);
+    auto cut2 = HandFrame(44, 9, std::vector<uint8_t>(20, 0x33));
+    link.aToB.Push(cut2.data(), DmqHeader::HEADER_SIZE);
+    link.aToB.Push(good.data(), good.size());
+    std::vector<StreamError> errors;
+    link.b.SetRecvErrorHandler(dmq::MakeDelegate([&](StreamError e) { errors.push_back(e); }));
+    DmqHeader h;
+    ByteReader is;
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == -1);
+    DMQ_ASSERT_TRUE(errors.size() == 1 && errors[0] == StreamError::TRUNCATED);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == 0 && h.GetSeqNum() == 2 && is.size() == 3);
+    DMQ_ASSERT_TRUE(link.b.Receive(is, h) == ITransport::RECEIVE_NO_DATA);
+    std::cout << "Codec_NestedFailAndTruncatedRescan() complete!" << std::endl;
+}
+
 /// Reset() drops a partial frame; the next whole one decodes
 void Codec_ResetDropsPartial()
 {
@@ -1058,6 +1111,37 @@ void Rs485_EchoMissingReported()
     DMQ_ASSERT_TRUE(SendU32(b, 51, 2, 5002) == 0);
     DMQ_ASSERT_TRUE(RecvU32(a, h, v) == 0 && h.GetSeqNum() == 2 && v == 5002);
     DMQ_ASSERT_TRUE(a.GetRecvErrorCount() == 0);
+
+    // A reply that arrives after echoDrainTimeoutMs, while A's Receive() is
+    // already waiting: the echo is given up on first, so the reply is whole
+    global.Clear();
+    a.SetRecvTimeout(200ms);
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 3, 5003) == 0);
+    DMQ_ASSERT_TRUE(RecvU32(b, h, v) == 0 && v == 5003);
+    std::thread late([&] {
+        std::this_thread::sleep_for(60ms);
+        DMQ_ASSERT_TRUE(SendU32(b, 51, 4, 5004) == 0);
+    });
+    const int lateRc = RecvU32(a, h, v);
+    late.join();
+    DMQ_ASSERT_TRUE(lateRc == 0 && h.GetSeqNum() == 4 && v == 5004);
+    DMQ_ASSERT_TRUE(global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING).size() == 1);
+
+    // A failed frame, then a good one: only the good frame's missing echo is
+    // reported (the failure was reported by Send())
+    global.Clear();
+    a.SetRecvTimeout(30ms);
+    rawA.failWrites = true;
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 5, 5005) == -1);
+    rawA.failWrites = false;
+    const size_t before = aToB.Written();
+    DMQ_ASSERT_TRUE(SendU32(a, 50, 6, 5006) == 0);
+    const size_t goodBytes = aToB.Written() - before;
+    DMQ_ASSERT_TRUE(RecvU32(b, h, v) == 0 && v == 5006);
+    std::this_thread::sleep_for(30ms);
+    DMQ_ASSERT_TRUE(RecvU32(a, h, v) == ITransport::RECEIVE_NO_DATA);
+    events = global.Find(ErrorSource::TRANSPORT, TRANSPORT_ERR_ECHO_MISSING);
+    DMQ_ASSERT_TRUE(events.size() == 1 && events[0].aux == static_cast<int>(goodBytes));
     std::cout << "Rs485_EchoMissingReported() complete!" << std::endl;
 }
 
@@ -1079,6 +1163,7 @@ void Stm32UsbCdc_BusyRetryAndRoundTrip()
         int txCalls = 0;
         int okCalls = 0;
         bool hardFail = false;
+        const uint8_t* lastOk = nullptr;   ///< The buffer the "USB" last took (may still be sending)
 
         static uint8_t TxFn(uint8_t* buf, uint16_t len, void* ctx)
         {
@@ -1092,6 +1177,7 @@ void Stm32UsbCdc_BusyRetryAndRoundTrip()
                 return Stm32UsbCdcTransport<MAX_PAYLOAD>::STATUS_BUSY;
             }
             ++h->okCalls;
+            h->lastOk = buf;
             if (h->peer) {
                 h->peer->OnRxFromIsr(buf, len);
             }
@@ -1128,6 +1214,18 @@ void Stm32UsbCdc_BusyRetryAndRoundTrip()
     hostA.txCalls = 0;
     DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(202, 8)) == -1);
     DMQ_ASSERT_TRUE(hostA.txCalls == 1);
+
+    // The next frame isn't built in the buffer the USB last took (seq 7's,
+    // possibly still going out), also after the failed frame between them
+    const uint8_t* sending = hostA.lastOk;
+    hostA.hardFail = false;
+    DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(203, 9)) == 0);
+    DMQ_ASSERT_TRUE(hostA.lastOk != nullptr && hostA.lastOk != sending);
+    sending = hostA.lastOk;
+    DMQ_ASSERT_TRUE(devA.Send(bw, DmqHeader(204, 10)) == 0);
+    DMQ_ASSERT_TRUE(hostA.lastOk != sending);
+    for (uint16_t seq = 9; seq <= 10; seq++)
+        DMQ_ASSERT_TRUE(devB.Receive(br, hdr) == 0 && hdr.GetSeqNum() == seq);
 
     devA.Close();
     devB.Close();
@@ -1354,6 +1452,7 @@ void FramedStreamTransportTests()
     Codec_WireFormat();
     Codec_ResyncAndErrors();
     Codec_RescanFindsFrameInsideDropped();
+    Codec_NestedFailAndTruncatedRescan();
     Codec_ResetDropsPartial();
     Transport_SendReceive_BothDirections();
     Transport_PayloadLimit();

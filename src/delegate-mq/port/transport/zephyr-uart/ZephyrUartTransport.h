@@ -249,6 +249,8 @@ public:
     }
 
     uint32_t GetRxOverflowCount() const { return m_stream.GetRxOverflowCount(); }
+    /// UART receive errors seen (`uart_err_check()`), also reported by Receive().
+    uint32_t GetUartErrorCount() const { return m_stream.GetUartErrorCount(); }
 
     ZephyrUartByteStream<RxRingSize>& GetByteStream() { return m_stream; }
 

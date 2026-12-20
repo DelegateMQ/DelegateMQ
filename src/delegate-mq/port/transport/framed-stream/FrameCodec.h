@@ -106,9 +106,18 @@ public:
         return Decode(m_buf[m_replayPos++]);
     }
 
+    /// The rest of a partial frame didn't come in time: drop it, and queue its
+    /// bytes after the marker to be searched (Pending()), as after a bad CRC.
+    /// A corrupt length that ran past the end of a burst may have taken a
+    /// whole frame.
+    void DropPartial()
+    {
+        if (InFrame())
+            (void)Fail(FrameStatus::NEED_MORE);   // the caller reports TRUNCATED
+    }
+
     /// Drop a partial frame, and any bytes waiting to be searched, and look for
-    /// the next marker: the caller's inter-byte timeout ran out, or the link
-    /// was reset.
+    /// the next marker: the link was reset, or a read failed.
     void Reset()
     {
         m_state = State::SYNC;

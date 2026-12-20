@@ -230,7 +230,7 @@ public:
             return;
         m_rx.PutFromIsr(m_rxByte);   // wakes Receive()
         if (HAL_UART_Receive_IT(m_huart, &m_rxByte, 1) != HAL_OK) {
-            m_rxRearm.store(true, std::memory_order_release);   // Send()/Receive() retry it
+            m_rxRearm.store(true, std::memory_order_release);   // the next Receive() retries it
         }
     }
 
@@ -265,6 +265,15 @@ public:
                 TakeDmaBytes(static_cast<uint16_t>(m_dmaLen - remaining));
         }
 #endif
+#if defined(DMQ_HAS_SEMAPHORE)
+        // A transmit DMA error also ends here, with the transmit over (gState
+        // READY): latch it for Write() before a receive restart clears ErrorCode
+        if ((m_huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U && m_txDmaBusy.load(std::memory_order_acquire) &&
+            m_huart->gState == HAL_UART_STATE_READY) {
+            m_txDmaError.store(true, std::memory_order_release);
+            m_txDone.Signal();
+        }
+#endif
         m_uartErrors.store(m_uartErrors.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
         __HAL_UART_CLEAR_OREFLAG(m_huart);
         __HAL_UART_CLEAR_NEFLAG(m_huart);
@@ -296,27 +305,36 @@ private:
             const uint16_t chunk = static_cast<uint16_t>(len > 0xFFFF ? 0xFFFF : len);
             while (m_txDone.Wait(std::chrono::milliseconds(0))) {}   // a stale completion
             HAL_StatusTypeDef rc;
-            if (m_huart->hdmatx != nullptr) {
+            const bool dma = (m_huart->hdmatx != nullptr);
+            if (dma) {
                 CleanTxCache(data, chunk);
+                m_txDmaError.store(false, std::memory_order_relaxed);
+                m_txDmaBusy.store(true, std::memory_order_release);
                 rc = HAL_UART_Transmit_DMA(m_huart, const_cast<uint8_t*>(data), chunk);
             } else {
                 rc = HAL_UART_Transmit_IT(m_huart, const_cast<uint8_t*>(data), chunk);
             }
-            if (rc != HAL_OK)
+            if (rc != HAL_OK) {
+                m_txDmaBusy.store(false, std::memory_order_release);
                 return false;
+            }
             // Sleep until the frame is out: OnTxCplt() wakes this at once;
             // without it, the HAL's state is checked every 1 ms
             while (m_huart->gState != HAL_UART_STATE_READY) {
                 if (dmq::Clock::now() >= deadline) {
                     // Gives up anyway: the frame is reported lost either way
                     (void)HAL_UART_AbortTransmit(m_huart);
+                    m_txDmaBusy.store(false, std::memory_order_release);
                     return false;
                 }
                 (void)m_txDone.Wait(std::chrono::milliseconds(1));
             }
-            // A DMA error also ends the transfer with gState READY: not sent
-            // (the transmit call cleared ErrorCode when it started)
-            if ((m_huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U)
+            // A DMA error also ends the transfer with gState READY: not sent.
+            // OnRxError() latched it (a receive restart may since have cleared
+            // ErrorCode)
+            m_txDmaBusy.store(false, std::memory_order_release);
+            if (dma && (m_txDmaError.load(std::memory_order_acquire) ||
+                        (m_huart->ErrorCode & HAL_UART_ERROR_DMA) != 0U))
                 return false;
             data += chunk;
             len -= chunk;
@@ -438,6 +456,8 @@ private:
     uint32_t m_uartErrorsReported = 0;          ///< m_uartErrors at the last report (Read() only)
 #if defined(DMQ_HAS_SEMAPHORE)
     dmq::Semaphore m_txDone;   ///< OnTxCplt() -> Write()
+    std::atomic<bool> m_txDmaBusy{ false };    ///< Write() has a DMA transmit going
+    std::atomic<bool> m_txDmaError{ false };   ///< OnRxError() saw it end in a DMA error
 #endif
 };
 

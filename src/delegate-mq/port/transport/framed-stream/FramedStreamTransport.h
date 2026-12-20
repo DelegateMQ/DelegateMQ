@@ -159,7 +159,8 @@ public:
         StreamError error = StreamError::READ_FAILED;
         ITransportMonitor* monitor = nullptr;
         ITransport* ackTransport = nullptr;
-        IByteStream* stream = nullptr;
+        StreamFault faults[MAX_STREAM_FAULTS];
+        size_t faultCount = 0;
         int result;
         {
             const dmq::LockGuard<dmq::Mutex> lock(m_recvLock);
@@ -170,15 +171,17 @@ public:
                 m_recvErrors.store(m_recvErrors.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             monitor = m_transportMonitor;
             ackTransport = m_sendTransport;
-            stream = m_stream;
+            // Taken under the lock, like Read(): SetStream(nullptr) waits for
+            // it, so the stream may be freed once that returns. Reported below
+            while (faultCount < MAX_STREAM_FAULTS && m_stream->TakeError(faults[faultCount]))
+                faultCount++;
         }
 
         // Everything below runs outside the receive lock: the error handler,
         // TransportMonitor::Remove() (it fires OnSendStatus) and the ACK's
         // Send() (which may report an error) can all call back into this
         // transport. `is` views the decoder's buffer, kept until the next Receive().
-        // The stream is the adapter's own (it outlives a SetStream(nullptr)).
-        ReportStreamFaults(stream);
+        ReportStreamFaults(faults, faultCount);
         if (result == -1) {
             ReportError(error);
             return -1;
@@ -220,10 +223,13 @@ public:
     /// it, outside the send and receive locks (so it may Send() or Close()). A
     /// failure inside the handler (its Send() failing) is counted and goes to
     /// dmq::ReportError(), but doesn't call the handler again. It must not call
-    /// SetRecvErrorHandler(): it runs under the handler's own lock.
+    /// SetRecvErrorHandler() (faults).
     void SetRecvErrorHandler(dmq::UnicastDelegate<void(StreamError)> handler)
     {
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_handlerLock);
+        // Set under the lock: only this thread can be inside the handler, which
+        // would be destroyed while it runs
+        DMQ_ASSERT_TRUE(!m_inHandler);
         m_errorHandler = std::move(handler);
     }
 
@@ -258,6 +264,9 @@ protected:
     }
 
 private:
+    /// Stream faults taken per Receive(): bounded, in case a stream keeps finding new ones
+    static constexpr size_t MAX_STREAM_FAULTS = 4;
+
     static uint32_t ToMs(dmq::Duration timeout)
     {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
@@ -275,25 +284,29 @@ private:
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_handlerLock);
         if (!m_errorHandler || m_inHandler)
             return;
-        m_inHandler = true;
+        // Cleared on the way out, also if the handler throws (desktop builds)
+        struct InHandler
+        {
+            bool& flag;
+            explicit InHandler(bool& f) : flag(f) { flag = true; }
+            ~InHandler() { flag = false; }
+            InHandler(const InHandler&) = delete;
+            InHandler& operator=(const InHandler&) = delete;
+        } inHandler(m_inHandler);
         m_errorHandler(error);
-        m_inHandler = false;
     }
 
-    // Outside the locks: report what the stream counted inside Read(). Bounded,
-    // in case a stream keeps finding new ones
-    void ReportStreamFaults(IByteStream* stream)
+    // Outside the locks: report what the stream counted inside Read() (its
+    // strings are literals, so they outlive the stream)
+    void ReportStreamFaults(const StreamFault* faults, size_t count)
     {
-        if (stream == nullptr)
-            return;
-        StreamFault fault;
-        for (int i = 0; i < 4 && stream->TakeError(fault); i++) {
+        for (size_t i = 0; i < count; i++) {
+            const StreamFault& fault = faults[i];
             const char* name = fault.name ? fault.name : m_name;
             if (fault.what != nullptr) {
                 DMQ_LOG_WRN(name, "%s: %u", fault.what, static_cast<unsigned>(fault.count));
             }
             dmq::ReportError(dmq::ErrorSource::TRANSPORT, fault.code, static_cast<int>(fault.count), 0, 0, name);
-            fault = StreamFault{};
         }
     }
 
@@ -335,7 +348,9 @@ private:
                     }
                     if (n == 0) {
                         if (m_decoder.InFrame()) {
-                            m_decoder.Reset();
+                            // Its bytes are searched again by the next Receive():
+                            // a corrupt length may have taken a whole frame
+                            m_decoder.DropPartial();
                             error = StreamError::TRUNCATED;
                             return -1;
                         }

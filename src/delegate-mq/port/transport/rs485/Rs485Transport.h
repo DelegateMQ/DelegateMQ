@@ -112,7 +112,10 @@ public:
         m_inner = inner;
         m_cfg = cfg;
         m_txActive.store(false, std::memory_order_release);
+        m_txGen.store(0u, std::memory_order_relaxed);
         m_echoQueued.store(0u, std::memory_order_relaxed);
+        m_failMark.store(0u, std::memory_order_relaxed);
+        m_frameFailed = false;
         m_echoTaken = 0u;
         m_echoMissing = 0u;
         if (m_cfg.setTxEnable != nullptr) {
@@ -122,7 +125,10 @@ public:
 
     void BeginWrite() override
     {
-        m_txFailed.store(false, std::memory_order_relaxed);
+        m_frameFailed = false;
+        // Odd while a frame goes out (one writer: no read-modify-write)
+        m_txGen.store(m_txGen.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         m_txActive.store(true, std::memory_order_release);
         if (m_cfg.setTxEnable != nullptr) {
             m_cfg.setTxEnable(true, m_cfg.ctx);
@@ -137,15 +143,15 @@ public:
         }
         if (m_cfg.discardLocalEcho) {
             // Counted before the bytes go out, so the receiving side knows to
-            // drop the echo whenever it arrives. A failed write may have sent
-            // fewer: the rest is given up on after echoDrainTimeoutMs.
+            // drop the echo whenever it arrives. A failed frame may have sent
+            // fewer: the rest is given up on, silently, after echoDrainTimeoutMs.
             // One writer (the sending thread), so no atomic read-modify-write
             m_echoQueued.store(m_echoQueued.load(std::memory_order_relaxed) + static_cast<uint32_t>(len),
                                std::memory_order_release);
         }
         const bool ok = m_inner->Write(data, len);
         if (!ok) {
-            m_txFailed.store(true, std::memory_order_relaxed);
+            m_frameFailed = true;
         }
         return ok;
     }
@@ -160,7 +166,17 @@ public:
         if (m_cfg.setTxEnable != nullptr) {
             m_cfg.setTxEnable(false, m_cfg.ctx);
         }
+        if (!ok) {
+            m_frameFailed = true;   // DE dropped before the last bytes were out
+        }
+        if (m_frameFailed) {
+            // Echo due up to here belongs to failed frames (Send() reports
+            // them): given up on silently
+            m_failMark.store(m_echoQueued.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
         m_txDoneMs.store(NowMs(), std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        m_txGen.store(m_txGen.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);   // even: idle
         m_txActive.store(false, std::memory_order_release);
         return ok;
     }
@@ -177,14 +193,23 @@ public:
         const auto deadline = dmq::Clock::now() + timeout;
         for (;;) {
             const auto now = dmq::Clock::now();
-            const dmq::Duration wait = (deadline > now) ? std::chrono::duration_cast<dmq::Duration>(deadline - now)
-                                                       : dmq::Duration::zero();
+            dmq::Duration wait = (deadline > now) ? std::chrono::duration_cast<dmq::Duration>(deadline - now)
+                                                 : dmq::Duration::zero();
+            // Echo still due: wait no longer than until it is given up on, so
+            // a peer's reply after that isn't taken for echo
+            const dmq::Duration echoWait = EchoWait();
+            if (echoWait < wait) {
+                wait = echoWait;
+            }
             int n = m_inner->Read(buf, len, wait);
             if (n < 0) {
                 return n;
             }
             if (n == 0) {
                 ExpireEcho();
+                if (dmq::Clock::now() < deadline) {
+                    continue;
+                }
                 return 0;
             }
             // Our own bytes come back first: drop as many as are still due
@@ -198,8 +223,12 @@ public:
                     std::memmove(buf, buf + drop, static_cast<size_t>(n));
                 }
             }
-            if (n > 0 || dmq::Clock::now() >= deadline) {
+            if (n > 0) {
                 return n;
+            }
+            if (dmq::Clock::now() >= deadline) {
+                ExpireEcho();
+                return 0;
             }
         }
     }
@@ -231,22 +260,55 @@ private:
             dmq::Clock::now().time_since_epoch()).count());
     }
 
+    // A consistent view of the sending side, from the receiving thread: false
+    // while a frame goes out (or one started meanwhile; try again later)
+    struct TxView { uint32_t queued; uint32_t failMark; uint32_t doneMs; };
+    bool ReadTxView(TxView& v) const
+    {
+        const uint32_t gen = m_txGen.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((gen & 1u) != 0u) {
+            return false;
+        }
+        v.queued = m_echoQueued.load(std::memory_order_relaxed);
+        v.failMark = m_failMark.load(std::memory_order_relaxed);
+        v.doneMs = m_txDoneMs.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return m_txGen.load(std::memory_order_relaxed) == gen;
+    }
+
+    // How long Read() may wait before echo still due is given up on: the
+    // whole wait if none is due or a frame is going out
+    dmq::Duration EchoWait() const
+    {
+        TxView v{};
+        if (!ReadTxView(v) || v.queued == m_echoTaken) {
+            return dmq::Duration::max();
+        }
+        const uint32_t elapsed = NowMs() - v.doneMs;
+        if (elapsed >= m_cfg.echoDrainTimeoutMs) {
+            return dmq::Duration::zero();   // a quick look for echo already in the buffer
+        }
+        return std::chrono::duration_cast<dmq::Duration>(std::chrono::milliseconds(m_cfg.echoDrainTimeoutMs - elapsed));
+    }
+
     // The receiving thread, when the line is quiet: echo still due once the
-    // frame has been out for echoDrainTimeoutMs won't come
+    // last frame has been out for echoDrainTimeoutMs won't come
     void ExpireEcho()
     {
-        const uint32_t pending = m_echoQueued.load(std::memory_order_acquire) - m_echoTaken;
-        if (pending == 0u || m_txActive.load(std::memory_order_acquire)) {
+        TxView v{};
+        if (!ReadTxView(v)) {
             return;
         }
-        if (NowMs() - m_txDoneMs.load(std::memory_order_relaxed) < m_cfg.echoDrainTimeoutMs) {
+        const uint32_t pending = v.queued - m_echoTaken;
+        if (pending == 0u || NowMs() - v.doneMs < m_cfg.echoDrainTimeoutMs) {
             return;
         }
+        // Bytes of failed frames (reported by Send()) are given up on silently
+        const uint32_t failedAhead = v.failMark - m_echoTaken;   // modular
+        const uint32_t silent = (failedAhead <= pending) ? failedAhead : 0u;
         m_echoTaken += pending;
-        // After a failed write (reported by Send()) the count was a guess
-        if (!m_txFailed.load(std::memory_order_relaxed)) {
-            m_echoMissing += pending;
-        }
+        m_echoMissing += pending - silent;
     }
 
     void DelayUs(uint32_t us) const
@@ -267,7 +329,9 @@ private:
     std::atomic<bool>     m_txActive{ false };
     std::atomic<uint32_t> m_echoQueued{ 0u };   ///< Echo bytes due (written by the sending thread, free-running)
     std::atomic<uint32_t> m_txDoneMs{ 0u };     ///< When the last frame went out (EndWrite())
-    std::atomic<bool>     m_txFailed{ false };  ///< A write of the last frame failed
+    std::atomic<uint32_t> m_txGen{ 0u };        ///< Odd while a frame goes out (ReadTxView())
+    std::atomic<uint32_t> m_failMark{ 0u };     ///< m_echoQueued at the end of the last failed frame
+    bool         m_frameFailed = false;   ///< The frame going out failed (sending thread only)
     uint32_t     m_echoTaken = 0u;     ///< Echo bytes dropped or given up on (receiving thread only)
     uint32_t     m_echoMissing = 0u;   ///< Given up on since the last TakeError() (receiving thread only)
     bool         m_echoMissingLogged = false;

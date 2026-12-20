@@ -125,8 +125,9 @@ public:
 private:
     void BeginWrite() override
     {
-        // The other buffer: the last one may still be going out
-        m_txIndex ^= 1u;
+        // Not the buffer the USB last took: it may still be going out. (A
+        // failed frame's buffer is reused: the USB never took it)
+        m_txIndex = static_cast<uint8_t>(m_txSent ^ 1u);
         m_txLen = 0u;
         m_txOverflow = false;
     }
@@ -172,6 +173,7 @@ private:
                 // frame's previous chunk) is out
                 const uint8_t rc = m_txFn(frame + offset, chunk, m_ctx);
                 if (rc == STATUS_OK) {
+                    m_txSent = m_txIndex;
                     offset += chunk;
                     break;
                 }
@@ -202,6 +204,7 @@ private:
     bool       m_txOverflow = false;
     uint8_t    m_txBuf[2][MAX_WIRE_FRAME]{};   ///< Used in turn (see the file comment)
     uint8_t    m_txIndex = 0u;                 ///< The buffer of the frame being built
+    uint8_t    m_txSent = 1u;                  ///< The buffer the USB last took (may be sending)
     IsrByteStream<RxRingSize> m_rx{ "Stm32UsbCdcTransport" };
 };
 
