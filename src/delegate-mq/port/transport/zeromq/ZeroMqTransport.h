@@ -28,7 +28,7 @@
 /// 
 /// @note Requires the `libzmq` library.
 
-// Add Windows Sockets headers for htons/ntohs
+// Winsock before any windows.h (applications may rely on it)
 #if defined(_WIN32) || defined(_WIN64)
     #include <winsock2.h>
     #pragma comment(lib, "ws2_32.lib")
@@ -41,15 +41,17 @@
 #include "delegate-mq/port/transport/common/TransportAck.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "delegate-mq/port/transport/common/ITransportMonitor.h"
+#include "delegate-mq/port/transport/common/DeferredLog.h"
 #include <zmq.h>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
+#include <climits>
 #include <cstring>
 #include <cerrno>
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace dmq::transport {
 
@@ -58,6 +60,7 @@ namespace dmq::transport {
 /// to prevent concurrent access to the underlying ZeroMQ socket.
 class ZeroMqTransport : public ITransport
 {
+    XALLOCATOR
 public:
     enum class Type
     {
@@ -70,7 +73,7 @@ public:
     /// @brief Optional socket configuration applied before bind/connect in Create().
     struct Options
     {
-        /// Receive timeout in milliseconds (-1 = infinite, 0 = non-blocking).
+        /// Receive timeout in milliseconds (-1 = infinite, 0 = check once without waiting).
         int recvTimeoutMs = 100;
 
         /// ZMQ_SNDHWM (< 0 leaves ZeroMQ default unchanged).
@@ -116,20 +119,25 @@ public:
     ZeroMqTransport(const ZeroMqTransport&) = delete;
     ZeroMqTransport& operator=(const ZeroMqTransport&) = delete;
 
+    /// @return 0 on success, -1 on failure (logged with ZeroMQ's reason).
     int Create(Type type, const char* addr)
     {
         return Create(type, addr, Options{});
     }
 
+    /// @return 0 on success, -1 on failure (logged with ZeroMQ's reason).
     int Create(Type type, const char* addr, const Options& opts)
     {
+        DeferredLog<> log("ZeroMqTransport");   // first: logs after the lock is released
         if (addr == nullptr) {
-            return 1;
+            log.Err("Create: no address");
+            return -1;
         }
 
-        Close();
-
+        // Lock first (recursive), then close: two Create() calls at once can't
+        // both make a socket (a leaked one makes zmq_ctx_term() hang)
         std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        Close();
 
         m_closing.store(false, std::memory_order_release);
 
@@ -137,7 +145,8 @@ public:
             m_zmqContext = zmq_ctx_new();
             m_ownsContext = true;
             if (m_zmqContext == nullptr) {
-                return 1;
+                log.Err("zmq_ctx_new failed: %s", zmq_strerror(zmq_errno()));
+                return -1;
             }
         }
 
@@ -162,69 +171,83 @@ public:
             isBind = false;
             break;
         default:
-            perror("Invalid socket type");
-            return 1;
+            log.Err("invalid socket type");
+            return -1;
         }
 
         void* sock = zmq_socket(m_zmqContext, zmqType);
         if (sock == nullptr) {
-            perror("zmq_socket failed");
-            return 1;
+            log.Err("zmq_socket failed: %s", zmq_strerror(zmq_errno()));
+            return -1;
         }
 
-        auto failClose = [&]() {
+        // Called on the spot, never stored. Logs `what` with ZeroMQ's reason
+        // (read first: closing the socket may change zmq_errno()), closes, -1.
+        auto failClose = [&](const char* what) {
+            log.Err("%s failed: %s", what, zmq_strerror(zmq_errno()));   // read before zmq_close()
             int linger = 0;
-            zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));
+            (void)zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));   // closing anyway
             zmq_close(sock);
-            return 1;
+            return -1;
         };
 
         if (opts.sndHwm >= 0) {
             if (zmq_setsockopt(sock, ZMQ_SNDHWM, &opts.sndHwm, sizeof(opts.sndHwm)) != 0)
-                return failClose();
+                return failClose("ZMQ_SNDHWM");
         }
         if (opts.rcvHwm >= 0) {
             if (zmq_setsockopt(sock, ZMQ_RCVHWM, &opts.rcvHwm, sizeof(opts.rcvHwm)) != 0)
-                return failClose();
+                return failClose("ZMQ_RCVHWM");
         }
         if (opts.tcpKeepalive >= 0) {
             if (zmq_setsockopt(sock, ZMQ_TCP_KEEPALIVE, &opts.tcpKeepalive, sizeof(opts.tcpKeepalive)) != 0)
-                return failClose();
+                return failClose("ZMQ_TCP_KEEPALIVE");
         }
         if (opts.conflate) {
             int conflateVal = 1;
             if (zmq_setsockopt(sock, ZMQ_CONFLATE, &conflateVal, sizeof(conflateVal)) != 0)
-                return failClose();
+                return failClose("ZMQ_CONFLATE");
         }
 
         if (type != Type::PUB) {
             int timeout = opts.recvTimeoutMs;
             if (zmq_setsockopt(sock, ZMQ_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
-                return failClose();
+                return failClose("ZMQ_RCVTIMEO");
         }
 
         if (opts.onSocketCreated) {
-            if (opts.onSocketCreated(sock) != 0)
-                return failClose();
+            const int hookRc = opts.onSocketCreated(sock);
+            if (hookRc != 0) {
+                log.Err("onSocketCreated failed (%d)", hookRc);
+                int linger = 0;
+                (void)zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));   // closing anyway
+                zmq_close(sock);
+                return -1;
+            }
         }
 
         int rc = isBind ? zmq_bind(sock, addr) : zmq_connect(sock, addr);
         if (rc != 0) {
-            perror(isBind ? "zmq_bind failed" : "zmq_connect failed");
-            return failClose();
+            log.Err("%s %s failed: %s", isBind ? "zmq_bind" : "zmq_connect", addr, zmq_strerror(zmq_errno()));
+            int linger = 0;
+            (void)zmq_setsockopt(sock, ZMQ_LINGER, &linger, sizeof(linger));   // closing anyway
+            zmq_close(sock);
+            return -1;
         }
 
         m_type = type;
         m_zmq = sock;
         m_recvTimeoutMs.store(opts.recvTimeoutMs, std::memory_order_release);
         m_useIdPrefix = opts.filterById && (type == Type::PUB || type == Type::SUB);
+        m_errLatched = false;
 
         if (m_type == Type::SUB) {
             if (!m_useIdPrefix) {
                 // Subscribe to all messages
                 if (zmq_setsockopt(m_zmq, ZMQ_SUBSCRIBE, "", 0) != 0) {
+                    log.Err("ZMQ_SUBSCRIBE failed: %s", zmq_strerror(zmq_errno()));
                     Close();
-                    return 1;
+                    return -1;
                 }
             } else {
                 // Always subscribe to ACK frames so TransportMonitor ACKs are received
@@ -233,8 +256,9 @@ public:
                     static_cast<uint8_t>(dmq::ACK_REMOTE_ID & 0xFF)
                 };
                 if (zmq_setsockopt(m_zmq, ZMQ_SUBSCRIBE, ackPrefix, PREFIX_SIZE) != 0) {
+                    log.Err("ZMQ_SUBSCRIBE failed: %s", zmq_strerror(zmq_errno()));
                     Close();
-                    return 1;
+                    return -1;
                 }
             }
         }
@@ -293,27 +317,34 @@ public:
         if (m_zmq) {
             // Linger 0 ensures close doesn't block waiting for unsent messages
             int linger = 0;
-            zmq_setsockopt(m_zmq, ZMQ_LINGER, &linger, sizeof(linger));
+            (void)zmq_setsockopt(m_zmq, ZMQ_LINGER, &linger, sizeof(linger));   // closing anyway
             zmq_close(m_zmq);
             m_zmq = nullptr;
         }
     }
 
+    /// @brief Receive timeout; 0 = check once without waiting, negative =
+    /// wait until a message arrives or Close(). A value past INT_MAX ms
+    /// (dmq::WAIT_INFINITE) is clamped to INT_MAX (about 24 days).
     void SetRecvTimeout(std::chrono::milliseconds timeout)
     {
-        int ms = static_cast<int>(timeout.count());
+        const auto raw = timeout.count();
+        int ms = (raw < 0) ? -1 : (raw > INT_MAX ? INT_MAX : static_cast<int>(raw));
         m_recvTimeoutMs.store(ms, std::memory_order_release);
-
-        std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_zmq && m_type != Type::PUB)
-        {
-            zmq_setsockopt(m_zmq, ZMQ_RCVTIMEO, &ms, sizeof(ms));
-        }
+        // Receive() waits in its own poll slices; ZMQ_RCVTIMEO isn't used
     }
 
+    /// @brief Close, wait for a Receive() in progress on another thread to
+    /// return, and end the context if this transport made it (the destructor
+    /// calls it).
+    /// @note Don't call it from code that Receive() runs (a transport monitor
+    /// or error handler on the receive thread): it would wait for itself.
     void Destroy()
     {
         Close();
+        // Receive() runs its ACK, log and wait-out after releasing its lock
+        while (m_receiving.load() != 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
         // Only terminate a context that this transport created; caller-owned
         // shared contexts remain valid for other transports.
@@ -365,16 +396,16 @@ public:
             m_sendBuffer[1] = static_cast<char>(id & 0xFF);
         }
 
-        wireHeader.Encode(m_sendBuffer + prefixSize);
+        wireHeader.Encode(m_sendBuffer.data() + prefixSize);
 
         if (payloadLen > 0) {
-            memcpy(m_sendBuffer + prefixSize + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
+            memcpy(m_sendBuffer.data() + prefixSize + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
         }
 
         size_t totalSize = prefixSize + DmqHeader::HEADER_SIZE + payloadLen;
 
         // Send data using ZeroMQ
-        int err = zmq_send(m_zmq, m_sendBuffer, totalSize, ZMQ_DONTWAIT);
+        int err = zmq_send(m_zmq, m_sendBuffer.data(), totalSize, ZMQ_DONTWAIT);
         if (err == -1)
         {
             // EAGAIN is common if queue is full
@@ -386,6 +417,7 @@ public:
 
     virtual int Receive(dmq::ByteReader& is, DmqHeader& header) override
     {
+        const InFlight busy(m_receiving);   // Destroy() waits for it
         is.assign(nullptr, 0);   // nothing until a message arrives
 
         if (m_closing.load(std::memory_order_acquire)) {
@@ -393,10 +425,18 @@ public:
         }
 
         const int timeoutMs = m_recvTimeoutMs.load(std::memory_order_acquire);
-        const auto deadline = (timeoutMs > 0)
-            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs))
-            : std::chrono::steady_clock::time_point{};
+        const auto now0 = std::chrono::steady_clock::now();
+        const auto deadline = (timeoutMs > 0) ? (now0 + std::chrono::milliseconds(timeoutMs)) : now0;
+        // A failure waits out the timeout, or FAIL_WAIT_MS when there is none
+        // (negative): a caller's loop must not spin on a call that fails at once
+        const auto failDeadline = (timeoutMs >= 0) ? deadline : (now0 + std::chrono::milliseconds(FAIL_WAIT_MS));
 
+        int rc = RECEIVE_NO_DATA;
+        size_t oversize = 0;     // size of an oversize message dropped, logged after the lock
+        bool received = false;   // a frame was decoded: ACK it after the lock
+        bool isSub = false;
+        const char* fail = nullptr;
+        int failErr = 0;
         for (;;)
         {
             if (m_closing.load(std::memory_order_acquire)) {
@@ -410,17 +450,23 @@ public:
                     return -1;
                 }
 
+                isSub = (m_type == Type::SUB);
                 if (m_type == Type::PUB || m_recvTransport != this) {
-                    return -1;
+                    fail = (m_type == Type::PUB) ? "Receive() on a PUB socket" : "Receive() with another receive transport set";
+                    break;
                 }
 
                 // Fast path: drain immediately if a frame is already queued
-                int size = zmq_recv(m_zmq, m_buffer, BUFFER_SIZE, ZMQ_DONTWAIT);
+                int size = zmq_recv(m_zmq, m_buffer.data(), m_buffer.size(), ZMQ_DONTWAIT);
                 if (size >= 0) {
-                    return ProcessReceivedFrame(size, is, header);
+                    rc = ProcessReceivedFrame(size, is, header, oversize);
+                    received = (rc == 0);
+                    break;
                 }
                 if (zmq_errno() != EAGAIN) {
-                    return -1;
+                    fail = "zmq_recv";
+                    failErr = zmq_errno();
+                    break;
                 }
 
                 if (timeoutMs == 0) {
@@ -441,21 +487,27 @@ public:
                 }
 
                 zmq_pollitem_t item = { m_zmq, 0, ZMQ_POLLIN, 0 };
-                int rc = zmq_poll(&item, 1, sliceMs);
-                if (rc < 0) {
+                int prc = zmq_poll(&item, 1, sliceMs);
+                if (prc < 0) {
                     if (zmq_errno() == EINTR) {
                         continue;
                     }
-                    return -1;
+                    fail = "zmq_poll";
+                    failErr = zmq_errno();
+                    break;
                 }
 
-                if (rc > 0 && (item.revents & ZMQ_POLLIN)) {
-                    size = zmq_recv(m_zmq, m_buffer, BUFFER_SIZE, ZMQ_DONTWAIT);
+                if (prc > 0 && (item.revents & ZMQ_POLLIN)) {
+                    size = zmq_recv(m_zmq, m_buffer.data(), m_buffer.size(), ZMQ_DONTWAIT);
                     if (size >= 0) {
-                        return ProcessReceivedFrame(size, is, header);
+                        rc = ProcessReceivedFrame(size, is, header, oversize);
+                        received = (rc == 0);
+                        break;
                     }
                     if (zmq_errno() != EAGAIN) {
-                        return -1;
+                        fail = "zmq_recv";
+                        failErr = zmq_errno();
+                        break;
                     }
                 }
             }
@@ -465,6 +517,40 @@ public:
                 std::this_thread::yield();
             }
         }
+
+        // Out of m_mutex: the ACK sends through a transport (maybe this one, or
+        // another with its own lock) and the monitor calls the application
+        if (received) {
+            m_errLatched = false;
+            // A SUB socket can't send: with no other send transport set it has
+            // no path for an ACK (each attempt used to fail and be reported)
+            ITransport* ackPath = (m_sendTransport == this && isSub) ? nullptr : m_sendTransport;
+            AckReceived(header, m_transportMonitor, ackPath, "ZeroMqTransport");
+            return 0;
+        }
+        if (fail != nullptr) {
+            // Every call would fail at once: log the first of a run, wait out
+            // the timeout so a polling loop can't spin
+            if (!m_errLatched) {
+                m_errLatched = true;
+                if (failErr != 0)
+                    DMQ_LOG_ERR("ZeroMqTransport", "%s failed: %s", fail, zmq_strerror(failErr));
+                else
+                    DMQ_LOG_ERR("ZeroMqTransport", "%s", fail);
+            }
+            while (!m_closing.load(std::memory_order_acquire)) {
+                const auto left = failDeadline - std::chrono::steady_clock::now();
+                if (left <= std::chrono::steady_clock::duration::zero())
+                    break;
+                const auto slice = std::chrono::milliseconds(POLL_SLICE_MS);
+                std::this_thread::sleep_for(left < slice ? left : slice);
+            }
+            return -1;
+        }
+        if (oversize != 0) {
+            DMQ_LOG_WRN("ZeroMqTransport", "message larger than the buffer (%u bytes) dropped", static_cast<unsigned>(oversize));
+        }
+        return rc;
     }
 
     // Set a transport monitor for checking message ack
@@ -486,11 +572,26 @@ public:
     }
 
 private:
-    int ProcessReceivedFrame(int size, dmq::ByteReader& is, DmqHeader& header)
+    /// Counts a call in progress for its whole scope.
+    struct InFlight
+    {
+        explicit InFlight(std::atomic<int>& n) : m_n(n) { ++m_n; }   // dmq-allow: atomic-rmw (desktop-only transport)
+        ~InFlight() { --m_n; }   // dmq-allow: atomic-rmw (desktop-only transport)
+        InFlight(const InFlight&) = delete;
+        InFlight& operator=(const InFlight&) = delete;
+        std::atomic<int>& m_n;
+    };
+
+    int ProcessReceivedFrame(int size, dmq::ByteReader& is, DmqHeader& header, size_t& oversize)
     {
         // zmq_recv() truncates a message longer than the buffer but returns its
-        // full length. Drop it: only BUFFER_SIZE bytes were stored.
-        if (size < 0 || static_cast<size_t>(size) > BUFFER_SIZE) {
+        // full length. Drop it: only BUFFER_SIZE bytes were stored. Logged by
+        // Receive() once the lock is released.
+        if (size < 0) {
+            return -1;
+        }
+        if (static_cast<size_t>(size) > BUFFER_SIZE) {
+            oversize = static_cast<size_t>(size);
             return -1;
         }
 
@@ -501,7 +602,7 @@ private:
         }
 
         // 1. Read Header (Network Byte Order)
-        header.Decode(m_buffer + prefixSize);
+        header.Decode(m_buffer.data() + prefixSize);
 
         if (!header.IsValid()) {
             return -1;
@@ -524,14 +625,10 @@ private:
             return -1;
 
         if (payloadSize > 0) {
-            is.assign(m_buffer + prefixSize + DmqHeader::HEADER_SIZE, payloadSize);
+            is.assign(m_buffer.data() + prefixSize + DmqHeader::HEADER_SIZE, payloadSize);
         }
 
-        // ACK step (common/TransportAck.h): clear a received ACK in the monitor,
-        // or ACK the message back through the send transport
-        AckReceived(header, m_transportMonitor, m_sendTransport, "ZeroMqTransport");
-
-        return 0;  // Success
+        return 0;  // Success: Receive() runs the ACK step once m_mutex is released
     }
 
     void* m_zmqContext = nullptr;
@@ -551,9 +648,13 @@ private:
 
     static constexpr size_t PREFIX_SIZE = 2;
     static constexpr long POLL_SLICE_MS = 5;
-    static constexpr size_t BUFFER_SIZE = 4096;
-    char m_buffer[BUFFER_SIZE] = {};
-    char m_sendBuffer[BUFFER_SIZE] = {};
+    static constexpr int FAIL_WAIT_MS = 100;   ///< Failure wait when the receive timeout is infinite
+    /// A whole message (DMQ_MAX_MESSAGE_SIZE) plus header and ID prefix
+    static constexpr size_t BUFFER_SIZE = PREFIX_SIZE + DmqHeader::HEADER_SIZE + dmq::MAX_MESSAGE_SIZE;
+    std::vector<char> m_buffer = std::vector<char>(BUFFER_SIZE);       // heap: desktop only
+    std::vector<char> m_sendBuffer = std::vector<char>(BUFFER_SIZE);
+    std::atomic<int> m_receiving{ 0 };   ///< Receive() calls in progress (Destroy() waits for 0)
+    std::atomic<bool> m_errLatched{ false };   ///< A failing run was logged
 };
 
 } // namespace dmq::transport

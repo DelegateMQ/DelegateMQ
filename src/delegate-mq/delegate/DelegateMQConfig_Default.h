@@ -243,30 +243,50 @@
     #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 #endif
 
-// MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport):
-// frame buffer size (header + payload), max simultaneous SERVER clients
-// (fixed-size slot array, zero heap), default Receive() timeout (wait for a
-// frame to start), and how long a started frame may stall before the
-// connection is dropped (TCP has no resync point after a partial frame).
+// TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport,
+// LinuxTcpTransport, Win32TcpTransport): frame buffer size (header + payload),
+// max simultaneous SERVER clients (fixed-size slot array, zero heap), default
+// Receive() timeout (wait for a frame to start), and how long a started frame
+// may stall before the connection is dropped (TCP has no resync point after a
+// partial frame). Desktop builds (Windows or Linux without an RTOS port)
+// default to a buffer that holds the largest message and 16 clients; an RTOS,
+// including its simulator on a PC (FreeRTOS POSIX, ThreadX Linux), keeps the
+// MCU sizes. The two frame buffers are members of the transport: with the
+// desktop defaults it is about 2 x (DMQ_MAX_MESSAGE_SIZE + 10) bytes (~131 KB),
+// so create it on the heap or as a static, not on a small thread stack.
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__ZEPHYR__) && !defined(__NuttX__) && \
+    !defined(DMQ_THREAD_FREERTOS) && !defined(DMQ_THREAD_THREADX) && !defined(DMQ_THREAD_ZEPHYR) && \
+    !defined(DMQ_THREAD_CMSIS_RTOS2) && !defined(DMQ_THREAD_NUTTX)
+    #define DMQ_TCP_DESKTOP_DEFAULTS
+#endif
 #ifndef DMQ_TCP_BUFFER_SIZE
-    #define DMQ_TCP_BUFFER_SIZE             1536
+    #ifdef DMQ_TCP_DESKTOP_DEFAULTS
+        #define DMQ_TCP_BUFFER_SIZE         (DMQ_MAX_MESSAGE_SIZE + 10)
+    #else
+        #define DMQ_TCP_BUFFER_SIZE         1536
+    #endif
 #endif
 #ifndef DMQ_TCP_MAX_CLIENTS
-    #define DMQ_TCP_MAX_CLIENTS             4
+    #ifdef DMQ_TCP_DESKTOP_DEFAULTS
+        #define DMQ_TCP_MAX_CLIENTS         16
+    #else
+        #define DMQ_TCP_MAX_CLIENTS         4
+    #endif
 #endif
+#undef DMQ_TCP_DESKTOP_DEFAULTS
 #ifndef DMQ_TCP_RECV_TIMEOUT_MS
     #define DMQ_TCP_RECV_TIMEOUT_MS         100
 #endif
 #ifndef DMQ_TCP_FRAME_TIMEOUT_MS
     #define DMQ_TCP_FRAME_TIMEOUT_MS        2000
 #endif
-// MCU TCP transports: how long a frame may wait for room in the TCP send
+// TCP transports: how long a frame may wait for room in the TCP send
 // window. A peer that hasn't taken a frame in this long is treated as dead:
 // the connection is shut down (a partly written frame can't be recovered).
 #ifndef DMQ_TCP_SEND_TIMEOUT_MS
     #define DMQ_TCP_SEND_TIMEOUT_MS         2000
 #endif
-// MCU TCP transports: TCP keepalive, off by default (0). With an idle time set,
+// TCP transports: TCP keepalive, off by default (0). With an idle time set,
 // a silent peer is detected after IDLE + INTERVAL * COUNT seconds. lwIP needs
 // LWIP_TCP_KEEPALIVE=1, Zephyr CONFIG_NET_TCP_KEEPALIVE=y, NetX
 // NX_ENABLE_TCP_KEEPALIVE (NetX takes its timing from its own NX_TCP_KEEPALIVE_*).
