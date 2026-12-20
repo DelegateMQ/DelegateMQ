@@ -243,17 +243,31 @@
     #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 #endif
 
-// MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport):
-// frame buffer size (header + payload), max simultaneous SERVER clients
-// (fixed-size slot array, zero heap), default Receive() timeout (wait for a
-// frame to start), and how long a started frame may stall before the
-// connection is dropped (TCP has no resync point after a partial frame).
+// TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport,
+// LinuxTcpTransport, Win32TcpTransport): frame buffer size (header + payload),
+// max simultaneous SERVER clients (fixed-size slot array, zero heap), default
+// Receive() timeout (wait for a frame to start), and how long a started frame
+// may stall before the connection is dropped (TCP has no resync point after a
+// partial frame). Desktop builds (Windows, Linux) default to a buffer that
+// holds the largest message and 16 clients.
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__ZEPHYR__) && !defined(__NuttX__)
+    #define DMQ_TCP_DESKTOP_DEFAULTS
+#endif
 #ifndef DMQ_TCP_BUFFER_SIZE
-    #define DMQ_TCP_BUFFER_SIZE             1536
+    #ifdef DMQ_TCP_DESKTOP_DEFAULTS
+        #define DMQ_TCP_BUFFER_SIZE         (DMQ_MAX_MESSAGE_SIZE + 10)
+    #else
+        #define DMQ_TCP_BUFFER_SIZE         1536
+    #endif
 #endif
 #ifndef DMQ_TCP_MAX_CLIENTS
-    #define DMQ_TCP_MAX_CLIENTS             4
+    #ifdef DMQ_TCP_DESKTOP_DEFAULTS
+        #define DMQ_TCP_MAX_CLIENTS         16
+    #else
+        #define DMQ_TCP_MAX_CLIENTS         4
+    #endif
 #endif
+#undef DMQ_TCP_DESKTOP_DEFAULTS
 #ifndef DMQ_TCP_RECV_TIMEOUT_MS
     #define DMQ_TCP_RECV_TIMEOUT_MS         100
 #endif

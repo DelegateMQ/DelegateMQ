@@ -192,7 +192,9 @@ void TestMultiClientCapAndDisconnect()
 
     // Connect MAX_CLIENTS clients
     constexpr size_t N = ArmLwipTcpTransport::MAX_CLIENTS;
-    ArmLwipTcpTransport clients[N];
+    // On the heap: with the desktop defaults (16 clients, 64 KB buffers) the
+    // array is about 2 MB
+    std::vector<ArmLwipTcpTransport> clients(N);
     for (size_t i = 0; i < N; ++i) {
         DMQ_ASSERT_TRUE(clients[i].Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5002) == 0);
         clients[i].SetRecvTimeout(20ms);
