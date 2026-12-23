@@ -337,13 +337,19 @@ void Timer::ProcessTimers()
         }
 
         if (fellBehind) {
-            // Rate-limited log: the first time, then every 100th. A plain counter
-            // (one driver calls ProcessTimers(); a lost count is harmless).
+            // Rate-limited log: the first time, then every 100th. The count is
+            // shared by every ProcessTimers() caller, so it is updated under the
+            // process lock; the log and the report use a local copy, outside it.
             static uint32_t s_fellBehind = 0;
-            if (++s_fellBehind == 1 || s_fellBehind % 100 == 0)
+            uint32_t fellBehindCount = 0;
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                fellBehindCount = ++s_fellBehind;
+            }
+            if (fellBehindCount == 1 || fellBehindCount % 100 == 0)
                 DMQ_LOG_WRN("Timer", "processing falling behind: periodic timers missed whole periods (%lu times)",
-                            static_cast<unsigned long>(s_fellBehind));
-            dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(s_fellBehind));
+                            static_cast<unsigned long>(fellBehindCount));
+            dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(fellBehindCount));
         }
         if (remaining > 0) {
             DMQ_LOG_WRN("Timer", "batch cap reached, %lu timers remain: continuing", static_cast<unsigned long>(remaining));
