@@ -1309,6 +1309,7 @@ extern void RemoteDispatcherTests();
 extern void MonotonicGuardTests();
 extern void TickConversionTests();
 extern void TimerDelegateTests();
+extern void TimerFellBehindStressTests();
 extern void LatestDelegateTests();
 extern void ReplyToCallerTests();
 extern void IsrDelegateTests();
@@ -1350,6 +1351,7 @@ static const NamedUnitTest s_unitTests[] = {
 	{ "MonotonicGuard", MonotonicGuardTests },
 	{ "TickConversion", TickConversionTests },
 	{ "TimerDelegate", TimerDelegateTests },
+	{ "TimerFellBehindStress", TimerFellBehindStressTests },
 	{ "LatestDelegate", LatestDelegateTests },
 	{ "ReplyToCaller", ReplyToCallerTests },
 	{ "IsrDelegate", IsrDelegateTests },
