@@ -95,15 +95,23 @@ public:
     /// @param addr IPv4 address string (nullptr or "" allowed for SERVER -> INADDR_ANY).
     /// @param port TCP port number (host byte order).
     /// @return 0 on success, -1 on failure (logged).
+    /// @note Replaces the sockets of an earlier `Create()`, closing them under
+    ///       the transport's locks: concurrent calls each replace the last one's
+    ///       sockets, and none is left open.
     int Create(Type type, const char* addr, uint16_t port)
     {
-        Close();
+        // Wakes a Receive() in progress so it releases m_recvMutex
+        m_closing.store(true, std::memory_order_release);
 
         LogNote note;
         int rc = -1;
         {
             const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
             const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            // Closed under the locks, not before them: two Create() calls that
+            // both closed first would each open a socket, and the second would
+            // overwrite (leak) the first's
+            CloseLocked();
             rc = CreateLocked(type, addr, port, note);
         }
         note.Emit();     // a log sink may lock or dispatch: never under m_mutex
@@ -117,30 +125,7 @@ public:
 
         const dmq::LockGuard<dmq::RecursiveMutex> recvLock(m_recvMutex);
         const dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-
-        if (m_clientFd >= 0) {
-            Api::Shutdown(m_clientFd);
-            Api::Close(m_clientFd);
-            m_clientFd = -1;
-        }
-        m_clientDead = false;
-
-        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-            if (m_clients[i] >= 0) {
-                Api::Shutdown(m_clients[i]);
-                Api::Close(m_clients[i]);
-                m_clients[i] = -1;
-            }
-            m_dead[i] = false;
-        }
-
-        if (m_listenFd >= 0) {
-            Api::Close(m_listenFd);
-            m_listenFd = -1;
-        }
-        m_acceptBackoff = false;
-
-        m_closing.store(false, std::memory_order_release);
+        CloseLocked();
     }
 
     /// @brief Set how long Receive() waits for a frame to start (0 = poll once).
@@ -466,10 +451,38 @@ private:
         }
     };
 
+    /// Closes every socket and clears the per-connection state.
+    /// Caller holds m_recvMutex then m_mutex, and has set m_closing.
+    void CloseLocked()
+    {
+        if (m_clientFd >= 0) {
+            Api::Shutdown(m_clientFd);
+            Api::Close(m_clientFd);
+            m_clientFd = -1;
+        }
+        m_clientDead = false;
+
+        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+            if (m_clients[i] >= 0) {
+                Api::Shutdown(m_clients[i]);
+                Api::Close(m_clients[i]);
+                m_clients[i] = -1;
+            }
+            m_dead[i] = false;
+        }
+
+        if (m_listenFd >= 0) {
+            Api::Close(m_listenFd);
+            m_listenFd = -1;
+        }
+        m_acceptBackoff = false;
+
+        m_closing.store(false, std::memory_order_release);
+    }
+
+    /// Caller holds m_recvMutex then m_mutex, after CloseLocked().
     int CreateLocked(Type type, const char* addr, uint16_t port, LogNote& note)
     {
-        m_closing.store(false, std::memory_order_release);
-
         if ((addr == nullptr || addr[0] == '\0') && type != Type::SERVER) {
             note.Set(3, "CLIENT needs a server address");
             return -1;
@@ -500,7 +513,6 @@ private:
             m_type = type;
             m_listenFd = fd;
             m_roundRobin = 0;
-            m_acceptBackoff = false;
             m_pollErrLatched = false;
             m_listenErrLatched = false;
             note.Set(1, "server listening on %u", static_cast<unsigned>(port));
@@ -532,7 +544,6 @@ private:
             const char* keepaliveRefused = Api::SetKeepalive(fd);
             m_type = type;
             m_clientFd = fd;
-            m_clientDead = false;
             m_pollErrLatched = false;
             if (keepaliveRefused)
                 note.Set(2, "client connected to %s:%u; %s refused (%d): dead peer undetected",

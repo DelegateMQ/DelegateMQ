@@ -58,6 +58,15 @@ public:
         m_pollCalls = 0;
     }
 
+    /// Sockets created and not closed yet (a leaked descriptor shows here)
+    int GetOpenCount() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        int n = 0;
+        for (const auto& kv : m_sockets)
+            n += kv.second->open ? 1 : 0;
+        return n;
+    }
+
     /// Poll() calls since Reset() (a receive loop that spins shows here)
     int GetPollCalls() {
         std::lock_guard<std::mutex> lock(m_mtx);

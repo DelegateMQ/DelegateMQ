@@ -775,6 +775,137 @@ void TestReportsKeptWhenSlotsReaped()
     server.Close();
 }
 
+// Issue #51: Create() closed the old sockets before taking its locks, so two
+// Create() calls on different threads could both close nothing and then each
+// open a socket; the second overwrote (leaked) the first's.
+// Each Create() logs an INF line, and the tests below make thousands of them:
+// drops INF lines while alive and forwards the rest to the previous handler,
+// restored after (also if the test throws, so a later pass never saves this
+// filter as its "previous" handler).
+class DropInfLogs
+{
+public:
+    DropInfLogs() { s_prev = dmq::GetLogHandler(); dmq::SetLogHandler(&Filter); }
+    ~DropInfLogs() { dmq::SetLogHandler(s_prev.load()); }
+    DropInfLogs(const DropInfLogs&) = delete;
+    DropInfLogs& operator=(const DropInfLogs&) = delete;
+
+private:
+    static void Filter(dmq::LogLevel level, const char* tag, const char* msg)
+    {
+        if (level == dmq::LogLevel::INF)
+            return;
+        if (const dmq::LogHandler prev = s_prev.load())
+            prev(level, tag, msg);
+    }
+    static inline std::atomic<dmq::LogHandler> s_prev{ nullptr };
+};
+
+// Issue #51: Create() closed the old sockets before taking its locks, so two
+// Create() calls on different threads could both close nothing and then each
+// open a socket; the second overwrote (leaked) the first's.
+void TestConcurrentCreateNoLeak()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5017) == 0);
+
+    // The window is narrow (between closing and taking the locks): the old code
+    // leaked about once per 800 calls here, so this many make a miss unlikely
+    static constexpr int ITERATIONS = 2000;
+    std::atomic<int> failures{ 0 };
+    auto creator = [&client, &failures]() {
+        for (int i = 0; i < ITERATIONS; ++i) {
+            if (client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5017) != 0)
+                failures.fetch_add(1);
+            std::this_thread::yield();
+        }
+    };
+    {
+        DropInfLogs quiet;
+        std::thread a(creator);
+        std::thread b(creator);
+        a.join();
+        b.join();
+    }
+    DMQ_ASSERT_TRUE(failures.load() == 0);
+
+    // One client socket left open: the last Create()'s
+    client.Close();
+    // Closing the listener closes the connections still queued on it
+    server.Close();
+    DMQ_ASSERT_TRUE(sim.GetOpenCount() == 0);
+}
+
+// The same for a SERVER: each Create() replaces the listener on the same port.
+// Before #51 the second call's bind() could find the port still held by the
+// first call's listener and fail.
+void TestConcurrentServerCreate()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    static constexpr int ITERATIONS = 200;
+    std::atomic<int> failures{ 0 };
+    auto creator = [&server, &failures]() {
+        for (int i = 0; i < ITERATIONS; ++i) {
+            if (server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5018) != 0)
+                failures.fetch_add(1);
+            std::this_thread::yield();
+        }
+    };
+    {
+        DropInfLogs quiet;
+        std::thread a(creator);
+        std::thread b(creator);
+        a.join();
+        b.join();
+    }
+    DMQ_ASSERT_TRUE(failures.load() == 0);
+    DMQ_ASSERT_TRUE(sim.GetOpenCount() == 1);   // the last listener
+    server.Close();
+    DMQ_ASSERT_TRUE(sim.GetOpenCount() == 0);
+}
+
+// Create() on a transport whose Receive() is blocked on another thread wakes
+// it within a poll slice (m_closing), as Close() does, instead of waiting out
+// the receive timeout for m_recvMutex.
+void TestCreateUnblocksReceive()
+{
+    dmq_tcp_sim::Simulator::Instance().Reset();
+
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5019) == 0);
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5019) == 0);
+    client.SetRecvTimeout(2000ms); // long timeout
+
+    std::atomic<bool> returned{ false };
+    std::thread rx([&]() {
+        ByteReader in;
+        DmqHeader h;
+        (void)client.Receive(in, h);   // the result is the closed socket's; only the timing matters
+        returned = true;
+    });
+
+    std::this_thread::sleep_for(25ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5019) == 0);
+    rx.join();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    DMQ_ASSERT_TRUE(returned.load());
+    DMQ_ASSERT_TRUE(elapsed < 500); // woke via poll slice, well below 2000 ms
+
+    client.Close();
+    server.Close();
+}
+
 } // namespace
 
 void McuTcpLwipTests()
@@ -794,4 +925,7 @@ void McuTcpLwipTests()
     TestListenErrorKeepsClients();
     TestDeadSlotsFreedBeforeAccept();
     TestReportsKeptWhenSlotsReaped();
+    TestConcurrentCreateNoLeak();
+    TestConcurrentServerCreate();
+    TestCreateUnblocksReceive();
 }
