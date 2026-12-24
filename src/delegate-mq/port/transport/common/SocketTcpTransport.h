@@ -483,8 +483,6 @@ private:
     /// Caller holds m_recvMutex then m_mutex, after CloseLocked().
     int CreateLocked(Type type, const char* addr, uint16_t port, LogNote& note)
     {
-        m_closing.store(false, std::memory_order_release);
-
         if ((addr == nullptr || addr[0] == '\0') && type != Type::SERVER) {
             note.Set(3, "CLIENT needs a server address");
             return -1;
@@ -515,7 +513,6 @@ private:
             m_type = type;
             m_listenFd = fd;
             m_roundRobin = 0;
-            m_acceptBackoff = false;
             m_pollErrLatched = false;
             m_listenErrLatched = false;
             note.Set(1, "server listening on %u", static_cast<unsigned>(port));
@@ -547,7 +544,6 @@ private:
             const char* keepaliveRefused = Api::SetKeepalive(fd);
             m_type = type;
             m_clientFd = fd;
-            m_clientDead = false;
             m_pollErrLatched = false;
             if (keepaliveRefused)
                 note.Set(2, "client connected to %s:%u; %s refused (%d): dead peer undetected",
