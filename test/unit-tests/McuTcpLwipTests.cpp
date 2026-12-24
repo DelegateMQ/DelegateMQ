@@ -775,6 +775,56 @@ void TestReportsKeptWhenSlotsReaped()
     server.Close();
 }
 
+// Issue #51: Create() closed the old sockets before taking its locks, so two
+// Create() calls on different threads could both close nothing and then each
+// open a socket; the second overwrote (leaked) the first's.
+// Each Create() logs an INF line; this test makes thousands of them, so it
+// drops INF lines while it runs and forwards the rest
+std::atomic<dmq::LogHandler> s_createLogSaved{ nullptr };
+void CreateLogFilter(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    if (level == dmq::LogLevel::INF)
+        return;
+    if (const dmq::LogHandler saved = s_createLogSaved.load())
+        saved(level, tag, msg);
+}
+
+void TestConcurrentCreateNoLeak()
+{
+    auto& sim = dmq_tcp_sim::Simulator::Instance();
+    sim.Reset();
+
+    auto serverHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ArmLwipTcpTransport>(); ArmLwipTcpTransport& client = *clientHeap;
+    DMQ_ASSERT_TRUE(server.Create(ArmLwipTcpTransport::Type::SERVER, "127.0.0.1", 5017) == 0);
+
+    // The window is narrow (between closing and taking the locks): the old code
+    // leaked about once per 800 calls here, so this many make a miss unlikely
+    static constexpr int ITERATIONS = 2000;
+    std::atomic<int> failures{ 0 };
+    auto creator = [&client, &failures]() {
+        for (int i = 0; i < ITERATIONS; ++i) {
+            if (client.Create(ArmLwipTcpTransport::Type::CLIENT, "127.0.0.1", 5017) != 0)
+                failures.fetch_add(1);
+            std::this_thread::yield();
+        }
+    };
+    s_createLogSaved = dmq::GetLogHandler();
+    dmq::SetLogHandler(&CreateLogFilter);
+    std::thread a(creator);
+    std::thread b(creator);
+    a.join();
+    b.join();
+    dmq::SetLogHandler(s_createLogSaved.load());
+    DMQ_ASSERT_TRUE(failures.load() == 0);
+
+    // One client socket left open: the last Create()'s
+    client.Close();
+    // Closing the listener closes the connections still queued on it
+    server.Close();
+    DMQ_ASSERT_TRUE(sim.GetOpenCount() == 0);
+}
+
 } // namespace
 
 void McuTcpLwipTests()
@@ -794,4 +844,5 @@ void McuTcpLwipTests()
     TestListenErrorKeepsClients();
     TestDeadSlotsFreedBeforeAccept();
     TestReportsKeptWhenSlotsReaped();
+    TestConcurrentCreateNoLeak();
 }
