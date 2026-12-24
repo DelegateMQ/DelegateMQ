@@ -368,11 +368,17 @@ void Timer::ProcessTimers()
             dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(fellBehindCount));
         }
         if (remaining > 0) {
-            // Rate-limited like the fell-behind log; the error report is not
+            // Rate-limited like the fell-behind log, with its count updated the
+            // same way (under the process lock); the error report is not
             static uint32_t s_batchCap = 0;
-            if (++s_batchCap == 1 || s_batchCap % 100 == 0)
+            uint32_t batchCapCount = 0;
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                batchCapCount = ++s_batchCap;
+            }
+            if (batchCapCount == 1 || batchCapCount % 100 == 0)
                 DMQ_LOG_WRN("Timer", "batch cap reached, %lu due timers remain: continuing (%lu times)",
-                            static_cast<unsigned long>(remaining), static_cast<unsigned long>(s_batchCap));
+                            static_cast<unsigned long>(remaining), static_cast<unsigned long>(batchCapCount));
             dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::BATCH_CAP), static_cast<int>(remaining));
         }
 

@@ -613,6 +613,39 @@ static void Timer_ProcessTimers_ReturnsUnderOverload()
     std::cout << "Timer_ProcessTimers_ReturnsUnderOverload() complete!" << std::endl;
 }
 
+static void Timer_ProcessTimers_ConcurrentCallers()
+{
+    // Two threads (plus the runner's own timer thread) call ProcessTimers() while
+    // more periodic timers than one batch holds are due on every pass, with
+    // periods far shorter than a pass. Both rate-limited warnings (fell behind,
+    // batch cap) are then counted from several threads at once: the counters must
+    // be updated under the process lock (issue #50, PR #52). The sanitizer build
+    // reports a race here otherwise.
+    const size_t timerCount = dmq::MAX_TIMER_EXPIRED * 2;
+    auto fired = std::make_shared<std::atomic<int>>(0);
+    std::vector<std::unique_ptr<Timer>> timers;
+    std::vector<dmq::ScopedConnection> conns;
+    for (size_t i = 0; i < timerCount; ++i) {
+        auto timer = std::make_unique<Timer>();
+        conns.push_back(timer->OnExpired.Connect(dmq::MakeDelegate([fired]() { fired->fetch_add(1); })));
+        timer->Start(std::chrono::microseconds(1));
+        timers.push_back(std::move(timer));
+    }
+
+    std::atomic<bool> stop{ false };
+    auto caller = [&stop]() { while (!stop.load()) Timer::ProcessTimers(); };
+    std::thread a(caller);
+    std::thread b(caller);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    stop = true;
+    a.join();
+    b.join();
+    for (auto& t : timers)
+        t->Stop();
+    DMQ_ASSERT_TRUE(fired->load() > 0);
+    std::cout << "Timer_ProcessTimers_ConcurrentCallers() complete!" << std::endl;
+}
+
 static void Timer_DestroyedDuringProcessTimers()
 {
     // ProcessTimers() finds expired timers under its critical section but copies
@@ -961,6 +994,7 @@ void TimerDelegateTests()
     TimerDelegate_WithTimer_DispatchesToThread();
     Timer_ProcessTimers_DrainsMultiplePasses();
     Timer_ProcessTimers_ReturnsUnderOverload();
+    Timer_ProcessTimers_ConcurrentCallers();
     Timer_DestroyedDuringProcessTimers();
     Timer_CallbackWaitsForOtherThreadToDestroyTimer();
     Timer_DestroyWaitsForRunningCallback();
