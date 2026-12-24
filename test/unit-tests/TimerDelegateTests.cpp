@@ -8,6 +8,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <functional>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -613,6 +614,87 @@ static void Timer_ProcessTimers_ReturnsUnderOverload()
     std::cout << "Timer_ProcessTimers_ReturnsUnderOverload() complete!" << std::endl;
 }
 
+namespace {
+// Timer_ProcessTimers_ConcurrentCallers counts the timer warnings itself while it
+// runs, so the runner's handler doesn't print one line per batch-capped pass.
+std::atomic<int> s_ccFellBehind{ 0 };
+std::atomic<int> s_ccBatchCap{ 0 };
+std::atomic<dmq::ErrorHandler> s_ccSaved{ nullptr };
+
+void ConcurrentCallersErrorHandler(const dmq::ErrorEvent& e)
+{
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND)) {
+        s_ccFellBehind.fetch_add(1);
+        return;
+    }
+    if (e.source == dmq::ErrorSource::TIMER &&
+        e.code == static_cast<int>(dmq::TimerError::BATCH_CAP)) {
+        s_ccBatchCap.fetch_add(1);
+        return;
+    }
+    if (const dmq::ErrorHandler saved = s_ccSaved.load())
+        saved(e);
+}
+} // namespace
+
+static void Timer_ProcessTimers_ConcurrentCallers()
+{
+    // Two threads (plus the runner's own timer thread) call ProcessTimers() while
+    // far more periodic timers than one batch holds are due on every pass, with
+    // periods far shorter than a pass. Both rate-limited warnings (fell behind,
+    // batch cap) are then counted from several threads at once: the counters must
+    // be updated under the process lock (issue #50, PR #52). The sanitizer build
+    // reports a race here otherwise.
+    // Four batches, as in Timer_ProcessTimers_ReturnsUnderOverload(): a pass skips
+    // the timers another thread's pass is running, and must still hit the cap.
+    const size_t timerCount = dmq::MAX_TIMER_EXPIRED * 4;
+    s_ccFellBehind = 0;
+    s_ccBatchCap = 0;
+    s_ccSaved = dmq::GetErrorHandler();
+    dmq::SetErrorHandler(&ConcurrentCallersErrorHandler);
+    {
+        auto fired = std::make_shared<std::atomic<int>>(0);
+        std::vector<std::unique_ptr<Timer>> timers;
+        std::vector<dmq::ScopedConnection> conns;
+        for (size_t i = 0; i < timerCount; ++i) {
+            auto timer = std::make_unique<Timer>();
+            conns.push_back(timer->OnExpired.Connect(dmq::MakeDelegate([fired]() { fired->fetch_add(1); })));
+            timer->Start(std::chrono::microseconds(1));
+            timers.push_back(std::move(timer));
+        }
+
+        std::atomic<bool> stop{ false };
+        std::atomic<int> passesA{ 0 };
+        std::atomic<int> passesB{ 0 };
+        auto caller = [&stop](std::atomic<int>& passes) {
+            do {
+                Timer::ProcessTimers();
+                passes.fetch_add(1);
+            } while (!stop.load());
+        };
+        std::thread a(caller, std::ref(passesA));
+        std::thread b(caller, std::ref(passesB));
+        // Both threads in the loop before the timed part starts (a loaded CI
+        // machine can start one late)
+        const auto started = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((passesA.load() == 0 || passesB.load() == 0) && std::chrono::steady_clock::now() < started)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        stop = true;
+        a.join();
+        b.join();
+        for (auto& t : timers)
+            t->Stop();
+        DMQ_ASSERT_TRUE(passesA.load() > 0 && passesB.load() > 0);
+        DMQ_ASSERT_TRUE(fired->load() > 0);
+    }   // ~Timer() waits for any pass of the runner's thread still running these
+    dmq::SetErrorHandler(s_ccSaved.load());
+    DMQ_ASSERT_TRUE(s_ccFellBehind.load() > 0);
+    DMQ_ASSERT_TRUE(s_ccBatchCap.load() > 0);
+    std::cout << "Timer_ProcessTimers_ConcurrentCallers() complete!" << std::endl;
+}
+
 static void Timer_DestroyedDuringProcessTimers()
 {
     // ProcessTimers() finds expired timers under its critical section but copies
@@ -961,6 +1043,7 @@ void TimerDelegateTests()
     TimerDelegate_WithTimer_DispatchesToThread();
     Timer_ProcessTimers_DrainsMultiplePasses();
     Timer_ProcessTimers_ReturnsUnderOverload();
+    Timer_ProcessTimers_ConcurrentCallers();
     Timer_DestroyedDuringProcessTimers();
     Timer_CallbackWaitsForOtherThreadToDestroyTimer();
     Timer_DestroyWaitsForRunningCallback();

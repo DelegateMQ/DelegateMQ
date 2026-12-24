@@ -353,20 +353,32 @@ void Timer::ProcessTimers()
         slotGuard.active = false;   // every entry was cleared above
 
         if (fellBehind) {
-            // Rate-limited log: the first time, then every 100th. A plain counter
-            // (one driver calls ProcessTimers(); a lost count is harmless).
+            // Rate-limited log: the first time, then every 100th. The count is
+            // shared by every ProcessTimers() caller, so it is updated under the
+            // process lock; the log and the report use a local copy, outside it.
             static uint32_t s_fellBehind = 0;
-            if (++s_fellBehind == 1 || s_fellBehind % 100 == 0)
+            uint32_t fellBehindCount = 0;
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                fellBehindCount = ++s_fellBehind;
+            }
+            if (fellBehindCount == 1 || fellBehindCount % 100 == 0)
                 DMQ_LOG_WRN("Timer", "processing falling behind: periodic timers missed whole periods (%lu times)",
-                            static_cast<unsigned long>(s_fellBehind));
-            dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(s_fellBehind));
+                            static_cast<unsigned long>(fellBehindCount));
+            dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::FELL_BEHIND), static_cast<int>(fellBehindCount));
         }
         if (remaining > 0) {
-            // Rate-limited like the fell-behind log; the error report is not
+            // Rate-limited like the fell-behind log, with its count updated the
+            // same way (under the process lock); the error report is not
             static uint32_t s_batchCap = 0;
-            if (++s_batchCap == 1 || s_batchCap % 100 == 0)
+            uint32_t batchCapCount = 0;
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> processLock(GetProcessLock());
+                batchCapCount = ++s_batchCap;
+            }
+            if (batchCapCount == 1 || batchCapCount % 100 == 0)
                 DMQ_LOG_WRN("Timer", "batch cap reached, %lu due timers remain: continuing (%lu times)",
-                            static_cast<unsigned long>(remaining), static_cast<unsigned long>(s_batchCap));
+                            static_cast<unsigned long>(remaining), static_cast<unsigned long>(batchCapCount));
             dmq::ReportError(dmq::ErrorSource::TIMER, static_cast<int>(dmq::TimerError::BATCH_CAP), static_cast<int>(remaining));
         }
 
