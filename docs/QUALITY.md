@@ -21,7 +21,7 @@ The rules are the same for people and coding agents: agents load them automatica
 
 | Check | What it catches | Runs |
 | :--- | :--- | :--- |
-| `scripts/check_rules.py` | iostreams or heap containers in MCU code, atomic read-modify-write, `throw` instead of `BAD_ALLOC()`, raw platform logging, include paths, the self-guarding `.cpp` layout | CI on every push to `master` and every pull request; after each file edit by a coding agent |
+| `scripts/check_rules.py` | iostreams or heap containers in MCU code, atomic read-modify-write, `throw` instead of `BAD_ALLOC()`, raw platform logging, include paths, the self-guarding `.cpp` layout | CI on every push and pull request to `develop` or `master`; after each file edit by a coding agent |
 | `scripts/check_objects.sh` | The same bans in compiled embedded objects, where a template or indirect include can't hide them: `__atomic_*`, `__cxa_guard_*`, iostream symbols, `__cxa_throw`, a non-atomic `std::shared_ptr` | CI, on the FreeRTOS, ThreadX and CMSIS-RTOS2 cross-compiles |
 | Compile-time guards | Toolchain setups that would silently corrupt memory, such as a single-threaded `libstdc++` under an RTOS | Every build (`#error` in `DelegateOpt.h`) |
 
@@ -29,7 +29,7 @@ An exception to a rule is a `// dmq-allow: <rule> (reason)` comment on the line,
 
 ## 3. Tests
 
-- **CI on every push to `master` and every pull request:** unit tests on Windows (MSVC), Linux (GCC, Clang) and with sanitizers (ASan, TSan, UBSan), stress tests, embedded cross-compiles, PlatformIO and Qt builds.
+- **CI on every push and pull request to `develop` or `master`** (a pull request merges only when it passes): unit tests on Windows (MSVC), Linux (GCC, Clang) and with sanitizers (ASan, TSan, UBSan), stress tests, embedded cross-compiles, PlatformIO and Qt builds.
 - **Full suite** (`build_all.py --full`, run before a release with library changes): every sample, no-RTTI, C++20 and allocator builds, unit tests on big-endian s390x and 32-bit Arm under QEMU, and Cortex-M0, M3, M4, M33 and RISC-V targets under QEMU with hardware timer interrupts.
 - **Portable tests** ([`test/portable`](../test/portable/PortableTests.h)): one set of tests written only against the library's portable APIs, run by every OS port sample: cross-thread dispatch, queue full policies, timers, start gates, priorities, stacks, clocks and semaphores.
 - **Hardware:** STM32F4 Discovery, a dual-core NUCLEO-H755ZI-Q and a dual-core ESP32-S3, including stress tests with interrupts on both cores.
@@ -42,8 +42,12 @@ Changes are also reviewed by two coding agents from different vendors, Claude (A
 
 - **One checklist.** Both review against the same [reviewer checklist](../.claude/agents/dmq-reviewer.md): the library rules first, then ordinary bugs such as races, object lifetime, lock order and byte-level serialization.
 - **Read-only, enforced.** The reviewer reads a frozen snapshot of the change and can run only read-only commands. Hooks and settings enforce this, not instructions, and CI tests the guard.
-- **Harder review for riskier code.** A change to an OS port, the allocators, timers, ISR helpers or the configuration headers gets the stronger model.
+- **Harder review for riskier code.** A change to an OS port, the allocators, timers, ISR helpers or the configuration headers gets the stronger model, and the cross-check by the other vendor's agent before it merges.
+- **One report.** When both agents review the same change, their findings come back as one table: duplicates merged, each finding marked with who raised it.
 - **Findings are checked, not applied.** Each finding is checked against the code, marked valid, invalid or a decision, and API or design decisions go to the maintainer.
+- **No silent gaps when a quota runs out.** Before asking Gemini, the review checks its remaining quota (`agy usage --json`, through `scripts/review_quota.py`). When it's low, or either agent fails on a usage limit, the calling agent's own reviewer does the review instead, and the report's first line says so and when the quota resets, so the cross-check can be asked for again. To check by hand: `agy usage` in a terminal, `/usage` in an interactive Claude Code session.
+
+A coding agent working in this repository also can't destroy work by accident: a hook checks each shell command it runs and blocks force pushes, `reset --hard`, skipping git hooks (`--no-verify`), commits on `develop` or `master`, and destructive GitHub commands (making the repository public, deleting things, merging past the branch rules). CI tests that hook too.
 
 This review adds to the tests; it replaces none of them. The process is in the [`dmq-review`](../.claude/skills/dmq-review/SKILL.md) skill.
 

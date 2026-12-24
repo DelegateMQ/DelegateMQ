@@ -8,6 +8,9 @@
 #include <vector>
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <memory>
+#include <optional>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -816,10 +819,7 @@ static void DelegateFunctionAsyncWaitTests()
     auto delS2 = MakeDelegate(LambdaNoCapture2, workerThread, WAIT_INFINITE);
     //DMQ_ASSERT_TRUE(!(delS1 == delS2));  // std::function can't distriguish difference
 
-    std::set<Del> setDel;
-    setDel.insert(delS1);
-    setDel.insert(delS2);
-    DMQ_ASSERT_TRUE(setDel.size() == 1);
+    // DelegateFunction has no operator< (it can't order callables), so no std::set
 
     delS1.Clear();
     DMQ_ASSERT_TRUE(delS1.Empty());
@@ -1092,9 +1092,99 @@ static void AsyncWaitTimeoutWhileRunningTests()
     DMQ_ASSERT_TRUE(r.has_value() && r.value() == 42);
 }
 
+// dmq::util::AsyncInvoke(): issue #35 (D3, G6)
+namespace AsyncInvokeHelper
+{
+    int Twice(int v) { return v * 2; }
+    void SetOut(int& out) { out = 42; }
+    void Nothing() {}
+    int Slow() { std::this_thread::sleep_for(std::chrono::milliseconds(200)); return 1; }
+
+    struct Counter {
+        int count = 0;
+        int Add(int n) { count += n; return count; }
+        void Reset() { count = 0; }
+    };
+}
+
+static void AsyncInvokeHelperTests()
+{
+    using namespace AsyncInvokeHelper;
+    using dmq::util::AsyncInvoke;
+    const auto timeout = std::chrono::seconds(5);
+
+    // A value: std::optional holding it
+    auto twice = AsyncInvoke(&Twice, workerThread, timeout, 21);
+    static_assert(std::is_same_v<decltype(twice), std::optional<int>>);
+    DMQ_ASSERT_TRUE(twice.has_value() && *twice == 42);
+
+    // void: true when it ran
+    auto ran = AsyncInvoke(&Nothing, workerThread, timeout);
+    static_assert(std::is_same_v<decltype(ran), bool>);
+    DMQ_ASSERT_TRUE(ran);
+
+    // Out-parameters reach the caller's variable: a function, a fixed-signature lambda
+    int out = 0;
+    DMQ_ASSERT_TRUE(AsyncInvoke(&SetOut, workerThread, timeout, out));
+    DMQ_ASSERT_TRUE(out == 42);
+    int out2 = 0;
+    auto setLambda = [](int& o) { o = 7; };
+    DMQ_ASSERT_TRUE(AsyncInvoke(setLambda, workerThread, timeout, out2));
+    DMQ_ASSERT_TRUE(out2 == 7);
+
+    // A generic lambda still works (with copies)
+    auto generic = [](auto v) { return v + 1; };
+    auto g = AsyncInvoke(generic, workerThread, timeout, 1);
+    DMQ_ASSERT_TRUE(g.has_value() && *g == 2);
+
+    // Members, raw and shared pointer
+    Counter counter;
+    auto added = AsyncInvoke(&counter, &Counter::Add, workerThread, timeout, 3);
+    DMQ_ASSERT_TRUE(added.has_value() && *added == 3);
+    auto spCounter = std::make_shared<Counter>();
+    DMQ_ASSERT_TRUE(AsyncInvoke(spCounter, &Counter::Add, workerThread, timeout, 5).value_or(0) == 5);
+    DMQ_ASSERT_TRUE(AsyncInvoke(spCounter, &Counter::Reset, workerThread, timeout));
+    DMQ_ASSERT_TRUE(spCounter->count == 0);
+
+    // A timeout before the call starts (the worker is busy): empty, not a
+    // default value, and the call is abandoned (a call already running is
+    // waited for, see AsyncWaitTimeoutWhileRunningTests)
+    MakeDelegate(&Slow, workerThread).AsyncInvoke();                  // occupies the worker 200 ms
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto late = AsyncInvoke(&Twice, workerThread, std::chrono::milliseconds(10), 1);
+    DMQ_ASSERT_TRUE(!late.has_value());
+    DMQ_ASSERT_TRUE(!AsyncInvoke(&Nothing, workerThread, std::chrono::milliseconds(10)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));   // let Slow() finish
+
+    // A thread that isn't running: empty / false
+    Thread stopped("AsyncInvokeStopped");
+    DMQ_ASSERT_TRUE(!AsyncInvoke(&Twice, stopped, timeout, 1).has_value());
+    DMQ_ASSERT_TRUE(!AsyncInvoke(&Nothing, stopped, timeout));
+
+    // Null targets: not run, on any thread
+    int (*nullFunc)(int) = nullptr;
+    DMQ_ASSERT_TRUE(!AsyncInvoke(nullFunc, workerThread, timeout, 1).has_value());
+    Counter* nullCounter = nullptr;
+    DMQ_ASSERT_TRUE(!AsyncInvoke(nullCounter, &Counter::Add, workerThread, timeout, 1).has_value());
+    std::shared_ptr<Counter> emptySp;
+    DMQ_ASSERT_TRUE(!AsyncInvoke(emptySp, &Counter::Reset, workerThread, timeout));
+    std::function<int(int)> emptyFunc;
+    DMQ_ASSERT_TRUE(!AsyncInvoke(emptyFunc, workerThread, timeout, 1).has_value());
+
+    // Called on the target thread: runs directly (no self-deadlock), null still guarded
+    auto nested = AsyncInvoke([&]() -> int {
+        auto inner = AsyncInvoke(&Twice, workerThread, timeout, 4);
+        auto innerNull = AsyncInvoke(nullCounter, &Counter::Add, workerThread, timeout, 1);
+        return (inner.value_or(0) == 8 && !innerNull.has_value()) ? 1 : 0;
+    }, workerThread, timeout);
+    DMQ_ASSERT_TRUE(nested.value_or(0) == 1);
+}
+
 void DelegateAsyncWaitTests()
 {
     workerThread.CreateThread();
+
+    AsyncInvokeHelperTests();
 
     DelegateFreeAsyncWaitTests();
     DelegateMemberAsyncWaitTests();

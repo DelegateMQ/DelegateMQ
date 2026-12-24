@@ -910,6 +910,60 @@ int LinkNodeTestMain() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 10. EXTERNAL_POLL: Stop() waits for a Poll() still in progress on
+    //     another thread (held in a subscriber it runs), so the node and its
+    //     transport may be destroyed once Stop() returns.
+    // ------------------------------------------------------------------
+    {
+        DataBus::ResetForTesting();
+
+        TestShm::ControlBlock block;
+        LinkNode<TestShm> linkA;
+        LinkNode<TestShm> linkB;
+        DMQ_ASSERT_TRUE(linkA.GetTransport().Create(block, TestShm::Side::A) == 0);
+        DMQ_ASSERT_TRUE(linkB.GetTransport().Create(block, TestShm::Side::B) == 0);
+        linkA.Send<int>("ln/pollstop", 1111, serializer, Reliability::UNRELIABLE);
+        linkB.Receive<int>("ln/pollstop/rx", 1111, serializer);
+        DMQ_ASSERT_TRUE(linkA.Start("PeerB", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+        DMQ_ASSERT_TRUE(linkB.Start("PeerA", LinkNode<TestShm>::RecvMode::EXTERNAL_POLL));
+
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool released = false;
+        std::atomic<bool> inHandler{false};
+        auto c = DataBus::Subscribe<int>("ln/pollstop/rx", [&](int) {
+            inHandler = true;
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait(lock, [&] { return released; });
+        });
+
+        DataBus::Publish<int>("ln/pollstop", 1);
+        std::atomic<bool> pollDone{false};
+        std::thread poller([&] {
+            while (!inHandler.load() && linkB.Poll() >= 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            pollDone = true;
+        });
+        DMQ_ASSERT_TRUE(WaitFor([&] { return inHandler.load(); }, std::chrono::milliseconds(2000)));
+
+        std::atomic<bool> stopDone{false};
+        std::thread stopper([&] { linkB.Stop(); stopDone = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        DMQ_ASSERT_TRUE(!stopDone);              // the Poll() is still in its subscriber
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            released = true;
+        }
+        gateCv.notify_all();
+        // Bounded: a regression fails here instead of hanging in join()
+        DMQ_ASSERT_TRUE(WaitFor([&] { return pollDone.load() && stopDone.load(); }, std::chrono::milliseconds(3000)));
+        poller.join();
+        stopper.join();
+        DMQ_ASSERT_TRUE(linkB.Poll() == -1);     // stopped
+        linkA.Stop();
+    }
+
     TestLinkHeartbeat();
     TestLinkReconnect();
     TestLinkBlockingMode();

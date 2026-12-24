@@ -40,7 +40,7 @@ The repository's `CLAUDE.md` holds rules for changing the library itself (no `st
 
 ## 4. Debugging a running system
 
-If the `delegatemq` MCP server is connected (its tools: `get_status`, `diagnose`, `thread_table`, ...), look at the live system before reasoning from the code: `get_status` (is data arriving?), then `diagnose`, then `thread_table`, `list_nodes`, `recent_logs` or `sample_traffic` for the detail. It sees only what the application reports through `SpyBridge`/`SpyReporter` and `NodeBridge`/`NodeReporter`; setup and options are in `tools/mcp/README.md`. Without it, the same data is in the `dmq-spy`, `dmq-monitor` and `dmq-thread` consoles (`tools/TOOLS.md`).
+If the `delegatemq` MCP server is connected (its tools: `get_status`, `diagnose`, `thread_table`, ...), look at the live system before reasoning from the code: `get_status` (is data arriving?), then `diagnose`, then `thread_table`, `list_nodes`, `recent_logs` or `sample_traffic` for the detail. It sees only what the application reports through `SpyBridge`/`SpyReporter` and `NodeBridge`/`NodeReporter`; to connect it, `claude mcp add delegatemq -- uvx dmq-mcp` (PyPI package `dmq-mcp`); setup and options are in `tools/mcp/README.md`. Without it, the same data is in the `dmq-spy`, `dmq-monitor` and `dmq-thread` consoles (`tools/TOOLS.md`).
 
 If `send_command` is offered, you can drive the system to reproduce a problem or check a fix: state the command and why before sending it, start with values inside the normal range, and read the changes it returns. It acts on the real system, which may be hardware.
 

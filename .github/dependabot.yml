@@ -1,9 +1,10 @@
 # Keeps the GitHub Actions used by .github/workflows/ up to date: once a month,
-# one pull request into master with every action that has a new version.
+# one pull request into develop with every action that has a new version.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "monthly"
     groups:

@@ -147,22 +147,7 @@ public:
     /// uninitialized or built with another layout.
     int Create(ControlBlock& block, Side side, IShmSignal* signal = nullptr)
     {
-        const dmq::LockGuard<dmq::Mutex> recvLock(m_recvMutex);
-        const dmq::LockGuard<dmq::Mutex> sendLock(m_sendMutex);
-        CloseLocked();
-
-        if (side == Side::A)
-            block.Init();
-        else if (!block.IsCompatible())
-            return SHM_ERR_CLOSED;
-
-        m_block = &block;
-        m_side = side;
-        m_signal = signal;
-        m_tx = (side == Side::A) ? &block.aToB : &block.bToA;
-        m_rx = (side == Side::A) ? &block.bToA : &block.aToB;
-        ReadyFlag(side).store(1, std::memory_order_release);
-        return 0;
+        return CreateOwned(block, side, signal, 0u);
     }
 
     /// @brief Close this side. The block and anything still in the rings are
@@ -347,6 +332,35 @@ public:
         // call back into this transport. A failed ACK (full ring) is counted by
         // Send(); the sender's TransportMonitor then times the message out.
         AckReceived(header, monitor, ackTransport, "ShmRingTransport");
+        return 0;
+    }
+
+protected:
+    /// @brief Create() for a platform layer that records who holds side A
+    /// (`ControlBlock::ownerA`, e.g. a process ID). Side A writes `owner`
+    /// before the block is marked initialized, so a side B never finds an
+    /// initialized block with no owner.
+    int CreateOwned(ControlBlock& block, Side side, IShmSignal* signal, uint32_t owner)
+    {
+        const dmq::LockGuard<dmq::Mutex> recvLock(m_recvMutex);
+        const dmq::LockGuard<dmq::Mutex> sendLock(m_sendMutex);
+        CloseLocked();
+
+        // Side A is marked open inside Init(), before the magic: a side B that
+        // attached in between would otherwise find it closed (and on Linux
+        // could unlink the region as the last one out)
+        if (side == Side::A)
+            block.Init(owner, true);
+        else if (!block.IsCompatible())
+            return SHM_ERR_CLOSED;
+
+        m_block = &block;
+        m_side = side;
+        m_signal = signal;
+        m_tx = (side == Side::A) ? &block.aToB : &block.bToA;
+        m_rx = (side == Side::A) ? &block.bToA : &block.aToB;
+        if (side == Side::B)
+            ReadyFlag(side).store(1, std::memory_order_release);
         return 0;
     }
 

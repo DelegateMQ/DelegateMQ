@@ -76,14 +76,14 @@ public:
         auto delegate = detail::UnicastSafeGet(this->m_delegate, m_lock);
 
         if (delegate)
-            return (*static_cast<DelegateType*>(delegate.get()))(args...);
+            return (*static_cast<DelegateType*>(delegate.get()))(std::forward<Args>(args)...);
         return RetType();
     }
 
     /// Invoke the bound target functions.
     /// @param[in] args The arguments used when invoking the target function
     void Broadcast(Args... args) const {
-        operator()(args...);
+        operator()(std::forward<Args>(args)...);
     }
 
     /// Assign a delegate to the container.
@@ -155,8 +155,14 @@ public:
         return BaseType::operator bool();
     }
 
+protected:
+    /// @brief The stored delegate, copied under the lock.
+    std::shared_ptr<DelegateBase> SharedDelegate() const override {
+        return detail::UnicastSafeGet(this->m_delegate, m_lock);
+    }
+
 private:
-    /// Lock to make the class thread-safe. 
+    /// Lock to make the class thread-safe.
     /// Must be recursive to allow the callback to modify this delegate.
     /// Must be mutable to allow locking in const methods.
     mutable RecursiveMutex m_lock;

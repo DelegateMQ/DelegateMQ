@@ -151,6 +151,18 @@ void ResetResults() {
 }
 
 // Test 7: a blocking request from the receive thread itself
+// A handler that makes a blocking request of its own on the same link, from
+// the receive thread it runs on (test 7b)
+ServiceLink* g_nestedLink = nullptr;
+std::atomic<int> g_nestedStatus{-1};
+std::atomic<long long> g_nestedMs{-1};
+RequestResult<int> NestedRequest(const int& v) {
+    const auto start = std::chrono::steady_clock::now();
+    g_nestedStatus = static_cast<int>(g_nestedLink->Request<int, int>(SQUARE_ID, v, 2s).status);
+    g_nestedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    return v * v;
+}
+
 ServiceLink* g_deadlockLink = nullptr;
 RequestStatus RequestFromReceiveThread() {
     return g_deadlockLink->Request<int, int>(SQUARE_ID, 3, 500ms).status;
@@ -241,6 +253,21 @@ int ServiceLinkTestMain() {
         {
             std::lock_guard<std::mutex> lock(g_resultMutex);
             DMQ_ASSERT_TRUE(g_results[0].status == RequestStatus::TIMEOUT);
+        }
+        DMQ_ASSERT_TRUE(client.link->GetPendingCount() == 0);
+
+        // A timeout of zero, or a negative one, times out at the next sweep
+        // with no reply
+        ResetResults();
+        id = client.link->RequestAsync<int, int>(SQUARE_ID, 6, 0ms, MakeDelegate(&OnResult, callbackThread));
+        DMQ_ASSERT_TRUE(id != 0);
+        id = client.link->RequestAsync<int, int>(SQUARE_ID, 6, -10ms, MakeDelegate(&OnResult, callbackThread));
+        DMQ_ASSERT_TRUE(id != 0);
+        DMQ_ASSERT_TRUE(WaitResults(2));
+        {
+            std::lock_guard<std::mutex> lock(g_resultMutex);
+            DMQ_ASSERT_TRUE(g_results[0].status == RequestStatus::TIMEOUT);
+            DMQ_ASSERT_TRUE(g_results[1].status == RequestStatus::TIMEOUT);
         }
         DMQ_ASSERT_TRUE(client.link->GetPendingCount() == 0);
 
@@ -352,6 +379,32 @@ int ServiceLinkTestMain() {
         client.StartPump();
         DMQ_ASSERT_TRUE((client.link->Request<int, int>(SQUARE_ID, 3, 1s)));
         receiveThread.ExitThread();
+    }
+
+    // 7b. The same on a receive thread the library didn't create (a plain
+    //     std::thread driving ProcessIncoming(), no SetReceiveThread()): once
+    //     a request has arrived on it, a blocking request from its handler
+    //     returns WOULD_DEADLOCK at once instead of waiting for a reply only
+    //     that thread could receive
+    {
+        Node a, b;
+        Connect(a, b);
+        Register(a);
+        Register(b);
+        a.link->Serve<int, int>(SQUARE_ID, MakeDelegate(&NestedRequest));
+        b.link->Serve<int, int>(SQUARE_ID, MakeDelegate(&Square));
+        g_nestedLink = a.link.get();
+        g_nestedStatus = -1;
+        g_nestedMs = -1;
+        a.StartPump();
+        b.StartPump();
+        auto r = b.link->Request<int, int>(SQUARE_ID, 4, 2s);   // runs NestedRequest on a's pump
+        DMQ_ASSERT_TRUE(r && *r.value == 16);
+        DMQ_ASSERT_TRUE(g_nestedStatus == static_cast<int>(RequestStatus::WOULD_DEADLOCK));
+        DMQ_ASSERT_TRUE(g_nestedMs >= 0 && g_nestedMs < 500);   // returned at once, not after the 2 s timeout
+        // From another thread a's requests still work
+        DMQ_ASSERT_TRUE((a.link->Request<int, int>(SQUARE_ID, 5, 1s)));
+        g_nestedLink = nullptr;
     }
 
     // 8. Concurrent callers on one link: every reply reaches its own caller

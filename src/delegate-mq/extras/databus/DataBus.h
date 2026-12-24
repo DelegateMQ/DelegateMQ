@@ -493,7 +493,7 @@ private:
                 // topics adds no entries
                 shouldFire = true;
             } else {
-                static_assert(static_cast<int>(dmq::DelegateError::ERR_MESSAGE_TOO_LARGE) < 16,
+                static_assert(static_cast<int>(dmq::DelegateError::ERR_NO_TARGET) < 16,
                               "error latch bits are a uint16_t");
                 uint16_t bit = uint16_t(1u << static_cast<int>(error));
                 auto& bits = m_reportedErrors[topic];

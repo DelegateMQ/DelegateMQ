@@ -1,25 +1,32 @@
 #ifndef DMQ_RETRY_MONITOR_H
 #define DMQ_RETRY_MONITOR_H
 
+/// @file RetryMonitor.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2025.
+///
+/// @brief Automatic retransmission manager for DelegateMQ remote calls.
+
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/DelegateRemote.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "TransportMonitor.h"
+#include <atomic>
 #include <cstdint>
 
 namespace dmq::util {
 
-/// @file RetryMonitor.h
 /// @brief Automatic retransmission manager for DelegateMQ remote calls.
-/// 
+///
 /// @details
 /// The RetryMonitor acts as a reliability decorator for any ITransport implementation.
 /// It bridges the gap between detection (TransportMonitor) and recovery (Physical Transport).
 ///
 /// ### Core Responsibilities
-/// 1. **Data Persistence**: Stores the fully serialized binary payload of every outgoing 
-///    remote delegate call, indexed by its unique Sequence Number.
+/// 1. **Data Persistence**: Stores the fully serialized binary payload of every outgoing
+///    remote delegate call, indexed by its Sequence Number (alone, as TransportMonitor:
+///    an ACK carries no remote ID).
 /// 2. **Timeout Handling**: Subscribes to the `TransportMonitor::OnSendStatus` signal.
 /// 3. **Automatic Recovery**: If a TIMEOUT status is received, it decrements the retry 
 ///    counter and re-submits the exact binary packet to the transport.
@@ -36,7 +43,13 @@ namespace dmq::util {
 /// routes its high-level `Send()` back into this monitor, the transport MUST implement 
 /// a reentrancy guard to prevent infinite recursion.
 ///
-/// @see https://github.com/DelegateMQ/DelegateMQ
+/// ### Send failures
+/// A failed first send (TransportMonitor::Add() or ITransport::Send()) abandons the
+/// message at once: SendWithRetry() returns -1 and OnDeliveryFailed fires. A failed
+/// retry send does the same by default. With SetRetryOnSendFailure(true) (LinkNode
+/// sets it when reconnecting is on) a failed retry send uses up its attempt and the
+/// message waits for the next timeout, so a short outage (a TCP reconnect, a full
+/// buffer) doesn't lose it while retries remain.
 class RetryMonitor 
 {
     XALLOCATOR
@@ -53,10 +66,10 @@ public:
         bool isSent = false;        ///< Flag to prevent TOCTOU races
     };
 
-    /// Signal emitted when a message is permanently abandoned: either a synchronous
-    /// send attempt failed immediately (TransportMonitor::Add() or ITransport::Send()
-    /// itself failed, before any retry could be attempted) or the message exhausted
-    /// its retry budget without being ACKed. A send rejected because its sequence
+    /// Signal emitted when a message is permanently abandoned: a send attempt
+    /// failed (TransportMonitor::Add() or ITransport::Send(); a failed retry send
+    /// only without SetRetryOnSendFailure()) or the message exhausted its retry
+    /// budget without being ACKed. Once per message. A send rejected because its sequence
     /// number is still in use by an earlier in-flight message is reported only by
     /// SendWithRetry()'s -1 return. Subscribers receive: (remoteId, seqNum);
     /// no further retries or status callbacks will occur for this seqNum.
@@ -69,8 +82,8 @@ public:
     /// @param transport The underlying transport to use for re-sending.
     /// @param monitor The monitor that detects the timeouts.
     /// @param maxRetries Number of retries before giving up.
-    ///        Default is dmq::RETRY_MONITOR_MAX_RETRIES (DMQ_RETRY_MONITOR_MAX_RETRIES
-    ///        in delegatemqconfig.h).
+    ///        Default is dmq::RETRY_MONITOR_MAX_RETRIES (DMQ_RETRY_MONITOR_MAX_RETRIES,
+    ///        DelegateMQConfig_Default.h).
     RetryMonitor(dmq::transport::ITransport& transport, TransportMonitor& monitor,
                  int maxRetries = dmq::RETRY_MONITOR_MAX_RETRIES)
     {
@@ -106,6 +119,12 @@ public:
     /// @brief Resends after the first attempt before a message is abandoned.
     int GetMaxRetries() const { return m_maxRetries; }
 
+    /// @brief Keep a message whose retry send fails, until the next timeout,
+    ///        instead of abandoning it (see the class notes). Off by default.
+    ///        The first send still fails at once.
+    void SetRetryOnSendFailure(bool enable) { m_retryOnSendFailure.store(enable); }
+    bool GetRetryOnSendFailure() const { return m_retryOnSendFailure.load(); }
+
     /// @brief Sends a message and tracks it for potential retries.
     /// @return 0 on success, -1 on immediate transport failure.
     int SendWithRetry(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header)
@@ -113,13 +132,13 @@ public:
         DMQ_ASSERT_TRUE(m_transport != nullptr);
         // Critical Section: Store the packet for retry before sending.
         // If Send() fails we remove the entry immediately so it doesn't leak.
-        uint32_t key = (static_cast<uint32_t>(header.GetId()) << 16) | header.GetSeqNum();
+        const uint16_t key = header.GetSeqNum();
         bool collision = false;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
 
             // The 16-bit sequence number wrapped while an earlier message with the
-            // same key is still awaiting its ACK. Reject the new send and leave the
+            // same number (any remote ID) is still awaiting its ACK. Reject the new send and leave the
             // earlier entry alone: overwriting it would lose its retry data.
             collision = m_retryStore.find(key) != m_retryStore.end();
             if (!collision) {
@@ -142,19 +161,23 @@ public:
         }
 
         // Non-Critical Section: Send via Transport.
-        // We must NOT hold m_lock while calling Send().
-        // Send() calls TransportMonitor::Add(), which takes its own lock.
+        // We must NOT hold m_lock while calling TransportMonitor::Add() or
+        // Send(): they report and log, and Send() may block.
         bool added = true;
         if (m_monitor)
             added = m_monitor->Add(header.GetSeqNum(), header.GetId());
 
         if (!added) {
+            size_t erased = 0;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
-                m_retryStore.erase(key);
+                erased = EraseLocked(key, header.GetId());
             }
-            DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed for seq %u", static_cast<unsigned>(header.GetSeqNum()));
-            ReportDeliveryFailed(header.GetId(), header.GetSeqNum());
+            // erased == 0: Clear() discarded it meanwhile (and reported that)
+            if (erased > 0) {
+                DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed for seq %u", static_cast<unsigned>(header.GetSeqNum()));
+                ReportDeliveryFailed(header.GetId(), header.GetSeqNum());
+            }
             return -1;
         }
 
@@ -167,13 +190,16 @@ public:
         // Report the failure now so it isn't silently lost.
         if (result != 0)
         {
-            if (m_monitor)
-                m_monitor->Cancel(header.GetSeqNum(), header.GetId());
+            // Erase first, then cancel: a re-register in OnStatusChanged() that
+            // races this either runs before the Cancel() (which removes it) or
+            // finds the entry gone and cancels itself
             size_t erased = 0;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
-                erased = m_retryStore.erase(key);
+                erased = EraseLocked(key, header.GetId());
             }
+            if (m_monitor)
+                m_monitor->Cancel(header.GetSeqNum(), header.GetId());
             // erased == 0: OnStatusChanged() already abandoned the entry and
             // reported it (failed re-register while this Send() was running).
             if (erased > 0) {
@@ -186,7 +212,7 @@ public:
             // SUCCESS: Mark the entry as sent so OnStatusChanged can retry if needed.
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
             auto it = m_retryStore.find(key);
-            if (it != m_retryStore.end()) {
+            if (it != m_retryStore.end() && it->second.header.GetId() == header.GetId()) {
                 it->second.isSent = true;
             }
         }
@@ -203,14 +229,14 @@ private:
         bool shouldReportFailure = false;
         dmq::xstring retryPayload;
         dmq::transport::DmqHeader retryHeader;
-        uint32_t key = (static_cast<uint32_t>(id) << 16) | seqNum;
+        const uint16_t key = seqNum;
 
         {
             // 1. Critical Section: Read/Modify Map ONLY
             const dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
 
             auto it = m_retryStore.find(key);
-            if (it == m_retryStore.end()) return;
+            if (it == m_retryStore.end() || it->second.header.GetId() != id) return;
 
             if (status == TransportMonitor::Status::SUCCESS)
             {
@@ -261,34 +287,57 @@ private:
             if (m_monitor)
                 added = m_monitor->Add(retryHeader.GetSeqNum(), retryHeader.GetId());
 
-            if (added) {
+            // Abandoned meanwhile (an ACK, Clear(), a failed first send): undo
+            // the Add() and don't send
+            if (added && !StillStored(key, id)) {
+                if (m_monitor)
+                    m_monitor->Cancel(retryHeader.GetSeqNum(), retryHeader.GetId());
+            } else if (added) {
                 int result = m_transport->Send(os, retryHeader);
-                if (result != 0) {
-                    // Same reasoning as SendWithRetry's immediate-failure path: Add()
-                    // already succeeded, so cancel it silently rather than leaving the
+                if (result != 0 && m_retryOnSendFailure.load()) {
+                    // Keep the message and its TransportMonitor entry: the next
+                    // TIMEOUT retries it (this attempt is used up), or abandons it
+                    // when none are left
+                    DMQ_LOG_WRN("RetryMonitor", "Send() failed retrying seq %u: retrying after the next timeout", static_cast<unsigned>(seqNum));
+                } else if (result != 0) {
+                    // Same reasoning as SendWithRetry's immediate-failure path:
+                    // erase, then cancel the Add() silently rather than leave the
                     // slot occupied until TRANSPORT_TIMEOUT expires naturally.
-                    if (m_monitor)
-                        m_monitor->Cancel(retryHeader.GetSeqNum(), retryHeader.GetId());
+                    size_t erased = 0;
                     {
                         dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
-                        m_retryStore.erase(key);
+                        erased = EraseLocked(key, id);
                     }
-                    DMQ_LOG_ERR("RetryMonitor", "Send() failed retrying seq %u", static_cast<unsigned>(seqNum));
-                    ReportDeliveryFailed(id, seqNum);
+                    if (m_monitor)
+                        m_monitor->Cancel(retryHeader.GetSeqNum(), retryHeader.GetId());
+                    // erased == 0: an ACK or Clear() got there first; it reported (or
+                    // discarded) the message, so don't report a failure on top
+                    if (erased > 0) {
+                        DMQ_LOG_ERR("RetryMonitor", "Send() failed retrying seq %u", static_cast<unsigned>(seqNum));
+                        ReportDeliveryFailed(id, seqNum);
+                    }
                 }
             } else {
+                size_t erased = 0;
                 {
                     dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
-                    m_retryStore.erase(key);
+                    erased = EraseLocked(key, id);
                 }
-                DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed retrying seq %u", static_cast<unsigned>(seqNum));
-                ReportDeliveryFailed(id, seqNum);
+                if (erased > 0) {
+                    DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed retrying seq %u", static_cast<unsigned>(seqNum));
+                    ReportDeliveryFailed(id, seqNum);
+                }
             }
         }
 
         if (shouldReregister && m_monitor)
         {
-            if (!m_monitor->Add(retryHeader.GetSeqNum(), retryHeader.GetId())) {
+            const bool added = m_monitor->Add(retryHeader.GetSeqNum(), retryHeader.GetId());
+            if (added && !StillStored(key, id)) {
+                // SendWithRetry()'s Send() failed, or Clear() ran, meanwhile:
+                // nothing to monitor, so don't leave a ghost entry
+                m_monitor->Cancel(retryHeader.GetSeqNum(), retryHeader.GetId());
+            } else if (!added) {
                 // Nothing is tracking this message any more, so no further status
                 // will arrive for it. Abandon it now rather than leak the entry.
                 // SendWithRetry() may still be inside Send(); it finds the entry
@@ -296,7 +345,7 @@ private:
                 size_t erased = 0;
                 {
                     dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
-                    erased = m_retryStore.erase(key);
+                    erased = EraseLocked(key, id);
                 }
                 if (erased > 0) {
                     DMQ_LOG_ERR("RetryMonitor", "TransportMonitor::Add() failed re-registering seq %u", static_cast<unsigned>(seqNum));
@@ -312,6 +361,24 @@ private:
         }
     }
 
+    /// Erase the entry for key if it belongs to remote id. Caller holds m_lock.
+    size_t EraseLocked(uint16_t key, dmq::DelegateRemoteId id)
+    {
+        auto it = m_retryStore.find(key);
+        if (it == m_retryStore.end() || it->second.header.GetId() != id)
+            return 0;
+        m_retryStore.erase(it);
+        return 1;
+    }
+
+    /// True if the message is still waiting for its ACK
+    bool StillStored(uint16_t key, dmq::DelegateRemoteId id)
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_lock);
+        auto it = m_retryStore.find(key);
+        return it != m_retryStore.end() && it->second.header.GetId() == id;
+    }
+
     void ReportDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seqNum)
     {
         dmq::ReportError(dmq::ErrorSource::RELIABILITY, static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED), 0, id, seqNum, m_name.Get());
@@ -321,10 +388,11 @@ private:
     dmq::transport::ITransport* m_transport = nullptr;
     TransportMonitor*           m_monitor   = nullptr;
     int                         m_maxRetries = dmq::RETRY_MONITOR_MAX_RETRIES;
-    dmq::xmap<uint32_t, RetryEntry> m_retryStore;
+    dmq::xmap<uint16_t, RetryEntry> m_retryStore;     // keyed by seqNum (see TransportMonitor)
     dmq::RecursiveMutex m_lock;
     dmq::ScopedConnection m_connection;
     dmq::ErrorName m_name;          // SetName(): ErrorEvent::name of its reports
+    std::atomic<bool> m_retryOnSendFailure{false};
 };
 
 } // namespace dmq::util

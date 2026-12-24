@@ -57,9 +57,10 @@ namespace Example
         /// This method marshals a call to `SendDataPrivate` onto `m_thread`.
         /// It waits for the result (synchronous wait on async result) due to WAIT_INFINITE.
         /// @param data The data string.
-        /// @return Size of data sent.
+        /// @return Size of data sent, 0 if the call didn't run.
         size_t SendData(const std::string& data) {
-            return AsyncInvoke(shared_from_this(), &Communication::SendDataPrivate, m_thread, WAIT_INFINITE, data);
+            // std::optional<size_t>: empty if the call didn't run (thread stopped)
+            return AsyncInvoke(shared_from_this(), &Communication::SendDataPrivate, m_thread, WAIT_INFINITE, data).value_or(0);
         }
 
         /// @brief Asynchronously sends data using `MakeDelegate` manually.
@@ -87,19 +88,21 @@ namespace Example
                 cout << data << endl;
                 return data.size();
                 };
-            return AsyncInvoke(sendDataLambda, m_thread, WAIT_INFINITE, data);
+            return AsyncInvoke(sendDataLambda, m_thread, WAIT_INFINITE, data).value_or(0);
         }
 
         /// @brief Sets the internal mode asynchronously.
         /// @param mode The new mode.
         void SetMode(bool mode) {
-            AsyncInvoke(shared_from_this(), &Communication::SetModePrivate, m_thread, WAIT_INFINITE, mode);
+            // void target: AsyncInvoke() returns true if it ran
+            if (!AsyncInvoke(shared_from_this(), &Communication::SetModePrivate, m_thread, WAIT_INFINITE, mode))
+                cout << "SetMode: not run" << endl;
         }
 
         /// @brief Gets the internal mode asynchronously.
         /// @return The current mode.
         bool GetMode() {
-            return AsyncInvoke(shared_from_this(), &Communication::GetModePrivate, m_thread, WAIT_INFINITE);
+            return AsyncInvoke(shared_from_this(), &Communication::GetModePrivate, m_thread, WAIT_INFINITE).value_or(false);
         }
 
     private:
@@ -153,9 +156,9 @@ namespace Example
 
         // Test free functions (using AsyncInvoke helper)
         // Invoking static methods of AsyncApiHelpers on 'comm_thread'.
-        AsyncInvoke(&AsyncApiHelpers::set_mode_private, comm_thread, WAIT_INFINITE, true);
-        bool mode2 = AsyncInvoke(&AsyncApiHelpers::get_mode_private, comm_thread, WAIT_INFINITE);
-        size_t sent = AsyncInvoke(&AsyncApiHelpers::send_data_private, comm_thread, WAIT_INFINITE, std::string("send_data message"));
+        (void)AsyncInvoke(&AsyncApiHelpers::set_mode_private, comm_thread, WAIT_INFINITE, true);
+        bool mode2 = AsyncInvoke(&AsyncApiHelpers::get_mode_private, comm_thread, WAIT_INFINITE).value_or(false);
+        size_t sent = AsyncInvoke(&AsyncApiHelpers::send_data_private, comm_thread, WAIT_INFINITE, std::string("send_data message")).value_or(0);
         cout << "mode=" << mode << " mode2=" << mode2 << " sent=" << sent << endl;
 
         comm_thread.ExitThread();

@@ -168,7 +168,7 @@ pio run -e esp32dev -t upload -t monitor
 
 - **Writing apps:** one skill, [`SKILL.md`](plugins/delegatemq/skills/delegatemq/SKILL.md), holds the [Application Guide](docs/APP-GUIDE.md) rules. Claude Code: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`. agy: copy the skill folder to `.agents/skills/`. Others (Codex, Cursor, Copilot, ...): point your `AGENTS.md` at it.
 - **Chat:** attach [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (all docs in one file).
-- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client.
+- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client, on PyPI as [`dmq-mcp`](https://pypi.org/project/dmq-mcp/): `claude mcp add delegatemq -- uvx dmq-mcp`.
 - **Changing the library:** [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md) and their skills load automatically in a clone ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
 
 # Overview
@@ -235,10 +235,12 @@ class Database
 public:
     Database() : m_thread("DbThread") { m_thread.CreateThread(); }
 
-    // Callable from any thread; InternalWrite() always runs on m_thread
+    // Callable from any thread; InternalWrite() always runs on m_thread.
+    // AsyncInvoke() returns std::optional<bool>: empty if the call didn't run
+    // (timeout, thread stopped)
     bool Write(const std::string& key, int value) {
         return dmq::util::AsyncInvoke(this, &Database::InternalWrite, m_thread,
-                                      dmq::WAIT_INFINITE, key, value);
+                                      std::chrono::seconds(1), key, value).value_or(false);
     }
 
 private:

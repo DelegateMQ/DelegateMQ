@@ -1,0 +1,44 @@
+# The dmq-mcp package on PyPI: the MCP server in this folder, versioned on its
+# own (dmq_mcp.__version__, tags dmq-mcp-vX.Y.Z). Released by
+# .github/workflows/dmq_mcp.yml; server.json lists it in the MCP Registry.
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dmq-mcp"
+dynamic = ["version"]
+description = "MCP server that lets coding agents observe a running DelegateMQ system: DataBus traffic, node health, thread queues, logs."
+readme = "PYPI.md"
+license = "MIT"
+license-files = ["LICENSE"]   # a copy of the repository's, which is outside this folder
+authors = [{ name = "David Lafreniere" }]
+requires-python = ">=3.10"
+dependencies = ["mcp>=1.22"]   # older 1.x fail to import with current pydantic
+keywords = ["mcp", "delegatemq", "embedded", "diagnostics", "databus", "rtos", "ai-agents"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: Software Development :: Embedded Systems",
+]
+
+[project.optional-dependencies]
+# Only for --mqtt-broker (mqtt_state, send_command)
+mqtt = ["paho-mqtt>=2.0"]
+
+[project.scripts]
+dmq-mcp = "dmq_mcp:main"
+
+[project.urls]
+Homepage = "https://github.com/DelegateMQ/DelegateMQ"
+Documentation = "https://github.com/DelegateMQ/DelegateMQ/blob/master/tools/mcp/README.md"
+Issues = "https://github.com/DelegateMQ/DelegateMQ/issues"
+
+[tool.setuptools]
+py-modules = ["dmq_mcp", "dmq_wire", "dmq_mqtt"]
+
+[tool.setuptools.dynamic]
+version = { attr = "dmq_mcp.__version__" }

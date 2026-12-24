@@ -140,7 +140,7 @@ public:
     /// since multiple targets invoked.
     /// @param[in] args The arguments used when invoking the target functions
     void Broadcast(Args... args) {
-        operator()(args...);
+        operator()(std::forward<Args>(args)...);
     }
 
     /// Insert a delegate into the container.

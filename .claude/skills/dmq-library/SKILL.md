@@ -160,7 +160,7 @@ Templated helpers (`AttachErrorHandler<T>`, `GetOrCreateChannel<T>`) instantiate
 
 ## Port Exception — Desktop-Only Transport and OS Files
 
-Desktop-only files under `port/transport/` and `port/os/` (ZeroMQ, NNG, MQTT, Win32 TCP/UDP/pipe, Linux TCP/UDP, serial port, stdlib/Win32/Qt thread) may use `std::mutex`, `std::lock_guard`, `std::vector`, `std::thread` directly.
+Desktop-only files under `port/transport/` and `port/os/` (ZeroMQ, NNG, MQTT, Win32 TCP/UDP/multicast/pipe/shm, Linux TCP/UDP/multicast/UDS/shm/RPMsg, serial port, stdlib/Win32/Qt thread) may use `std::mutex`, `std::lock_guard`, `std::vector`, `std::thread` directly. The desktop TCP adapters share `common/SocketTcpTransport.h`, which follows every rule: it builds for the MCU stacks too.
 
 Embedded ports follow every rule: `port/transport/stm32-uart/`, `arm-lwip-*/`, `netx-udp/`, `zephyr-udp/`, and `port/os/freertos/`, `threadx/`, `zephyr/`, `cmsis-rtos2/`, `nuttx/`, `bare-metal/`. So does `extras/` (shared by all targets).
 

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -21,11 +22,15 @@ using namespace dmq::databus;
 
 namespace {
 
-/// Records what NodeReporter sends; Fail(true) makes Send() return an error.
+/// Records what NodeReporter sends; Fail(true) makes Send() return an error,
+/// Hold(true) blocks Send() until Hold(false).
 class ReporterCaptureTransport : public dmq::transport::ITransport {
 public:
     int Send(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header) override {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_entered = true;
+        m_cv.notify_all();
+        m_cv.wait(lock, [this] { return !m_hold; });
         m_ids.push_back(header.GetId());
         m_payloads.emplace_back(os.data(), os.size());
         m_cv.notify_all();
@@ -38,6 +43,12 @@ public:
     }
 
     void Fail(bool fail) { std::lock_guard<std::mutex> lock(m_mutex); m_fail = fail; }
+    void Hold(bool hold) { std::lock_guard<std::mutex> lock(m_mutex); m_hold = hold; m_cv.notify_all(); }
+
+    bool WaitForEntered() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(3), [&] { return m_entered; });
+    }
 
     size_t Count() { std::lock_guard<std::mutex> lock(m_mutex); return m_payloads.size(); }
 
@@ -63,6 +74,8 @@ private:
     std::vector<uint16_t> m_ids;
     std::vector<std::string> m_payloads;
     bool m_fail = false;
+    bool m_hold = false;
+    bool m_entered = false;
 };
 
 void ReadSerialize(dmq::ByteReader& is, serialize::I& packet) {
@@ -308,6 +321,101 @@ int NodeReporterTestMain() {
         reporter.Stop();
         DMQ_ASSERT_TRUE(lastReported.load() == reporter.GetDropped());
     }
+
+    // 5. Stop() while the reporter's thread is busy: Start() returns false
+    //    until the thread has exited, a second Stop() waits for the first, and
+    //    Stop() waits with its lock released, so a drop handler on the
+    //    reporter's thread that calls Watch(), Start() or Stop() returns
+    //    instead of deadlocking
+    {
+        DataBus::ResetForTesting();
+        ReporterCaptureTransport transport;
+        transport.Hold(true);
+        transport.Fail(true);
+        dmq::util::TransportMonitor monitor(std::chrono::milliseconds(100));   // outlives the reporter
+        NodeReporter reporter;
+        std::atomic<bool> handlerRan{false};
+        std::atomic<bool> handlerStart{true};
+        std::atomic<bool> handlerStopped{false};
+        auto conn = reporter.OnDropped.Connect(dmq::MakeDelegate(std::function<void(uint32_t)>(
+            [&](uint32_t) {
+                if (handlerRan.exchange(true))
+                    return;   // the first drop is enough
+                reporter.Watch(monitor);   // takes the reporter's lock
+                handlerStart = reporter.Start(transport, "FromHandler", "10.0.0.5", "", HEARTBEAT);
+                reporter.Stop();   // a second Stop() on the thread the first waits for: returns at once
+                handlerStopped = true;
+            })));
+        DMQ_ASSERT_TRUE(reporter.Start(transport, "NodeE", "10.0.0.5", "", HEARTBEAT));
+        DMQ_ASSERT_TRUE(transport.WaitForEntered());   // a heartbeat's send, held
+
+        std::atomic<bool> stop1Done{false}, stop2Done{false};
+        std::thread stopper1([&] { reporter.Stop(); stop1Done = true; });
+
+        // Running: Start() is a no-op returning true. Stopping: false.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool refused = false;
+        while (!refused && std::chrono::steady_clock::now() < deadline) {
+            refused = !reporter.Start(transport, "WhileStopping", "10.0.0.5", "", HEARTBEAT);
+            if (!refused)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        DMQ_ASSERT_TRUE(refused);
+
+        std::thread stopper2([&] { reporter.Stop(); stop2Done = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        DMQ_ASSERT_TRUE(!stop1Done && !stop2Done);   // both wait for the held send
+
+        transport.Hold(false);   // the send fails: the drop handler runs on the reporter's thread
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!(stop1Done && stop2Done) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        DMQ_ASSERT_TRUE(stop1Done && stop2Done);
+        stopper1.join();
+        stopper2.join();
+        DMQ_ASSERT_TRUE(handlerRan);
+        DMQ_ASSERT_TRUE(!handlerStart);              // refused, not deadlocked
+        DMQ_ASSERT_TRUE(handlerStopped);
+        DMQ_ASSERT_TRUE(reporter.GetDropped() >= 1);
+
+        // Usable again
+        conn.Disconnect();
+        transport.Fail(false);
+        DMQ_ASSERT_TRUE(reporter.Start(transport, "Restarted", "10.0.0.5", "", HEARTBEAT));
+        NodeInfoPacket info;
+        DMQ_ASSERT_TRUE(transport.WaitFor(NODE_INFO_REMOTE_ID,
+            [](dmq::ByteReader& is, NodeInfoPacket& p) { ReadSerialize(is, p); },
+            [](const NodeInfoPacket& p) { return p.nodeId == "Restarted"; }, info));
+        reporter.Stop();
+        DMQ_ASSERT_TRUE(reporter.GetSent() >= 1);   // counted after Send() returns: read once stopped
+    }
+
+#if defined(DMQ_DATABUS_TOOLS)
+    // 6. The ThreadStats serializer the reporter registers belongs to DataBus:
+    //    the process-wide bus still serializes the topic after the reporter is
+    //    destroyed (it used to keep a pointer to the reporter's own member)
+    {
+        DataBus::ResetForTesting();
+        {
+            ReporterCaptureTransport transport;
+            NodeReporter reporter;
+            DMQ_ASSERT_TRUE(reporter.Start(transport, "NodeF", "10.0.0.6", "", HEARTBEAT));
+            reporter.Stop();
+        }   // reporter destroyed
+
+        ReporterCaptureTransport remote;
+        auto participant = std::make_shared<Participant>(remote);
+        constexpr uint16_t STATS_ID = 5001;
+        participant->AddRemoteTopic(NodeReporter::THREAD_STATS_TOPIC, STATS_ID);
+        DataBus::AddParticipant(participant);
+
+        dmq::util::ThreadStatsPacket stats{};
+        DataBus::Publish<dmq::util::ThreadStatsPacket>(NodeReporter::THREAD_STATS_TOPIC, stats);
+        DMQ_ASSERT_TRUE(remote.Count() == 1);        // serialized by the bus's copy
+        DataBus::RemoveParticipant(participant);
+        DataBus::ResetForTesting();
+    }
+#endif
 
     std::cout << "NodeReporterTest PASSED!" << std::endl;
     return 0;

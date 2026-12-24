@@ -1,4 +1,18 @@
 {
+  "git-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../scripts/agent_guard.py --agy || python3 ../scripts/agent_guard.py --agy",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
   "edit-checks": {
     "PostToolUse": [
       {

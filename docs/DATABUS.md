@@ -184,6 +184,7 @@ Fires for (non-exhaustive):
 - `ERR_BUFFER` — the message's `ByteWriter` or `ByteReader` was left failed (bad or truncated data).
 - `ERR_MESSAGE_TOO_LARGE` — the serialized message is larger than `dmq::MAX_MESSAGE_SIZE` (`DMQ_MAX_MESSAGE_SIZE`). Nothing is sent.
 - `ERR_NO_DISPATCHER` — a message arrived with a remote ID that has no incoming topic registered on that participant.
+- `ERR_NO_TARGET` — a remote delegate received a message but has no function bound to call.
 - `ERR_TRANSPORT_RECEIVE` — a `Participant` encountered a transport receive error (`ITransport::Receive()` returned `< 0`, e.g. corrupt framing, truncated packet, or closed/broken socket). Routine empty polls (`ITransport::RECEIVE_NO_DATA`) are *not* reported. Call `participant.SetStopping(true)` before closing a transport when driving `Participant::ProcessIncoming()` directly so shutdown does not report a spurious `ERR_TRANSPORT_RECEIVE`.
 - `ERR_CAPACITY_EXCEEDED` — a fixed-size capacity limit was reached (e.g. `dmq::MAX_PARTICIPANTS`).
 

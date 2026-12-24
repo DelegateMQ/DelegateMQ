@@ -18,6 +18,7 @@ description: Testing and verifying DelegateMQ changes. Use when writing or chang
 - Document synchronous-dispatch assumptions when a test checks results right after `Publish`.
 - Document cross-layer exception contracts (e.g. "assumes `RemoteChannel` converts serializer exceptions to `ERR_SERIALIZE`").
 - A bug found on real hardware or QEMU gets a test that reproduces it with a fake where one can (mocks for sockets, CAN, UART).
+- A call that must fault (`DMQ_ASSERT_TRUE` ends the process) is a death test: a case in `test/unit-tests/databus/DataBusDeathTests.cpp`, which re-runs `delegate_app` with `DMQ_DEATH_TEST=<case>` and checks the child faulted in the expected file (Windows and Linux).
 - A change to an error path gets a test that injects the failure: the error is reported once, the object is usable afterwards, and nothing spins. The mocks have switches for this: `MockCanNetwork::failSend` (`CanTransportTests.cpp`), `dmq_netx_mock::RelistenFailure()` (`mocks/netx/nx_api.h`), the TCP simulator's `RcvTimeoFails()`. Add a switch to a mock rather than skipping the test. A native OS call that only fails on a real kernel goes in the portable suite (`test/portable/PriorityPortableTest.h`'s `NativeRejected()`), which runs on each RTOS port.
 
 ## Quick loop
@@ -32,7 +33,8 @@ Then run `build/delegate_app/delegate_app` (Windows, multi-config: `build\delega
 ## Rule checks (run before committing library changes)
 
 - `python scripts/check_rules.py` (CI `rules.yml`): iostreams, std heap containers, atomic RMW, `throw std::bad_alloc`, raw `ESP_LOGx`/spdlog, direct FreeRTOS includes, includes without the `delegate-mq/` prefix, self-guarding `.cpp` layout, a `/// @file` comment in every header. An exception is a `// dmq-allow: <rule> (reason)` comment on the line or alone above it. `scripts/check_rules_baseline.txt` grandfathers old findings: lower a count when you fix one, never raise it. With file arguments (`check_rules.py src/delegate-mq/<file>...`) it checks only those; the after-edit hook (`scripts/agent_check.py`, in `.claude/settings.json` and `.agents/hooks.json`) runs it that way on each library file an agent edits.
-- `python scripts/test_agent_scripts.py` (also in `rules.yml`): the review agents' read-only guard, the critical-change list and the after-edit hook. Run it after changing any `scripts/review_*.py` or `scripts/agent_check.py`.
+- `python scripts/test_agent_scripts.py` (also in `rules.yml`): the review agents' read-only guard, the critical-change list, the model table and the quota check, and the after-edit hook. Run it after changing any `scripts/review_*.py`, `scripts/review_models.json`, `scripts/agent_check.py`, an agent's `model:` header, or text that might name a model.
+- `python scripts/test_agent_guard.py` (also in `rules.yml`): the git guard every agent's shell commands pass through (`scripts/agent_guard.py`). Run it after changing the guard or its hooks.
 - `scripts/check_objects.sh [--lock-policy] <file.o>...` (in `embedded_ports_compile.yml`): no `__atomic_*`, `__cxa_guard_*`, iostream or `__cxa_throw` symbols in embedded objects. Add any new embedded compile there.
 - Rules the scripts can't see (logging under a lock, capturing lambdas, never dropping without a report) rest on review: skill `dmq-library`.
 
@@ -49,4 +51,4 @@ Details: "Full Test Suite" in `docs/BUILD.md`.
 
 ## CI
 
-Workflows in `.github/workflows/`: `cmake_windows`, `cmake_ubuntu`, `cmake_clang`, `cmake_sanitizers`, `cmake_stress`, `cmake_embedded`, `embedded_ports_compile` (cross-compiles with `check_objects.sh`), `platformio`, `qt`, `rules` (`check_rules.py`), `docs` (`mkdocs build --strict`). The build workflows run on pushes and pull requests to `master` only: a working branch isn't CI-tested until its PR, so run the rule checks and the relevant local builds first.
+Workflows in `.github/workflows/`: `cmake_windows`, `cmake_ubuntu`, `cmake_clang`, `cmake_sanitizers`, `cmake_stress`, `cmake_embedded`, `embedded_ports_compile` (cross-compiles with `check_objects.sh`), `platformio`, `qt`, `rules` (`check_rules.py`), `docs` (`mkdocs build --strict`), `dmq_mcp` (the MCP server package, `tools/mcp/`: tests, and on a `dmq-mcp-v*` tag the PyPI and MCP Registry publish; it runs only when `tools/mcp/` or the workflow changes, so it must not be a required check). The build workflows run on pushes and pull requests to `develop` and `master` (`docs` deploys from `master` only): an issue branch isn't CI-tested until its PR into `develop`, so run the rule checks and the relevant local builds first. Rulesets on both branches require those checks to pass before a PR merges.

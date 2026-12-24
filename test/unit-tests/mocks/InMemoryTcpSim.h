@@ -53,6 +53,32 @@ public:
         m_acceptError = 0;
         m_acceptCalls = 0;
         m_rcvTimeoFails = false;
+        m_pollError = 0;
+        m_listenError = false;
+        m_pollCalls = 0;
+    }
+
+    /// Poll() calls since Reset() (a receive loop that spins shows here)
+    int GetPollCalls() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_pollCalls;
+    }
+
+    /// Nonzero: Poll() fails at once with this errno (-1)
+    void SetPollError(int err) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_pollError = err;
+        m_cv.notify_all();
+    }
+    /// true: Poll() reports every listening socket in error (POLLNVAL)
+    void SetListenError(bool on) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_listenError = on;
+        m_cv.notify_all();
+    }
+    int PollError() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_pollError;
     }
 
     /// Nonzero: Accept() fails with this errno and leaves the connection
@@ -246,6 +272,11 @@ public:
              short flagIn, short flagHup, short flagNval,
              const short* events = nullptr, short flagOut = 0) {
         std::unique_lock<std::mutex> lock(m_mtx);
+        ++m_pollCalls;
+        if (m_pollError != 0) {
+            errno = m_pollError;
+            return -1;
+        }
         auto check = [&]() -> int {
             int ready = 0;
             for (size_t i = 0; i < count; ++i) {
@@ -257,7 +288,10 @@ public:
                     continue;
                 }
                 const auto& s = it->second;
-                if (s->listening) {
+                if (s->listening && m_listenError) {
+                    revents[i] = flagNval;
+                    ++ready;
+                } else if (s->listening) {
                     if (!s->acceptQueue.empty()) {
                         revents[i] = flagIn;
                         ++ready;
@@ -361,6 +395,9 @@ private:
     int m_acceptError = 0;
     int m_acceptCalls = 0;
     bool m_rcvTimeoFails = false;
+    int m_pollError = 0;
+    bool m_listenError = false;
+    int m_pollCalls = 0;
 };
 
 } // namespace dmq_tcp_sim

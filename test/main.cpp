@@ -229,6 +229,15 @@ int main(void)
         return 0;
 #endif
 
+        // A DataBusDeath child process (DataBusDeathTests.cpp): run the one
+        // case, which must fault, before anything else starts. Never returns.
+        const char* deathCase = std::getenv("DMQ_DEATH_TEST");
+        if (deathCase && *deathCase)
+        {
+            extern void RunDataBusDeathCase(const char* name);
+            RunDataBusDeathCase(deathCase);
+        }
+
         // A crash (access violation, SIGSEGV, ...) goes to FaultHandler(), which
         // prints every thread's stack (port/fault/Fault.cpp)
         dmq::util::InstallCrashHandlers();
@@ -560,7 +569,7 @@ public:
             return true;
             };
 
-        return AsyncInvoke(storeLambda, m_thread, WAIT_INFINITE, data);
+        return AsyncInvoke(storeLambda, m_thread, WAIT_INFINITE, data).value_or(false);
     }
 
 private:

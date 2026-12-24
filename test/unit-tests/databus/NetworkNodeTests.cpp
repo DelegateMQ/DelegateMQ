@@ -3,7 +3,10 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <memory>
+#include <mutex>
 
 #if defined(DMQ_DATABUS)
 
@@ -16,6 +19,10 @@
 #elif defined(__linux__)
     #include "delegate-mq/port/transport/linux-udp/LinuxUdpTransport.h"
     using NetworkNodeTestTransport = dmq::transport::LinuxUdpTransport;
+    #include <arpa/inet.h>
+    #include <netinet/in.h>
+    #include <sys/socket.h>
+    #include <unistd.h>
 #else
     #error "NetworkNodeTests.cpp: no UDP transport available for this platform."
 #endif
@@ -39,6 +46,130 @@ bool WaitFor(Pred pred, std::chrono::milliseconds timeout,
         std::this_thread::sleep_for(pollInterval);
     }
     return pred();
+}
+
+// Serializes as Serializer<void(int)> and records the thread that serialized
+// last: a node's participant sends (and serializes) on the node's thread
+class ThreadRecordingSerializer : public dmq::ISerializer<void(int)> {
+public:
+    dmq::ByteWriter& Write(dmq::ByteWriter& os, const int& v) override {
+        m_thread = dmq::ThisThread::GetCurrent();
+        m_writes++;
+        return m_inner.Write(os, v);
+    }
+    dmq::ByteReader& Read(dmq::ByteReader& is, int& v) override { return m_inner.Read(is, v); }
+    dmq::IThread* Thread() const { return m_thread.load(); }
+    int Writes() const { return m_writes.load(); }
+
+private:
+    Serializer<void(int)> m_inner;
+    std::atomic<dmq::IThread*> m_thread{nullptr};
+    std::atomic<int> m_writes{0};
+};
+
+// A UDP socket bound to a port with no reuse option, for as long as it lives
+class PortHolder {
+public:
+    explicit PortHolder(uint16_t port) {
+        m_socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (m_socket == INVALID_PORT_SOCKET)
+            return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        m_bound = ::bind(m_socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    }
+    ~PortHolder() {
+        if (m_socket == INVALID_PORT_SOCKET)
+            return;
+#if defined(_WIN32) || defined(_WIN64)
+        ::closesocket(m_socket);
+#else
+        ::close(m_socket);
+#endif
+    }
+    PortHolder(const PortHolder&) = delete;
+    PortHolder& operator=(const PortHolder&) = delete;
+    bool Bound() const { return m_bound; }
+
+private:
+#if defined(_WIN32) || defined(_WIN64)
+    static constexpr SOCKET INVALID_PORT_SOCKET = INVALID_SOCKET;
+    SOCKET m_socket = INVALID_SOCKET;
+#else
+    static constexpr int INVALID_PORT_SOCKET = -1;
+    int m_socket = -1;
+#endif
+    bool m_bound = false;
+};
+
+// Start() cases, in their own frame: NetworkNodeTestMain()'s blocks don't
+// share stack space in a Debug build, and each node is large
+void TestStartCases() {
+    Serializer<void(int)> serializer;
+
+    // Start() fails, reported, when its receive port is taken; the node can
+    // start on another port afterwards. The port is held by a plain socket
+    // with no reuse option (the Linux transport sets SO_REUSEPORT, so a
+    // second node on the port would share it).
+    {
+        DataBus::ResetForTesting();
+        const PortHolder holder(15348);
+        DMQ_ASSERT_TRUE(holder.Bound());
+        auto node = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();   // large: not on the stack
+        DMQ_ASSERT_TRUE(!node->Start("NodeA_Busy", 15348));
+        DMQ_ASSERT_TRUE(node->Start("NodeA_Busy", 15349));
+        node->Stop();
+        DataBus::ResetForTesting();
+    }
+
+    // Peers added before Start(): starting gives them their service routes
+    // and the node's send thread, as for a peer added after Start()
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId TRIPLE_ID = 3200;
+        // Both tiers: each has its own participant, given the send thread at
+        // Start(). Declared before the nodes, which use them until destroyed.
+        ThreadRecordingSerializer reliableSer, unreliableSer;
+        auto pa = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();   // large: not on the stack
+        auto pb = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        auto& a = *pa;
+        auto& b = *pb;
+        DMQ_ASSERT_TRUE(a.AddPeer("PreB", "127.0.0.1", 15349));
+        DMQ_ASSERT_TRUE(b.AddPeer("PreA", "127.0.0.1", 15348));
+        a.Services().AddService<int, int>(TRIPLE_ID, serializer, serializer);
+        b.Services().AddService<int, int>(TRIPLE_ID, serializer, serializer);
+        b.Services().Serve<int, int>(TRIPLE_ID, MakeDelegate(+[](const int& v) {
+            return RequestResult<int>(v * 3);
+        }));
+        a.Send<int>("nn/pre", 3201, reliableSer, Reliability::RELIABLE);
+        a.Send<int>("nn/pre/u", 3202, unreliableSer, Reliability::UNRELIABLE);
+        b.Receive<int>("nn/pre/rx", 3201, serializer);
+        b.Receive<int>("nn/pre/u/rx", 3202, serializer);
+        std::atomic<int> received{0}, receivedU{0};
+        auto conn = DataBus::Subscribe<int>("nn/pre/rx", [&](int v) { received = v; });
+        auto connU = DataBus::Subscribe<int>("nn/pre/u/rx", [&](int v) { receivedU = v; });
+
+        DMQ_ASSERT_TRUE(a.Start("PreA", 15348));
+        DMQ_ASSERT_TRUE(b.Start("PreB", 15349));
+
+        auto r = a.Services().Request<int, int>(TRIPLE_ID, 7, std::chrono::seconds(2));
+        DMQ_ASSERT_TRUE(r && *r.value == 21);   // the service route
+        DataBus::Publish<int>("nn/pre", 5);
+        DMQ_ASSERT_TRUE(WaitFor([&] {
+            DataBus::Publish<int>("nn/pre/u", 6);   // unreliable: again until one arrives
+            return received.load() == 5 && receivedU.load() == 6;
+        }, std::chrono::seconds(2), std::chrono::milliseconds(50)));
+        // Serialized on a's thread, not inline on this one: the send thread
+        dmq::IThread* const nodeThread = a.GetThread();
+        DMQ_ASSERT_TRUE(nodeThread != nullptr);
+        DMQ_ASSERT_TRUE(reliableSer.Writes() > 0 && reliableSer.Thread() == nodeThread);
+        DMQ_ASSERT_TRUE(unreliableSer.Writes() > 0 && unreliableSer.Thread() == nodeThread);
+        a.Stop();
+        b.Stop();
+        DataBus::ResetForTesting();
+    }
 }
 
 } // namespace
@@ -646,6 +777,61 @@ int NetworkNodeTestMain() {
         node.Stop();
         DataBus::ResetForTesting();
     }
+
+    // Stop() waits for a RemovePeer() still running on another thread: the
+    // removal uses the peer's slot and this node until it returns. Held inside
+    // the removal by a request to that peer, whose NO_ROUTE completion runs on
+    // the removing thread and blocks until released.
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId SILENT_ID = 7101;
+        NetworkNode<NetworkNodeTestTransport> node;
+        DMQ_ASSERT_TRUE(node.Start("NodeA_Rm", 15346));
+        DMQ_ASSERT_TRUE(node.AddPeer("Silent", "127.0.0.1", 15347, 9));   // nothing listens there
+        node.Services().AddService<int, int>(SILENT_ID, serializer, serializer);
+
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool released = false;
+        std::atomic<bool> inCallback{false};
+        std::atomic<int> callbackStatus{-1};
+        auto onResult = MakeDelegate(std::function<void(RequestResult<int>)>(
+            [&](RequestResult<int> res) {
+                callbackStatus = static_cast<int>(res.status);
+                inCallback = true;
+                std::unique_lock<std::mutex> lock(gateMutex);
+                gateCv.wait(lock, [&] { return released; });
+            }));
+        DMQ_ASSERT_TRUE((node.Services().RequestAsync<int, int>(9, SILENT_ID, 1, std::chrono::seconds(30), onResult) != 0));
+
+        std::atomic<bool> removed{false}, removeDone{false}, stopDone{false};
+        std::thread remover([&] { removed = node.RemovePeer("Silent"); removeDone = true; });
+        DMQ_ASSERT_TRUE(WaitFor([&] { return inCallback.load(); }, std::chrono::seconds(2)));
+        DMQ_ASSERT_TRUE(callbackStatus == static_cast<int>(RequestStatus::NO_ROUTE));
+
+        std::thread stopper([&] { node.Stop(); stopDone = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        DMQ_ASSERT_TRUE(!stopDone);                 // still waiting for the removal
+        DMQ_ASSERT_TRUE(!removeDone);
+        // Start() while that Stop() runs is refused (and logged). Polled:
+        // before Stop() marks the node stopping, Start() is a no-op returning true
+        DMQ_ASSERT_TRUE(WaitFor([&] { return !node.Start("NodeA_Rm2", 15348); }, std::chrono::seconds(2)));
+        DMQ_ASSERT_TRUE(!stopDone && !removeDone);
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            released = true;
+        }
+        gateCv.notify_all();
+        // Bounded: a regression fails here instead of hanging in join()
+        DMQ_ASSERT_TRUE(WaitFor([&] { return removeDone.load() && stopDone.load(); }, std::chrono::seconds(3)));
+        remover.join();
+        stopper.join();
+        DMQ_ASSERT_TRUE(removed);
+        DMQ_ASSERT_TRUE(node.GetPeerCount() == 0);
+        DataBus::ResetForTesting();
+    }
+
+    TestStartCases();
 
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif

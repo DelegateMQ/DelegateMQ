@@ -151,6 +151,14 @@
     #endif
 #endif
 
+// ThreadMonitor publish period (ms) and its thread's queue size
+#ifndef DMQ_THREAD_MONITOR_PERIOD_MS
+    #define DMQ_THREAD_MONITOR_PERIOD_MS    2000
+#endif
+#ifndef DMQ_THREAD_MONITOR_QUEUE_SIZE
+    #define DMQ_THREAD_MONITOR_QUEUE_SIZE   10
+#endif
+
 // A watched thread's queue wait (and Qt's heartbeat timer) is its watchdog timeout
 // divided by this, so an idle thread refreshes its heartbeat this many times per
 // timeout. At least 2.
@@ -201,6 +209,11 @@
     #define DMQ_TRANSPORT_MONITOR_MAX_PENDING 100
 #endif
 
+// Expired messages TransportMonitor::Process() reports per pass (stack array)
+#ifndef DMQ_TRANSPORT_MONITOR_BATCH_SIZE
+    #define DMQ_TRANSPORT_MONITOR_BATCH_SIZE 16
+#endif
+
 // Largest serialized message (payload bytes, no header) a remote delegate can
 // send: a ByteWriter fails (ERR_MESSAGE_TOO_LARGE) instead of growing past it.
 // At most 65535 (the header's 16-bit length). Under DMQ_ALLOCATOR the buffer's
@@ -230,30 +243,50 @@
     #define DMQ_UDP_SUB_RECV_TIMEOUT_MS     2000
 #endif
 
-// MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport):
-// frame buffer size (header + payload), max simultaneous SERVER clients
-// (fixed-size slot array, zero heap), default Receive() timeout (wait for a
-// frame to start), and how long a started frame may stall before the
-// connection is dropped (TCP has no resync point after a partial frame).
+// TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport, NetXTcpTransport,
+// LinuxTcpTransport, Win32TcpTransport): frame buffer size (header + payload),
+// max simultaneous SERVER clients (fixed-size slot array, zero heap), default
+// Receive() timeout (wait for a frame to start), and how long a started frame
+// may stall before the connection is dropped (TCP has no resync point after a
+// partial frame). Desktop builds (Windows or Linux without an RTOS port)
+// default to a buffer that holds the largest message and 16 clients; an RTOS,
+// including its simulator on a PC (FreeRTOS POSIX, ThreadX Linux), keeps the
+// MCU sizes. The two frame buffers are members of the transport: with the
+// desktop defaults it is about 2 x (DMQ_MAX_MESSAGE_SIZE + 10) bytes (~131 KB),
+// so create it on the heap or as a static, not on a small thread stack.
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__ZEPHYR__) && !defined(__NuttX__) && \
+    !defined(DMQ_THREAD_FREERTOS) && !defined(DMQ_THREAD_THREADX) && !defined(DMQ_THREAD_ZEPHYR) && \
+    !defined(DMQ_THREAD_CMSIS_RTOS2) && !defined(DMQ_THREAD_NUTTX)
+    #define DMQ_TCP_DESKTOP_DEFAULTS
+#endif
 #ifndef DMQ_TCP_BUFFER_SIZE
-    #define DMQ_TCP_BUFFER_SIZE             1536
+    #ifdef DMQ_TCP_DESKTOP_DEFAULTS
+        #define DMQ_TCP_BUFFER_SIZE         (DMQ_MAX_MESSAGE_SIZE + 10)
+    #else
+        #define DMQ_TCP_BUFFER_SIZE         1536
+    #endif
 #endif
 #ifndef DMQ_TCP_MAX_CLIENTS
-    #define DMQ_TCP_MAX_CLIENTS             4
+    #ifdef DMQ_TCP_DESKTOP_DEFAULTS
+        #define DMQ_TCP_MAX_CLIENTS         16
+    #else
+        #define DMQ_TCP_MAX_CLIENTS         4
+    #endif
 #endif
+#undef DMQ_TCP_DESKTOP_DEFAULTS
 #ifndef DMQ_TCP_RECV_TIMEOUT_MS
     #define DMQ_TCP_RECV_TIMEOUT_MS         100
 #endif
 #ifndef DMQ_TCP_FRAME_TIMEOUT_MS
     #define DMQ_TCP_FRAME_TIMEOUT_MS        2000
 #endif
-// MCU TCP transports: how long a frame may wait for room in the TCP send
+// TCP transports: how long a frame may wait for room in the TCP send
 // window. A peer that hasn't taken a frame in this long is treated as dead:
 // the connection is shut down (a partly written frame can't be recovered).
 #ifndef DMQ_TCP_SEND_TIMEOUT_MS
     #define DMQ_TCP_SEND_TIMEOUT_MS         2000
 #endif
-// MCU TCP transports: TCP keepalive, off by default (0). With an idle time set,
+// TCP transports: TCP keepalive, off by default (0). With an idle time set,
 // a silent peer is detected after IDLE + INTERVAL * COUNT seconds. lwIP needs
 // LWIP_TCP_KEEPALIVE=1, Zephyr CONFIG_NET_TCP_KEEPALIVE=y, NetX
 // NX_ENABLE_TCP_KEEPALIVE (NetX takes its timing from its own NX_TCP_KEEPALIVE_*).
@@ -266,6 +299,20 @@
 #endif
 #ifndef DMQ_TCP_KEEPALIVE_COUNT
     #define DMQ_TCP_KEEPALIVE_COUNT         3
+#endif
+
+// NetX transports: datagrams NetX queues on a NetXUdpTransport socket before
+// it drops new ones; connections NetX queues on a NetXTcpTransport SERVER's
+// port before it refuses new ones; how long a NetXTcpTransport CLIENT's
+// Create() waits to connect (SetConnectTimeout() changes it per transport).
+#ifndef DMQ_NETX_UDP_QUEUE_MAX
+    #define DMQ_NETX_UDP_QUEUE_MAX          5
+#endif
+#ifndef DMQ_NETX_TCP_LISTEN_QUEUE
+    #define DMQ_NETX_TCP_LISTEN_QUEUE       5
+#endif
+#ifndef DMQ_NETX_TCP_CONNECT_TIMEOUT_MS
+    #define DMQ_NETX_TCP_CONNECT_TIMEOUT_MS 2000
 #endif
 
 // Framed stream transports (FramedStreamTransport: Stm32UartTransport,
@@ -288,6 +335,12 @@
 #endif
 #ifndef DMQ_UART_RECV_TIMEOUT_MS
     #define DMQ_UART_RECV_TIMEOUT_MS        100
+#endif
+
+// PC serial port transport (SerialTransport): max payload per frame (both
+// ends must agree; an MCU peer's DMQ_UART_MAX_PAYLOAD must not exceed it).
+#ifndef DMQ_SERIAL_MAX_PAYLOAD
+    #define DMQ_SERIAL_MAX_PAYLOAD          4096
 #endif
 
 // Shared-memory ring transport (ShmRingTransport): slots per direction (a
@@ -315,6 +368,10 @@
 #ifndef DMQ_RPMSG_RECV_TIMEOUT_MS
     #define DMQ_RPMSG_RECV_TIMEOUT_MS       100
 #endif
+// LinuxRpmsgTransport::Send(): the most it waits for room in a full vring
+#ifndef DMQ_RPMSG_SEND_TIMEOUT_MS
+    #define DMQ_RPMSG_SEND_TIMEOUT_MS       100
+#endif
 
 // CAN / ISO-TP transport (IsoTpTransport): max payload per message (up to
 // 4085 = 4095 - 10 DmqHeader for 12-bit ISO 15765-2 length), Receive() timeout,
@@ -340,17 +397,19 @@
 #endif
 // Completed messages an IsoTpTransport holds for Receive() (at least 2: a
 // Send() waiting for Flow Control and Receive() can each complete one).
-// Each slot is DMQ_CAN_MAX_PAYLOAD + 10 bytes.
+// Each slot is DMQ_CAN_MAX_PAYLOAD + 10 bytes. While it is full, a new
+// multi-frame message is held with Flow Control WAIT.
 #ifndef DMQ_CAN_RX_QUEUE_DEPTH
     #define DMQ_CAN_RX_QUEUE_DEPTH          2
 #endif
 // ISO-TP N_WFTmax: consecutive Flow Control WAIT frames a Send() accepts
-// before giving up (CAN_ERR_FC_TIMEOUT). 0..255.
+// before giving up (CAN_ERR_FC_TIMEOUT), and that a receiver with a full
+// queue sends before refusing with OVFLW. 0..255.
 #ifndef DMQ_CAN_MAX_WAIT_FRAMES
     #define DMQ_CAN_MAX_WAIT_FRAMES         10
 #endif
-// CAN bus adapters (Stm32FdcanBus, Stm32BxcanBus, Esp32TwaiBus): how long
-// SendFrame() waits for a free hardware TX mailbox / queue slot.
+// CAN bus adapters (Stm32FdcanBus, Stm32BxcanBus, Esp32TwaiBus, SocketCanBus):
+// how long SendFrame() waits for a free hardware TX mailbox / queue slot.
 #ifndef DMQ_CAN_TX_TIMEOUT_MS
     #define DMQ_CAN_TX_TIMEOUT_MS           20
 #endif

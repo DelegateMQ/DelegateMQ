@@ -58,12 +58,13 @@ public:
 	/// binary semaphore, already signaled.
     bool Signal()
     {
-        {
-            dmq::UniqueLock<dmq::Mutex> lk(m_lock);
-            if (m_count >= m_max)
-                return false;
-            m_count++;
-        }
+        // Notify while holding the lock: once it is released, a waiter can take
+        // the count, return and destroy this semaphore (a one-shot semaphore on
+        // the waiter's stack), and a notify after that would touch freed memory
+        dmq::UniqueLock<dmq::Mutex> lk(m_lock);
+        if (m_count >= m_max)
+            return false;
+        m_count++;
         m_sema.notify_one();
         return true;
     }

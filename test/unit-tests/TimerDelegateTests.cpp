@@ -577,6 +577,42 @@ static void Timer_ProcessTimers_DrainsMultiplePasses()
     std::cout << "Timer_ProcessTimers_DrainsMultiplePasses() complete!" << std::endl;
 }
 
+static void Timer_ProcessTimers_ReturnsUnderOverload()
+{
+    // More than MAX_TIMER_EXPIRED periodic timers whose callbacks together take
+    // longer than their period. ProcessTimers() read the clock again on each
+    // pass, so every pass found a full batch due and the call never returned
+    // (issue #35, C2). Now each due timer fires once per call.
+    // Several full batches: the runner's own ProcessTimers() thread takes some
+    // of the timers too, and this call must still find full batches
+    const size_t timerCount = dmq::MAX_TIMER_EXPIRED * 4;
+    std::vector<std::unique_ptr<Timer>> timers;
+    std::vector<dmq::ScopedConnection> conns;
+    for (size_t i = 0; i < timerCount; ++i) {
+        auto timer = std::make_unique<Timer>();
+        conns.push_back(timer->OnExpired.Connect(dmq::MakeDelegate([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        })));
+        timer->Start(std::chrono::milliseconds(1));
+        timers.push_back(std::move(timer));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    std::atomic<bool> returned{false};
+    std::thread caller([&returned]() {
+        Timer::ProcessTimers();
+        returned = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!returned.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    for (auto& t : timers)
+        t->Stop();
+    DMQ_ASSERT_TRUE(returned.load());
+    caller.join();
+    std::cout << "Timer_ProcessTimers_ReturnsUnderOverload() complete!" << std::endl;
+}
+
 static void Timer_DestroyedDuringProcessTimers()
 {
     // ProcessTimers() finds expired timers under its critical section but copies
@@ -867,6 +903,25 @@ static void Timer_ScheduleChangedHandler_CalledByStart()
     std::cout << "Timer_ScheduleChangedHandler_CalledByStart() complete!" << std::endl;
 }
 
+// Issue #35 (G12): a UnicastDelegate is stored as is, and TimerDelegates
+// compare with == / != (DelegateBase's operators stay visible)
+static void TimerDelegate_UnicastCtor_AndEquality()
+{
+    TDTarget target;
+    dmq::UnicastDelegate<void()> uni = dmq::MakeDelegate(&target, &TDTarget::OnTick);
+    TimerDelegate fromUni(uni, s_thread);
+    fromUni();
+    DMQ_ASSERT_TRUE(WaitCount(target.count, 1));
+    Drain(s_thread);
+
+    auto a = MakeTimerDelegate(&target, &TDTarget::OnTick, s_thread);
+    auto b = MakeTimerDelegate(&target, &TDTarget::OnTick, s_thread);
+    DMQ_ASSERT_TRUE(a == b);
+    DMQ_ASSERT_TRUE(!(a != b));
+    DMQ_ASSERT_TRUE(fromUni == a);
+    std::cout << "TimerDelegate_UnicastCtor_AndEquality() complete!" << std::endl;
+}
+
 // =============================================================================
 // Test runner
 // =============================================================================
@@ -895,6 +950,7 @@ void TimerDelegateTests()
     TimerDelegate_Move_TransfersQueuedTick();
 
     TimerDelegate_Equal_SameUnderlyingAndThread();
+    TimerDelegate_UnicastCtor_AndEquality();
     TimerDelegate_Equal_RawCallables();
     TimerDelegate_Equal_DifferentTargetObject();
     TimerDelegate_Equal_DifferentThread();
@@ -904,6 +960,7 @@ void TimerDelegateTests()
 
     TimerDelegate_WithTimer_DispatchesToThread();
     Timer_ProcessTimers_DrainsMultiplePasses();
+    Timer_ProcessTimers_ReturnsUnderOverload();
     Timer_DestroyedDuringProcessTimers();
     Timer_CallbackWaitsForOtherThreadToDestroyTimer();
     Timer_DestroyWaitsForRunningCallback();

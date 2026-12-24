@@ -47,6 +47,9 @@ Win32Thread::Win32Thread(const char* threadName, size_t maxQueueSize, FullPolicy
 //----------------------------------------------------------------------------
 Win32Thread::~Win32Thread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     const std::lock_guard<dmq::RecursiveMutex> lock(GetWatchdogLock());

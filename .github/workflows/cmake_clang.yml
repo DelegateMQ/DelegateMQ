@@ -3,10 +3,12 @@ name: Clang
 on:
   push:
     branches:
-      - master  # Trigger on push 
+      - master
+      - develop
   pull_request:
     branches:
-      - master   # Trigger on pull 
+      - master
+      - develop
 
 # Least privilege for GITHUB_TOKEN: these jobs only check out code.
 permissions:
@@ -14,6 +16,7 @@ permissions:
 
 jobs:
   build:
+    name: Clang tests (Ubuntu)
     runs-on: ubuntu-latest  # Use Ubuntu environment for the build
 
     steps:

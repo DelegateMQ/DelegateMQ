@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - master
+      - develop
   pull_request:
     branches:
       - master
+      - develop
 
 # Source checks for the library rules in CLAUDE.md that no compiler enforces
 # (scripts/check_rules.py): no iostreams or std heap containers in code that
@@ -18,7 +20,8 @@ on:
 # runs in embedded_ports_compile.yml.
 # Also checks that .agents/skills/ mirrors .claude/skills/
 # (scripts/sync_agent_skills.py), and tests the AI-agent scripts: the review
-# agents' read-only guard and the after-edit hook (scripts/test_agent_scripts.py).
+# agents' read-only guard and the after-edit hook (scripts/test_agent_scripts.py), and
+# the git guard on every agent's shell commands (scripts/test_agent_guard.py).
 permissions:
   contents: read
 
@@ -40,3 +43,6 @@ jobs:
 
     - name: Test agent scripts
       run: python3 scripts/test_agent_scripts.py
+
+    - name: Test the agents' git guard
+      run: python3 scripts/test_agent_guard.py
