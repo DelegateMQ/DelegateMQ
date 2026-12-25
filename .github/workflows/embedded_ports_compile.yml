@@ -73,8 +73,15 @@ jobs:
     # halt's dmq::CriticalSection
     - name: Compile the allocator and Fault.cpp (freertos, DMQ_ALLOCATOR)
       run: |
-        for f in extras/allocator/Allocator.cpp extras/allocator/xallocator.cpp port/fault/Fault.cpp; do
-          arm-none-eabi-g++ src/delegate-mq/$f \
+        # A DECLARE_ALLOCATOR class: its Immortal mutex and AllocatorLockGuard
+        printf '%s\n' '#include "delegate-mq/delegate/DelegateOpt.h"' \
+          '#include "delegate-mq/extras/allocator/Allocator.h"' \
+          'class Pooled { DECLARE_ALLOCATOR public: int x; };' \
+          'IMPLEMENT_ALLOCATOR(Pooled, 4, NULL)' \
+          'Pooled* MakePooled() { return new Pooled(); }' \
+          'void FreePooled(Pooled* p) { delete p; }' > /tmp/declare_allocator.cpp
+        for f in src/delegate-mq/extras/allocator/Allocator.cpp src/delegate-mq/extras/allocator/xallocator.cpp src/delegate-mq/port/fault/Fault.cpp /tmp/declare_allocator.cpp; do
+          arm-none-eabi-g++ $f \
             -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
             -std=gnu++17 -DDMQ_THREAD_FREERTOS -DDMQ_ALLOCATOR -DDMQ_MAX_TIMER_EXPIRED=8 \
             -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
@@ -86,7 +93,7 @@ jobs:
             -isystem example/sample-projects/boards/stm32-freertos/server/STM32CubeIDE/Middlewares/FreeRTOS/Source/portable \
             -o /tmp/freertos_$(basename $f .cpp).o
         done
-        bash scripts/check_objects.sh /tmp/freertos_Allocator.o /tmp/freertos_xallocator.o /tmp/freertos_Fault.o
+        bash scripts/check_objects.sh /tmp/freertos_Allocator.o /tmp/freertos_xallocator.o /tmp/freertos_Fault.o /tmp/freertos_declare_allocator.o
 
     # Negative tests: DelegateOpt.h must #error when gthr-single libstdc++ is
     # built under an RTOS without both -D__GTHREADS=1 and the shim header, or
@@ -185,8 +192,15 @@ jobs:
     # halt's dmq::CriticalSection
     - name: Compile the allocator and Fault.cpp (threadx, DMQ_ALLOCATOR)
       run: |
-        for f in extras/allocator/Allocator.cpp extras/allocator/xallocator.cpp port/fault/Fault.cpp; do
-          arm-none-eabi-g++ src/delegate-mq/$f \
+        # A DECLARE_ALLOCATOR class: its Immortal mutex and AllocatorLockGuard
+        printf '%s\n' '#include "delegate-mq/delegate/DelegateOpt.h"' \
+          '#include "delegate-mq/extras/allocator/Allocator.h"' \
+          'class Pooled { DECLARE_ALLOCATOR public: int x; };' \
+          'IMPLEMENT_ALLOCATOR(Pooled, 4, NULL)' \
+          'Pooled* MakePooled() { return new Pooled(); }' \
+          'void FreePooled(Pooled* p) { delete p; }' > /tmp/declare_allocator.cpp
+        for f in src/delegate-mq/extras/allocator/Allocator.cpp src/delegate-mq/extras/allocator/xallocator.cpp src/delegate-mq/port/fault/Fault.cpp /tmp/declare_allocator.cpp; do
+          arm-none-eabi-g++ $f \
             -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
             -std=gnu++17 -DDMQ_THREAD_THREADX -DDMQ_ALLOCATOR -DDMQ_MAX_TIMER_EXPIRED=8 \
             -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
@@ -197,7 +211,7 @@ jobs:
             -isystem /tmp/threadx/ports/cortex_m4/gnu/inc \
             -o /tmp/threadx_$(basename $f .cpp).o
         done
-        bash scripts/check_objects.sh /tmp/threadx_Allocator.o /tmp/threadx_xallocator.o /tmp/threadx_Fault.o
+        bash scripts/check_objects.sh /tmp/threadx_Allocator.o /tmp/threadx_xallocator.o /tmp/threadx_Fault.o /tmp/threadx_declare_allocator.o
 
   cmsis-rtos2:
     name: CMSIS-RTOS2 (Cortex-M4)
@@ -266,8 +280,15 @@ jobs:
     # halt's dmq::CriticalSection
     - name: Compile the allocator and Fault.cpp (cmsis, DMQ_ALLOCATOR)
       run: |
-        for f in extras/allocator/Allocator.cpp extras/allocator/xallocator.cpp port/fault/Fault.cpp; do
-          arm-none-eabi-g++ src/delegate-mq/$f \
+        # A DECLARE_ALLOCATOR class: its Immortal mutex and AllocatorLockGuard
+        printf '%s\n' '#include "delegate-mq/delegate/DelegateOpt.h"' \
+          '#include "delegate-mq/extras/allocator/Allocator.h"' \
+          'class Pooled { DECLARE_ALLOCATOR public: int x; };' \
+          'IMPLEMENT_ALLOCATOR(Pooled, 4, NULL)' \
+          'Pooled* MakePooled() { return new Pooled(); }' \
+          'void FreePooled(Pooled* p) { delete p; }' > /tmp/declare_allocator.cpp
+        for f in src/delegate-mq/extras/allocator/Allocator.cpp src/delegate-mq/extras/allocator/xallocator.cpp src/delegate-mq/port/fault/Fault.cpp /tmp/declare_allocator.cpp; do
+          arm-none-eabi-g++ $f \
             -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
             -std=gnu++17 -DDMQ_THREAD_CMSIS_RTOS2 -DDMQ_ALLOCATOR -DDMQ_MAX_TIMER_EXPIRED=8 \
             -D__GTHREADS=1 -I src/delegate-mq/port/os/common/libstdcxx \
@@ -279,7 +300,7 @@ jobs:
             -isystem /tmp/cmsis/Core/Include \
             -o /tmp/cmsis_$(basename $f .cpp).o
         done
-        bash scripts/check_objects.sh /tmp/cmsis_Allocator.o /tmp/cmsis_xallocator.o /tmp/cmsis_Fault.o
+        bash scripts/check_objects.sh /tmp/cmsis_Allocator.o /tmp/cmsis_xallocator.o /tmp/cmsis_Fault.o /tmp/cmsis_declare_allocator.o
 
   bare-metal-m0:
     name: Bare Metal (Cortex-M0, no atomic RMW)

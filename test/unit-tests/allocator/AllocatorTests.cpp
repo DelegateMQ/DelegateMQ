@@ -210,6 +210,20 @@ void AllocatorTests()
     // The allocator lock is used from the start on a desktop OS
     DMQ_ASSERT_TRUE(dmq::detail::AllocatorLockUsable());
 
+    // A type at the guaranteed alignment gets aligned blocks from xnew and
+    // stl_allocator. XALLOC_ALIGNMENT is at least ::operator new's alignment
+    // where the header allows it (16 on 64-bit; MSVC's max_align_t is only 8).
+    {
+        struct alignas(XALLOC_ALIGNMENT) Aligned { char c[3]; };
+        static_assert(sizeof(void*) == 4 || XALLOC_ALIGNMENT == 16, "64-bit blocks are 16-byte aligned");
+        Aligned* a = dmq::xnew<Aligned>();
+        DMQ_ASSERT_TRUE(a != nullptr);
+        DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(a) % XALLOC_ALIGNMENT == 0);
+        dmq::xdelete(a);
+        std::vector<Aligned, stl_allocator<Aligned>> v(5);
+        DMQ_ASSERT_TRUE(reinterpret_cast<uintptr_t>(v.data()) % XALLOC_ALIGNMENT == 0);
+    }
+
     // xalloc_get_pool_stats(): a block in use shows in its block size's entry,
     // peak never below in use, entries smallest first
     {

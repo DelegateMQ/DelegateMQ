@@ -133,6 +133,12 @@ private:
     const char* m_name;
 };
 
+/// The alignment of a static pool's memory: as ::operator new's (the heap
+/// pools), which can exceed alignof(std::max_align_t) (MSVC x64: 16 and 8).
+inline constexpr size_t ALLOCATOR_POOL_ALIGNMENT =
+    (alignof(std::max_align_t) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) ?
+    alignof(std::max_align_t) : __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+
 /// Template class to create external memory pool
 template <class T, uint32_t Objects>
 class AllocatorPool : public Allocator
@@ -146,7 +152,7 @@ private:
 	// pointer, pointer-aligned), so a T smaller than a pointer can't overflow
 	// the pool. Blocks are a multiple of the pointer alignment, so every block
 	// stays aligned.
-	alignas(std::max_align_t) char m_memory[Allocator::BlockSize(sizeof(T)) * Objects];
+	alignas(ALLOCATOR_POOL_ALIGNMENT) char m_memory[Allocator::BlockSize(sizeof(T)) * Objects];
 };
 
 namespace detail {
@@ -154,8 +160,10 @@ namespace detail {
 /// @brief True once the RTOS can create and take a mutex. Before that only
 /// startup code runs (static constructors; on ThreadX also
 /// tx_application_define()), so the allocators skip their lock: creating or
-/// taking an RTOS mutex then faults (CMSIS-RTOS2 before osKernelStart(),
-/// ThreadX during initialization). Once true it stays true.
+/// taking an RTOS mutex then faults or misbehaves (CMSIS-RTOS2 before
+/// osKernelStart(); ThreadX during initialization; FreeRTOS before the
+/// scheduler starts, where a mutex's critical section leaves interrupts
+/// masked until it does; Zephyr before the kernel). Once true it stays true.
 inline bool AllocatorLockUsable() noexcept
 {
 #if defined(DMQ_THREAD_CMSIS_RTOS2) && !defined(__ZEPHYR__)
@@ -163,9 +171,20 @@ inline bool AllocatorLockUsable() noexcept
     // osKernelGetState(), and its kernel already runs before main()
     return osKernelGetState() == osKernelRunning;
 #elif defined(DMQ_THREAD_THREADX)
-    // _tx_thread_system_state starts at TX_INITIALIZE_IN_PROGRESS, so this
-    // covers static constructors too
-    return !dmq::os::detail::IsThreadXInitializing();
+    // Single core: _tx_thread_system_state starts at TX_INITIALIZE_IN_PROGRESS,
+    // so IsThreadXInitializing() covers static constructors. SMP: the state is
+    // a zero-initialized array until tx_kernel_enter(), so state 0 also needs
+    // a current thread (there is none before the kernel runs)
+    if (dmq::os::detail::IsThreadXInitializing())
+        return false;
+    return dmq::os::detail::ThreadXSystemState() != 0 || tx_thread_identify() != nullptr;
+#elif defined(DMQ_THREAD_FREERTOS) && \
+    ((defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+     (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1)))
+    // As FreeRTOSThread.cpp, which requires xTaskGetSchedulerState()
+    return xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
+#elif defined(DMQ_THREAD_ZEPHYR)
+    return !k_is_pre_kernel();
 #else
     return true;
 #endif

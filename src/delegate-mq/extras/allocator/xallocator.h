@@ -156,13 +156,17 @@ void xalloc_print_pool_config();
 
 namespace dmq {
 /// The alignment every xmalloc() block is guaranteed: the block header size,
-/// or the alignment of std::max_align_t if smaller (the pools' and the heap's
-/// base alignment). 8 on 32-bit targets. A type that needs more (alignas(32),
-/// SIMD vectors) can't use the fixed-block allocator: xnew, stl_allocator and
-/// XALLOCATOR reject it at compile time.
+/// or the pools' and the heap's base alignment if smaller (the larger of
+/// alignof(std::max_align_t) and ::operator new's, as
+/// dmq::ALLOCATOR_POOL_ALIGNMENT in Allocator.h). 8 on 32-bit targets, 16 on
+/// 64-bit ones. A type that needs more (alignas(32), AVX vectors) can't use the
+/// fixed-block allocator: xnew, stl_allocator and XALLOCATOR reject it at
+/// compile time.
 inline constexpr size_t XALLOC_ALIGNMENT =
-    (static_cast<size_t>(XALLOC_BLOCK_HEADER_SIZE) < alignof(std::max_align_t)) ?
-    static_cast<size_t>(XALLOC_BLOCK_HEADER_SIZE) : alignof(std::max_align_t);
+    (static_cast<size_t>(XALLOC_BLOCK_HEADER_SIZE) <
+        ((alignof(std::max_align_t) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) ? alignof(std::max_align_t) : __STDCPP_DEFAULT_NEW_ALIGNMENT__)) ?
+    static_cast<size_t>(XALLOC_BLOCK_HEADER_SIZE) :
+    ((alignof(std::max_align_t) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) ? alignof(std::max_align_t) : __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 } // namespace dmq
 
 namespace dmq::detail {
@@ -228,7 +232,9 @@ void InitXallocator();
                 xfree(pData); \
             } \
             void* operator new(size_t, std::align_val_t) = delete; \
-            void* operator new[](size_t, std::align_val_t) = delete;
+            void* operator new[](size_t, std::align_val_t) = delete; \
+            void* operator new(size_t, std::align_val_t, const std::nothrow_t&) noexcept = delete; \
+            void* operator new[](size_t, std::align_val_t, const std::nothrow_t&) noexcept = delete;
 #endif  // DMQ_ALLOCATOR
 #endif  // __cplusplus
 

@@ -484,6 +484,7 @@ namespace dmq
     /// ends the process, only when stdin is a terminal; 0: no wait.
     /// Override via DMQ_FAULT_EXIT_WAIT_SEC in delegatemqconfig.h.
     inline constexpr uint32_t FAULT_EXIT_WAIT_SEC = DMQ_FAULT_EXIT_WAIT_SEC;
+    static_assert(DMQ_FAULT_EXIT_WAIT_SEC >= 0 && DMQ_FAULT_EXIT_WAIT_SEC <= 86400, "DMQ_FAULT_EXIT_WAIT_SEC must be 0 to 86400 seconds");
 
     /// @brief Max threads registered for ThisThread::GetCurrent() at once on RTOS
     /// ports (see port/os/common/CurrentThreadStorage.h). Exceeding it faults.

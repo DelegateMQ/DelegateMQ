@@ -49,7 +49,7 @@ struct BlockHeader {
 	template <size_t Size, size_t Count>
 	struct StaticPool
 	{
-		alignas(std::max_align_t) char storage[sizeof(AllocatorPool<char[Size], Count>)];
+		alignas(ALLOCATOR_POOL_ALIGNMENT) char storage[sizeof(AllocatorPool<char[Size], Count>)];
 		Allocator* Construct() { return new (storage) AllocatorPool<char[Size], Count>(); }
 	};
 
@@ -623,6 +623,10 @@ extern "C" void xalloc_stats()
 	int n = 0;
 
 	const bool locked = dmq::lock_xalloc();
+#if defined(DMQ_XALLOCATOR_STATIC_POOLS)
+	// As xalloc_get_pool_stats() does: the pools even before the first allocation
+	dmq::init_static_pools();
+#endif
 	for (int i=0; i<dmq::MAX_ALLOCATORS; i++)
 	{
 		if (dmq::_allocators[i] == 0)
