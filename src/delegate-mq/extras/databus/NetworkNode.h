@@ -112,6 +112,16 @@ struct HasIsConnected : std::false_type {};
 template <typename T>
 struct HasIsConnected<T, std::void_t<decltype(std::declval<T&>().IsConnected())>> : std::true_type {};
 
+/// A heartbeat interval or timeout in milliseconds, at most INT32_MAX / 2
+/// (about 12.4 days). Ages are compared as int32_t differences of 32-bit
+/// counts, which stop growing at INT32_MAX: a timeout near it would never
+/// expire, and 3 x a long interval would wrap.
+inline uint32_t ClampHeartbeatMs(long long ms)
+{
+    constexpr long long MAX_MS = 0x3FFFFFFF;
+    return (ms <= 0) ? 0u : static_cast<uint32_t>((ms > MAX_MS) ? MAX_MS : ms);
+}
+
 /// Milliseconds as a 32-bit count (wrap-safe unsigned differences, no 64-bit atomics).
 inline uint32_t LinkNowMs()
 {
@@ -280,16 +290,17 @@ public:
     ///                 IsPeerUp() returns false at once, and on its next tick
     ///                 the node fires OnPeerStateChanged(false) for each peer
     ///                 that was up.
-    /// @param timeout  Zero means 3 x interval.
+    /// @param timeout  Zero means 3 x interval. Both are capped at about
+    ///                 12.4 days (INT32_MAX / 2 milliseconds).
     void SetHeartbeat(dmq::Duration interval, dmq::Duration timeout = dmq::Duration::zero())
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         const auto ivMs = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
         const auto toMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-        m_hbIntervalMs = (ivMs > 0) ? static_cast<uint32_t>(ivMs) : 0u;
+        m_hbIntervalMs = detail::ClampHeartbeatMs(ivMs);
         // Off: no timeout either (a peer taken down then is logged "heartbeats off")
         m_hbTimeoutMs = (m_hbIntervalMs == 0u) ? 0u
-                      : (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
+                      : detail::ClampHeartbeatMs((toMs > 0) ? static_cast<long long>(toMs) : 3LL * m_hbIntervalMs);
         m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;   // first heartbeat at once
     }
 
@@ -953,6 +964,9 @@ public:
                     node.ackRecvFailing = false;
                     node.active = true;
                     m_peerCount++;
+                    // Greet the new peer at once: the interval's first
+                    // heartbeat may have gone out before it was added
+                    m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;
 
                     if (m_running)
                         noRoute = !m_services.TryAddRoute(node.nodeId, node.reliableTransport);

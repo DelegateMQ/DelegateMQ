@@ -2,6 +2,9 @@
 #define DMQ_SPY_REPORTER_H
 
 /// @file SpyReporter.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief Sends this node's DataBus traffic to dmq-spy through any DelegateMQ
 /// transport, so an embedded target shows up in the spy as itself, with its
 /// own clock, next to the desktop nodes.
@@ -90,7 +93,8 @@ public:
     ///       any other: Thread::WatchdogCheckAll() faults. Leave it off if a
     ///       diagnostic must never stop the system.
     /// @return false if the thread could not be created, or a Stop() is
-    ///         still running on another thread.
+    ///         still running on another thread. True at once if already
+    ///         running, with every argument ignored: Stop() first to change one.
     bool Start(dmq::transport::ITransport& transport, const char* nodeId,
                std::optional<dmq::Duration> watchdog = std::nullopt)
     {

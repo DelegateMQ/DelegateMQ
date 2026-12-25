@@ -265,6 +265,16 @@ list(FIND _DMQ_AUTO_DEFAULTS DMQ_DATABUS_TOOLS _dmq_tools_auto)
 if (NOT DMQ_DATABUS_TOOLS AND _dmq_tools_auto EQUAL -1)
     dmq_compile_definitions(DMQ_DATABUS_TOOLS_OFF)
 endif()
+# An explicit set(DMQ_DATABUS_TOOLS "ON") is passed on too: DelegateSelect.h
+# turns the tools on only for desktop hosts, so on an RTOS cross build the
+# option did nothing. A default is left to DelegateSelect.h, as above.
+if (DMQ_DATABUS_TOOLS AND _dmq_tools_auto EQUAL -1)
+    if (DMQ_DATABUS STREQUAL "ON")
+        dmq_compile_definitions(DMQ_DATABUS_TOOLS)
+    else()
+        message(WARNING "DMQ_DATABUS_TOOLS is ON but DMQ_DATABUS is OFF: the tools need DataBus and stay off. Set DMQ_DATABUS ON too.")
+    endif()
+endif()
 
 # Combined list for compilation
 set(DMQ_PORT_SOURCES "")

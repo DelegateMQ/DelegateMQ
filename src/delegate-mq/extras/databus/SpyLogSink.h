@@ -17,8 +17,10 @@
 /// @endcode
 ///
 /// - A line becomes a message on topic "log/<level>/<tag>" (e.g.
-///   "log/ERR/RetryMonitor") with the text as its value, stamped with
-///   dmq::Clock like DataBus traffic. dmq-spy's filter selects by level or tag
+///   "log/ERR/RetryMonitor") with the text as its value. The topic is at most
+///   47 characters, so a tag longer than 39 is cut to fit (the text is
+///   not). Stamped with dmq::Clock like DataBus traffic. dmq-spy's filter
+///   selects by level or tag
 ///   ("log/ERR", "RetryMonitor"), and --log, --echo and the CSV/JSON output
 ///   take log lines like any message.
 /// - Only queues the line to the SpyReporter's thread: the logging thread

@@ -153,8 +153,10 @@ public:
     /// Called outside LinkNode's lock. Same signature as NetworkNode: (remoteId, seqNum, senderNodeId).
     dmq::Signal<void(dmq::DelegateRemoteId, uint16_t, uint8_t)> OnDuplicateDropped;
 
-    /// Fired (on the publishing thread) when an outgoing frame is dropped
-    /// because the send thread queue is full (FullPolicy::DROP).
+    /// Fired when the send thread's queue is full (FullPolicy::DROP): on the
+    /// publishing thread when an outgoing frame is dropped, and on the
+    /// Timer::ProcessTimers() thread when a monitor tick is dropped, which also
+    /// delays that period's retries and heartbeat.
     dmq::Signal<void(size_t)> OnSendDropped;
 
     /// Fired on the send thread when the link goes up or down: (peerName, up).
@@ -187,6 +189,8 @@ public:
         // busy link starves the stack it sends through. NORMAL is 12 of 24 on
         // ESP-IDF, 3 of 6 on a 7-priority STM32 build. Set your own with
         // GetSendThread()/GetRecvThread().SetPriority() after construction.
+        // Can't fail: NORMAL is in range on every port, and before
+        // CreateThread() every port only stores it
         (void)m_sendThread.SetPriority(dmq::os::ThreadPriority::NORMAL);
         (void)m_recvThread.SetPriority(dmq::os::ThreadPriority::NORMAL);
     }
@@ -235,14 +239,15 @@ public:
     ///          heartbeat, so a peer that only ACKs still counts as alive.
     ///          Checked every monitor period (Start()'s `monitorPeriod`).
     /// @param interval Zero turns heartbeats off (the default).
-    /// @param timeout  Zero means 3 x interval.
+    /// @param timeout  Zero means 3 x interval. Both are capped at about
+    ///                 12.4 days (INT32_MAX / 2 milliseconds).
     void SetHeartbeat(dmq::Duration interval, dmq::Duration timeout = dmq::Duration::zero())
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         const auto ivMs = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
         const auto toMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-        m_hbIntervalMs = (ivMs > 0) ? static_cast<uint32_t>(ivMs) : 0u;
-        m_hbTimeoutMs = (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
+        m_hbIntervalMs = detail::ClampHeartbeatMs(ivMs);
+        m_hbTimeoutMs = detail::ClampHeartbeatMs((toMs > 0) ? static_cast<long long>(toMs) : 3LL * m_hbIntervalMs);
     }
 
     /// @brief Reopen the transport while the link is down, every `retryInterval`.
@@ -822,7 +827,7 @@ private:
 
         if (hbIntervalMs > 0u && static_cast<uint32_t>(now - m_lastHbSentMs) >= hbIntervalMs) {
             m_lastHbSentMs = now;
-            const int rc = m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable, own seq
+            const int rc = m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable; numbered from the shared Dispatcher sequence
             // Reported once when sending starts failing, not every interval
             if (rc != 0 && !m_hbFailing)
                 detail::ReportHeartbeatFailed("LinkNode", m_peerName.c_str(), rc);
