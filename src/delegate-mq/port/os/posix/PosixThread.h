@@ -286,6 +286,10 @@ private:
     static void MakeAbsTimeout(dmq::Duration timeout, struct timespec& ts);
 
     pthread_t m_thread{};
+    // m_thread while the thread runs, for IsCurrentThread() on any thread:
+    // CreateThread() writes m_thread itself (pthread_create()) (#61)
+    std::atomic<pthread_t> m_currentId{};
+    std::atomic<bool> m_hasCurrentId{false};
     // Atomic: DispatchDelegate() reads it on other threads, without m_mutex
     std::atomic<bool> m_threadCreated{false};
 

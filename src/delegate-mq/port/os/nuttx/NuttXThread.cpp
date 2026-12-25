@@ -197,6 +197,8 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // Created from here on, before the start handler runs: it may exit this
         // thread, post to it or ask IsCurrentThread(), as on the other ports
+        m_currentId.store(m_thread);
+        m_hasCurrentId.store(true);
         m_created.store(true);
         // Posts are accepted from here on
         m_gate.Open();
@@ -337,6 +339,8 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         const int joined = pthread_join(m_thread, nullptr);
         DMQ_ASSERT_TRUE(joined == 0);
         (void)joined;
+        // At once, so no thread created from here on can reuse the id
+        m_hasCurrentId.store(false);
 
         // NuttX wakes the joiner before the thread has finished exiting:
         // nx_pthread_exit() completes the join, then runs nxtask_exithook()
@@ -445,9 +449,12 @@ pthread_t NuttXThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool NuttXThread::IsCurrentThread()
 {
-    if (!m_created.load())
+    // Never from an interrupt: pthread_self() there is the task it
+    // interrupted. The atomic copy, not m_thread: the next CreateThread()
+    // writes m_thread while another thread may be asking (#61).
+    if (up_interrupt_context() || !m_hasCurrentId.load())
         return false;
-    return pthread_equal(GetThreadId(), GetCurrentThreadId()) != 0;
+    return pthread_equal(m_currentId.load(), GetCurrentThreadId()) != 0;
 }
 
 //----------------------------------------------------------------------------

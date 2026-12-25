@@ -93,7 +93,8 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // Created suspended so m_hThread/m_threadId are stored before the thread
         // runs: the start handler may call IsCurrentThread() or dispatch to it.
-        m_hThread = ::CreateThread(NULL, 0, ThreadProc, this, CREATE_SUSPENDED, &m_threadId);
+        DWORD threadId = 0;
+        m_hThread = ::CreateThread(NULL, 0, ThreadProc, this, CREATE_SUSPENDED, &threadId);
         if (m_hThread == NULL) {
             DisarmWatchdog();  // no thread to refresh the heartbeat
             m_startGate.OnCreateFailed();
@@ -102,6 +103,7 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             return false;
         }
 
+        m_threadId.store(threadId);
         m_created.store(true);
 
         // Set the thread name so it shows in the Visual Studio Debug Location toolbar
@@ -532,12 +534,17 @@ void Win32Thread::ExitThread(ExitPolicy policy)
     m_startGate.Wake();
 
     // Prevent deadlock if ExitThread is called from within the thread itself
-    if (::GetCurrentThreadId() != m_threadId)
+    if (::GetCurrentThreadId() != m_threadId.load())
     {
         WaitForSingleObject(m_hThread, INFINITE);
+        // At once, so no thread created from here on can reuse the id
+        m_threadId.store(0);
     }
     else
     {
+        // Self-exit: from here on IsCurrentThread() is false, as on the other
+        // desktop ports, and a reused id can never match
+        m_threadId.store(0);
         if (t_self_exit) *t_self_exit = true;
         m_startGate.Leave();     // exited from its start handler: never reaches the gate
     }
@@ -564,7 +571,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 // GetThreadId
 //----------------------------------------------------------------------------
-DWORD Win32Thread::GetThreadId() { return m_threadId; }
+DWORD Win32Thread::GetThreadId() { return m_threadId.load(); }
 
 //----------------------------------------------------------------------------
 // GetCurrentThreadId
@@ -574,7 +581,11 @@ DWORD Win32Thread::GetCurrentThreadId() { return ::GetCurrentThreadId(); }
 //----------------------------------------------------------------------------
 // IsCurrentThread
 //----------------------------------------------------------------------------
-bool Win32Thread::IsCurrentThread() { return GetThreadId() == GetCurrentThreadId(); }
+bool Win32Thread::IsCurrentThread()
+{
+    const DWORD id = m_threadId.load();
+    return id != 0 && id == GetCurrentThreadId();
+}
 
 //----------------------------------------------------------------------------
 // GetQueueSize

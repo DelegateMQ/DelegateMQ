@@ -501,8 +501,8 @@ public:
                 // The other Stop() waits for this thread: it is the stopping
                 // thread itself (a handler Stop() runs), one of the link's
                 // threads (ExitThread() joins them), or a Poll() caller
-                // GetCurrent(), not IsCurrentThread(): that one reads the
-                // thread's handle, which the other Stop()'s ExitThread() resets
+                // GetCurrent(): one pointer compare covers the threads and
+                // the stopper alike
                 dmq::IThread* const current = dmq::ThisThread::GetCurrent();
                 const bool onLinkThread = current != nullptr &&
                     (current == static_cast<dmq::IThread*>(&m_sendThread) ||

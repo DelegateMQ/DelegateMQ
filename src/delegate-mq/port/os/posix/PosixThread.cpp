@@ -139,6 +139,8 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             return false;
         }
         m_threadCreated = true;
+        m_currentId.store(m_thread);
+        m_hasCurrentId.store(true);
 
         // Set the thread name for debugging (glibc extension, name truncated to
         // 15 chars + NUL -- Linux's TASK_COMM_LEN limit). Not part of the POSIX
@@ -216,10 +218,11 @@ pthread_t PosixThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool PosixThread::IsCurrentThread()
 {
-    if (!m_threadCreated)
+    // The atomic copy, not m_thread: the next CreateThread() writes m_thread
+    // while another thread may be asking (#61)
+    if (!m_hasCurrentId.load())
         return false;
-
-    return pthread_equal(pthread_self(), m_thread) != 0;
+    return pthread_equal(pthread_self(), m_currentId.load()) != 0;
 }
 
 //----------------------------------------------------------------------------
@@ -298,11 +301,14 @@ void PosixThread::ExitThread(ExitPolicy policy)
     if (!pthread_equal(pthread_self(), m_thread))
     {
         pthread_join(m_thread, nullptr);
+        // At once, so no thread created from here on can reuse the id
+        m_hasCurrentId.store(false);
     }
     else
     {
         // We are killing ourselves. Detach so the OS cleans up the thread naturally.
         pthread_detach(m_thread);
+        m_hasCurrentId.store(false);
         // Signal Process() (running on this thread) to exit without touching
         // 'this' again — the owning object is about to be freed.
         if (t_self_exit) *t_self_exit = true;
