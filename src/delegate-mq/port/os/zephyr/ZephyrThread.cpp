@@ -451,10 +451,12 @@ k_tid_t ZephyrThread::GetCurrentThreadId()
 bool ZephyrThread::IsCurrentThread()
 {
     // Never from an interrupt: k_current_get() returns the thread it
-    // interrupted there. Never for a thread that isn't created.
-    if (k_is_in_isr() || m_stackBase == nullptr)
+    // interrupted there. Only the address of m_thread, not m_stackBase: a
+    // thread that isn't created is never the current one, and another
+    // thread's ExitThread() clears m_stackBase while this runs (#61).
+    if (k_is_in_isr())
         return false;
-    return GetThreadId() == GetCurrentThreadId();
+    return GetCurrentThreadId() == &m_thread;
 }
 
 //----------------------------------------------------------------------------

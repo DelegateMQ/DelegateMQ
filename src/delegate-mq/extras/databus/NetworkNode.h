@@ -1229,8 +1229,7 @@ private:
     {
         if (m_stopper == self)
             return true;
-        // GetCurrent(), not IsCurrentThread(): that one reads the thread's
-        // handle, which the other Stop()'s ExitThread() resets meanwhile
+        // GetCurrent(): a pointer compare, as for the stopper above
         if (m_thread.has_value() && dmq::ThisThread::GetCurrent() == static_cast<const dmq::IThread*>(&*m_thread))
             return true;
         for (const auto& node : m_peers)

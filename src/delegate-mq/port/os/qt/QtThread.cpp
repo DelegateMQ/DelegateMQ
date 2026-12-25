@@ -226,6 +226,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             m_watchdog.Arm(watchdogMs);
         }
         m_thread = new QThread();
+        m_currentQThread.store(m_thread);
         m_thread->setObjectName(QString::fromUtf8(m_threadName.c_str()));
 
         // Create worker and move it to the new thread
@@ -467,10 +468,14 @@ void QtThread::ExitThread(ExitPolicy policy)
 
         if (!selfExit) {
             m_thread->wait();
+            // Before the delete, so a QThread created at the freed address is
+            // never taken for this one. The exit handler ran inside wait().
+            m_currentQThread.store(nullptr);
             delete m_thread;
             // A self-exit discards after this returns: those go uncounted
             ReportDiscarded(m_discardedAtExit.load(), m_threadName.c_str());
         } else {
+            m_currentQThread.store(nullptr);
             m_thread->deleteLater();
         }
 
@@ -514,7 +519,10 @@ QThread* QtThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool QtThread::IsCurrentThread()
 {
-    return GetThreadId() == GetCurrentThreadId();
+    // The atomic copy, not m_thread: another thread's ExitThread() may be
+    // clearing m_thread meanwhile (#61)
+    QThread* const thread = m_currentQThread.load();
+    return thread != nullptr && thread == GetCurrentThreadId();
 }
 
 void QtThread::Sleep(dmq::Duration timeout) {

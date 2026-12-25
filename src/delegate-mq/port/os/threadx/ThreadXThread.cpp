@@ -568,10 +568,12 @@ TX_THREAD* ThreadXThread::GetCurrentThreadId()
 bool ThreadXThread::IsCurrentThread()
 {
     // Never from an interrupt: tx_thread_identify() returns the thread it
-    // interrupted there. Never for a thread that isn't created.
-    if (detail::IsInsideThreadXInterrupt() || m_thread.tx_thread_id == 0)
+    // interrupted there. Only the address of m_thread, never its fields: a
+    // thread that isn't created is never the current one, and tx_thread_id is
+    // cleared by another thread's ExitThread() while this runs (#61).
+    if (detail::IsInsideThreadXInterrupt())
         return false;
-    return GetThreadId() == GetCurrentThreadId();
+    return GetCurrentThreadId() == &m_thread;
 }
 
 //----------------------------------------------------------------------------

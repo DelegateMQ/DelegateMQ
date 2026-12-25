@@ -223,8 +223,7 @@ private:
         }
     }
 
-    // True on the bridge's thread. GetCurrent(), not IsCurrentThread(): that
-    // one reads the thread's handle, which a Stop()'s ExitThread() resets (#61)
+    // True on the bridge's thread
     bool OnOwnThread() const
     {
         return dmq::ThisThread::GetCurrent() == static_cast<const dmq::IThread*>(&m_thread);
