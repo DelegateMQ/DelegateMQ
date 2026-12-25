@@ -190,6 +190,15 @@
 /// targets with slow topics.
 #define DMQ_SEQ_HISTORY_SIZE            8
 
+/// Duplicate-detection histories per remote Participant: one for each (sender
+/// node ID, remote ID) it hears, each about 10 x DMQ_SEQ_HISTORY_SIZE + 24 bytes
+/// plus a map node. The node ID comes from the network, so this caps what a
+/// misbehaving sender can make it hold. When full, the least recently heard one
+/// is dropped; dropping one heard within DMQ_SEQ_HISTORY_EXPIRY_MS reports
+/// ERR_CAPACITY_EXCEEDED, since a retry of its messages can then be handled
+/// twice. Keep it >= senders x incoming remote IDs per participant.
+#define DMQ_SEQ_HISTORY_MAX_KEYS        64
+
 /// How long (ms) a received sequence number counts toward duplicate detection.
 /// Should cover the sender's whole retry window: (retries + 1) x ACK timeout.
 /// Older entries are ignored so a restarted peer's reused numbers aren't dropped.

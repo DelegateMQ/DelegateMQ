@@ -185,6 +185,13 @@
     #define DMQ_SEQ_HISTORY_SIZE            8
 #endif
 
+// Duplicate-detection histories a Participant keeps, one per (sender node ID,
+// remote ID) heard. When full, the least recently heard one is dropped; dropping
+// one heard within DMQ_SEQ_HISTORY_EXPIRY_MS reports ERR_CAPACITY_EXCEEDED.
+#ifndef DMQ_SEQ_HISTORY_MAX_KEYS
+    #define DMQ_SEQ_HISTORY_MAX_KEYS        64
+#endif
+
 // How long a received sequence number counts toward duplicate detection. A real
 // duplicate (a retry after a lost ACK) arrives within the sender's retry window;
 // older entries are ignored so a restarted peer's reused numbers aren't dropped.
