@@ -1,7 +1,10 @@
 #ifndef DMQ_DATABUS_H
 #define DMQ_DATABUS_H
 
-/// @file
+/// @file DataBus.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief Publish/subscribe message bus built on top of DelegateMQ's Signal
 /// and remote delegate infrastructure. Routes typed topics to local
 /// subscribers and, via Participant, to remote nodes.
@@ -906,6 +909,7 @@ private:
     }
 
     void InternalAddParticipant(std::shared_ptr<Participant> participant) {
+        DMQ_ASSERT_TRUE(participant != nullptr);
         // Establish connection OUTSIDE the global DataBus lock to prevent
         // lock inversion deadlocks. Signal::Connect() is already thread-safe.
         auto conn = participant->SubscribeError(

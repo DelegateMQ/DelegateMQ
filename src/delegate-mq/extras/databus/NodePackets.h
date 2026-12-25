@@ -2,6 +2,9 @@
 #define DMQ_NODE_PACKETS_H
 
 /// @file NodePackets.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief What NodeReporter sends to DelegateMQ's diagnostic consoles, and the
 /// remote IDs that identify each message: node heartbeats and health counters
 /// for dmq-monitor, thread statistics (dmq::util::ThreadStatsPacket) for

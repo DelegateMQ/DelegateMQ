@@ -898,6 +898,23 @@ int NetworkNodeTestMain() {
         nodeA.Stop();
         DMQ_ASSERT_TRUE(aDowns.load() == 2);      // already down: Stop() reports it once only
         nodeB.Stop();
+
+        // Issue #58: a long interval's default timeout (3 x interval) wrapped
+        // 32 bits: 1431655766 ms (about 16.6 days) gave a 2 ms timeout, and the
+        // peer was down at once. Now both are capped (about 12.4 days): it
+        // stays up. AddPeer() after Start() still greets the peer at once.
+        const auto longHb = std::chrono::milliseconds(1431655766LL);
+        nodeA.SetHeartbeat(longHb);
+        nodeB.SetHeartbeat(longHb);
+        DMQ_ASSERT_TRUE(nodeA.Start("NodeA_Hb", 15330));
+        DMQ_ASSERT_TRUE(nodeB.Start("NodeB_Hb", 15331));
+        DMQ_ASSERT_TRUE(nodeA.AddPeer("NodeB", "127.0.0.1", 15331));
+        DMQ_ASSERT_TRUE(nodeB.AddPeer("NodeA", "127.0.0.1", 15330));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return nodeA.IsPeerUp("NodeB"); }, std::chrono::milliseconds(3000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        DMQ_ASSERT_TRUE(nodeA.IsPeerUp("NodeB"));
+        nodeA.Stop();
+        nodeB.Stop();
         DataBus::ResetForTesting();
     }
 

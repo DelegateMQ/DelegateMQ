@@ -66,6 +66,10 @@ struct DeathCase {
 };
 
 const DeathCase s_cases[] = {
+    // Issue #58: a null participant was dereferenced (a crash, not a fault)
+    { "DataBusAddParticipantNull", "DataBus.h", [] {
+        DataBus::AddParticipant(nullptr);
+    } },
     { "NetworkNodeSendReserved", "NetworkNode.h", [] {
         NetworkNode<DeathUdpTransport> node;
         node.Send<int>("death/nn", RESERVED_ACK, g_ser);

@@ -2,6 +2,9 @@
 #define DMQ_NODE_REPORTER_H
 
 /// @file NodeReporter.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief Reports this node to DelegateMQ's diagnostic consoles through any
 /// DelegateMQ transport: heartbeats and health counters to dmq-monitor, thread
 /// statistics to dmq-thread. An embedded target with a network shows up in
@@ -75,6 +78,9 @@
 
 #if !defined(DMQ_HAS_THREADING)
     #error "NodeReporter sends on its own thread: it needs a thread port (DMQ_THREAD_*)"
+#endif
+#if defined(DMQ_DATABUS_TOOLS) && !defined(DMQ_DATABUS)
+    #error "DMQ_DATABUS_TOOLS needs DMQ_DATABUS: NodeReporter and ThreadMonitor publish on the DataBus"
 #endif
 
 namespace dmq::databus {
@@ -181,7 +187,8 @@ public:
     ///        none by default. With one, a thread stuck in Send() faults like
     ///        any other hung thread (Thread::WatchdogCheckAll()).
     /// @return false if the thread could not be created, or a Stop() is
-    ///         still running on another thread.
+    ///         still running on another thread. True at once if already
+    ///         running, with every argument ignored: Stop() first to change one.
     bool Start(dmq::transport::ITransport& transport, const char* nodeId, const char* ipAddress,
                const char* hostname = "", dmq::Duration heartbeat = dmq::NODE_REPORTER_HEARTBEAT,
                std::optional<dmq::Duration> watchdog = std::nullopt)
