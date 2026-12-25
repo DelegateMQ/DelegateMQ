@@ -105,6 +105,12 @@ public:
     /// about 4 msg/s per ID; above it a retry after a lost ACK can be handled
     /// twice. Raise DMQ_SEQ_HISTORY_SIZE to at least (msg/s per ID x ACK
     /// timeout) for reliable topics faster than that.
+    /// @note A participant keeps at most dmq::SEQ_HISTORY_MAX_KEYS
+    /// (DMQ_SEQ_HISTORY_MAX_KEYS, default 64) histories, one per sender and
+    /// remote ID. When the table is full the history heard from least recently
+    /// is evicted; if it was still inside the expiry window the participant
+    /// reports ERR_CAPACITY_EXCEEDED, since a retry on it can then be handled
+    /// twice.
     void SetSeqHistoryExpiry(dmq::Duration expiry) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_seqHistoryExpiry = expiry;
@@ -664,19 +670,20 @@ private:
         if (box == nullptr)
             BAD_ALLOC();
 
-        // Establish the remote ID for sending via operator().
-        box->channel.SetRemoteId(remoteId);
-
-        // Ensure error handler is attached to the new channel
-        AttachErrorHandler(&box->channel);
-
         // Erase to void* BEFORE constructing the shared_ptr, so the control block's
         // deduced pointer type is void (non-templated) rather than
         // ChannelBox<T>* -- this is what lets the control block be shared
         // across every distinct T instead of duplicated per signature. The
         // channel pointer aliases it: one control block owns the whole box.
+        // Built before anything else can throw, so the box is never leaked.
         std::shared_ptr<void> boxVoid(static_cast<void*>(box), &DeleteChannelBox<T>, ::dmq::stl_allocator<void>());
         std::shared_ptr<void> channelVoid(boxVoid, static_cast<void*>(&box->channel));
+
+        // Establish the remote ID for sending via operator().
+        box->channel.SetRemoteId(remoteId);
+
+        // Ensure error handler is attached to the new channel
+        AttachErrorHandler(&box->channel);
 
         m_channels[remoteId] = { channelVoid, box->channel.GetEndpoint(), &serializer, false };
         m_channelTypes.emplace(remoteId, dmq::TypeKeyOf<T>());
@@ -745,7 +752,6 @@ private:
             return false;
         }
     };
-    static_assert(dmq::SEQ_HISTORY_MAX_KEYS >= 1, "DMQ_SEQ_HISTORY_MAX_KEYS must be at least 1");
 
     /// The history for `key`, added if new. The table holds at most
     /// dmq::SEQ_HISTORY_MAX_KEYS (DMQ_SEQ_HISTORY_MAX_KEYS) entries: the node ID

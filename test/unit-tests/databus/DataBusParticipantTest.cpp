@@ -219,6 +219,35 @@ int SeqHistoryCapped() {
     return 0;
 }
 
+// Issue #55, row 20: evicting a history that has already expired loses no
+// duplicate protection, so it is not reported.
+int SeqHistoryCappedExpired() {
+    DataBus::ResetForTesting();
+    FrameTransport transport;
+    auto participant = dmq::xmake_shared<Participant>(transport);
+    participant->SetSeqHistoryExpiry(std::chrono::milliseconds(0));
+    TagSerializer ser('x');
+    int delivered = 0;
+    participant->RegisterHandler<int>(301, ser, [&](int) { ++delivered; });
+
+    int capacity = 0;
+    auto conn = participant->SubscribeError([&](const dmq::xstring&, dmq::DelegateError e) {
+        if (e == dmq::DelegateError::ERR_CAPACITY_EXCEEDED) ++capacity;
+    });
+
+    const int senders = static_cast<int>(dmq::SEQ_HISTORY_MAX_KEYS) + 1;
+    transport.id = 301;
+    transport.seq = 7;
+    for (int node = 1; node <= senders; ++node) {
+        transport.nodeId = static_cast<uint8_t>(node);
+        PT_CHECK(participant->ProcessIncoming() == 0);
+    }
+    PT_CHECK(delivered == senders);
+    PT_CHECK(capacity == 0);
+    std::cout << "  SeqHistoryCappedExpired passed" << std::endl;
+    return 0;
+}
+
 // Issue #55, row 15: turning the last-value cache off kept the old value, which
 // a subscriber got after it was turned back on.
 int LastValueCacheClearedOnDisable() {
@@ -249,6 +278,7 @@ int DataBusParticipantTestMain() {
     r |= UnknownRemoteIdsShareOneLatch();
     r |= ReceiveOnlyErrorsNameTheTopic();
     r |= SeqHistoryCapped();
+    r |= SeqHistoryCappedExpired();
     r |= LastValueCacheClearedOnDisable();
     DataBus::ResetForTesting();
     if (r == 0)

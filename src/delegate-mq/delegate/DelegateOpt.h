@@ -608,6 +608,7 @@ namespace dmq
     /// (sender node ID, remote ID). Override via DMQ_SEQ_HISTORY_MAX_KEYS in
     /// delegatemqconfig.h.
     inline constexpr size_t SEQ_HISTORY_MAX_KEYS = DMQ_SEQ_HISTORY_MAX_KEYS;
+    static_assert(DMQ_SEQ_HISTORY_MAX_KEYS >= 1, "DMQ_SEQ_HISTORY_MAX_KEYS must be at least 1");
 
     /// @brief Default node ID sent in every DmqHeader (0 = unset).
     /// Override via DMQ_NODE_ID in delegatemqconfig.h.

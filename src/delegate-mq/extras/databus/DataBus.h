@@ -352,8 +352,8 @@ public:
     // use AddRelayTopic instead.
     template <typename T>
     static void AddIncomingTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId, Participant& participant, dmq::ISerializer<void(T)>& serializer) {
+        participant.NameIncomingTopic(remoteId, topic);     // first, so its errors name the topic
         participant.RegisterHandler(remoteId, serializer, Republisher<T, false>{ topic });
-        participant.NameIncomingTopic(remoteId, topic);     // its errors name the topic
     }
 
     // Register an incoming remote topic and re-publish received data to ALL local subscribers
@@ -371,8 +371,8 @@ public:
     // create an infinite relay loop. Use AddIncomingTopic instead for subscriber-only nodes.
     template <typename T>
     static void AddRelayTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId, Participant& participant, dmq::ISerializer<void(T)>& serializer) {
+        participant.NameIncomingTopic(remoteId, topic);     // first, so its errors name the topic
         participant.RegisterHandler(remoteId, serializer, Republisher<T, true>{ topic });
-        participant.NameIncomingTopic(remoteId, topic);     // its errors name the topic
     }
 
 private:
@@ -1005,7 +1005,7 @@ private:
     // Type-instantiated but non-templated-TYPE deleter: &DeleteSignal<T> decays to the
     // same void(*)(void*) regardless of T, so the shared_ptr<void> control block built
     // from it in GetOrCreateSignal below is not templated on T either. Same trick as
-    // Participant::DeleteRemoteChannel<T>.
+    // Participant::DeleteChannelBox<T>.
     template <typename T>
     static void DeleteSignal(void* p) {
         delete static_cast<dmq::Signal<void(const T&)>*>(p);
