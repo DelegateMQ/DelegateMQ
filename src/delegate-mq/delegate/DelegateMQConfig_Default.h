@@ -25,6 +25,10 @@
     #define DMQ_STOP_FLUSH_TIMEOUT          2000    // milliseconds. See RemoteDispatcher::Stop()
 #endif
 
+#ifndef DMQ_NODE_STOP_WAIT_TIMEOUT
+    #define DMQ_NODE_STOP_WAIT_TIMEOUT      5000    // milliseconds. See NetworkNode::Stop(), LinkNode::Stop()
+#endif
+
 #ifndef DMQ_MAX_TIMER_EXPIRED
     #define DMQ_MAX_TIMER_EXPIRED           16
 #endif

@@ -114,9 +114,15 @@ enum class ReliabilityError : int
     DISCARDED        = 5,   ///< A node discarded its pending RELIABLE messages (LinkNode::Stop(),
                             ///< NetworkNode::Stop()/RemovePeer()): aux = how many, name = the peer,
                             ///< id and seq 0. One event for the batch, not one per message.
-    HEARTBEAT_FAILED = 6    ///< A LinkNode/NetworkNode heartbeat couldn't be sent: aux = the send's
+    HEARTBEAT_FAILED = 6,   ///< A LinkNode/NetworkNode heartbeat couldn't be sent: aux = the send's
                             ///< result, name = the peer. Reported when sending starts failing, not
                             ///< for every heartbeat; the peer's side sees the link go down.
+    STOP_WAIT_TIMEOUT = 7   ///< A LinkNode/NetworkNode Stop() gave up waiting for another thread's
+                            ///< Stop() (or a NetworkNode's Start() or AddPeer())
+                            ///< (DMQ_NODE_STOP_WAIT_TIMEOUT): aux = the wait in ms, or 0 for a
+                            ///< Stop() inside this thread's own Start()/AddPeer(); name = the
+                            ///< LinkNode's peer (NetworkNode: none). It returned with that
+                            ///< operation still running: don't destroy the node yet.
 };
 
 /// @brief Error codes for `ErrorSource::THREAD`.

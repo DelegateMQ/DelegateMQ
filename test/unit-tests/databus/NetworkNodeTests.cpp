@@ -172,6 +172,143 @@ void TestStartCases() {
     }
 }
 
+// A transport whose SetRecvTimeout() is refused, as lwIP or Zephyr may refuse it
+class RefusingTimeoutTransport : public NetworkNodeTestTransport {
+public:
+    bool SetRecvTimeout(std::chrono::milliseconds) { return false; }
+};
+
+// Counts RELIABILITY/STOP_WAIT_TIMEOUT reports (a plain function pointer)
+std::atomic<int> g_stopWaitReports{0};
+std::atomic<int> g_stopWaitAux{-1};
+void CountStopWaitTimeout(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::RELIABILITY &&
+        e.code == static_cast<int>(dmq::ReliabilityError::STOP_WAIT_TIMEOUT)) {
+        g_stopWaitAux = e.aux;
+        g_stopWaitReports++;
+    }
+}
+
+// Issue #54 cases, in their own frame (each node is large)
+void TestIssue54Cases() {
+    Serializer<void(int)> serializer;
+
+    // A duplicate name or node ID behind a free slot is refused without
+    // touching that slot: it opened and activated it as a nameless peer
+    {
+        DataBus::ResetForTesting();
+        auto node = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        DMQ_ASSERT_TRUE(node->AddPeer("P1", "127.0.0.1", 15366));
+        DMQ_ASSERT_TRUE(node->AddPeer("P2", "127.0.0.1", 15367, 7));
+        DMQ_ASSERT_TRUE(node->RemovePeer("P1"));          // slot 0 free, before P2
+        DMQ_ASSERT_TRUE(!node->AddPeer("P2", "127.0.0.1", 15368));
+        DMQ_ASSERT_TRUE(!node->AddPeer("P3", "127.0.0.1", 15368, 7));
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 1);
+        DMQ_ASSERT_TRUE(node->AddPeer("P1", "127.0.0.1", 15366));
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 2);
+        node->Stop();
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 0);
+        DataBus::ResetForTesting();
+    }
+
+    // Stop() without Start() removes the peers AddPeer() registered with
+    // DataBus: they must not outlive the node
+    {
+        DataBus::ResetForTesting();
+        auto node = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        node->Send<int>("nn/54/pre", 5401, serializer);
+        DMQ_ASSERT_TRUE(node->AddPeer("Pre", "127.0.0.1", 15361));
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 1);
+        node->Stop();
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 0);
+        DMQ_ASSERT_TRUE(node->AddPeer("Pre", "127.0.0.1", 15361));
+        node.reset();                          // ~NetworkNode() removes it too
+        DataBus::Publish<int>("nn/54/pre", 1); // no participant left pointing into the node
+        DataBus::ResetForTesting();
+    }
+
+    // A refused 1 ms receive timeout fails Start(), leaving the port closed
+    {
+        DataBus::ResetForTesting();
+        auto refusing = std::make_unique<NetworkNode<RefusingTimeoutTransport>>();
+        DMQ_ASSERT_TRUE(!refusing->Start("NodeA_Tmo", 15362));
+        DMQ_ASSERT_TRUE(refusing->GetThread() == nullptr);
+        auto node = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        DMQ_ASSERT_TRUE(node->Start("NodeB_Tmo", 15362));   // the port was released
+        node->Stop();
+        DataBus::ResetForTesting();
+    }
+
+    // Start(nullptr) names the node "Node"
+    {
+        DataBus::ResetForTesting();
+        auto node = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        DMQ_ASSERT_TRUE(node->Start(nullptr, 15363));
+        node->Stop();
+        DataBus::ResetForTesting();
+    }
+
+    // A second Stop() waits for the first one, still running on another
+    // thread, up to DMQ_NODE_STOP_WAIT_TIMEOUT: held inside it by a request
+    // whose CANCELLED completion runs on the stopping thread and blocks until
+    // released
+    {
+        DataBus::ResetForTesting();
+        constexpr DelegateRemoteId SILENT_ID = 5402;
+        auto pnode = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        auto& node = *pnode;
+        DMQ_ASSERT_TRUE(node.Start("NodeA_Stop2", 15364));
+        DMQ_ASSERT_TRUE(node.AddPeer("Silent", "127.0.0.1", 15365, 9));   // nothing listens there
+        node.Services().AddService<int, int>(SILENT_ID, serializer, serializer);
+
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool released = false;
+        std::atomic<bool> inCallback{false};
+        std::atomic<int> callbackStatus{-1};
+        auto onResult = MakeDelegate(std::function<void(RequestResult<int>)>(
+            [&](RequestResult<int> res) {
+                callbackStatus = static_cast<int>(res.status);
+                inCallback = true;
+                std::unique_lock<std::mutex> lock(gateMutex);
+                gateCv.wait(lock, [&] { return released; });
+            }));
+        DMQ_ASSERT_TRUE((node.Services().RequestAsync<int, int>(9, SILENT_ID, 1, std::chrono::seconds(30), onResult) != 0));
+
+        std::atomic<bool> firstDone{false}, secondDone{false};
+        std::thread first([&] { node.Stop(); firstDone = true; });
+        DMQ_ASSERT_TRUE(WaitFor([&] { return inCallback.load(); }, std::chrono::seconds(2)));
+        DMQ_ASSERT_TRUE(callbackStatus == static_cast<int>(RequestStatus::CANCELLED));
+
+        const dmq::ErrorHandler previousHandler = dmq::GetErrorHandler();
+        g_stopWaitReports = 0;
+        dmq::SetErrorHandler(&CountStopWaitTimeout);
+        std::thread second([&] { node.Stop(); secondDone = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        DMQ_ASSERT_TRUE(!secondDone);          // waiting for the first Stop()
+        // Bounded: with the first one held, the second gives up (reported
+        // RELIABILITY/STOP_WAIT_TIMEOUT) instead of waiting for ever
+        DMQ_ASSERT_TRUE(WaitFor([&] { return secondDone.load(); },
+                                dmq::NODE_STOP_WAIT_TIMEOUT + std::chrono::seconds(3)));
+        dmq::SetErrorHandler(previousHandler);
+        DMQ_ASSERT_TRUE(!firstDone);
+        DMQ_ASSERT_TRUE(g_stopWaitReports.load() == 1);
+        DMQ_ASSERT_TRUE(g_stopWaitAux.load() == static_cast<int>(dmq::NODE_STOP_WAIT_TIMEOUT.count()));
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            released = true;
+        }
+        gateCv.notify_all();
+        // Bounded: a regression fails here instead of hanging in join()
+        DMQ_ASSERT_TRUE(WaitFor([&] { return firstDone.load() && secondDone.load(); }, std::chrono::seconds(3)));
+        first.join();
+        second.join();
+        DMQ_ASSERT_TRUE(node.GetPeerCount() == 0);
+        pnode.reset();
+        DataBus::ResetForTesting();
+    }
+}
+
 } // namespace
 
 int NetworkNodeTestMain() {
@@ -752,8 +889,14 @@ int NetworkNodeTestMain() {
 
         DMQ_ASSERT_TRUE(busErrors.load() == 0);   // heartbeats consumed by the nodes
 
+        // Heartbeats off (issue #54): no peer is up any more, and A reports
+        // B down on its next tick
+        nodeA.SetHeartbeat(dmq::Duration::zero());
+        DMQ_ASSERT_TRUE(!nodeA.IsPeerUp("NodeB"));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return aDowns.load() == 2; }, std::chrono::milliseconds(1000)));
+
         nodeA.Stop();
-        DMQ_ASSERT_TRUE(aDowns.load() == 2);      // Stop() reports up peers down
+        DMQ_ASSERT_TRUE(aDowns.load() == 2);      // already down: Stop() reports it once only
         nodeB.Stop();
         DataBus::ResetForTesting();
     }
@@ -832,6 +975,7 @@ int NetworkNodeTestMain() {
     }
 
     TestStartCases();
+    TestIssue54Cases();
 
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif
