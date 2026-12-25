@@ -381,6 +381,67 @@ int DataBusSpyTestMain() {
         bridge.Stop();
     }
 
+    // 8. Issue #57: a Report() that drops runs OnDropped with no SpyReporter
+    //    lock held. A handler taking an application lock, against another
+    //    thread holding that lock and calling Report(), deadlocked.
+    {
+        DataBus::ResetForTesting();
+        SpyCaptureTransport transport;
+        transport.Hold(true);
+        SpyReporter bridge(1);
+        std::recursive_mutex appLock;
+        std::atomic<int> handlerEntered{0};
+        auto dropConn = bridge.OnDropped.Connect(dmq::MakeDelegate(std::function<void(uint32_t)>(
+            [&](uint32_t) {
+                handlerEntered++;
+                std::lock_guard<std::recursive_mutex> lock(appLock);
+            })));
+        DMQ_ASSERT_TRUE(bridge.Start(transport, "NodeLock"));
+        bridge.Report("spy/full", "0", 0);          // held inside Send()
+        DMQ_ASSERT_TRUE(transport.WaitForEntered());
+        bridge.Report("spy/full", "1", 0);          // fills the queue of 1
+
+        std::atomic<bool> done{false};
+        std::thread holder([&] {
+            std::unique_lock<std::recursive_mutex> lock(appLock);
+            std::thread dropper([&] { bridge.Report("spy/full", "a", 0); });   // drops, waits in the handler
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (handlerEntered.load() < 1 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            bridge.Report("spy/full", "b", 0);       // with the old lock held by dropper: stuck here
+            lock.unlock();
+            dropper.join();
+            done = true;
+        });
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!done && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        DMQ_ASSERT_TRUE(done);                       // a regression faults here, not hangs
+        holder.join();
+        DMQ_ASSERT_TRUE(handlerEntered.load() == 2);
+        transport.Hold(false);
+        bridge.Stop();
+    }
+
+    // 9. Issue #57: SpyLogSink::Detach() restores only its own handler: with
+    //    no Attach() it turned logging off, and it overwrote a handler set
+    //    after Attach()
+    {
+        const dmq::LogHandler saved = dmq::GetLogHandler();
+        const dmq::LogHandler other = [](dmq::LogLevel, const char*, const char*) {};
+        dmq::SetLogHandler(other);
+        SpyLogSink::Detach();                        // never attached
+        DMQ_ASSERT_TRUE(dmq::GetLogHandler() == other);
+
+        SpyReporter idle;
+        SpyLogSink::Attach(idle);
+        const dmq::LogHandler later = [](dmq::LogLevel, const char*, const char*) {};
+        dmq::SetLogHandler(later);                   // the application replaced it
+        SpyLogSink::Detach();
+        DMQ_ASSERT_TRUE(dmq::GetLogHandler() == later);
+        dmq::SetLogHandler(saved);
+    }
+
     std::cout << "DataBusSpyTest PASSED!" << std::endl;
     return 0;
 }
