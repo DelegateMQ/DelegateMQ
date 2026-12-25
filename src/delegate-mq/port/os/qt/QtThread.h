@@ -343,6 +343,9 @@ private:
     QThread* m_thread = nullptr;
     // m_thread exists: read by DispatchDelegate() on other threads, without m_mutex
     std::atomic<bool> m_created{ false };
+    // m_thread while it exists, for IsCurrentThread() on any thread
+    // (ExitThread() clears m_thread)
+    std::atomic<QThread*> m_currentQThread{ nullptr };
     Worker* m_worker = nullptr;
     std::atomic<size_t> m_queueSize{0};
     QMutex m_mutex;

@@ -15,6 +15,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <thread>
+#include <functional>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -717,6 +719,33 @@ static void Hooks_GetCurrent()
 }
 
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
+// Issue #61: IsCurrentThread() from another thread while ExitThread() and
+// CreateThread() run. It read the thread's handle unlocked as ExitThread()
+// reset it (a data race ThreadSanitizer reports, and on StdlibThread a read
+// of a destroyed std::thread). Always false off the thread, true on it.
+static void IsCurrentThread_WhileExiting()
+{
+    Thread thread("IsCurrentRace");
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wronglyTrue{ 0 };
+    std::thread reader([&] {
+        while (!stop.load())
+            if (thread.IsCurrentThread())
+                wronglyTrue++;
+    });
+    for (int i = 0; i < 200; ++i) {
+        DMQ_ASSERT_TRUE(thread.CreateThread());
+        const bool onThread = MakeDelegate(std::function<bool()>([&] { return thread.IsCurrentThread(); }),
+                                           thread, WAIT_INFINITE)();
+        DMQ_ASSERT_TRUE(onThread);
+        thread.ExitThread();
+    }
+    stop = true;
+    reader.join();
+    DMQ_ASSERT_TRUE(wronglyTrue.load() == 0);
+    DMQ_ASSERT_TRUE(!thread.IsCurrentThread());
+}
+
 // A custom IThread registers itself with CurrentThreadScope; scopes nest and
 // restore the previous value. (Uses std::thread, so desktop ports only.)
 static void Hooks_CurrentThreadScope()
@@ -1433,6 +1462,7 @@ void DelegateThreadsTests()
     Hooks_GetCurrent();
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)
     Hooks_CurrentThreadScope();
+    IsCurrentThread_WhileExiting();
 #endif
 #endif
 

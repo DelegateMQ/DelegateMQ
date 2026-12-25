@@ -295,6 +295,11 @@ private:
     int m_priority;
 
     pthread_t m_thread{};
+    // m_thread while the thread runs, for IsCurrentThread() on any thread:
+    // CreateThread() writes m_thread itself (pthread_create()). A pid_t:
+    // 32 bits, plain loads and stores (#61)
+    std::atomic<pthread_t> m_currentId{};
+    std::atomic<bool> m_hasCurrentId{false};
     NuttXDelegateQueue m_queue;
 
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)

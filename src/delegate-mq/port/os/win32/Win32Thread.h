@@ -276,7 +276,9 @@ private:
     static dmq::RecursiveMutex& GetWatchdogLock();
 
     HANDLE m_hThread = NULL;
-    DWORD m_threadId = 0;
+    // Atomic: IsCurrentThread() reads it on any thread while CreateThread()
+    // and ExitThread() set and clear it (#61). 0 while no thread runs.
+    std::atomic<DWORD> m_threadId{0};
     // m_hThread != NULL, for DispatchDelegate(), which reads it on other
     // threads without m_cs (m_hThread itself is written by Create/ExitThread)
     std::atomic<bool> m_created{false};

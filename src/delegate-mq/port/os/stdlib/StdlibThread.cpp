@@ -107,11 +107,13 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         } undo{ *this };
 
         {
-            // Held until m_thread is fully constructed and named. Process() takes
-            // this lock before running the start handler, which may call
-            // IsCurrentThread() or dispatch to this thread (both read m_thread).
+            // Held until m_thread is fully constructed and named, and its id
+            // stored. Process() takes this lock before running the start
+            // handler, which may call IsCurrentThread() (reads m_threadId) or
+            // dispatch to this thread (reads m_thread).
             std::lock_guard<std::mutex> lock(m_mutex);
             m_thread.emplace(&StdlibThread::Process, this);
+            m_threadId.store(m_thread->get_id());
 
             auto handle = m_thread->native_handle();
             SetThreadName(handle, THREAD_NAME);
@@ -174,10 +176,10 @@ std::thread::id StdlibThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool StdlibThread::IsCurrentThread()
 {
-    if (!m_thread.has_value())
-        return false;
-
-    return GetThreadId() == GetCurrentThreadId();
+    // The atomic id, not m_thread: another thread's ExitThread() may be
+    // resetting m_thread meanwhile (#61)
+    const std::thread::id id = m_threadId.load();
+    return id != std::thread::id() && id == GetCurrentThreadId();
 }
 
 //----------------------------------------------------------------------------
@@ -281,11 +283,14 @@ void StdlibThread::ExitThread(ExitPolicy policy)
         if (std::this_thread::get_id() != m_thread->get_id())
         {
             m_thread->join();
+            // At once, so no thread created from here on can reuse the id
+            m_threadId.store(std::thread::id());
         }
         else
         {
             // We are killing ourselves. Detach so the thread object cleans up naturally.
             m_thread->detach();
+            m_threadId.store(std::thread::id());
             // Signal Process() (running on this thread) to exit without touching
             // 'this' again — the owning object is about to be freed.
             if (t_self_exit) *t_self_exit = true;
@@ -300,6 +305,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_threadId.store(std::thread::id());
         m_thread.reset();
 
         // Normally empty. After a self-exit the loop returns without draining,

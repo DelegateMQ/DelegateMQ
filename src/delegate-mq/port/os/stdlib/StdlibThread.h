@@ -274,6 +274,9 @@ private:
     static dmq::RecursiveMutex& GetWatchdogLock();
 
     std::optional<std::thread> m_thread;
+    // m_thread's id while it exists, for IsCurrentThread() on any thread
+    // without m_mutex (ExitThread() resets m_thread under it)
+    std::atomic<std::thread::id> m_threadId{};
     std::atomic<bool> m_exit;
 
 #ifdef DMQ_ALLOCATOR
