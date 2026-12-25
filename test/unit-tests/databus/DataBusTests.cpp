@@ -12,6 +12,7 @@ extern int DataBusSpyTestMain();
 extern int DataBusBenchmarkTestMain();
 extern int DataBusTypeMismatchTestMain();
 extern int DataBusErrorTestMain();
+extern int DataBusParticipantTestMain();
 extern int DataBusCapacityTestMain();
 extern int NetworkNodeTestMain();
 extern int LinkNodeTestMain();
@@ -32,6 +33,7 @@ static const NamedDataBusTest s_dataBusTests[] = {
     { "DataBusBenchmark", DataBusBenchmarkTestMain },
     { "DataBusTypeMismatch", DataBusTypeMismatchTestMain },
     { "DataBusError", DataBusErrorTestMain },
+    { "DataBusParticipant", DataBusParticipantTestMain },
     { "DataBusCapacity", DataBusCapacityTestMain },   // Disabled by default (#if 0) — see DataBusErrorTest.cpp
     { "NetworkNode", NetworkNodeTestMain },
     { "LinkNode", LinkNodeTestMain },

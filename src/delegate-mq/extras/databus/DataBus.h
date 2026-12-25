@@ -322,7 +322,12 @@ public:
 
     // Register a serializer for a topic (required for remote distribution).
     // Use this overload if the serializer is a long-lived object (e.g., static or 
-    // global). The DataBus does NOT take ownership.
+    // global). The DataBus does NOT take ownership: keep it alive while any
+    // participant may still send the topic (a send queued on a send thread
+    // uses it too).
+    //
+    // Registering again replaces the topic's serializer. Participant channels
+    // already sending the topic switch to it on their next publish.
     template <typename T>
     static void RegisterSerializer(const dmq::xstring& topic, dmq::ISerializer<void(T)>& serializer) {
         auto shared = std::shared_ptr<void>(&serializer, [](void*) {}, ::dmq::stl_allocator<void>());
@@ -331,7 +336,8 @@ public:
 
     // Register a serializer for a topic with ownership.
     // Use this overload to allow the DataBus to manage the serializer's lifetime 
-    // through a shared_ptr.
+    // through a shared_ptr. A replaced one (a later RegisterSerializer() for the
+    // topic) lives on until no participant channel or queued send uses it.
     template <typename T>
     static void RegisterSerializer(const dmq::xstring& topic, std::shared_ptr<dmq::ISerializer<void(T)>> serializer) {
         GetInstance().InternalRegisterSerializer<T>(topic, std::static_pointer_cast<void>(serializer));
@@ -347,6 +353,7 @@ public:
     template <typename T>
     static void AddIncomingTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId, Participant& participant, dmq::ISerializer<void(T)>& serializer) {
         participant.RegisterHandler(remoteId, serializer, Republisher<T, false>{ topic });
+        participant.NameIncomingTopic(remoteId, topic);     // its errors name the topic
     }
 
     // Register an incoming remote topic and re-publish received data to ALL local subscribers
@@ -365,6 +372,7 @@ public:
     template <typename T>
     static void AddRelayTopic(const dmq::xstring& topic, dmq::DelegateRemoteId remoteId, Participant& participant, dmq::ISerializer<void(T)>& serializer) {
         participant.RegisterHandler(remoteId, serializer, Republisher<T, true>{ topic });
+        participant.NameIncomingTopic(remoteId, topic);     // its errors name the topic
     }
 
 private:
@@ -496,7 +504,14 @@ private:
                 static_assert(static_cast<int>(dmq::DelegateError::ERR_NO_TARGET) < 16,
                               "error latch bits are a uint16_t");
                 uint16_t bit = uint16_t(1u << static_cast<int>(error));
-                auto& bits = m_reportedErrors[topic];
+                // A participant's error on a remote ID with no channel names the
+                // ID ("UnknownRemoteId:<id>"), which comes from the network: one
+                // entry for all of them, or a sender could grow this table without
+                // bound (ForwardParticipantErrors() turns the participant's own
+                // latch off, so it is the only one)
+                auto& bits = Participant::IsUnknownRemoteIdName(topic)
+                    ? m_reportedErrors[dmq::xstring(Participant::UNKNOWN_REMOTE_ID)]
+                    : m_reportedErrors[topic];
                 if (!(bits & bit)) {
                     bits |= bit;
                     shouldFire = true;
@@ -532,6 +547,10 @@ private:
     void InternalLastValueCache(const dmq::xstring& topic, bool enabled) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_topicQos[topic].lastValueCache = enabled;
+        // Publishes skip the cache while it is off, so the value it holds goes
+        // stale: a subscriber after it is turned back on must not get it
+        if (!enabled)
+            m_lastValues.erase(topic);
     }
 
     friend class dmq::detail::Immortal<DataBus>;
@@ -849,7 +868,7 @@ private:
         if (!localOnly) {
             bool anyInterested = false;
             for (size_t i = 0; i < participantSnapshotCount; ++i) {
-                if (participantsSnapshot[i]->DispatchIfInterested(topic, data, serializer)) {
+                if (participantsSnapshot[i]->DispatchIfInterested(topic, data, serializer, serializerPtr)) {
                     anyInterested = true;
                 }
             }
@@ -1006,10 +1025,12 @@ private:
         // xmake_shared<dmq::Signal<void(const T&)>>) so the control block's deduced
         // pointer/deleter types are non-templated -- one control-block type is then
         // shared across every distinct topic message type instead of duplicated per
-        // signature. Signal's own XALLOCATOR-overridden operator new already checks
-        // for allocation failure and calls BAD_ALLOC() internally (see xallocator.h),
-        // same as Participant::GetOrCreateChannelLocked's plain `new` for RemoteChannel.
-        auto* raw = new dmq::Signal<void(const T&)>();
+        // signature. Nothrow new, then BAD_ALLOC(): without DMQ_ALLOCATOR,
+        // XALLOCATOR is empty and a plain `new` would throw past FaultHandler
+        // in a DMQ_ASSERTS build (same as Participant::GetOrCreateChannelLocked).
+        auto* raw = new(std::nothrow) dmq::Signal<void(const T&)>();
+        if (raw == nullptr)
+            BAD_ALLOC();
         std::shared_ptr<void> signalVoid(static_cast<void*>(raw), &DeleteSignal<T>, ::dmq::stl_allocator<void>());
         m_signals[topic] = signalVoid;
         return std::static_pointer_cast<dmq::Signal<void(const T&)>>(signalVoid);

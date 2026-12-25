@@ -21,6 +21,8 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <new>
 #include <string>
 #include <memory>
 #include <type_traits>
@@ -239,12 +241,15 @@ public:
             dmq::IRemoteInvoker* invoker = nullptr;
             std::shared_ptr<void> channelLifetime; // keeps channel alive across lock gap
             bool duplicate = false;
+            bool historyEvicted = false;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                 auto it = m_channels.find(id);
                 if (it != m_channels.end()) {
                     // Filter out duplicate messages (retries)
-                    if (m_history[HistoryKey(header.GetNodeId(), id)].is_duplicate(seqNum, dmq::Clock::now(), m_seqHistoryExpiry)) {
+                    const dmq::TimePoint now = dmq::Clock::now();
+                    SeqHistory& history = HistoryForLocked(HistoryKey(header.GetNodeId(), id), now, historyEvicted);
+                    if (history.is_duplicate(seqNum, now, m_seqHistoryExpiry)) {
                         duplicate = true;
                         // Serialized under m_mutex: plain load+store avoids libatomic RMW on Cortex-M0
                         m_duplicatesDropped.store(m_duplicatesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -254,6 +259,12 @@ public:
                     }
                 }
             }
+
+            // The history table was full (DMQ_SEQ_HISTORY_MAX_KEYS): the least
+            // recently heard live sender and ID lost its history, so a retry of
+            // one of its messages can now be handled twice. aux = the new sender.
+            if (historyEvicted)
+                ReportChannelError(id, dmq::DelegateError::ERR_CAPACITY_EXCEEDED, header.GetNodeId(), seqNum);
 
             // Dropped, not delivered: counted above and reported outside the lock,
             // never silently
@@ -275,8 +286,15 @@ public:
     /// Send data for a topic.
     /// If a send thread was set via SetSendThread(), the channel invocation is
     /// dispatched asynchronously to that thread. Otherwise it executes inline.
+    /// @param serializerOwner Keeps `serializer` alive while a channel uses it
+    /// (DataBus passes the one RegisterSerializer() gave it). With an owner, a
+    /// different serializer than the channel's replaces a send-only channel, so
+    /// a re-registered serializer takes effect and the old one is released once
+    /// no queued send uses it. Empty: the caller keeps `serializer` alive, and a
+    /// channel keeps the first serializer it was made with.
     template <typename T>
-    bool DispatchIfInterested(const dmq::xstring& topic, const T& data, dmq::ISerializer<void(T)>* serializer) {
+    bool DispatchIfInterested(const dmq::xstring& topic, const T& data, dmq::ISerializer<void(T)>* serializer,
+                              const std::shared_ptr<void>& serializerOwner = nullptr) {
         std::shared_ptr<dmq::RemoteChannel<void(T)>> channel;
         bool typeMismatch = false;
         dmq::DelegateRemoteId remoteId = 0;
@@ -289,7 +307,7 @@ public:
                     return true;
                 }
                 remoteId = it->second;
-                channel = GetOrCreateChannelLocked<T>(remoteId, *serializer, typeMismatch);
+                channel = GetOrCreateChannelLocked<T>(remoteId, *serializer, typeMismatch, serializerOwner);
             } else {
                 return false;
             }
@@ -363,6 +381,7 @@ public:
             if (channel) {
                 // Use Bind() to register the callback for incoming calls.
                 channel->Bind(func, remoteId);
+                MarkHandlerLocked(remoteId);
             }
         }
         if (typeMismatch) {
@@ -396,6 +415,7 @@ public:
             if (channel) {
                 // Use Bind() to register the callback for incoming calls.
                 channel->Bind(std::forward<F>(func), remoteId);
+                MarkHandlerLocked(remoteId);
             }
         }
         if (typeMismatch) {
@@ -414,9 +434,36 @@ private:
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_channels.find(remoteId) != m_channels.end())
             return false;
-        m_channels[remoteId] = { std::move(owner), invoker };
+        // A receive handler: never replaced by a publish (GetOrCreateChannelLocked())
+        m_channels[remoteId] = { std::move(owner), invoker, nullptr, true };
         m_channelTypes.emplace(remoteId, typeKey);
         return true;
+    }
+
+    /// Name the topic an incoming remote ID carries (DataBus::AddIncomingTopic(),
+    /// AddRelayTopic()), so its errors report the topic rather than the ID.
+    void NameIncomingTopic(dmq::DelegateRemoteId remoteId, const dmq::xstring& topic) {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        m_incomingTopics[remoteId] = topic;
+    }
+
+    /// A handler is bound to remoteId's channel: a publish never replaces it.
+    /// Caller holds m_mutex, and the channel exists.
+    void MarkHandlerLocked(dmq::DelegateRemoteId remoteId) {
+        auto it = m_channels.find(remoteId);
+        if (it != m_channels.end())
+            it->second.hasHandler = true;
+    }
+
+    /// The prefix of the name an error on a remote ID with no channel gets
+    /// ("UnknownRemoteId:<id>"), and the one latch entry all of them share.
+    static constexpr const char* UNKNOWN_REMOTE_ID = "UnknownRemoteId";
+
+    /// True for "UnknownRemoteId:<id>": a name the network chose, not a topic.
+    /// DataBus latches all of them under one entry, as FireErrorSignal() does.
+    static bool IsUnknownRemoteIdName(const dmq::xstring& name) {
+        const size_t len = std::strlen(UNKNOWN_REMOTE_ID);
+        return name.size() > len && name.compare(0, len, UNKNOWN_REMOTE_ID) == 0 && name[len] == ':';
     }
 
     /// Undo AttachInvoker(). A ProcessIncoming() already past the lookup keeps
@@ -468,27 +515,53 @@ private:
         }
     }
 
-    // Type-instantiated but non-templated-TYPE deleter: &DeleteRemoteChannel<T> decays
+    /// A channel and the owner of the serializer it was made with, in one
+    /// allocation. The owner is declared first, so it outlives the channel; a
+    /// send queued on the send thread (AsyncSend()) holds the box, and with it
+    /// the serializer, through the channel's aliasing shared_ptr.
+    template <typename T>
+    struct ChannelBox {
+        XALLOCATOR
+        std::shared_ptr<void> serializerOwner;     // empty: the caller owns the serializer
+        dmq::RemoteChannel<void(T)> channel;
+
+        ChannelBox(dmq::transport::ITransport& transport, dmq::ISerializer<void(T)>& serializer,
+                   const std::shared_ptr<void>& owner)
+            : serializerOwner(owner), channel(transport, serializer) {}
+    };
+
+    // Type-instantiated but non-templated-TYPE deleter: &DeleteChannelBox<T> decays
     // to the same void(*)(void*) regardless of T, so the shared_ptr<void> control block
     // built from it in GetOrCreateChannelLocked below is not templated on T either.
     template <typename T>
-    static void DeleteRemoteChannel(void* p) {
-        delete static_cast<dmq::RemoteChannel<void(T)>*>(p);
+    static void DeleteChannelBox(void* p) {
+        delete static_cast<ChannelBox<T>*>(p);
     }
 
-    /// The topic mapped to `id`, or "UnknownRemoteId:<id>". Caller holds m_mutex.
-    /// @param[out] known If not nullptr, set to whether `id` has a topic.
+    /// The name errors on `id` report. Caller holds m_mutex.
+    /// - the topic: mapped by AddRemoteTopic(), or named by NameIncomingTopic();
+    /// - "RemoteId:<id>": a channel with no topic name (RegisterHandler() alone);
+    /// - "UnknownRemoteId:<id>": no channel. The ID came from the network.
+    /// @param[out] known If not nullptr, false only for the last case: those
+    /// share one latch entry (FireErrorSignal()).
     dmq::xstring TopicForRemoteIdLocked(dmq::DelegateRemoteId id, bool* known = nullptr) const {
         if (known != nullptr) *known = true;
         for (auto& [t, rid] : m_topicToRemoteId) {
             if (rid == id) return t;
         }
-        if (known != nullptr) *known = false;
+        auto named = m_incomingTopics.find(id);
+        if (named != m_incomingTopics.end())
+            return named->second;
+        const bool hasChannel = m_channels.find(id) != m_channels.end();
+        if (known != nullptr) *known = hasChannel;
         // snprintf, not a stringstream: no iostreams in the library (and
         // under DMQ_ALLOCATOR, xstring and std::string differ, so
         // std::to_string concatenation wouldn't compile)
         char name[32];
-        snprintf(name, sizeof(name), "UnknownRemoteId:%u", static_cast<unsigned>(id));
+        if (hasChannel)
+            snprintf(name, sizeof(name), "RemoteId:%u", static_cast<unsigned>(id));
+        else
+            snprintf(name, sizeof(name), "%s:%u", UNKNOWN_REMOTE_ID, static_cast<unsigned>(id));
         return dmq::xstring(name);
     }
 
@@ -537,7 +610,7 @@ private:
                 shouldFire = true;      // not latched: nothing to remember
             } else {
                 const uint16_t bit = uint16_t(1u << static_cast<int>(error));
-                auto& bits = m_reportedErrors[knownTopic ? topic : dmq::xstring("UnknownRemoteId")];
+                auto& bits = m_reportedErrors[knownTopic ? topic : dmq::xstring(UNKNOWN_REMOTE_ID)];
                 if (!(bits & bit)) {
                     bits |= bit;
                     shouldFire = true;
@@ -554,13 +627,19 @@ private:
     }
 
     struct ChannelInvoker {
-        std::shared_ptr<void> channel;
+        std::shared_ptr<void> channel;              // owns the ChannelBox (aliasing)
         dmq::IRemoteInvoker* invoker = nullptr;
+        const void* serializer = nullptr;           // the serializer the channel uses
+        bool hasHandler = false;                    // receives: never replaced by a publish
     };
 
+    /// remoteId's channel, created on first use.
+    /// @param serializerOwner Non-empty from a publish through DataBus: a
+    /// send-only channel made with another serializer is replaced by one with
+    /// this serializer (see DispatchIfInterested()).
     template <typename T>
-    std::shared_ptr<dmq::RemoteChannel<void(T)>> GetOrCreateChannelLocked(dmq::DelegateRemoteId remoteId, dmq::ISerializer<void(T)>& serializer, bool& outTypeMismatch) {
-        std::shared_ptr<dmq::RemoteChannel<void(T)>> channel;
+    std::shared_ptr<dmq::RemoteChannel<void(T)>> GetOrCreateChannelLocked(dmq::DelegateRemoteId remoteId, dmq::ISerializer<void(T)>& serializer, bool& outTypeMismatch,
+                                                                          const std::shared_ptr<void>& serializerOwner = nullptr) {
         outTypeMismatch = false;
 
         auto it = m_channels.find(remoteId);
@@ -573,28 +652,36 @@ private:
                     return nullptr;
                 }
             }
-            channel = std::static_pointer_cast<dmq::RemoteChannel<void(T)>>(it->second.channel);
-        } else {
-            auto* raw = new dmq::RemoteChannel<void(T)>(*m_transport, serializer);
-
-            // Establish the remote ID for sending via operator().
-            raw->SetRemoteId(remoteId);
-
-            // Ensure error handler is attached to the new channel
-            AttachErrorHandler(raw);
-
-            // Erase to void* BEFORE constructing the shared_ptr, so the control block's
-            // deduced pointer type is void (non-templated) rather than
-            // RemoteChannel<void(T)>* -- this is what lets the control block be shared
-            // across every distinct T instead of duplicated per signature.
-            std::shared_ptr<void> channelVoid(static_cast<void*>(raw), &DeleteRemoteChannel<T>, ::dmq::stl_allocator<void>());
-            channel = std::static_pointer_cast<dmq::RemoteChannel<void(T)>>(channelVoid);
-
-            m_channels[remoteId] = { channelVoid, raw->GetEndpoint() };
-            m_channelTypes.emplace(remoteId, dmq::TypeKeyOf<T>());
+            const bool replace = serializerOwner && !it->second.hasHandler &&
+                                 it->second.serializer != static_cast<const void*>(&serializer);
+            if (!replace)
+                return std::static_pointer_cast<dmq::RemoteChannel<void(T)>>(it->second.channel);
+            // A re-registered serializer: a new channel uses it. Sends already
+            // queued keep the old box, and its serializer, alive until they run.
         }
 
-        return channel;
+        auto* box = new(std::nothrow) ChannelBox<T>(*m_transport, serializer, serializerOwner);
+        if (box == nullptr)
+            BAD_ALLOC();
+
+        // Establish the remote ID for sending via operator().
+        box->channel.SetRemoteId(remoteId);
+
+        // Ensure error handler is attached to the new channel
+        AttachErrorHandler(&box->channel);
+
+        // Erase to void* BEFORE constructing the shared_ptr, so the control block's
+        // deduced pointer type is void (non-templated) rather than
+        // ChannelBox<T>* -- this is what lets the control block be shared
+        // across every distinct T instead of duplicated per signature. The
+        // channel pointer aliases it: one control block owns the whole box.
+        std::shared_ptr<void> boxVoid(static_cast<void*>(box), &DeleteChannelBox<T>, ::dmq::stl_allocator<void>());
+        std::shared_ptr<void> channelVoid(boxVoid, static_cast<void*>(&box->channel));
+
+        m_channels[remoteId] = { channelVoid, box->channel.GetEndpoint(), &serializer, false };
+        m_channelTypes.emplace(remoteId, dmq::TypeKeyOf<T>());
+
+        return std::static_pointer_cast<dmq::RemoteChannel<void(T)>>(channelVoid);
     }
 
     dmq::transport::ITransport* m_transport;
@@ -611,6 +698,7 @@ private:
     dmq::xmap<dmq::xstring, dmq::DelegateRemoteId> m_topicToRemoteId;
     dmq::xmap<dmq::DelegateRemoteId, ChannelInvoker> m_channels;
     dmq::xmap<dmq::DelegateRemoteId, dmq::TypeKey> m_channelTypes;
+    dmq::xmap<dmq::DelegateRemoteId, dmq::xstring> m_incomingTopics;  // NameIncomingTopic()
     dmq::xmap<dmq::xstring, uint16_t> m_reportedErrors;
     dmq::Signal<void(const dmq::xstring&, dmq::DelegateError)> m_errorSignal;
 
@@ -632,10 +720,12 @@ private:
         std::array<dmq::TimePoint, SIZE> received{};
         std::array<bool, SIZE> valid{};
         size_t head = 0;
+        dmq::TimePoint lastHeard{};             // the newest message, duplicate or not
 
         SeqHistory() = default;
 
         bool is_duplicate(uint16_t seq, dmq::TimePoint now, dmq::Duration expiry) {
+            lastHeard = now;
             for (size_t i = 0; i < SIZE; ++i) {
                 if (valid[i] && buffer[i] == seq) {
                     if (now - received[i] < expiry)
@@ -655,6 +745,32 @@ private:
             return false;
         }
     };
+    static_assert(dmq::SEQ_HISTORY_MAX_KEYS >= 1, "DMQ_SEQ_HISTORY_MAX_KEYS must be at least 1");
+
+    /// The history for `key`, added if new. The table holds at most
+    /// dmq::SEQ_HISTORY_MAX_KEYS (DMQ_SEQ_HISTORY_MAX_KEYS) entries: the node ID
+    /// comes from the network, so without a cap a sender varying it would grow
+    /// the table with every message. When full, the least recently heard entry
+    /// makes room. If it was heard within the expiry window, its retries are no
+    /// longer caught: `evicted` is set for the caller to report. Caller holds m_mutex.
+    SeqHistory& HistoryForLocked(uint32_t key, dmq::TimePoint now, bool& evicted) {
+        auto found = m_history.find(key);
+        if (found != m_history.end())
+            return found->second;
+        if (m_history.size() >= dmq::SEQ_HISTORY_MAX_KEYS) {
+            auto oldest = m_history.begin();
+            for (auto it = m_history.begin(); it != m_history.end(); ++it) {
+                if (it->second.lastHeard < oldest->second.lastHeard)
+                    oldest = it;
+            }
+            // An expired one holds nothing a retry could still match
+            if (now - oldest->second.lastHeard < m_seqHistoryExpiry)
+                evicted = true;
+            m_history.erase(oldest);
+        }
+        return m_history[key];
+    }
+
     dmq::xmap<uint32_t, SeqHistory> m_history;
     std::atomic<uint32_t> m_duplicatesDropped{ 0 };
 };

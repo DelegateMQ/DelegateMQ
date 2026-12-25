@@ -604,6 +604,11 @@ namespace dmq
     /// Override via DMQ_SEQ_HISTORY_SIZE in delegatemqconfig.h.
     inline constexpr size_t SEQ_HISTORY_SIZE = DMQ_SEQ_HISTORY_SIZE;
 
+    /// @brief Duplicate-detection histories per remote Participant, one per
+    /// (sender node ID, remote ID). Override via DMQ_SEQ_HISTORY_MAX_KEYS in
+    /// delegatemqconfig.h.
+    inline constexpr size_t SEQ_HISTORY_MAX_KEYS = DMQ_SEQ_HISTORY_MAX_KEYS;
+
     /// @brief Default node ID sent in every DmqHeader (0 = unset).
     /// Override via DMQ_NODE_ID in delegatemqconfig.h.
     static_assert(DMQ_NODE_ID >= 0 && DMQ_NODE_ID <= 255, "DMQ_NODE_ID must be 0-255");
