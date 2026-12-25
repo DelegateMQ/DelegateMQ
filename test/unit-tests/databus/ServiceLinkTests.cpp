@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -166,6 +167,33 @@ RequestResult<int> NestedRequest(const int& v) {
 ServiceLink* g_deadlockLink = nullptr;
 RequestStatus RequestFromReceiveThread() {
     return g_deadlockLink->Request<int, int>(SQUARE_ID, 3, 500ms).status;
+}
+
+// Test 12: an int serializer that throws on demand, as msgpack and cereal do
+// on bad input or a full buffer
+class ThrowingIntSer : public dmq::ISerializer<void(int)> {
+public:
+    std::atomic<bool> throwWrite{false};
+    std::atomic<bool> throwRead{false};
+    ByteWriter& Write(ByteWriter& os, const int& v) override {
+        if (throwWrite) throw std::runtime_error("write");
+        return g_intSer.Write(os, v);
+    }
+    ByteReader& Read(ByteReader& is, int& v) override {
+        if (throwRead) throw std::runtime_error("read");
+        return g_intSer.Read(is, v);
+    }
+};
+constexpr DelegateRemoteId THROW_ID = 303;
+
+// Test 13: a handler on the receive thread that detaches its own link twice
+ServiceLink* g_detachLink = nullptr;
+std::atomic<bool> g_detachedTwice{false};
+RequestResult<int> DetachTwice(const int& v) {
+    g_detachLink->Detach();
+    g_detachLink->Detach();     // waited on its own message for ever
+    g_detachedTwice = true;
+    return v;
 }
 
 } // namespace
@@ -529,6 +557,74 @@ int ServiceLinkTestMain() {
         while (node.participant->ProcessIncoming() == 0) {}
         DMQ_ASSERT_TRUE(bad == 5);
         DMQ_ASSERT_TRUE(g_handlerCalls == calls);
+    }
+
+#if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
+    // 12. Issue #56: a serializer that throws fails the request instead of
+    //     escaping: no leaked slot or count, and the links still destroy
+    //     (their destructors waited for ever on a count a throw skipped)
+    {
+        ThrowingIntSer clientReq, clientRep, serverReq, serverRep;
+        Node client, server;
+        Connect(client, server);
+        client.link->AddService<int, int>(THROW_ID, clientReq, clientRep);
+        server.link->AddService<int, int>(THROW_ID, serverReq, serverRep);
+        server.link->Serve<int, int>(THROW_ID, MakeDelegate(&Square));
+        client.StartPump();
+        server.StartPump();
+        DMQ_ASSERT_TRUE((client.link->Request<int, int>(THROW_ID, 2, 1s)));
+
+        clientReq.throwWrite = true;            // the request can't be written
+        auto r = client.link->Request<int, int>(THROW_ID, 2, 1s);
+        DMQ_ASSERT_TRUE(r.status == RequestStatus::BAD_MESSAGE);
+        DMQ_ASSERT_TRUE(client.link->GetPendingCount() == 0);
+        clientReq.throwWrite = false;
+
+        serverReq.throwRead = true;             // the server can't read it: replies BAD_MESSAGE
+        r = client.link->Request<int, int>(THROW_ID, 2, 1s);
+        DMQ_ASSERT_TRUE(r.status == RequestStatus::BAD_MESSAGE);
+        serverReq.throwRead = false;
+
+        clientRep.throwRead = true;             // the client can't read the reply
+        r = client.link->Request<int, int>(THROW_ID, 2, 1s);
+        DMQ_ASSERT_TRUE(r.status == RequestStatus::BAD_MESSAGE);
+        ResetResults();
+        client.link->RequestAsync<int, int>(THROW_ID, 2, 1s, MakeDelegate(&OnResult, callbackThread));
+        DMQ_ASSERT_TRUE(WaitResults(1));
+        {
+            std::lock_guard<std::mutex> lock(g_resultMutex);
+            DMQ_ASSERT_TRUE(g_results[0].status == RequestStatus::BAD_MESSAGE);
+        }
+        clientRep.throwRead = false;
+
+        DMQ_ASSERT_TRUE((client.link->Request<int, int>(THROW_ID, 3, 1s)));   // still works
+        DMQ_ASSERT_TRUE(client.link->GetPendingCount() == 0);
+    }
+#endif
+
+    // 13. Issue #56: Detach() twice from a handler on the receive thread
+    //     returns: the second one waited for ever on the handler's own message
+    {
+        Node client, server;
+        Connect(client, server);
+        Register(client);
+        Register(server);
+        server.link->Serve<int, int>(SQUARE_ID, MakeDelegate(&DetachTwice));
+        g_detachLink = server.link.get();
+        g_detachedTwice = false;
+        client.StartPump();
+        server.StartPump();
+        auto r = client.link->Request<int, int>(SQUARE_ID, 5, 300ms);
+        DMQ_ASSERT_TRUE(r.status == RequestStatus::TIMEOUT);   // detached: no reply
+        auto end = std::chrono::steady_clock::now() + 2s;
+        while (!g_detachedTwice && std::chrono::steady_clock::now() < end)
+            std::this_thread::sleep_for(1ms);
+        DMQ_ASSERT_TRUE(g_detachedTwice);       // a regression faults here, not hangs
+        // Attached again, it serves as before
+        server.link->Serve<int, int>(SQUARE_ID, MakeDelegate(&Square));
+        server.link->Attach(*server.participant);
+        DMQ_ASSERT_TRUE((client.link->Request<int, int>(SQUARE_ID, 6, 1s)));
+        g_detachLink = nullptr;
     }
 
     callbackThread.ExitThread();
