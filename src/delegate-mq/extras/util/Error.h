@@ -118,9 +118,11 @@ enum class ReliabilityError : int
                             ///< result, name = the peer. Reported when sending starts failing, not
                             ///< for every heartbeat; the peer's side sees the link go down.
     STOP_WAIT_TIMEOUT = 7   ///< A LinkNode/NetworkNode Stop() gave up waiting for another thread's
-                            ///< Stop() or Start() (DMQ_NODE_STOP_WAIT_TIMEOUT): aux = the wait in
-                            ///< ms, name = the LinkNode's peer (NetworkNode: none). It returned with
-                            ///< that Stop() still running: don't destroy the node yet.
+                            ///< Stop() (or a NetworkNode's Start() or AddPeer())
+                            ///< (DMQ_NODE_STOP_WAIT_TIMEOUT): aux = the wait in ms, or 0 for a
+                            ///< Stop() inside this thread's own Start()/AddPeer(); name = the
+                            ///< LinkNode's peer (NetworkNode: none). It returned with that
+                            ///< operation still running: don't destroy the node yet.
 };
 
 /// @brief Error codes for `ErrorSource::THREAD`.

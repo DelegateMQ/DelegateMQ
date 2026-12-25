@@ -446,7 +446,9 @@ public:
     ///          inline send's callback, a Services() handler or cancelled
     ///          request) would otherwise deadlock. It then logs, reports
     ///          RELIABILITY/STOP_WAIT_TIMEOUT and returns with the other Stop()
-    ///          still running: destroying the link then is unsafe.
+    ///          still running: destroying the link then is unsafe. Start()
+    ///          returns false until Stop() returns, also from the
+    ///          OnLinkStateChanged(false) handler Stop() fires.
     /// @note With RecvMode::INTERNAL_BLOCKING, Stop() waits for the receive
     ///       loop's current Receive() to return: up to the transport's receive
     ///       timeout (the transport is closed only after that thread exits).
@@ -458,10 +460,23 @@ public:
     {
         const uintptr_t self = dmq::ThisThread::CurrentKey();
         const dmq::TimePoint waitStart = dmq::Clock::now();
+        // Ends the claim last, after the handlers below have run (an exception
+        // included): a Stop() waiting on another thread returns only then, so
+        // its caller can't destroy the link under this one
+        struct StopExit {
+            LinkNode& node;
+            bool claimed = false;
+            ~StopExit() {
+                if (!claimed) return;
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                node.m_stoppingInProgress = false;
+                node.m_stopper = 0;
+            }
+        } stopExit{ *this };
+
         std::shared_ptr<Participant> reliablePart;
         std::shared_ptr<Participant> unreliablePart;
         bool ownRecv = false;
-        bool claimed = false;
         dmq::xstring waitedPeer;
         for (;;) {
             {
@@ -480,14 +495,19 @@ public:
                     unreliablePart = m_unreliableParticipant;
                     ownRecv        = m_ownRecvThread;
                     m_ownRecvThread = false;
-                    claimed = true;
+                    stopExit.claimed = true;
                     break;
                 }
                 // The other Stop() waits for this thread: it is the stopping
                 // thread itself (a handler Stop() runs), one of the link's
                 // threads (ExitThread() joins them), or a Poll() caller
-                if (m_stopper == self || m_sendThread.IsCurrentThread() ||
-                    m_recvThread.IsCurrentThread() ||
+                // GetCurrent(), not IsCurrentThread(): that one reads the
+                // thread's handle, which the other Stop()'s ExitThread() resets
+                dmq::IThread* const current = dmq::ThisThread::GetCurrent();
+                const bool onLinkThread = current != nullptr &&
+                    (current == static_cast<dmq::IThread*>(&m_sendThread) ||
+                     current == static_cast<dmq::IThread*>(&m_recvThread));
+                if (m_stopper == self || onLinkThread ||
                     (m_pollsInFlight > 0 && m_pollOwner == self))
                     return;
                 if (dmq::Clock::now() - waitStart >= dmq::NODE_STOP_WAIT_TIMEOUT) {
@@ -497,7 +517,7 @@ public:
             }
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (!claimed) {
+        if (!stopExit.claimed) {
             // Logged and reported with m_mutex released
             const unsigned ms = static_cast<unsigned>(dmq::NODE_STOP_WAIT_TIMEOUT.count());
             DMQ_LOG_ERR("LinkNode", "[%s] Stop() gave up after %u ms waiting for another thread's Stop()",
@@ -575,11 +595,6 @@ public:
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
 
-        {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            m_stoppingInProgress = false;
-            m_stopper = 0;
-        }
 
         // The send thread (the only other writer) has exited: a plain
         // load/store, no atomic read-modify-write (none on Cortex-M0)

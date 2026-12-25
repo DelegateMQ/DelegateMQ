@@ -287,7 +287,9 @@ public:
         const auto ivMs = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
         const auto toMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
         m_hbIntervalMs = (ivMs > 0) ? static_cast<uint32_t>(ivMs) : 0u;
-        m_hbTimeoutMs = (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
+        // Off: no timeout either (a peer taken down then is logged "heartbeats off")
+        m_hbTimeoutMs = (m_hbIntervalMs == 0u) ? 0u
+                      : (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
         m_lastHbSentMs = detail::LinkNowMs() - m_hbIntervalMs;   // first heartbeat at once
     }
 
@@ -368,43 +370,66 @@ public:
         if (nodeName == nullptr)
             nodeName = "Node";
 
-        StartFailure failure = StartFailure::NONE;
-        {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (m_running) return true;
-            // Stop() runs most of its teardown with m_mutex released: starting
-            // in the middle of it would reuse what it is still closing
-            if (m_stoppingInProgress)
-                failure = StartFailure::STOPPING;
-            else if (m_startingInProgress)
-                failure = StartFailure::STARTING;
-            else
-                m_startingInProgress = true;
-        }
+        // Ends the Start() claim on every path, an exception included: closes
+        // a receive port left open by a failed start (no thread receives on
+        // it yet), then clears m_startingInProgress
+        struct StartExit {
+            NetworkNode& node;
+            bool claimed = false;
+            bool portOpen = false;
+            bool started = false;
+            ~StartExit() {
+                if (!claimed) return;
+                if (portOpen && !started)
+                    node.m_recvTransport.Close();
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                node.m_startingInProgress = false;
+                node.m_starter = 0;
+            }
+        };
 
+        StartFailure failure = StartFailure::NONE;
         std::array<RouteMiss, MaxPeers> noRoute{};
         size_t noRouteCount = 0;
-        if (failure == StartFailure::NONE) {
-            // The receive port, with m_mutex released: opening a socket can
-            // block, and a transport logs its own failures.
-            // Listen on all interfaces so peers on other machines can reach this node.
-            // (LinuxUdpTransport binds the address it's given; the other UDP ports
-            // already bind INADDR_ANY for SUB and ignore it.)
-            if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0) {
-                failure = StartFailure::PORT;
-            } else if (!SetPollTimeout(m_recvTransport)) {
-                // Left at its default (2 s on lwIP and Zephyr), every idle poll
-                // would stall ACKs, retries, heartbeats and request timeouts
-                failure = StartFailure::RECV_TIMEOUT;
-            } else {
+        {
+            StartExit startExit{ *this };
+            {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-                failure = StartLocked(nodeName, watchdog, tickPeriod, noRoute, noRouteCount);
+                if (m_running) return true;
+                // Stop() runs most of its teardown with m_mutex released: starting
+                // in the middle of it would reuse what it is still closing
+                if (m_stoppingInProgress) {
+                    failure = StartFailure::STOPPING;
+                } else if (m_startingInProgress) {
+                    failure = StartFailure::STARTING;
+                } else {
+                    m_startingInProgress = true;
+                    m_starter = dmq::ThisThread::CurrentKey();
+                    startExit.claimed = true;
+                }
             }
-            if (failure == StartFailure::RECV_TIMEOUT || failure == StartFailure::THREAD)
-                m_recvTransport.Close();   // no thread receives on it yet
 
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            m_startingInProgress = false;
+            if (failure == StartFailure::NONE) {
+                // The receive port, with m_mutex released: opening a socket can
+                // block, and a transport logs its own failures.
+                // Listen on all interfaces so peers on other machines can reach this node.
+                // (LinuxUdpTransport binds the address it's given; the other UDP ports
+                // already bind INADDR_ANY for SUB and ignore it.)
+                if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0) {
+                    failure = StartFailure::PORT;
+                } else {
+                    startExit.portOpen = true;
+                    if (!SetPollTimeout(m_recvTransport)) {
+                        // Left at its default (2 s on lwIP and Zephyr), every idle poll
+                        // would stall ACKs, retries, heartbeats and request timeouts
+                        failure = StartFailure::RECV_TIMEOUT;
+                    } else {
+                        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                        failure = StartLocked(nodeName, watchdog, tickPeriod, noRoute, noRouteCount);
+                    }
+                    startExit.started = (failure == StartFailure::NONE);
+                }
+            }
         }
 
         // Logged with m_mutex released
@@ -542,23 +567,39 @@ public:
     ///       in a handler on another thread that the first Stop() waits for
     ///       (an inline send's callback, a Services() handler or cancelled
     ///       request) would otherwise deadlock. It then logs, reports
-    ///       RELIABILITY/STOP_WAIT_TIMEOUT and returns with the other Stop()
-    ///       still running: destroying the node then is unsafe.
+    ///       RELIABILITY/STOP_WAIT_TIMEOUT and returns with the other
+    ///       operation still running: destroying the node then is unsafe.
+    /// @note Start() and AddPeer() return false until Stop() returns, also
+    ///       from the OnPeerStateChanged(false) handlers Stop() fires.
     void Stop()
     {
         const uintptr_t self = dmq::ThisThread::CurrentKey();
         const dmq::TimePoint waitStart = dmq::Clock::now();
 
+        // Ends the claim last, after the handlers below have run (an exception
+        // included): a Stop() waiting on another thread returns only then, so
+        // its caller can't destroy the node under this one
+        struct StopExit {
+            NetworkNode& node;
+            bool claimed = false;
+            ~StopExit() {
+                if (!claimed) return;
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                node.m_stoppingInProgress = false;   // Start() may run again
+                node.m_stopper = 0;
+            }
+        } stopExit{ *this };
+
         // The peers' outbound participants: they stop sending before anything closes
         std::array<std::shared_ptr<Participant>, 2 * MaxPeers> outParts{};
         size_t outCount = 0;
         bool wasRunning = false;
-        bool claimed = false;
+        bool ownStart = false;
         for (;;) {
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                 if (!m_stoppingInProgress && !m_startingInProgress && !AnyOpeningLocked()) {
-                    if (!m_running && m_peerCount == 0)
+                    if (!m_running && m_peerCount == 0 && !RemovalInFlightLocked(self))
                         return;   // nothing to undo
                     wasRunning = m_running;
                     m_running = false;
@@ -574,7 +615,7 @@ public:
                         outParts[outCount++] = node.reliableParticipant;
                         outParts[outCount++] = node.unreliableParticipant;
                     }
-                    claimed = true;
+                    stopExit.claimed = true;
                     break;
                 }
                 // The other Stop() waits for this thread: it is the stopping
@@ -582,18 +623,27 @@ public:
                 // or a RemovePeer() it waits for
                 if (m_stoppingInProgress && StopWaitsForLocked(self))
                     return;
+                // This thread's own Start() or AddPeer() is in progress (Stop()
+                // from a log handler it ran): waiting would wait for itself
+                if ((m_startingInProgress && m_starter == self) || OpeningByLocked(self)) {
+                    ownStart = true;
+                    break;
+                }
             }
             if (dmq::Clock::now() - waitStart >= dmq::NODE_STOP_WAIT_TIMEOUT)
                 break;
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (!claimed) {
+        if (!stopExit.claimed) {
             // Logged and reported with m_mutex released
             const unsigned ms = static_cast<unsigned>(dmq::NODE_STOP_WAIT_TIMEOUT.count());
-            DMQ_LOG_ERR("NetworkNode", "Stop() gave up after %u ms waiting for another thread's Stop() or Start()", ms);
+            if (ownStart)
+                DMQ_LOG_ERR("NetworkNode", "Stop() inside this thread's own Start() or AddPeer(): not stopped");
+            else
+                DMQ_LOG_ERR("NetworkNode", "Stop() gave up after %u ms waiting for another thread's Stop(), Start() or AddPeer()", ms);
             dmq::ReportError(dmq::ErrorSource::RELIABILITY,
                              static_cast<int>(dmq::ReliabilityError::STOP_WAIT_TIMEOUT),
-                             static_cast<int>(ms), 0, 0, nullptr);
+                             ownStart ? 0 : static_cast<int>(ms), 0, 0, nullptr);
             return;
         }
 
@@ -705,8 +755,6 @@ public:
                 node.name[0] = '\0';
             }
             m_peerCount = 0;
-            m_stoppingInProgress = false;   // Start() may run again
-            m_stopper = 0;
         }
         for (size_t i = 0; i < droppedPeerCount; ++i)
             ReportDiscardedReliable(droppedPeers[i].name, droppedPeers[i].retries, droppedPeers[i].pending, "stop");
@@ -764,10 +812,27 @@ public:
         bool openFailed = false;
         bool noRoute = false;
         bool stopping = false;
-        RemoteNode* slot = nullptr;
+        RemoteNode* slot = nullptr;   // set only once reserved
+
+        // Frees the reservation if the socket's Create() throws (exceptions
+        // builds): a slot left `opening` would hold up every later Stop()
+        struct OpeningExit {
+            NetworkNode& node;
+            RemoteNode* slot = nullptr;
+            ~OpeningExit() {
+                if (slot == nullptr) return;
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                slot->opening = false;
+                slot->openingOwner = 0;
+                slot->name[0] = '\0';
+                slot->nodeId = 0;
+            }
+        } openingExit{ *this };
+
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
             bool hasBusy = false;
+            RemoteNode* freeSlot = nullptr;
             // Stop() is tearing the peers down: one added now would outlive it
             stopping = m_stoppingInProgress;
             for (auto& p : m_peers) {
@@ -786,22 +851,25 @@ public:
                 }
                 if (p.removing || p.opening) {
                     hasBusy = true;
-                } else if (!p.active && slot == nullptr) {
-                    slot = &p;
+                } else if (!p.active && freeSlot == nullptr) {
+                    freeSlot = &p;
                 }
             }
 
             if (!stopping && !duplicate && !duplicateNodeId) {
-                if (slot == nullptr) {
+                if (freeSlot == nullptr) {
                     if (!hasBusy) {
-                        DMQ_ASSERT_TRUE(slot != nullptr);
+                        DMQ_ASSERT_TRUE(freeSlot != nullptr);
                     }
                     slotBusy = true;
                 } else {
                     // Reserved while its socket opens with m_mutex released
+                    slot = freeSlot;
                     std::memcpy(slot->name, truncName, sizeof(slot->name));
                     slot->nodeId = nodeId;
                     slot->opening = true;
+                    slot->openingOwner = dmq::ThisThread::CurrentKey();
+                    openingExit.slot = slot;
                 }
             }
         }
@@ -816,6 +884,8 @@ public:
             {
                 RemoteNode& node = *slot;
                 node.opening = false;
+                node.openingOwner = 0;
+                openingExit.slot = nullptr;   // ended here
                 if (openFailed) {
                     node.name[0] = '\0';
                     node.nodeId = 0;
@@ -1132,6 +1202,25 @@ private:
         return false;
     }
 
+    // Under m_mutex: this thread's AddPeer() is opening a slot's socket
+    bool OpeningByLocked(uintptr_t self) const
+    {
+        for (const auto& node : m_peers)
+            if (node.opening && node.openingOwner == self)
+                return true;
+        return false;
+    }
+
+    // Under m_mutex: another thread's RemovePeer() still uses a slot, or a
+    // removal on m_thread left one for Stop() to clean up
+    bool RemovalInFlightLocked(uintptr_t self) const
+    {
+        for (const auto& node : m_peers)
+            if ((node.removalOwner != 0 && node.removalOwner != self) || node.deferredCleanup)
+                return true;
+        return false;
+    }
+
     // Under m_mutex: true if a Stop() in progress waits for this thread, so a
     // second Stop() on it must not wait for that one. The stopping thread
     // itself (Stop() from a handler it runs), this node's thread (ExitThread()
@@ -1140,7 +1229,9 @@ private:
     {
         if (m_stopper == self)
             return true;
-        if (m_thread.has_value() && const_cast<dmq::os::Thread&>(*m_thread).IsCurrentThread())
+        // GetCurrent(), not IsCurrentThread(): that one reads the thread's
+        // handle, which the other Stop()'s ExitThread() resets meanwhile
+        if (m_thread.has_value() && dmq::ThisThread::GetCurrent() == static_cast<const dmq::IThread*>(&*m_thread))
             return true;
         for (const auto& node : m_peers)
             if (node.removalOwner == self)
@@ -1450,6 +1541,7 @@ private:
         bool active = false;
         bool removing = false;              // true while RemovePeer() drains outside m_mutex
         bool opening = false;               // true while AddPeer() opens the slot's socket outside m_mutex
+        uintptr_t openingOwner = 0;         // under m_mutex: the thread (CurrentKey()) in that AddPeer()
         uintptr_t removalOwner = 0;         // under m_mutex: the thread (CurrentKey()) in RemovePeer() for this slot
         bool deferredCleanup = false;       // true when RemovePeer() on m_thread deferred cleanup
         uint8_t nodeId = 0;                 // AddPeer(); routes replies to its requests
@@ -1547,6 +1639,7 @@ private:
     bool                         m_stoppingInProgress = false;   // under m_mutex: Stop() between its first and last lock
     bool                         m_startingInProgress = false;   // under m_mutex: Start() between its first and last lock
     uintptr_t                    m_stopper = 0;                  // under m_mutex: the thread (CurrentKey()) in Stop()
+    uintptr_t                    m_starter = 0;                  // under m_mutex: the thread (CurrentKey()) in Start()
 
     // Peer table — fixed-size; no heap for transport or reliability-stack objects.
     std::array<RemoteNode, MaxPeers> m_peers{};

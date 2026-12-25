@@ -178,9 +178,38 @@ public:
     bool SetRecvTimeout(std::chrono::milliseconds) { return false; }
 };
 
+// Counts RELIABILITY/STOP_WAIT_TIMEOUT reports (a plain function pointer)
+std::atomic<int> g_stopWaitReports{0};
+std::atomic<int> g_stopWaitAux{-1};
+void CountStopWaitTimeout(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::RELIABILITY &&
+        e.code == static_cast<int>(dmq::ReliabilityError::STOP_WAIT_TIMEOUT)) {
+        g_stopWaitAux = e.aux;
+        g_stopWaitReports++;
+    }
+}
+
 // Issue #54 cases, in their own frame (each node is large)
 void TestIssue54Cases() {
     Serializer<void(int)> serializer;
+
+    // A duplicate name or node ID behind a free slot is refused without
+    // touching that slot: it opened and activated it as a nameless peer
+    {
+        DataBus::ResetForTesting();
+        auto node = std::make_unique<NetworkNode<NetworkNodeTestTransport>>();
+        DMQ_ASSERT_TRUE(node->AddPeer("P1", "127.0.0.1", 15366));
+        DMQ_ASSERT_TRUE(node->AddPeer("P2", "127.0.0.1", 15367, 7));
+        DMQ_ASSERT_TRUE(node->RemovePeer("P1"));          // slot 0 free, before P2
+        DMQ_ASSERT_TRUE(!node->AddPeer("P2", "127.0.0.1", 15368));
+        DMQ_ASSERT_TRUE(!node->AddPeer("P3", "127.0.0.1", 15368, 7));
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 1);
+        DMQ_ASSERT_TRUE(node->AddPeer("P1", "127.0.0.1", 15366));
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 2);
+        node->Stop();
+        DMQ_ASSERT_TRUE(node->GetPeerCount() == 0);
+        DataBus::ResetForTesting();
+    }
 
     // Stop() without Start() removes the peers AddPeer() registered with
     // DataBus: they must not outlive the node
@@ -251,6 +280,9 @@ void TestIssue54Cases() {
         DMQ_ASSERT_TRUE(WaitFor([&] { return inCallback.load(); }, std::chrono::seconds(2)));
         DMQ_ASSERT_TRUE(callbackStatus == static_cast<int>(RequestStatus::CANCELLED));
 
+        const dmq::ErrorHandler previousHandler = dmq::GetErrorHandler();
+        g_stopWaitReports = 0;
+        dmq::SetErrorHandler(&CountStopWaitTimeout);
         std::thread second([&] { node.Stop(); secondDone = true; });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         DMQ_ASSERT_TRUE(!secondDone);          // waiting for the first Stop()
@@ -258,7 +290,10 @@ void TestIssue54Cases() {
         // RELIABILITY/STOP_WAIT_TIMEOUT) instead of waiting for ever
         DMQ_ASSERT_TRUE(WaitFor([&] { return secondDone.load(); },
                                 dmq::NODE_STOP_WAIT_TIMEOUT + std::chrono::seconds(3)));
+        dmq::SetErrorHandler(previousHandler);
         DMQ_ASSERT_TRUE(!firstDone);
+        DMQ_ASSERT_TRUE(g_stopWaitReports.load() == 1);
+        DMQ_ASSERT_TRUE(g_stopWaitAux.load() == static_cast<int>(dmq::NODE_STOP_WAIT_TIMEOUT.count()));
         {
             std::lock_guard<std::mutex> lock(gateMutex);
             released = true;
