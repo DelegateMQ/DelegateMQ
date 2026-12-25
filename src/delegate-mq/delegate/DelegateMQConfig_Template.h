@@ -48,6 +48,13 @@
 /// delivery failure.
 #define DMQ_STOP_FLUSH_TIMEOUT          2000
 
+/// How long (milliseconds) a NetworkNode's or LinkNode's Stop() waits for a
+/// Stop() (or Start()) already running on another thread to finish. It gives
+/// up, reporting RELIABILITY/STOP_WAIT_TIMEOUT, rather than deadlock when it
+/// runs in a handler that the other Stop() waits for. Destroying the node
+/// after a Stop() that gave up is unsafe: the other Stop() still uses it.
+#define DMQ_NODE_STOP_WAIT_TIMEOUT      5000
+
 /// Max timers processed in one tick without heap allocation.
 #define DMQ_MAX_TIMER_EXPIRED           16
 

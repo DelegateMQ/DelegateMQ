@@ -59,6 +59,7 @@
 #include "delegate-mq/extras/util/TickSupervisor.h"
 #include "delegate-mq/extras/util/Fault.h"
 #include "delegate-mq/port/transport/common/TransportError.h"
+#include "delegate-mq/delegate/DelegateAsyncWait.h"   // dmq::WAIT_INFINITE
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -66,6 +67,7 @@
 #include <memory>
 #include <chrono>
 #include <optional>
+#include <type_traits>
 
 // The OS thread implementation selected by the build configuration
 #include "delegate-mq/port/os/OsThread.h"
@@ -274,7 +276,10 @@ public:
     ///          that is a NetworkNode or LinkNode drops them; any other peer
     ///          still ACKs them but reports ERR_NO_DISPATCHER. Checked on this
     ///          node's thread every tick (Start()'s `tickPeriod`).
-    /// @param interval Zero turns heartbeats and peer states off (the default).
+    /// @param interval Zero turns heartbeats and peer states off (the default):
+    ///                 IsPeerUp() returns false at once, and on its next tick
+    ///                 the node fires OnPeerStateChanged(false) for each peer
+    ///                 that was up.
     /// @param timeout  Zero means 3 x interval.
     void SetHeartbeat(dmq::Duration interval, dmq::Duration timeout = dmq::Duration::zero())
     {
@@ -291,6 +296,8 @@ public:
     bool IsPeerUp(const char* name) const
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        if (m_hbIntervalMs == 0u)
+            return false;   // heartbeats off: the next tick reports any peer still up as down
         for (const auto& p : m_peers)
             if (p.active && name && std::strcmp(p.name, name) == 0)
                 return p.up;
@@ -344,7 +351,10 @@ public:
     /// @param tickPeriod  Interval between receive-loop polls. Default
     ///                    DMQ_NETWORK_NODE_TICK_PERIOD_MS.
     /// @return true on success; false if the receive thread or the receive
-    ///         port could not be opened (logged; nothing is left running).
+    ///         port could not be opened, or the port refused the 1 ms receive
+    ///         timeout the receive loop polls with (logged; nothing is left
+    ///         running). False too while Start() or Stop() is running on
+    ///         another thread.
     /// @note The node does nothing unless the application calls
     ///       dmq::util::Timer::ProcessTimers(): the receive loop, ACKs and retries
     ///       run on a Timer tick. When the tick stops arriving for
@@ -355,41 +365,94 @@ public:
                dmq::Duration watchdog   = std::chrono::milliseconds(dmq::NETWORK_NODE_WATCHDOG_MS),
                dmq::Duration tickPeriod = std::chrono::milliseconds(dmq::NETWORK_NODE_TICK_PERIOD_MS))
     {
-        StartFailure failure;
+        if (nodeName == nullptr)
+            nodeName = "Node";
+
+        StartFailure failure = StartFailure::NONE;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            failure = StartLocked(nodeName, listenPort, watchdog, tickPeriod);
+            if (m_running) return true;
+            // Stop() runs most of its teardown with m_mutex released: starting
+            // in the middle of it would reuse what it is still closing
+            if (m_stoppingInProgress)
+                failure = StartFailure::STOPPING;
+            else if (m_startingInProgress)
+                failure = StartFailure::STARTING;
+            else
+                m_startingInProgress = true;
         }
+
+        std::array<RouteMiss, MaxPeers> noRoute{};
+        size_t noRouteCount = 0;
+        if (failure == StartFailure::NONE) {
+            // The receive port, with m_mutex released: opening a socket can
+            // block, and a transport logs its own failures.
+            // Listen on all interfaces so peers on other machines can reach this node.
+            // (LinuxUdpTransport binds the address it's given; the other UDP ports
+            // already bind INADDR_ANY for SUB and ignore it.)
+            if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0) {
+                failure = StartFailure::PORT;
+            } else if (!SetPollTimeout(m_recvTransport)) {
+                // Left at its default (2 s on lwIP and Zephyr), every idle poll
+                // would stall ACKs, retries, heartbeats and request timeouts
+                failure = StartFailure::RECV_TIMEOUT;
+            } else {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                failure = StartLocked(nodeName, watchdog, tickPeriod, noRoute, noRouteCount);
+            }
+            if (failure == StartFailure::RECV_TIMEOUT || failure == StartFailure::THREAD)
+                m_recvTransport.Close();   // no thread receives on it yet
+
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            m_startingInProgress = false;
+        }
+
         // Logged with m_mutex released
+        for (size_t i = 0; i < noRouteCount; ++i)
+            LogNoServiceRoute(noRoute[i].name);
         if (failure == StartFailure::PORT)
             DMQ_LOG_ERR("NetworkNode", "[%s] failed to open receive port %u", nodeName, static_cast<unsigned>(listenPort));
+        else if (failure == StartFailure::RECV_TIMEOUT)
+            DMQ_LOG_ERR("NetworkNode", "[%s] receive port %u refused its 1 ms receive timeout", nodeName, static_cast<unsigned>(listenPort));
         else if (failure == StartFailure::THREAD)
             DMQ_LOG_ERR("NetworkNode", "[%s] failed to create the receive thread", nodeName);
         else if (failure == StartFailure::STOPPING)
             DMQ_LOG_ERR("NetworkNode", "[%s] Start() while Stop() is still running on another thread", nodeName);
+        else if (failure == StartFailure::STARTING)
+            DMQ_LOG_ERR("NetworkNode", "[%s] Start() while Start() is still running on another thread", nodeName);
         return failure == StartFailure::NONE;
     }
 
 private:
-    enum class StartFailure { NONE, PORT, THREAD, STOPPING };
+    enum class StartFailure { NONE, PORT, RECV_TIMEOUT, THREAD, STOPPING, STARTING };
 
-    /// Start() under m_mutex. A failure leaves nothing open or running.
-    StartFailure StartLocked(const char* nodeName, uint16_t listenPort,
-                             dmq::Duration watchdog, dmq::Duration tickPeriod)
+    /// A peer that got no request/reply route, logged once m_mutex is released
+    struct RouteMiss {
+        char name[48] = {};   // RemoteNode::name
+    };
+
+    /// The receive loop polls the receive port with a 1 ms timeout. False if
+    /// the transport refused it (lwIP and Zephyr return the result; the
+    /// others can't refuse it).
+    static bool SetPollTimeout(Transport& transport)
     {
-        if (m_running) return StartFailure::NONE;
-        // Stop() runs most of its teardown with m_mutex released: starting
-        // in the middle of it would reuse what it is still closing
-        if (m_stoppingInProgress) return StartFailure::STOPPING;
+        using Result = decltype(transport.SetRecvTimeout(std::chrono::milliseconds(1)));
+        if constexpr (std::is_same_v<Result, bool>) {
+            return transport.SetRecvTimeout(std::chrono::milliseconds(1));
+        } else {
+            transport.SetRecvTimeout(std::chrono::milliseconds(1));
+            return true;
+        }
+    }
 
+    /// The rest of Start(), under m_mutex, with the receive port open. A
+    /// failure leaves nothing running (Start() closes the port). Peers that
+    /// got no request/reply route are listed in noRoute, for Start() to log.
+    StartFailure StartLocked(const char* nodeName, dmq::Duration watchdog, dmq::Duration tickPeriod,
+                             std::array<RouteMiss, MaxPeers>& noRoute, size_t& noRouteCount)
+    {
         char threadName[64];
         snprintf(threadName, sizeof(threadName), "%s_NetworkThread", nodeName);
-
-        // Listen on all interfaces so peers on other machines can reach this node.
-        // (LinuxUdpTransport binds the address it's given; the other UDP ports
-        // already bind INADDR_ANY for SUB and ignore it.)
-        if (m_recvTransport.Create(Transport::Type::SUB, "0.0.0.0", listenPort) != 0)
-            return StartFailure::PORT;
 
         // The receive thread next, before anything else needs undoing. It runs
         // nothing until the receive timer below is connected.
@@ -412,11 +475,9 @@ private:
             : std::nullopt;
         if (!m_thread->CreateThread(wd)) {
             m_thread.reset();
-            m_recvTransport.Close();   // no thread receives on it yet
             return StartFailure::THREAD;
         }
 
-        m_recvTransport.SetRecvTimeout(std::chrono::milliseconds(1));
         // Allow the SUB socket to send ACKs back to senders of RELIABLE messages.
         // The `else if (m_sendTransport)` gate in Receive() requires a non-null
         // m_sendTransport; using self means ACKs go out via sendto on this socket.
@@ -439,7 +500,8 @@ private:
         m_services.Attach(*m_recvParticipant);
         for (auto& peer : m_peers) {
             if (!peer.active) continue;
-            AddServiceRoute(peer.nodeId, peer.reliableTransport, peer.name);
+            if (!m_services.TryAddRoute(peer.nodeId, peer.reliableTransport))
+                std::memcpy(noRoute[noRouteCount++].name, peer.name, sizeof(peer.name));
             // A peer added before Start() sends on this node's thread from now
             // on, like one added after it (AddPeer())
             peer.reliableParticipant->SetSendThread(&*m_thread);
@@ -467,27 +529,72 @@ private:
     }
 
 public:
-    /// @brief Stop all transports and exit the receive thread.
+    /// @brief Stop all transports, exit the receive thread and remove every peer.
+    /// @details Also removes peers added while the node isn't running (before
+    ///          Start(), after a failed Start() or after Stop()): their
+    ///          participants are registered with DataBus from AddPeer() on, and
+    ///          must not outlive the node. A Stop() while another thread's
+    ///          Stop() or Start() (or an AddPeer() opening its socket) is
+    ///          running waits for it to finish, so a destructor that follows
+    ///          can't free the node under it. One called from a handler that
+    ///          Stop() itself runs, or on this node's thread, returns at once.
+    /// @note The wait is bounded by DMQ_NODE_STOP_WAIT_TIMEOUT (5 s): a Stop()
+    ///       in a handler on another thread that the first Stop() waits for
+    ///       (an inline send's callback, a Services() handler or cancelled
+    ///       request) would otherwise deadlock. It then logs, reports
+    ///       RELIABILITY/STOP_WAIT_TIMEOUT and returns with the other Stop()
+    ///       still running: destroying the node then is unsafe.
     void Stop()
     {
+        const uintptr_t self = dmq::ThisThread::CurrentKey();
+        const dmq::TimePoint waitStart = dmq::Clock::now();
+
         // The peers' outbound participants: they stop sending before anything closes
         std::array<std::shared_ptr<Participant>, 2 * MaxPeers> outParts{};
         size_t outCount = 0;
-        {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (!m_running) return;
-            m_running = false;
-            m_stoppingInProgress = true;
-            m_stopping.store(true, std::memory_order_release);
-            if (m_recvParticipant)
-                m_recvParticipant->SetStopping(true);
+        bool wasRunning = false;
+        bool claimed = false;
+        for (;;) {
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (!m_stoppingInProgress && !m_startingInProgress && !AnyOpeningLocked()) {
+                    if (!m_running && m_peerCount == 0)
+                        return;   // nothing to undo
+                    wasRunning = m_running;
+                    m_running = false;
+                    m_stoppingInProgress = true;
+                    m_stopper = self;
+                    m_stopping.store(true, std::memory_order_release);
+                    if (m_recvParticipant)
+                        m_recvParticipant->SetStopping(true);
 
-            m_recvTimer.Stop();
-            for (auto& node : m_peers) {
-                if (!node.active) continue;
-                outParts[outCount++] = node.reliableParticipant;
-                outParts[outCount++] = node.unreliableParticipant;
+                    m_recvTimer.Stop();
+                    for (auto& node : m_peers) {
+                        if (!node.active) continue;
+                        outParts[outCount++] = node.reliableParticipant;
+                        outParts[outCount++] = node.unreliableParticipant;
+                    }
+                    claimed = true;
+                    break;
+                }
+                // The other Stop() waits for this thread: it is the stopping
+                // thread itself (a handler Stop() runs), this node's thread,
+                // or a RemovePeer() it waits for
+                if (m_stoppingInProgress && StopWaitsForLocked(self))
+                    return;
             }
+            if (dmq::Clock::now() - waitStart >= dmq::NODE_STOP_WAIT_TIMEOUT)
+                break;
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!claimed) {
+            // Logged and reported with m_mutex released
+            const unsigned ms = static_cast<unsigned>(dmq::NODE_STOP_WAIT_TIMEOUT.count());
+            DMQ_LOG_ERR("NetworkNode", "Stop() gave up after %u ms waiting for another thread's Stop() or Start()", ms);
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY,
+                             static_cast<int>(dmq::ReliabilityError::STOP_WAIT_TIMEOUT),
+                             static_cast<int>(ms), 0, 0, nullptr);
+            return;
         }
 
         // With no lock held (an inline send's callbacks may call this node): a
@@ -497,27 +604,29 @@ public:
         for (size_t i = 0; i < outCount; ++i)
             outParts[i]->StopSending();
 
-        // Close outside m_mutex: Close() waits for an in-flight Receive() on
-        // m_thread (at most the 1 ms recv timeout), and ReceiverThread() runs
-        // ProcessIncoming() outside m_mutex so callbacks cannot invert locks.
-        m_recvTransport.Close();
+        if (wasRunning) {
+            // Close outside m_mutex: Close() waits for an in-flight Receive() on
+            // m_thread (at most the 1 ms recv timeout), and ReceiverThread() runs
+            // ProcessIncoming() outside m_mutex so callbacks cannot invert locks.
+            m_recvTransport.Close();
 
-        // Request/reply, with no lock held (it completes cancelled async
-        // requests, whose callbacks may call this node): requests in flight
-        // return CANCELLED, and once Detach() returns nothing sends on the
-        // peers' transports, which close below. Services stay registered for
-        // a later Start().
-        m_services.Detach();
-        m_services.ClearRoutes();
+            // Request/reply, with no lock held (it completes cancelled async
+            // requests, whose callbacks may call this node): requests in flight
+            // return CANCELLED, and once Detach() returns nothing sends on the
+            // peers' transports, which close below. Services stay registered for
+            // a later Start().
+            m_services.Detach();
+            m_services.ClearRoutes();
 
-        // Exit the receive thread with no lock held. ReceiverThread() is dispatched
-        // asynchronously via TimerDelegate, so a tick may already be queued on
-        // m_thread when Stop() is called; ExitThread() blocks (join()) until the
-        // thread's dispatch loop drains its queue, which includes running any
-        // already-queued ReceiverThread() tick to completion. That tick acquires
-        // m_mutex too, so holding it here while blocked in join() would deadlock.
-        if (m_thread)
-            m_thread->ExitThread();
+            // Exit the receive thread with no lock held. ReceiverThread() is dispatched
+            // asynchronously via TimerDelegate, so a tick may already be queued on
+            // m_thread when Stop() is called; ExitThread() blocks (join()) until the
+            // thread's dispatch loop drains its queue, which includes running any
+            // already-queued ReceiverThread() tick to completion. That tick acquires
+            // m_mutex too, so holding it here while blocked in join() would deadlock.
+            if (m_thread)
+                m_thread->ExitThread();
+        }
 
         // A RemovePeer() on another thread finishes first: past its first lock
         // it uses the slot (the slot's transport, which it closes) and this
@@ -526,7 +635,6 @@ public:
         // A RemovePeer() on m_thread finished before ExitThread() returned.
         // One on this thread is the caller (Stop() from a completion or error
         // handler it ran): it finishes after this returns.
-        const uintptr_t self = dmq::ThisThread::CurrentKey();
         for (;;) {
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
@@ -598,6 +706,7 @@ public:
             }
             m_peerCount = 0;
             m_stoppingInProgress = false;   // Start() may run again
+            m_stopper = 0;
         }
         for (size_t i = 0; i < droppedPeerCount; ++i)
             ReportDiscardedReliable(droppedPeers[i].name, droppedPeers[i].retries, droppedPeers[i].pending, "stop");
@@ -626,10 +735,11 @@ public:
     ///                routed by it. 0: unknown; fine while it's the only such peer.
     /// @return true if the peer transport was created and added; false if arguments
     ///         are invalid (including a name over 47 chars), an active peer with the same name
-    ///         or the same non-zero nodeId already exists, a
-    ///         slot removal is still draining when all other slots are full, or
-    ///         the transport failed to open. Faults (DMQ_ASSERT_TRUE) if all
-    ///         MaxPeers slots are active.
+    ///         or the same non-zero nodeId already exists (or is being added
+    ///         on another thread), the only free slot is still being removed
+    ///         or added by another thread, Stop() is running, or the transport
+    ///         failed to open.
+    ///         Faults (DMQ_ASSERT_TRUE) if all MaxPeers slots are active.
     bool AddPeer(const char* name, const char* addr, uint16_t port, uint8_t nodeId = 0)
     {
         if (!name || !*name || !addr)
@@ -650,117 +760,143 @@ public:
         bool duplicate = false;
         bool duplicateNodeId = false;
         char otherName[sizeof(RemoteNode::name)]{};
-        bool removingBusy = false;
+        bool slotBusy = false;
         bool openFailed = false;
+        bool noRoute = false;
+        bool stopping = false;
+        RemoteNode* slot = nullptr;
         {
             dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            bool hasRemoving = false;
-            RemoteNode* slot = nullptr;
+            bool hasBusy = false;
+            // Stop() is tearing the peers down: one added now would outlive it
+            stopping = m_stoppingInProgress;
             for (auto& p : m_peers) {
-                if (p.active && std::strcmp(p.name, truncName) == 0) {
+                if (stopping) break;
+                const bool taken = p.active || p.opening;
+                if (taken && std::strcmp(p.name, truncName) == 0) {
                     duplicate = true;
                     break;
                 }
                 // Replies are routed by node ID: a second peer with the same
                 // one would take the first one's service route
-                if (p.active && nodeId != 0 && p.nodeId == nodeId) {
+                if (taken && nodeId != 0 && p.nodeId == nodeId) {
                     duplicateNodeId = true;
                     std::memcpy(otherName, p.name, sizeof(otherName));
                     break;
                 }
-                if (p.removing) {
-                    hasRemoving = true;
+                if (p.removing || p.opening) {
+                    hasBusy = true;
                 } else if (!p.active && slot == nullptr) {
                     slot = &p;
                 }
             }
 
-            if (!duplicate && !duplicateNodeId) {
+            if (!stopping && !duplicate && !duplicateNodeId) {
                 if (slot == nullptr) {
-                    if (!hasRemoving) {
+                    if (!hasBusy) {
                         DMQ_ASSERT_TRUE(slot != nullptr);
                     }
-                    removingBusy = true;
+                    slotBusy = true;
                 } else {
-                    RemoteNode& node = *slot;
-                    std::memcpy(node.name, truncName, sizeof(node.name));
-
-                    if (node.rawTransport.Create(Transport::Type::PUB, addr, port) != 0) {
-                        node.name[0] = '\0';
-                        openFailed = true;
-                    } else {
-                        // Clear any leftover reliability state before wiring a reused slot.
-                        (void)node.retryMonitor.Clear();
-                        (void)node.transportMonitor.Clear();
-                        node.transportMonitor.SetName(truncName);
-                        node.retryMonitor.SetName(truncName);
-
-                        // Wire the transport monitor so incoming ACKs call
-                        // TransportMonitor::Remove(seqNum) (RetryMonitor calls Add()
-                        // itself before each send). Without this,
-                        // m_pending stays empty, Process() never fires timeouts, and RetryMonitor
-                        // entries are never erased.
-                        node.rawTransport.SetTransportMonitor(&node.transportMonitor);
-
-                        // Allow Receive() to be called on the PUB socket so ReceiverThread can drain
-                        // ACKs. Remote peers send ACKs to our PUB socket's OS-assigned ephemeral port
-                        // (the source address they saw when the message arrived), not to our SUB listen
-                        // port. Without this, Remove() is never called and m_pending fills to cap.
-                        node.rawTransport.SetRecvTransport(&node.rawTransport);
-
-                        // Two-phase init: wire the reliability stack using stable member addresses.
-                        // RemoteNode is stored by value in std::array — elements never relocate.
-                        node.retryMonitor.Init(node.rawTransport, node.transportMonitor);
-                        node.reliableTransport.Init(node.rawTransport, node.retryMonitor);
-
-                        node.hooks.owner = this;
-                        node.hooks.name = truncName;
-                        node.capConn = node.transportMonitor.OnCapExceeded.Connect(
-                            dmq::MakeDelegate(&node.hooks, &PeerHooks::CapExceeded));
-                        node.pendingConn = node.transportMonitor.OnPendingExceeded.Connect(
-                            dmq::MakeDelegate(&node.hooks, &PeerHooks::PendingExceeded));
-                        node.deliveryFailedConn = node.retryMonitor.OnDeliveryFailed.Connect(
-                            dmq::MakeDelegate(&node.hooks, &PeerHooks::DeliveryFailed));
-                        node.sendStatusConn = node.transportMonitor.OnSendStatus.Connect(
-                            dmq::MakeDelegate(&node.hooks, &PeerHooks::SendStatus));
-
-                        node.reliableParticipant   = detail::MakeNodeParticipant(node.reliableTransport);
-                        node.unreliableParticipant = detail::MakeNodeParticipant(node.rawTransport);
-
-                        // Only while running: before Start() (or after Stop()) the
-                        // thread isn't running, and StartLocked() sets it
-                        if (m_running && m_thread.has_value()) {
-                            node.reliableParticipant->SetSendThread(&*m_thread);
-                            node.unreliableParticipant->SetSendThread(&*m_thread);
-                        }
-
-                        DataBus::AddParticipant(node.reliableParticipant);
-                        DataBus::AddParticipant(node.unreliableParticipant);
-
-                        // Apply outgoing topics registered before this peer was added.
-                        for (size_t i = 0; i < m_outCount; ++i) {
-                            const OutgoingTopic& out = m_outTopics[i];
-                            if (out.reliability == Reliability::RELIABLE)
-                                node.reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
-                            else
-                                node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
-                        }
-
-                        node.nodeId = nodeId;
-                        node.up = false;
-                        node.heard = false;
-                        node.hbFailing = false;
-                        node.ackRecvFailing = false;
-                        node.active = true;
-                        m_peerCount++;
-
-                        if (m_running)
-                            AddServiceRoute(node.nodeId, node.reliableTransport, node.name);
-                    }
+                    // Reserved while its socket opens with m_mutex released
+                    std::memcpy(slot->name, truncName, sizeof(slot->name));
+                    slot->nodeId = nodeId;
+                    slot->opening = true;
                 }
             }
         }
 
+        // Opened with m_mutex released: opening a socket can block, and a
+        // transport logs its own failures
+        if (slot != nullptr && slot->rawTransport.Create(Transport::Type::PUB, addr, port) != 0)
+            openFailed = true;
+
+        if (slot != nullptr) {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            {
+                RemoteNode& node = *slot;
+                node.opening = false;
+                if (openFailed) {
+                    node.name[0] = '\0';
+                    node.nodeId = 0;
+                } else {
+                    // Clear any leftover reliability state before wiring a reused slot.
+                    (void)node.retryMonitor.Clear();
+                    (void)node.transportMonitor.Clear();
+                    node.transportMonitor.SetName(truncName);
+                    node.retryMonitor.SetName(truncName);
+
+                    // Wire the transport monitor so incoming ACKs call
+                    // TransportMonitor::Remove(seqNum) (RetryMonitor calls Add()
+                    // itself before each send). Without this,
+                    // m_pending stays empty, Process() never fires timeouts, and RetryMonitor
+                    // entries are never erased.
+                    node.rawTransport.SetTransportMonitor(&node.transportMonitor);
+
+                    // Allow Receive() to be called on the PUB socket so ReceiverThread can drain
+                    // ACKs. Remote peers send ACKs to our PUB socket's OS-assigned ephemeral port
+                    // (the source address they saw when the message arrived), not to our SUB listen
+                    // port. Without this, Remove() is never called and m_pending fills to cap.
+                    node.rawTransport.SetRecvTransport(&node.rawTransport);
+
+                    // Two-phase init: wire the reliability stack using stable member addresses.
+                    // RemoteNode is stored by value in std::array — elements never relocate.
+                    node.retryMonitor.Init(node.rawTransport, node.transportMonitor);
+                    node.reliableTransport.Init(node.rawTransport, node.retryMonitor);
+
+                    node.hooks.owner = this;
+                    node.hooks.name = truncName;
+                    node.capConn = node.transportMonitor.OnCapExceeded.Connect(
+                        dmq::MakeDelegate(&node.hooks, &PeerHooks::CapExceeded));
+                    node.pendingConn = node.transportMonitor.OnPendingExceeded.Connect(
+                        dmq::MakeDelegate(&node.hooks, &PeerHooks::PendingExceeded));
+                    node.deliveryFailedConn = node.retryMonitor.OnDeliveryFailed.Connect(
+                        dmq::MakeDelegate(&node.hooks, &PeerHooks::DeliveryFailed));
+                    node.sendStatusConn = node.transportMonitor.OnSendStatus.Connect(
+                        dmq::MakeDelegate(&node.hooks, &PeerHooks::SendStatus));
+
+                    node.reliableParticipant   = detail::MakeNodeParticipant(node.reliableTransport);
+                    node.unreliableParticipant = detail::MakeNodeParticipant(node.rawTransport);
+
+                    // Only while running: before Start() (or after Stop()) the
+                    // thread isn't running, and StartLocked() sets it
+                    if (m_running && m_thread.has_value()) {
+                        node.reliableParticipant->SetSendThread(&*m_thread);
+                        node.unreliableParticipant->SetSendThread(&*m_thread);
+                    }
+
+                    DataBus::AddParticipant(node.reliableParticipant);
+                    DataBus::AddParticipant(node.unreliableParticipant);
+
+                    // Apply outgoing topics registered before this peer was added.
+                    for (size_t i = 0; i < m_outCount; ++i) {
+                        const OutgoingTopic& out = m_outTopics[i];
+                        if (out.reliability == Reliability::RELIABLE)
+                            node.reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+                        else
+                            node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+                    }
+
+                    node.up = false;
+                    node.heard = false;
+                    node.hbFailing = false;
+                    node.ackRecvFailing = false;
+                    node.active = true;
+                    m_peerCount++;
+
+                    if (m_running)
+                        noRoute = !m_services.TryAddRoute(node.nodeId, node.reliableTransport);
+                }
+            }
+        }
+
+        if (noRoute)
+            LogNoServiceRoute(truncName);
+
+        if (stopping) {
+            DMQ_LOG_WRN("NetworkNode", "cannot add peer '%s': Stop() is running", truncName);
+            return false;
+        }
         if (duplicate) {
             DMQ_LOG_WRN("NetworkNode", "peer '%s' already exists", truncName);
             return false;
@@ -770,8 +906,8 @@ public:
                         truncName, static_cast<unsigned>(nodeId), otherName);
             return false;
         }
-        if (removingBusy) {
-            DMQ_LOG_WRN("NetworkNode", "cannot add peer '%s': slot removal still draining", truncName);
+        if (slotBusy) {
+            DMQ_LOG_WRN("NetworkNode", "cannot add peer '%s': the free slot is still being removed or added", truncName);
             return false;
         }
         if (openFailed) {
@@ -979,13 +1115,37 @@ public:
     }
 
 private:
-    // A peer's request/reply route. Not a fault when the table is full
+    // A peer got no request/reply route. Not a fault when the table is full
     // (DMQ_SERVICE_MAX_ROUTES < MaxPeers): an app may never use Services();
-    // requests to that peer then fail with NO_ROUTE.
-    void AddServiceRoute(uint8_t nodeId, dmq::transport::ITransport& reliable, const char* name)
+    // requests to that peer then fail with NO_ROUTE. Logged with m_mutex released.
+    static void LogNoServiceRoute(const char* name)
     {
-        if (!m_services.TryAddRoute(nodeId, reliable))
-            DMQ_LOG_WRN("NetworkNode", "[%s] no request/reply route (DMQ_SERVICE_MAX_ROUTES full)", name);
+        DMQ_LOG_WRN("NetworkNode", "[%s] no request/reply route (DMQ_SERVICE_MAX_ROUTES full)", name);
+    }
+
+    // Under m_mutex: an AddPeer() is opening a slot's socket (Stop() waits for it)
+    bool AnyOpeningLocked() const
+    {
+        for (const auto& node : m_peers)
+            if (node.opening)
+                return true;
+        return false;
+    }
+
+    // Under m_mutex: true if a Stop() in progress waits for this thread, so a
+    // second Stop() on it must not wait for that one. The stopping thread
+    // itself (Stop() from a handler it runs), this node's thread (ExitThread()
+    // joins it), or a thread whose RemovePeer() Stop() waits for.
+    bool StopWaitsForLocked(uintptr_t self) const
+    {
+        if (m_stopper == self)
+            return true;
+        if (m_thread.has_value() && const_cast<dmq::os::Thread&>(*m_thread).IsCurrentThread())
+            return true;
+        for (const auto& node : m_peers)
+            if (node.removalOwner == self)
+                return true;
+        return false;
     }
 
     void OnRecvDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId)
@@ -1097,7 +1257,8 @@ private:
         std::array<HeartbeatFailEvent, MaxPeers> ackFails{};   // name + Receive() rc
         size_t ackFailCount = 0;
         uint32_t hbTimeoutMs = 0;
-        {   // m_mutex held: ACK results, heartbeats, peer states (no user handlers)
+        bool sendHeartbeats = false;
+        {   // m_mutex held: ACK results, and whether heartbeats are due
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (!m_running) return;
 
@@ -1124,25 +1285,50 @@ private:
             }
         }
 
-        // Heartbeats and peer states (SetHeartbeat())
-        hbTimeoutMs = m_hbTimeoutMs;
+        // Heartbeats due (SetHeartbeat())
         if (m_hbIntervalMs > 0u) {
-            uint32_t nowMs = detail::LinkNowMs();
+            const uint32_t nowMs = detail::LinkNowMs();
             if (static_cast<uint32_t>(nowMs - m_lastHbSentMs) >= m_hbIntervalMs) {
                 m_lastHbSentMs = nowMs;
-                for (auto& peer : m_peers) {
-                    if (!peer.active) continue;
-                    dmq::Dispatcher hb;   // the shared sequence: its ACK can't clear another message
-                    hb.SetTransport(&peer.rawTransport);
-                    const int rc = hb.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);
-                    // Reported once when sending starts failing (after m_mutex)
-                    if (rc != 0 && !peer.hbFailing) {
-                        std::memcpy(hbFails[hbFailCount].name, peer.name, sizeof(peer.name));
-                        hbFails[hbFailCount++].rc = rc;
-                    }
-                    peer.hbFailing = (rc != 0);
-                }
+                sendHeartbeats = true;
             }
+        }
+        }
+
+        // Heartbeats sent with m_mutex released: a send is socket I/O, and the
+        // Dispatcher logs. Each slot polled above stays open for this tick.
+        std::array<int, MaxPeers> hbRc{};
+        if (sendHeartbeats) {
+            for (size_t n = 0; n < polledCount; ++n) {
+                if (polled[n] >= MaxPeers) continue;   // removed during the ACK drain
+                dmq::Dispatcher hb;   // the shared sequence: its ACK can't clear another message
+                hb.SetTransport(&m_peers[polled[n]].rawTransport);
+                hbRc[n] = hb.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);
+            }
+        }
+
+        {   // m_mutex held: heartbeat results and peer states (no user handlers)
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        if (!m_running) return;
+
+        if (sendHeartbeats) {
+            for (size_t n = 0; n < polledCount; ++n) {
+                if (polled[n] >= MaxPeers) continue;
+                RemoteNode& peer = m_peers[polled[n]];
+                if (!peer.active) continue;
+                // Reported once when sending starts failing (after m_mutex)
+                if (hbRc[n] != 0 && !peer.hbFailing) {
+                    std::memcpy(hbFails[hbFailCount].name, peer.name, sizeof(peer.name));
+                    hbFails[hbFailCount++].rc = hbRc[n];
+                }
+                peer.hbFailing = (hbRc[n] != 0);
+            }
+        }
+
+        // Peer states
+        hbTimeoutMs = m_hbTimeoutMs;
+        if (m_hbIntervalMs > 0u) {
+            const uint32_t nowMs = detail::LinkNowMs();
             for (auto& peer : m_peers) {
                 if (!peer.active) continue;
                 // Signed age: an ACK stamped after nowMs was read is fresh
@@ -1157,6 +1343,15 @@ private:
                     std::memcpy(events[eventCount].name, peer.name, sizeof(peer.name));
                     events[eventCount++].up = up;
                 }
+            }
+        } else {
+            // Heartbeats turned off (SetHeartbeat(0)): no peer is up any more
+            for (auto& peer : m_peers) {
+                if (!peer.active || !peer.up) continue;
+                peer.up = false;
+                peer.heard = false;
+                std::memcpy(events[eventCount].name, peer.name, sizeof(peer.name));
+                events[eventCount++].up = false;
             }
         }
         }
@@ -1188,6 +1383,8 @@ private:
         for (size_t i = 0; i < eventCount; ++i) {
             if (events[i].up)
                 DMQ_LOG_INF("NetworkNode", "[%s] peer up", events[i].name);
+            else if (hbTimeoutMs == 0u)
+                DMQ_LOG_INF("NetworkNode", "[%s] peer down: heartbeats off", events[i].name);
             else
                 DMQ_LOG_WRN("NetworkNode", "[%s] peer down: no ACK for %u ms",
                             events[i].name, static_cast<unsigned>(hbTimeoutMs));
@@ -1252,6 +1449,7 @@ private:
         std::shared_ptr<Participant> unreliableParticipant;  // xmake_shared on construction
         bool active = false;
         bool removing = false;              // true while RemovePeer() drains outside m_mutex
+        bool opening = false;               // true while AddPeer() opens the slot's socket outside m_mutex
         uintptr_t removalOwner = 0;         // under m_mutex: the thread (CurrentKey()) in RemovePeer() for this slot
         bool deferredCleanup = false;       // true when RemovePeer() on m_thread deferred cleanup
         uint8_t nodeId = 0;                 // AddPeer(); routes replies to its requests
@@ -1347,6 +1545,8 @@ private:
     dmq::ScopedConnection        m_dupDroppedConn;
     std::atomic<bool>            m_stopping{ false };
     bool                         m_stoppingInProgress = false;   // under m_mutex: Stop() between its first and last lock
+    bool                         m_startingInProgress = false;   // under m_mutex: Start() between its first and last lock
+    uintptr_t                    m_stopper = 0;                  // under m_mutex: the thread (CurrentKey()) in Stop()
 
     // Peer table — fixed-size; no heap for transport or reliability-stack objects.
     std::array<RemoteNode, MaxPeers> m_peers{};

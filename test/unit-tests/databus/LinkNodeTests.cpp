@@ -7,6 +7,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <vector>
 #include <mutex>
 
@@ -388,6 +389,61 @@ void TestLinkBlockingMode()
 }
 
 } // namespace
+
+// Issue #54: a second Stop() waits for the first one, still running on
+// another thread. Held inside it by a request whose CANCELLED completion runs
+// on the stopping thread and blocks until released.
+void TestLinkConcurrentStop()
+{
+    DataBus::ResetForTesting();
+    Serializer<void(int)> serializer;
+    constexpr DelegateRemoteId SILENT_ID = 5401;
+
+    TestShm::ControlBlock block;
+    TestShm rawPeer;   // never answers
+    auto plink = std::make_unique<LinkNode<TestShm>>();
+    auto& link = *plink;
+    DMQ_ASSERT_TRUE(rawPeer.Create(block, TestShm::Side::A) == 0);
+    DMQ_ASSERT_TRUE(link.GetTransport().Create(block, TestShm::Side::B) == 0);
+    link.Services().AddService<int, int>(SILENT_ID, serializer, serializer);
+    DMQ_ASSERT_TRUE(link.Start("Silent", LinkNode<TestShm>::RecvMode::INTERNAL_THREAD));
+
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool released = false;
+    std::atomic<bool> inCallback{false};
+    std::atomic<int> callbackStatus{-1};
+    auto onResult = MakeDelegate(std::function<void(RequestResult<int>)>(
+        [&](RequestResult<int> res) {
+            callbackStatus = static_cast<int>(res.status);
+            inCallback = true;
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait(lock, [&] { return released; });
+        }));
+    DMQ_ASSERT_TRUE((link.Services().RequestAsync<int, int>(SILENT_ID, 1, std::chrono::seconds(30), onResult) != 0));
+
+    std::atomic<bool> firstDone{false}, secondDone{false};
+    std::thread first([&] { link.Stop(); firstDone = true; });
+    DMQ_ASSERT_TRUE(WaitFor([&] { return inCallback.load(); }, std::chrono::seconds(2)));
+    DMQ_ASSERT_TRUE(callbackStatus == static_cast<int>(RequestStatus::CANCELLED));
+
+    std::thread second([&] { link.Stop(); secondDone = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    DMQ_ASSERT_TRUE(!secondDone);   // waiting for the first Stop()
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        released = true;
+    }
+    gateCv.notify_all();
+    // Bounded: a regression fails here instead of hanging in join()
+    DMQ_ASSERT_TRUE(WaitFor([&] { return firstDone.load() && secondDone.load(); }, std::chrono::seconds(3)));
+    first.join();
+    second.join();
+    DMQ_ASSERT_TRUE(!link.IsRunning());
+    plink.reset();
+    rawPeer.Close();
+    DataBus::ResetForTesting();
+}
 
 int LinkNodeTestMain() {
     std::cout << "Starting LinkNodeTest..." << std::endl;
@@ -967,6 +1023,7 @@ int LinkNodeTestMain() {
     TestLinkHeartbeat();
     TestLinkReconnect();
     TestLinkBlockingMode();
+    TestLinkConcurrentStop();
 
     std::cout << "LinkNodeTest PASSED!" << std::endl;
     return 0;

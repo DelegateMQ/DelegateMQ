@@ -357,6 +357,12 @@ namespace dmq
     inline constexpr std::chrono::milliseconds STOP_FLUSH_TIMEOUT{DMQ_STOP_FLUSH_TIMEOUT};
     static_assert(DMQ_STOP_FLUSH_TIMEOUT >= 0, "DMQ_STOP_FLUSH_TIMEOUT must not be negative");
 
+    /// @brief How long NetworkNode::Stop() and LinkNode::Stop() wait for a
+    /// Stop() or Start() running on another thread before giving up (reported).
+    /// Override via DMQ_NODE_STOP_WAIT_TIMEOUT in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds NODE_STOP_WAIT_TIMEOUT{DMQ_NODE_STOP_WAIT_TIMEOUT};
+    static_assert(DMQ_NODE_STOP_WAIT_TIMEOUT >= 0, "DMQ_NODE_STOP_WAIT_TIMEOUT must not be negative");
+
     // --- RESOURCE LIMITS & SBO CONFIGURATION ---
 
     /// @brief Max timers processed in one tick without heap allocation.
