@@ -36,12 +36,10 @@ public:
 	XallocInitDestroy();
 	~XallocInitDestroy();
 private:
-#if defined(DMQ_THREAD_NONE)
-	// Bare-metal single-threaded static init: plain int32_t avoids libatomic RMW on Cortex-M0
+	// Plain int32_t on every port: static construction and destruction run on
+	// one thread, and ++/-- on a std::atomic needs libatomic on Cortex-M0 (no
+	// LDREX/STREX), which arm-none-eabi doesn't ship
 	static int32_t refCount;
-#else
-	static std::atomic<int32_t> refCount;
-#endif
 };
 } // namespace dmq
 static dmq::XallocInitDestroy xallocInitDestroy;
@@ -170,10 +168,13 @@ void xalloc_print_pool_config();
                 if (!p) BAD_ALLOC(); \
                 return p; \
             } \
-            void* operator new(size_t /*size*/, void* mem) { \
+            void* operator new(size_t /*size*/, void* mem) noexcept { \
                 return mem; \
             } \
-            void* operator new(size_t size, const std::nothrow_t& /*nt*/) { \
+            /* noexcept: only a non-throwing allocation function may return */ \
+            /* null. Without it the compiler may drop new(std::nothrow)'s */ \
+            /* null check and construct at address 0 when a pool is full. */ \
+            void* operator new(size_t size, const std::nothrow_t& /*nt*/) noexcept { \
                 return xmalloc(size); \
             } \
             void* operator new[](size_t size) { \
@@ -184,7 +185,7 @@ void xalloc_print_pool_config();
             void operator delete(void* pObject) { \
                 xfree(pObject); \
             } \
-            void operator delete(void* pObject, const std::nothrow_t& /*nt*/) { \
+            void operator delete(void* pObject, const std::nothrow_t& /*nt*/) noexcept { \
                 xfree(pObject); \
             } \
             void operator delete[](void* pData) { \

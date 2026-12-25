@@ -41,6 +41,14 @@ public:
     int x;
 };
 
+// new(std::nothrow) on an XALLOCATOR class may return NULL (a full static pool),
+// so its allocation function must be noexcept: otherwise the compiler may assume
+// a non-null result, skip the check and construct at address 0
+static_assert(noexcept(MyXClass::operator new(sizeof(MyXClass), std::nothrow)),
+    "XALLOCATOR's nothrow operator new must be noexcept");
+static_assert(noexcept(MyXClass::operator new(sizeof(MyXClass), static_cast<void*>(nullptr))),
+    "XALLOCATOR's placement operator new must be noexcept");
+
 void AllocatorTests()
 {
     const size_t minBlockSize = sizeof(long*);
