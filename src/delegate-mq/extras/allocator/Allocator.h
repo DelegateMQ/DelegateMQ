@@ -34,6 +34,10 @@ public:
     /// Destructor
     ~Allocator();
 
+    // Owns its pool (heap-pool mode) and free list: a copy would free them twice
+    Allocator(const Allocator&) = delete;
+    Allocator& operator=(const Allocator&) = delete;
+
     /// The block size used for objects of 'size' bytes: room for the free-list
     /// pointer that a free block holds, rounded up to the pointer's alignment.
     static constexpr size_t BlockSize(size_t size)
@@ -57,6 +61,14 @@ public:
     /// Return a pointer to the memory pool.
     /// @param[in]  pBlock - block of memory deallocate (i.e push onto free-list)
     void Deallocate(void* pBlock);
+
+    /// With DMQ_ALLOCATOR_SAFEGUARDS, fault unless pBlock is a block of this
+    /// allocator's pool (a no-op otherwise, and for heap blocks). Reads only what
+    /// the constructor set, so a caller runs it before taking its lock: a fault
+    /// under the lock would deadlock a fault hook or log handler that allocates.
+    /// Deallocate() checks again.
+    /// @param[in]  pBlock - block about to be deallocated
+    void CheckBlock(const void* pBlock) const;
 
     /// Update allocation stats when xmalloc bypasses Allocate() to avoid holding
     /// the global lock during heap allocation. Must be called under the global lock.
@@ -137,27 +149,78 @@ private:
 	alignas(std::max_align_t) char m_memory[Allocator::BlockSize(sizeof(T)) * Objects];
 };
 
+namespace detail {
+
+/// @brief True once the RTOS can create and take a mutex. Before that only
+/// startup code runs (static constructors; on ThreadX also
+/// tx_application_define()), so the allocators skip their lock: creating or
+/// taking an RTOS mutex then faults (CMSIS-RTOS2 before osKernelStart(),
+/// ThreadX during initialization). Once true it stays true.
+inline bool AllocatorLockUsable() noexcept
+{
+#if defined(DMQ_THREAD_CMSIS_RTOS2) && !defined(__ZEPHYR__)
+    // As CmsisRtos2Thread.cpp's KernelRunning(): Zephyr's CMSIS layer has no
+    // osKernelGetState(), and its kernel already runs before main()
+    return osKernelGetState() == osKernelRunning;
+#elif defined(DMQ_THREAD_THREADX)
+    // _tx_thread_system_state starts at TX_INITIALIZE_IN_PROGRESS, so this
+    // covers static constructors too
+    return !dmq::os::detail::IsThreadXInitializing();
+#else
+    return true;
+#endif
+}
+
+/// @brief Locks a DECLARE_ALLOCATOR class's mutex for a scope, once the RTOS
+/// can use one (AllocatorLockUsable()).
+class AllocatorLockGuard
+{
+public:
+    explicit AllocatorLockGuard(dmq::Mutex& (*getMutex)()) :
+        m_mutex(AllocatorLockUsable() ? &getMutex() : nullptr)
+    {
+        if (m_mutex)
+            m_mutex->lock();
+    }
+    ~AllocatorLockGuard()
+    {
+        if (m_mutex)
+            m_mutex->unlock();
+    }
+    AllocatorLockGuard(const AllocatorLockGuard&) = delete;
+    AllocatorLockGuard& operator=(const AllocatorLockGuard&) = delete;
+private:
+    dmq::Mutex* m_mutex;
+};
+
+} // namespace detail
+
 } // namespace dmq
 
 /// macro to provide header file interface
+/// The mutex is created on first use (an Immortal, never destroyed), not by a
+/// static constructor: an RTOS mutex can't be created before the kernel starts.
 #define DECLARE_ALLOCATOR \
     public: \
         void* operator new(size_t size) { \
-            dmq::LockGuard<dmq::Mutex> lock(_allocatorMutex); \
+            dmq::detail::AllocatorLockGuard lock(&_allocatorMutex); \
             return _allocator.Allocate(size); \
         } \
         void operator delete(void* pObject) { \
-            dmq::LockGuard<dmq::Mutex> lock(_allocatorMutex); \
+            _allocator.CheckBlock(pObject); \
+            dmq::detail::AllocatorLockGuard lock(&_allocatorMutex); \
             _allocator.Deallocate(pObject); \
         } \
     private: \
-        static dmq::Allocator _allocator; \
-        static dmq::Mutex _allocatorMutex;
+        static dmq::Mutex& _allocatorMutex() { \
+            static dmq::detail::Immortal<dmq::Mutex> s_mutex; \
+            return s_mutex.Get(); \
+        } \
+        static dmq::Allocator _allocator;
 
 /// macro to provide source file interface
 #define IMPLEMENT_ALLOCATOR(class, objects, memory) \
-	dmq::Allocator class::_allocator(sizeof(class), objects, memory, #class); \
-	dmq::Mutex class::_allocatorMutex;
+	dmq::Allocator class::_allocator(sizeof(class), objects, memory, #class);
 
 #endif
 

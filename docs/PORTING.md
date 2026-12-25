@@ -602,6 +602,8 @@ static void OnHungThread(const dmq::os::WatchdogInfo& info)
 
 **The fault hook** gets the file and line of the failed `DMQ_ASSERT`. The default `FaultHandler()` calls it after printing and before halting. A watchdog expiry calls only the watchdog hook, not both (on desktop the default `WatchdogHandler()` ends through `DMQ_ASSERT()` for its stack traces, with the fault hook cleared first). A custom `FaultHandler()` (`DMQ_CUSTOM_FAULT_HANDLER`) owns the whole path; it can call `dmq::util::RunFaultHook(file, line)` to keep the hook.
 
+**How the default handlers halt.** On an MCU (no ESP-IDF), `FaultHandler()` and `WatchdogHandler()` lock a `dmq::CriticalSection` and spin, so interrupts and other tasks stop running on the corrupted state while a debugger can still attach. That masks every maskable interrupt on bare metal, ThreadX, Zephyr, CMSIS-RTOS2 and NuttX; on FreeRTOS (`taskENTER_CRITICAL()`) the ones at or below `configMAX_SYSCALL_INTERRUPT_PRIORITY`. ESP-IDF ends in `abort()` (its panic path); Windows, Linux and macOS end the process. A fault inside the handler itself (in the hook, the log handler or the stack trace) stops at once. On Linux the handler doesn't catch `SIGTERM`, and waits for Enter before it ends only when stdin is a terminal, for `DMQ_FAULT_EXIT_WAIT_SEC` (60; 0: no wait).
+
 **What a hook may do.** The system is failing, so:
 - **Record, don't recover.** The fault that follows is the recovery (a reset). A hook can't cancel it.
 - **No allocation, locks, delegates, signals or DataBus.** Write to buffers set aside in advance: a `.noinit` RAM section (kept across a reset), backup registers, or raw flash writes.

@@ -5,28 +5,70 @@
 #if !defined(DMQ_CUSTOM_FAULT_HANDLER)
 
 #include "delegate-mq/extras/util/Fault.h"
+// dmq::CriticalSection (the embedded halt), DMQ_LOG_ERR and the DMQ_* constants
+#include "delegate-mq/delegate/DelegateOpt.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
-
-#if defined(_WIN32) || defined(__linux__)
-#include "delegate-mq/delegate/DelegateOpt.h"
-#endif
 
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
 #include <tlhelp32.h>
-#include <vector>
 #pragma comment(lib, "dbghelp.lib")
 #endif
 
 #ifdef __linux__
 #include <execinfo.h>
 #include <csignal>
+#include <sys/select.h>
 #include <unistd.h>
 #endif
 
 namespace dmq::util {
+
+// Set by the first FaultHandler() call: a fault while handling one (in the
+// hook, the log handler, the stack trace, or abort()'s SIGABRT on Linux) goes
+// straight to Halt(). Plain loads and stores: no libatomic call on cores
+// without atomic instructions. Constant-initialized, so no guard.
+static std::atomic<bool> s_inFault{false};
+
+#if !defined(_WIN32) && !defined(__linux__) && !defined(__APPLE__) && !defined(ESP_PLATFORM)
+// Written on every pass of the halt loop: an infinite loop with no side effect
+// is undefined in C++ before P2809, and clang deletes it (the function then
+// runs on into whatever code follows)
+static volatile unsigned s_haltSpin;
+#endif
+
+/// Stop: end the process on a desktop OS, or stop the system on an MCU.
+DMQ_NORETURN static void Halt()
+{
+#if defined(__linux__)
+    // abort() raises SIGABRT, which InstallCrashHandlers() routes back here:
+    // take the default action (end the process, core dump) instead
+    std::signal(SIGABRT, SIG_DFL);
+    abort();
+#elif defined(_WIN32) || defined(__APPLE__)
+    abort();
+#elif defined(ESP_PLATFORM)
+    // ESP-IDF: abort() is its panic path, which prints a backtrace and then
+    // reboots or halts as the project configures (CONFIG_ESP_SYSTEM_PANIC_*).
+    // Spinning here instead starves the idle task, and ESP-IDF's task
+    // watchdog then repeats a warning every few seconds, burying this line.
+    abort();
+#else
+    // Mask interrupts before spinning, so ISRs and other tasks stop running on
+    // the corrupted state; a debugger can still attach. Never released. On
+    // FreeRTOS this masks the interrupts at or below
+    // configMAX_SYSCALL_INTERRUPT_PRIORITY (taskENTER_CRITICAL()); higher
+    // priority ones keep running.
+    dmq::CriticalSection haltLock;
+    haltLock.lock();
+    for (;;) {
+        s_haltSpin = 0;
+    }
+#endif
+}
 
 #ifdef __linux__
 static void LinuxSignalHandler(int sig) {
@@ -37,18 +79,17 @@ static void LinuxSignalHandler(int sig) {
         case SIGFPE:  name = "SIGFPE (Floating Point Exception)"; break;
         case SIGILL:  name = "SIGILL (Illegal Instruction)"; break;
         case SIGBUS:  name = "SIGBUS (Bus Error)"; break;
-        case SIGTERM: name = "SIGTERM (Termination Request)"; break;
     }
     FaultHandler(name, static_cast<unsigned short>(sig));
 }
 
 void InstallCrashHandlers() {
+    // Not SIGTERM: a stop request (systemd, kill, CI) is not a crash
     std::signal(SIGSEGV, LinuxSignalHandler);
     std::signal(SIGABRT, LinuxSignalHandler);
     std::signal(SIGFPE,  LinuxSignalHandler);
     std::signal(SIGILL,  LinuxSignalHandler);
     std::signal(SIGBUS,  LinuxSignalHandler);
-    std::signal(SIGTERM, LinuxSignalHandler);
 }
 #endif
 
@@ -58,7 +99,7 @@ void InstallCrashHandlers() {
 // can't be unwound back past the exception dispatch to the faulting code.
 static const CONTEXT* s_exceptionContext = nullptr;
 
-LONG WINAPI WindowsExceptionFilter(EXCEPTION_POINTERS* pExceptionPointers) {
+static LONG WINAPI WindowsExceptionFilter(EXCEPTION_POINTERS* pExceptionPointers) {
     if (pExceptionPointers) {
         s_exceptionContext = pExceptionPointers->ContextRecord;
         const EXCEPTION_RECORD* rec = pExceptionPointers->ExceptionRecord;
@@ -136,7 +177,7 @@ static void PrintStackTraceWindows(HANDLE hThread, const char* threadName, const
     while (StackWalk64(machineType, hProcess, hThread, &stackFrame, &context, NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL)) {
         if (stackFrame.AddrPC.Offset == 0 || frameCount++ > 50) break;
 
-        char buffer[sizeof(SYMBOL_INFO) + MAX_SYM_NAME * sizeof(TCHAR)];
+        alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + MAX_SYM_NAME * sizeof(TCHAR)];
         PSYMBOL_INFO pSymbol = reinterpret_cast<PSYMBOL_INFO>(buffer);
         pSymbol->SizeOfStruct = sizeof(SYMBOL_INFO);
         pSymbol->MaxNameLen = MAX_SYM_NAME;
@@ -164,7 +205,7 @@ static void PrintAllThreadsStackTraces() {
 
     HANDLE hProcess = GetCurrentProcess();
     SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
-    
+
     // Use FALSE for fInvadeProcess to avoid Error 87 in some environments.
     // Symbols will be loaded on-demand.
     if (!SymInitialize(hProcess, NULL, FALSE)) {
@@ -195,9 +236,14 @@ static void PrintAllThreadsStackTraces() {
                     } else {
                         HANDLE hThread = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
                         if (hThread) {
-                            SuspendThread(hThread);
-                            PrintStackTraceWindows(hThread, "Suspended Thread");
-                            ResumeThread(hThread);
+                            // A thread that couldn't be suspended would be walked while it runs
+                            if (SuspendThread(hThread) != static_cast<DWORD>(-1)) {
+                                PrintStackTraceWindows(hThread, "Suspended Thread");
+                                ResumeThread(hThread);
+                            } else {
+                                printf("\n--- TID %lu: SuspendThread failed (Error: %lu) ---\n",
+                                    te.th32ThreadID, GetLastError());
+                            }
                             CloseHandle(hThread);
                         }
                     }
@@ -215,14 +261,12 @@ static void PrintAllThreadsStackTraces() {
 #ifdef __linux__
 static void PrintStackTraceLinux() {
     void* array[50];
-    int size = backtrace(array, 50);
-    char** symbols = backtrace_symbols(array, size);
+    const int size = backtrace(array, 50);
     printf("\n--- Stack Trace (Current Thread) ---\n");
-    for (int i = 0; i < size; i++) {
-        printf("  %s\n", symbols[i]);
-    }
     fflush(stdout);
-    free(symbols);
+    // backtrace_symbols_fd(), not backtrace_symbols(): no malloc, which may be
+    // what faulted (a corrupted heap) or not safe in a signal handler
+    backtrace_symbols_fd(array, size, STDOUT_FILENO);
 }
 #endif
 
@@ -231,6 +275,19 @@ static void PrintStackTraceLinux() {
 //----------------------------------------------------------------------------
 DMQ_NORETURN void FaultHandler(const char* file, unsigned short line)
 {
+    if (file == nullptr)
+        file = "?";
+
+    // A fault while handling a fault: report it and stop at once
+    if (s_inFault.load())
+    {
+        printf("\nFaultHandler: fault while handling a fault: %s line %u\n",
+            file, static_cast<unsigned int>(line));
+        fflush(stdout);
+        Halt();
+    }
+    s_inFault.store(true);
+
     // 1. PRINT FIRST
     printf("\n************************************************\n");
     printf("FaultHandler called. Application terminated.\n");
@@ -245,60 +302,46 @@ DMQ_NORETURN void FaultHandler(const char* file, unsigned short line)
     DMQ_LOG_ERR("Fault", "FaultHandler File=%s Line=%u", file, static_cast<unsigned>(line));
 #endif
 
-    // 2. PRINT STACK TRACES
+    // 3. PRINT STACK TRACES
 #ifdef _WIN32
     PrintAllThreadsStackTraces();
 #elif defined(__linux__)
     PrintStackTraceLinux();
 #endif
 
-    // 3. Break only if interactive or specifically desired
+    // 4. Break only if interactive or specifically desired
 #ifdef _WIN32
     if (IsDebuggerPresent()) {
         DebugBreak();
     }
 #endif
 
-    // 4. Force exit
+    // 5. Force exit
 #if defined(__linux__)
     printf("\nTerminating application...\n");
     fflush(stdout);
 
-    // When running via terminal wrappers (like xterm -e), the console closes 
-    // immediately on exit. Wait for input to allow the user to read the crash info.
-    // Note: isatty() can return false when stdin is redirected by the wrapper.
-    printf("Press Enter to exit (or wait 60s)...");
-    fflush(stdout);
-
-    // Set a timeout on stdin so we don't hang forever in CI/headless
-    struct timeval tv;
-    fd_set fds;
-    tv.tv_sec = 60;
-    tv.tv_usec = 0;
-    FD_ZERO(&fds);
-    FD_SET(STDIN_FILENO, &fds);
-    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0) {
-        (void)getchar();
+    // Under a terminal wrapper (like xterm -e) the console closes as soon as
+    // the process ends: wait for Enter so the crash report can be read. Only
+    // on a terminal: a daemon, systemd service or CI run ends at once.
+    if (dmq::FAULT_EXIT_WAIT_SEC > 0 && isatty(STDIN_FILENO)) {
+        printf("Press Enter to exit (or wait %us)...", static_cast<unsigned>(dmq::FAULT_EXIT_WAIT_SEC));
+        fflush(stdout);
+        struct timeval tv;
+        fd_set fds;
+        tv.tv_sec = static_cast<time_t>(dmq::FAULT_EXIT_WAIT_SEC);
+        tv.tv_usec = 0;
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0) {
+            (void)getchar();
+        }
     }
-    
-    abort();
 #elif defined(_WIN32)
     printf("\nTerminating application...\n");
     fflush(stdout);
-    abort();
-#elif defined(ESP_PLATFORM)
-    // ESP-IDF: abort() is its panic path, which prints a backtrace and then
-    // reboots or halts as the project configures (CONFIG_ESP_SYSTEM_PANIC_*).
-    // Spinning here instead starves the idle task, and ESP-IDF's task
-    // watchdog then repeats a warning every few seconds, burying this line.
-    printf("FaultHandler: %s line %u\r\n", file, static_cast<unsigned int>(line));
-    fflush(stdout);
-    abort();
-#else
-    printf("FaultHandler: %s line %u\r\n", file, static_cast<unsigned int>(line));
-    fflush(stdout);
-    while(1);
 #endif
+    Halt();
 }
 
 } // namespace dmq::util
@@ -315,23 +358,22 @@ extern "C" void InstallCrashHandlers()
 
 extern "C" DMQ_NORETURN void WatchdogHandler(const char* threadName)
 {
+    if (threadName == nullptr)
+        threadName = "?";
 #if defined(_WIN32) || defined(__linux__)
     printf("\n************************************************\n");
-    printf("WATCHDOG EXPIRED: %s\n", threadName ? threadName : "?");
+    printf("WATCHDOG EXPIRED: %s\n", threadName);
     printf("************************************************\n\n");
     fflush(stdout);
     // The watchdog hook has already run; DMQ_ASSERT() (for the stack traces)
     // mustn't also call the fault hook. The process ends here.
     dmq::util::SetFaultHook(nullptr);
     DMQ_ASSERT();
-#elif defined(ESP_PLATFORM)
-    // ESP-IDF: its panic path, as in FaultHandler() above
+#else
+    // ESP-IDF: its panic path; an MCU: interrupts masked (FaultHandler())
     printf("WATCHDOG EXPIRED: %s\r\n", threadName);
     fflush(stdout);
-    abort();
-#else
-    printf("WATCHDOG EXPIRED: %s\r\n", threadName);
-    while (1);
+    dmq::util::Halt();
 #endif
 }
 

@@ -9,18 +9,27 @@
 /// @brief Fixed-block replacements for malloc, free and realloc (xmalloc, xfree, xrealloc), callable
 /// from C and C++, and the XALLOCATOR macro that routes a class's new and delete to them.
 
+#ifdef __cplusplus
 #include <cstdint>
+#include <cstddef>
+#include <new>
+#include "delegate-mq/delegate/DelegateSelect.h"
+#else
+#include <stdint.h>
 #include <stddef.h>
-#include <atomic>
+#endif
 
 #ifdef __cplusplus
-#include "delegate-mq/delegate/DelegateSelect.h"
-/// Define AUTOMATIC_XALLOCATOR_INIT_DESTROY to automatically call xalloc_init() and
-/// xalloc_destroy() when using xallocator in C++ projects. On embedded systems that
-/// never exit, you can save 1-byte of RAM storage per translation unit by undefining
-/// AUTOMATIC_XALLOCATOR_INIT_DESTROY and calling xalloc_init() manually before the OS
-/// starts. 
-#define AUTOMATIC_XALLOCATOR_INIT_DESTROY 
+/// AUTOMATIC_XALLOCATOR_INIT_DESTROY makes every C++ translation unit call
+/// xalloc_init() and xalloc_destroy() automatically, through a static
+/// XallocInitDestroy (one byte of RAM, a static constructor and an atexit
+/// destructor per translation unit). On by default. An embedded system that
+/// never exits can turn it off with DMQ_XALLOCATOR_NO_AUTO_INIT
+/// (DelegateMQConfig.h) and call xalloc_init() at startup, before anything
+/// allocates (dmq::Init() calls it); see xallocator.cpp for when that is safe.
+#if !defined(DMQ_XALLOCATOR_NO_AUTO_INIT)
+#define AUTOMATIC_XALLOCATOR_INIT_DESTROY
+#endif
 #ifdef AUTOMATIC_XALLOCATOR_INIT_DESTROY
 /// If a C++ translation unit, create a static instance of XallocInitDestroy. Any C++
 /// file including xallocator.h will have the xallocDestroy instance declared first
@@ -142,24 +151,51 @@ size_t xalloc_get_pool_stats(XallocPoolStats* stats, size_t maxPools);
 /// memory, and the heap is never used. A full pool faults.
 void xalloc_print_pool_config();
 
+#ifdef __cplusplus
+}
+
+namespace dmq {
+/// The alignment every xmalloc() block is guaranteed: the block header size,
+/// or the alignment of std::max_align_t if smaller (the pools' and the heap's
+/// base alignment). 8 on 32-bit targets. A type that needs more (alignas(32),
+/// SIMD vectors) can't use the fixed-block allocator: xnew, stl_allocator and
+/// XALLOCATOR reject it at compile time.
+inline constexpr size_t XALLOC_ALIGNMENT =
+    (static_cast<size_t>(XALLOC_BLOCK_HEADER_SIZE) < alignof(std::max_align_t)) ?
+    static_cast<size_t>(XALLOC_BLOCK_HEADER_SIZE) : alignof(std::max_align_t);
+} // namespace dmq
+
+namespace dmq::detail {
+/// Initialize xallocator pools (if static) and its internal mutex.
+/// Called by dmq::Init(); must run after RTOS kernel init.
+void InitXallocator();
+} // namespace dmq::detail
+
 #ifdef DMQ_ALLOCATOR
     // Macro to overload new/delete with xalloc/xfree. Add macro to any class to enable
     // fixed-block memory allocation. Add to a base class provides fixed-block memory
     // for the base and all derived classes.
-    // 
-    // While std::make_shared is usually recommended for standard C++, in a fixed-block 
+    //
+    // While std::make_shared is usually recommended for standard C++, in a fixed-block
     // memory architecture, explicit 'new' is required to trigger the overloaded operator.
     //
     // Example:
-    //   class MyMsg { 
-    //       XALLOCATOR 
+    //   class MyMsg {
+    //       XALLOCATOR
     //   };
     //
     //   // BAD: Allocates global memory (Bypasses XALLOCATOR)
-    //   auto msg = std::make_shared<MyMsg>(); 
+    //   auto msg = std::make_shared<MyMsg>();
     //
     //   // GOOD: Allocates fixed-block memory (Uses XALLOCATOR)
     //   std::shared_ptr<MyMsg> msg(new MyMsg());
+    //
+    // An over-aligned class (alignas() above dmq::XALLOC_ALIGNMENT) fails to
+    // compile: C++17 picks the aligned operator new for it, which is deleted
+    // here, instead of silently using the unaligned one.
+    //
+    // Outside the extern "C" block above: DelegateOpt.h (BAD_ALLOC()) holds C++
+    // templates.
     #include "delegate-mq/delegate/DelegateOpt.h"
     #define XALLOCATOR \
         public: \
@@ -190,17 +226,10 @@ void xalloc_print_pool_config();
             } \
             void operator delete[](void* pData) { \
                 xfree(pData); \
-            }
+            } \
+            void* operator new(size_t, std::align_val_t) = delete; \
+            void* operator new[](size_t, std::align_val_t) = delete;
+#endif  // DMQ_ALLOCATOR
+#endif  // __cplusplus
+
 #endif
-
-#ifdef __cplusplus 
-}
-
-namespace dmq::detail {
-/// Initialize xallocator pools (if static) and its internal mutex.
-/// Called by dmq::Init(); must run after RTOS kernel init.
-void InitXallocator();
-} // namespace dmq::detail
-#endif
-
-#endif 

@@ -13,6 +13,10 @@
 #include <list>
 #include <set>
 #include <stdexcept>
+#include <queue>
+#include <deque>
+#include <new>
+#include <type_traits>
 
 using namespace std;
 using namespace dmq;  // Allocator, AllocatorPool, stl_allocator
@@ -48,6 +52,27 @@ static_assert(noexcept(MyXClass::operator new(sizeof(MyXClass), std::nothrow)),
     "XALLOCATOR's nothrow operator new must be noexcept");
 static_assert(noexcept(MyXClass::operator new(sizeof(MyXClass), static_cast<void*>(nullptr))),
     "XALLOCATOR's placement operator new must be noexcept");
+
+// stl_allocator must not inherit std::allocator: it would inherit C++23's
+// allocate_at_least(), which takes ::operator new memory that deallocate()
+// then hands to xfree()
+static_assert(!std::is_base_of_v<std::allocator<int>, stl_allocator<int>>,
+    "stl_allocator must not derive from std::allocator");
+static_assert(std::allocator_traits<stl_allocator<int>>::is_always_equal::value,
+    "stl_allocator is stateless");
+
+// An Allocator owns its pool and free list: copying it would free them twice
+static_assert(!std::is_copy_constructible_v<Allocator> && !std::is_copy_assignable_v<Allocator>,
+    "Allocator must not be copyable");
+
+// Every standard type fits the guaranteed block alignment
+static_assert(XALLOC_ALIGNMENT >= alignof(double) && XALLOC_ALIGNMENT >= alignof(long long),
+    "xallocator blocks must suit double and long long");
+
+// xqueue takes the container, as the std::queue fallback without DMQ_ALLOCATOR does
+static_assert(std::is_same_v<dmq::xqueue<int, std::deque<int, stl_allocator<int>>>,
+    std::queue<int, std::deque<int, stl_allocator<int>>>>,
+    "xqueue's second parameter is the container");
 
 void AllocatorTests()
 {
@@ -160,6 +185,30 @@ void AllocatorTests()
         
         xfree(p3);
     }
+
+    // xmalloc(0) gets the smallest block (it used to round to an 8-byte block on
+    // 32-bit targets, a size no static pool has)
+    {
+        void* p = xmalloc(0);
+        DMQ_ASSERT_TRUE(p != NULL);
+        DMQ_ASSERT_TRUE(xallocator_get_allocator(0) == xallocator_get_allocator(1));
+        xfree(p);
+    }
+
+    // xrealloc() to a size of the same block keeps the block (it used to need a
+    // second block of that size, failing on a full pool)
+    {
+        void* p = xmalloc(10);
+        DMQ_ASSERT_TRUE(p != NULL);
+        static_cast<char*>(p)[0] = 'x';
+        void* same = xrealloc(p, 11);
+        DMQ_ASSERT_TRUE(same == p);
+        DMQ_ASSERT_TRUE(static_cast<char*>(same)[0] == 'x');
+        xfree(same);
+    }
+
+    // The allocator lock is used from the start on a desktop OS
+    DMQ_ASSERT_TRUE(dmq::detail::AllocatorLockUsable());
 
     // xalloc_get_pool_stats(): a block in use shows in its block size's entry,
     // peak never below in use, entries smallest first
@@ -290,6 +339,24 @@ void AllocatorTests()
         }
         DMQ_ASSERT_TRUE(caught);
         DMQ_ASSERT_TRUE(allocator->GetBlocksInUse() == before);
+    }
+
+    // A full fixed pool fails through BAD_ALLOC() at once. It used to call the
+    // global new-handler in a loop, which can never free a block of this pool.
+    {
+        Allocator allocator(32, 1);
+        void* p = allocator.Allocate(32);
+        DMQ_ASSERT_TRUE(p != NULL);
+        bool threw = false;
+        try {
+            (void)allocator.Allocate(32);
+        }
+        catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        DMQ_ASSERT_TRUE(threw);
+        DMQ_ASSERT_TRUE(allocator.GetBlocksInUse() == 1);
+        allocator.Deallocate(p);
     }
 #endif
 

@@ -480,6 +480,11 @@ namespace dmq
     inline constexpr std::chrono::milliseconds WATCHDOG_DESKTOP_TICK{DMQ_WATCHDOG_DESKTOP_TICK_MS};
     static_assert(DMQ_WATCHDOG_DESKTOP_TICK_MS >= 1, "DMQ_WATCHDOG_DESKTOP_TICK_MS must be at least 1");
 
+    /// @brief Seconds the Linux default FaultHandler() waits for Enter before it
+    /// ends the process, only when stdin is a terminal; 0: no wait.
+    /// Override via DMQ_FAULT_EXIT_WAIT_SEC in delegatemqconfig.h.
+    inline constexpr uint32_t FAULT_EXIT_WAIT_SEC = DMQ_FAULT_EXIT_WAIT_SEC;
+
     /// @brief Max threads registered for ThisThread::GetCurrent() at once on RTOS
     /// ports (see port/os/common/CurrentThreadStorage.h). Exceeding it faults.
     /// Override via DMQ_MAX_CURRENT_THREADS in delegatemqconfig.h.
