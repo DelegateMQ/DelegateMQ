@@ -60,15 +60,19 @@ public:
         dmq::SetLogHandler(&SpyLogSink::Handler);
     }
 
-    /// @brief Stop sending to dmq-spy: the log handler becomes the next
-    ///        handler given to Attach() (nullptr: none). Returns once no
-    ///        thread is still handing a line to the SpyReporter, so the
-    ///        SpyReporter may be destroyed after it.
+    /// @brief Stop sending to dmq-spy: if this sink is the log handler, it
+    ///        becomes the next handler given to Attach() (nullptr: none). A
+    ///        handler set since Attach(), or none at all (no Attach()), is left
+    ///        as it is. Returns once no thread is still handing a line to the
+    ///        SpyReporter, so the SpyReporter may be destroyed after it.
     /// @note Not from a log handler, an OnDropped handler or anything else
     ///       that runs inside a log call: it would wait for itself.
+    /// @note Not while another thread calls dmq::SetLogHandler(): the check
+    ///       and the restore are two steps (no atomic exchange on Cortex-M0).
     static void Detach()
     {
-        dmq::SetLogHandler(Next().load());
+        if (dmq::GetLogHandler() == &SpyLogSink::Handler)
+            dmq::SetLogHandler(Next().load());
         Spy().store(nullptr);
         // Sleep, not yield(): on an RTOS, yield() runs only tasks of the same
         // priority, so a lower-priority task inside Handler() would never

@@ -4,6 +4,8 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include <iostream>
+#include <cstdlib>
+#include <cstdio>
 
 #if defined(DMQ_DATABUS)
 
@@ -139,6 +141,36 @@ int NodeReporterTestMain() {
         const size_t count = transport.Count();
         std::this_thread::sleep_for(HEARTBEAT * 4);
         DMQ_ASSERT_TRUE(transport.Count() == count);
+    }
+
+    // 1b. Issue #57: a topic list longer than one serialized string is cut
+    //     to fit, ending ";...+N". It made every NodeInfo packet fail to
+    //     serialize, and the node vanished from dmq-monitor.
+    {
+        DataBus::ResetForTesting();
+        ReporterCaptureTransport transport;
+        NodeReporter reporter;
+        DMQ_ASSERT_TRUE(reporter.Start(transport, "NodeT", "10.0.0.9", "", HEARTBEAT));
+        static constexpr int TOPICS = 120;     // ~30 chars each: well past 1024 bytes
+        char topic[48];
+        for (int i = 0; i < TOPICS; ++i) {
+            snprintf(topic, sizeof(topic), "nr/a/rather/long/topic/name/%03d", i);
+            DataBus::Publish<int>(topic, i);
+        }
+        NodeInfoPacket info;
+        DMQ_ASSERT_TRUE(transport.WaitFor(NODE_INFO_REMOTE_ID,
+            [](dmq::ByteReader& is, NodeInfoPacket& p) { ReadSerialize(is, p); },
+            [](const NodeInfoPacket& p) { return p.totalMsgCount >= static_cast<uint32_t>(TOPICS); }, info));
+        DMQ_ASSERT_TRUE(info.topicsStr.size() <= dmq::SERIALIZE_MAX_STRING_SIZE);
+        const size_t more = info.topicsStr.rfind(";...+");
+        DMQ_ASSERT_TRUE(more != dmq::xstring::npos);
+        const int omitted = std::atoi(info.topicsStr.c_str() + more + 5);
+        int kept = 1;
+        for (size_t i = 0; i < more; ++i)
+            if (info.topicsStr[i] == ';') kept++;
+        DMQ_ASSERT_TRUE(kept + omitted == TOPICS);
+        DMQ_ASSERT_TRUE(reporter.GetDropped() == 0);
+        reporter.Stop();
     }
 
     // 2. Watch(): a watched TransportMonitor's ACK timeout and a RetryMonitor's

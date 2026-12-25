@@ -10,7 +10,8 @@
 /// @details What it sends, each as one DelegateMQ message (NodePackets.h):
 /// - Every heartbeat period (DMQ_NODE_REPORTER_HEARTBEAT_MS, 1 s by default):
 ///   a NodeInfoPacket (name, address, uptime, DataBus message count, topics
-///   seen) and a NodeHealthPacket (DataBus errors, and the link problems of
+///   seen: as many as fit in DMQ_SERIALIZE_MAX_STRING_SIZE, then "...+N" for
+///   the N left out) and a NodeHealthPacket (DataBus errors, and the link problems of
 ///   whatever Watch() was given: ACK timeouts, abandoned messages, backlog
 ///   limits, with the most recent as text).
 /// - With DMQ_DATABUS_TOOLS: every dmq::util::ThreadStatsPacket that
@@ -45,6 +46,11 @@
 ///
 /// One transport per reporter, used only by the reporter: Send() runs on the
 /// reporter's thread.
+///
+/// Lifetime: the reporter's DataBus, error and Watch() connections call it
+/// through a raw pointer, and Stop() can't wait for a call already running on
+/// a publishing or monitor thread. Make it static (as in the example), or
+/// destroy it only once nothing publishes and the watched monitors are quiet.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/databus/DataBus.h"
@@ -355,11 +361,27 @@ private:
         info.uptimeMs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(dmq::Clock::now() - m_start).count());
         {
+            // As many topics as fit in one serialized string, then ";...+N":
+            // a longer one fails to serialize, and the whole packet is dropped
+            constexpr size_t BUDGET = dmq::SERIALIZE_MAX_STRING_SIZE;
+            constexpr size_t TAIL_ROOM = 16;    // ";...+4294967295"
+            static_assert(BUDGET > TAIL_ROOM, "DMQ_SERIALIZE_MAX_STRING_SIZE too small for the topic list");
+            unsigned omitted = 0;
             dmq::LockGuard<dmq::Mutex> lock(m_dataMutex);
             for (const auto& topic : m_topics) {
-                if (!info.topicsStr.empty())
-                    info.topicsStr += ';';
-                info.topicsStr += topic;
+                const size_t sep = info.topicsStr.empty() ? 0u : 1u;
+                if (omitted == 0 && info.topicsStr.size() + sep + topic.size() + TAIL_ROOM <= BUDGET) {
+                    if (sep != 0u)
+                        info.topicsStr += ';';
+                    info.topicsStr += topic;
+                } else {
+                    ++omitted;
+                }
+            }
+            if (omitted != 0) {
+                char tail[TAIL_ROOM];
+                snprintf(tail, sizeof(tail), "%s...+%u", info.topicsStr.empty() ? "" : ";", omitted);
+                info.topicsStr += tail;
             }
         }
         m_writer.reset();
