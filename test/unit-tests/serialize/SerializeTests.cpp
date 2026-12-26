@@ -1611,6 +1611,35 @@ struct BoolMsg : public serialize::I
     dmq::ByteReader& read(serialize& ms, dmq::ByteReader& is) override { ms.read(is, b); return ms.read(is, after); }
 };
 
+/// Counts live instances, to check a failed pointer-container read frees them
+struct CountedMsg : public SimpleMsg
+{
+    static int live;
+    CountedMsg() { ++live; }
+    ~CountedMsg() override { --live; }
+};
+int CountedMsg::live = 0;
+
+struct PtrVecMsg : public serialize::I
+{
+    std::vector<CountedMsg*> v;
+    dmq::ByteWriter& write(serialize& ms, dmq::ByteWriter& os) override { return ms.write(os, v); }
+    dmq::ByteReader& read(serialize& ms, dmq::ByteReader& is) override { return ms.read(is, v); }
+};
+
+/// A distinct allocator type (std::vector<bool, std::allocator<bool>> is just std::vector<bool>)
+template <class T>
+struct TestAlloc
+{
+    using value_type = T;
+    TestAlloc() = default;
+    template <class U> TestAlloc(const TestAlloc<U>&) {}
+    T* allocate(size_t n) { return std::allocator<T>().allocate(n); }
+    void deallocate(T* p, size_t n) { std::allocator<T>().deallocate(p, n); }
+    bool operator==(const TestAlloc&) const { return true; }
+    bool operator!=(const TestAlloc&) const { return false; }
+};
+
 static int s_hostileErrors = 0;
 static void CountHostileError(serialize::ParsingError, int, const char*) { ++s_hostileErrors; }
 
@@ -1671,7 +1700,8 @@ static void HostileInputTests()
         ser.clearLastError();
         ser.read(iss, dst);
         DMQ_ASSERT_TRUE(iss.fail());
-        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        // The bytes are there, past the object's end: INVALID_INPUT, not STREAM_ERROR
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
         DMQ_ASSERT_TRUE(dst.v.empty());
     }
 
@@ -1713,8 +1743,8 @@ static void HostileInputTests()
     // 5. A repeated key in a map of pointers fails, and the objects already
     //    allocated are freed (the second one used to replace and leak the first)
     {
-        std::map<int32_t, SimpleMsg*> src;
-        SimpleMsg a, c;
+        std::map<int32_t, CountedMsg*> src;
+        CountedMsg a, c;
         src[1] = &a;
         src[2] = &c;
         dmq::ByteWriter oss;
@@ -1726,18 +1756,20 @@ static void HostileInputTests()
         DMQ_ASSERT_TRUE(b[secondKey] == 2);
         b[secondKey] = 1;
         dmq::ByteReader iss(b.data(), b.size());
-        std::map<int32_t, SimpleMsg*> dst;
+        std::map<int32_t, CountedMsg*> dst;
+        const int liveBefore = CountedMsg::live;
         ser.clearLastError();
         ser.read(iss, dst);
         DMQ_ASSERT_TRUE(iss.fail());
         DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
         DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(CountedMsg::live == liveBefore);   // the first object was freed
     }
 
     // 6. A vector of pointers cut short frees what it allocated
     {
-        std::vector<SimpleMsg*> src;
-        SimpleMsg a, c;
+        std::vector<CountedMsg*> src;
+        CountedMsg a, c;
         src.push_back(&a);
         src.push_back(&c);
         dmq::ByteWriter oss;
@@ -1746,11 +1778,54 @@ static void HostileInputTests()
         std::vector<char> b = Bytes(oss);
         b.resize(b.size() - 3);   // cut inside the second object
         dmq::ByteReader iss(b.data(), b.size());
-        std::vector<SimpleMsg*> dst;
+        std::vector<CountedMsg*> dst;
+        const int liveBefore = CountedMsg::live;
         ser.clearLastError();
         ser.read(iss, dst);
         DMQ_ASSERT_TRUE(iss.fail());
         DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(CountedMsg::live == liveBefore);   // the first object was freed
+    }
+
+    // 6b. An object that ends right after a pointer's "not null" flag fails
+    //     (the object read used to skip as a missing field: a phantom object)
+    {
+        PtrVecMsg src;
+        CountedMsg a;
+        src.v.push_back(&a);
+        dmq::ByteWriter oss;
+        serialize ser;
+        ser.write(oss, src);
+        std::vector<char> b = Bytes(oss);
+        SetU16(b, 1, static_cast<uint16_t>(2 + 3 + 1));   // size, VECTOR tag and count, the flag
+        dmq::ByteReader iss(b.data(), b.size());
+        PtrVecMsg dst;
+        const int liveBefore = CountedMsg::live;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
+        DMQ_ASSERT_TRUE(dst.v.empty());
+        DMQ_ASSERT_TRUE(CountedMsg::live == liveBefore);
+    }
+
+    // 6c. A count the data can't hold at the element's size fails before reserve()
+    {
+        dmq::ByteWriter oss;
+        serialize ser;
+        const uint8_t type = static_cast<uint8_t>(serialize::Type::VECTOR);
+        const uint16_t claimed = 4;   // 4 x 8 bytes, only 8 follow
+        oss.write(reinterpret_cast<const char*>(&type), sizeof(type));
+        ser.write(oss, claimed, false);
+        const int64_t one = 1;
+        oss.write(reinterpret_cast<const char*>(&one), sizeof(one));
+        dmq::ByteReader iss(oss);
+        std::vector<int64_t> dst;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::STREAM_ERROR);
+        DMQ_ASSERT_TRUE(dst.capacity() == 0);
     }
 
     // 7. A bool byte other than 0 or 1 is malformed
@@ -1776,6 +1851,36 @@ static void HostileInputTests()
         BoolMsg back;
         DMQ_ASSERT_TRUE(RoundTrip(src, back));
         DMQ_ASSERT_TRUE(back.b && back.after == 5);
+    }
+    {
+        std::vector<bool> src = { true };
+        dmq::ByteWriter oss;
+        serialize ser;
+        ser.write(oss, src);
+        std::vector<char> b = Bytes(oss);
+        DMQ_ASSERT_TRUE(b.back() == 1);   // VECTOR, count, LITERAL, the element
+        b.back() = 2;
+        dmq::ByteReader iss(b.data(), b.size());
+        std::vector<bool> dst;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
+        DMQ_ASSERT_TRUE(dst.empty());
+    }
+    {
+        dmq::ByteWriter oss;
+        serialize ser;
+        ser.writeEndian(oss);
+        std::vector<char> b = Bytes(oss);
+        DMQ_ASSERT_TRUE(b.size() == 2);
+        b[1] = 2;
+        dmq::ByteReader iss(b.data(), b.size());
+        bool le = false;
+        ser.clearLastError();
+        ser.readEndian(iss, le);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
     }
 
     // 8. A wstring character that doesn't fit in the 2 bytes on the wire fails
@@ -1825,7 +1930,7 @@ static void HostileInputTests()
 
     // 10. A vector<bool> with another allocator round-trips too
     {
-        std::vector<bool, std::allocator<bool>> src = { true, false, true }, dst;
+        std::vector<bool, TestAlloc<bool>> src = { true, false, true }, dst;
         DMQ_ASSERT_TRUE(RoundTrip(src, dst));
         DMQ_ASSERT_TRUE(dst == src);
     }

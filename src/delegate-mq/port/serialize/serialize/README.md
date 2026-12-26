@@ -22,9 +22,9 @@ A robust, header-only C++ binary serialization library designed for DelegateMQ. 
 `read()` treats received bytes as untrusted: a truncated, corrupt or hostile message fails the reader (`fail()`) and never leaves uninitialized values behind.
 
 - Every read is bounded by the end of the data and by the end of the `serialize::I` object it is in. A field that would run past either fails (`STREAM_ERROR` at the end of the data, `INVALID_INPUT` at an object's end) instead of reading the next object's bytes.
-- A string or container count is checked against the bytes that remain, at the smallest size an element can take, before anything is allocated for it.
+- A string or container count is checked against the bytes that remain, at the smallest size an element can take, before anything is allocated for it (the same two errors).
 - A container whose object ends before its count is reached, an object size smaller than its 2-byte size field, a `bool` byte other than 0 or 1, and a repeated key in a map of pointers fail with `INVALID_INPUT`.
-- A failed read of a pointer container deletes the objects it allocated, and a failed container read leaves the container empty.
+- A failed read of a pointer container deletes the objects it allocated (also when an exception is thrown), and a failed container read leaves the container empty; a `std::array` keeps the elements read before the failure.
 - The first failure is reported once (`getLastError()`, the error handler); later reads on the failed reader return without another report.
 
 Only a whole field may be missing at the end of an object: that is how an older sender's smaller object is read (see [Versioning](#versioning--compatibility)).
@@ -35,7 +35,7 @@ Set in `DelegateMQConfig.h` (defaults in `DelegateMQConfig_Default.h`). They app
 
 | Setting | Default | Limits | Error |
 |---|---|---|---|
-| `DMQ_SERIALIZE_MAX_STRING_SIZE` | 1024 | String length in bytes, not counting a terminator (none is sent); at most 65535 | `STRING_TOO_LONG` |
+| `DMQ_SERIALIZE_MAX_STRING_SIZE` | 1024 | String length in characters (bytes for a `std::string`, 2-byte characters for a `std::wstring`), not counting a terminator (none is sent); at most 65535 | `STRING_TOO_LONG` |
 | `DMQ_SERIALIZE_MAX_CONTAINER_SIZE` | 64 | Elements in a vector, list, set or map; at most 65535 | `CONTAINER_TOO_MANY` |
 | `DMQ_SERIALIZE_MAX_NESTING` | 5 | Depth of `serialize::I` objects nested inside each other, checked on read | `NESTING_TOO_DEEP` |
 
@@ -97,13 +97,13 @@ struct MyData : public serialize::I {
 The library handles standard containers and those using custom allocators (like fixed-block pools) automatically.
 
 ```cpp
-xlist<int> myList = {1, 2, 3};
+dmq::xlist<int> myList = {1, 2, 3};
 dmq::ByteWriter os;
 serialize ms;
 
 ms.write(os, myList);
 
-xlist<int> outList;
+dmq::xlist<int> outList;
 dmq::ByteReader is(os);
 ms.read(is, outList);
 ```

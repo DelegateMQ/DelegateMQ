@@ -257,6 +257,8 @@ public:
     /// @return The byte reader.
     dmq::ByteReader& readEndian(dmq::ByteReader& is, bool& littleEndian)
     {
+        if (check_stop_parse(is))
+            return is;
         if (read_type(is, Type::ENDIAN))
             read_bool(is, littleEndian);
         return is;
@@ -266,9 +268,9 @@ public:
     /// @param[in] os - byte writer
     void writeEndian(dmq::ByteWriter& os)
     {
-        bool littleEndian = LE();
+        const uint8_t littleEndian = LE() ? 1 : 0;
         write_type(os, Type::ENDIAN);
-        os.write(reinterpret_cast<const char*>(&littleEndian), sizeof(littleEndian));
+        write_internal(os, reinterpret_cast<const char*>(&littleEndian), sizeof(littleEndian));
     }
 
     /// Read a user defined object implementing the serialize::I interface from a byte reader.
@@ -320,9 +322,12 @@ public:
                     return is;
                 }
 
-                t_->read(*this, is);
-
-                pop_stop_parse_pos();
+                {
+                    // Pops even if the object's read() throws, so a reused
+                    // serialize instance isn't left with a stale frame
+                    StopParseGuard frame{ *this };
+                    t_->read(*this, is);
+                }
 
                 if (is.good())
                 {
@@ -436,9 +441,9 @@ public:
             parseStatus(MSG_SERIALIZE_TYPE_ID(str), size);
             read_internal(is, str, size, true);
 
-            // Truncated input: is.read() stopped early, so str[gcount()..size-1]
-            // is uninitialized. Report the read error, not STRING_TOO_LONG.
-            if (!check_stream(is))
+            // Truncated input: read_internal() failed (and reported it), so str
+            // holds nothing valid
+            if (!is.good())
             {
                 str[0] = '\0';
                 return is;
@@ -589,13 +594,16 @@ public:
         // Two bytes per character on the wire (UCS-2). Where wchar_t is 4 bytes
         // (Linux, arm-none-eabi) a character above U+FFFF doesn't fit: fail
         // rather than send it with its high bits dropped.
-        for (const wchar_t ch : s)
+        if constexpr (sizeof(wchar_t) > WCHAR_SIZE)
         {
-            if (static_cast<typename std::make_unsigned<wchar_t>::type>(ch) > 0xFFFFu)
+            for (const wchar_t ch : s)
             {
-                raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
-                os.setfail();
-                return os;
+                if (static_cast<typename std::make_unsigned<wchar_t>::type>(ch) > 0xFFFFu)
+                {
+                    raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+                    os.setfail();
+                    return os;
+                }
             }
         }
         uint16_t size = static_cast<uint16_t>(s.size());
@@ -890,20 +898,22 @@ public:
             if (read_u16(is, size) && check_container_size(is, size, 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
+                // Frees what this read allocated if it fails or throws
+                FreeOnFail<std::remove_reference_t<decltype(container)>> guard{ &container };
                 // One allocation of the final size instead of regrowing per element.
                 container.reserve(size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
                     if (!begin_element(is))
                         break;
-                    T* object = nullptr;
+                    std::unique_ptr<T> object;
                     if (!read_pointer_element(is, object))
                         break;
-                    container.push_back(object);
+                    container.push_back(object.get());
+                    object.release();
                 }
-                // Free what this read allocated, so a bad message leaks nothing
-                if (!is.good())
-                    free_pointers(container);
+                if (is.good())
+                    guard.c = nullptr;   // keep them: the read succeeded
             }
         }
         return is;
@@ -1042,6 +1052,8 @@ public:
             if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<K>() + 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
+                // Frees what this read allocated if it fails or throws
+                FreeOnFail<std::remove_reference_t<decltype(container)>> guard{ &container };
                 for (uint16_t i = 0; i < size; ++i)
                 {
                     if (!begin_element(is))
@@ -1057,14 +1069,14 @@ public:
                         is.setfail();
                         break;
                     }
-                    V* object = nullptr;
+                    std::unique_ptr<V> object;
                     if (!read_pointer_element(is, object))
                         break;
-                    container.emplace(key, object);
+                    container.emplace(key, object.get());
+                    object.release();
                 }
-                // Free what this read allocated, so a bad message leaks nothing
-                if (!is.good())
-                    free_pointers(container);
+                if (is.good())
+                    guard.c = nullptr;   // keep them: the read succeeded
             }
         }
         return is;
@@ -1196,18 +1208,28 @@ public:
             if (read_u16(is, size) && check_container_size(is, size, 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
+                // Frees what this read allocated if it fails or throws
+                FreeOnFail<std::remove_reference_t<decltype(container)>> guard{ &container };
                 for (uint16_t i = 0; i < size; ++i)
                 {
                     if (!begin_element(is))
                         break;
-                    T* object = nullptr;
+                    std::unique_ptr<T> object;
                     if (!read_pointer_element(is, object))
                         break;
-                    container.insert(object);
+                    // A set ordered by value (not by pointer) can refuse one
+                    if (object && !container.insert(object.get()).second)
+                    {
+                        raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+                        is.setfail();
+                        break;
+                    }
+                    if (!object)
+                        container.insert(nullptr);
+                    object.release();
                 }
-                // Free what this read allocated, so a bad message leaks nothing
-                if (!is.good())
-                    free_pointers(container);
+                if (is.good())
+                    guard.c = nullptr;   // keep them: the read succeeded
             }
         }
         return is;
@@ -1340,18 +1362,20 @@ public:
             if (read_u16(is, size) && check_container_size(is, size, 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
+                // Frees what this read allocated if it fails or throws
+                FreeOnFail<std::remove_reference_t<decltype(container)>> guard{ &container };
                 for (uint16_t i = 0; i < size; ++i)
                 {
                     if (!begin_element(is))
                         break;
-                    T* object = nullptr;
+                    std::unique_ptr<T> object;
                     if (!read_pointer_element(is, object))
                         break;
-                    container.push_back(object);
+                    container.push_back(object.get());
+                    object.release();
                 }
-                // Free what this read allocated, so a bad message leaks nothing
-                if (!is.good())
-                    free_pointers(container);
+                if (is.good())
+                    guard.c = nullptr;   // keep them: the read succeeded
             }
         }
         return is;
@@ -1677,32 +1701,52 @@ private:
     }
 
     /// One element of a pointer container: its null flag, then the object,
-    /// allocated with operator new. On failure nothing is allocated.
+    /// allocated with operator new. On failure (or a throw) it is freed;
+    /// the caller releases it once its container holds it.
     template <class T>
-    bool read_pointer_element(dmq::ByteReader& is, T*& object)
+    bool read_pointer_element(dmq::ByteReader& is, std::unique_ptr<T>& object)
     {
-        object = nullptr;
+        object.reset();
         bool notNULL = false;
         if (!read_bool(is, notNULL))
             return false;
         if (!notNULL)
             return true;
-        T* created = new (std::nothrow) T;
-        if (created == nullptr)
+        // The flag promised an object: the enclosing object ending here is
+        // malformed (read(I*) would otherwise skip it as a missing field)
+        if (!begin_element(is))
+            return false;
+        object.reset(new (std::nothrow) T);
+        if (!object)
         {
             BAD_ALLOC();
             is.setfail();   // BAD_ALLOC() faults or throws; never reached
             return false;
         }
-        read(is, static_cast<I*>(created));
+        read(is, static_cast<I*>(object.get()));
         if (!is.good())
         {
-            delete created;
+            object.reset();
             return false;
         }
-        object = created;
         return true;
     }
+
+    /// Frees a pointer container's objects when a read fails or throws,
+    /// unless dismissed (c = nullptr) once the read succeeded
+    template <class C>
+    struct FreeOnFail
+    {
+        C* c;
+        ~FreeOnFail() { if (c) free_pointers(*c); }
+    };
+
+    /// Pops the stop-parse position pushed for an object, even on a throw
+    struct StopParseGuard
+    {
+        serialize& ms;
+        ~StopParseGuard() { ms.pop_stop_parse_pos(); }
+    };
 
     template <class C>
     static void free_pointers(C& container)
@@ -1825,7 +1869,7 @@ private:
         {
             uint8_t typeByte = 0;
             read_internal(is, reinterpret_cast<char*>(&typeByte), sizeof(typeByte));
-            return true;
+            return is.good();
         }
         else
         {
@@ -1877,7 +1921,9 @@ private:
             return false;
         if (stringSize > frame_remaining(is) / elemBytes)
         {
-            raiseError(ParsingError::STREAM_ERROR, __LINE__, __FILE__);
+            // As read_internal(): the end of the data, or of the enclosing object
+            raiseError(stringSize > is.remaining() / elemBytes ? ParsingError::STREAM_ERROR
+                                                               : ParsingError::INVALID_INPUT, __LINE__, __FILE__);
             is.setfail();
             return false;
         }
@@ -1910,10 +1956,11 @@ private:
             is.setfail();
             return false;
         }
-        // containerSize <= 65535 and minBytes is small: no overflow
-        if (containerSize * minBytes > frame_remaining(is))
+        if (containerSize > frame_remaining(is) / minBytes)
         {
-            raiseError(ParsingError::STREAM_ERROR, __LINE__, __FILE__);
+            // As read_internal(): the end of the data, or of the enclosing object
+            raiseError(containerSize > is.remaining() / minBytes ? ParsingError::STREAM_ERROR
+                                                                 : ParsingError::INVALID_INPUT, __LINE__, __FILE__);
             is.setfail();
             return false;
         }
