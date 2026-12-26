@@ -210,7 +210,7 @@ if (DMQ_UTIL STREQUAL "ON")
             "${DMQ_ROOT_DIR}/extras/util/*.c*"
             "${DMQ_ROOT_DIR}/extras/util/*.h"
         )
-        # RPC sources (RemoteDispatcher/RemoteEndpoint) need a real dmq::IThread,
+        # RPC sources (RemoteDispatcher) need a real dmq::IThread,
         # same reasoning as the bare-metal exclusion above -- only globbed here.
         file(GLOB RPC_SOURCES CONFIGURE_DEPENDS
             "${DMQ_ROOT_DIR}/extras/rpc/*.c*"

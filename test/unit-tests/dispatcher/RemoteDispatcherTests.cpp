@@ -29,6 +29,7 @@ public:
     dmq::DelegateRemoteId lastSendId{ 0 };
     std::string lastSendPayload;
     std::atomic<int> errorOnce{ 0 }; // next N Receive() calls report a transport error
+    std::atomic<int> receiveCount{ 0 };
 
     int Send(const dmq::ByteWriter& os, const DmqHeader& header) override {
         lastSendPayload.assign(os.data(), os.size());
@@ -38,6 +39,7 @@ public:
     }
 
     int Receive(dmq::ByteReader& is, DmqHeader& header) override {
+        receiveCount++;
         is.assign(nullptr, 0);   // nothing until a message arrives (ITransport contract)
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -50,7 +52,7 @@ public:
         }
         if (errorOnce.load() > 0) {
             errorOnce--;
-            return -1;
+            return -1;   // at once, as a closed socket does
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         return RECEIVE_NO_DATA; // no data this poll
@@ -91,11 +93,14 @@ class AckTestTransport : public ITransport {
 public:
     std::atomic<int> sendCount{ 0 };
     int ackOnSend = 0;
+    int failOnSend = 0;      // the Nth Send() fails (transport error)
     bool addOnSend = false;
     TransportMonitor* monitor = nullptr;
 
     int Send(const dmq::ByteWriter&, const DmqHeader& header) override {
         const int n = ++sendCount;
+        if (n == failOnSend)
+            return -1;
         if (addOnSend && monitor)
             monitor->Add(header.GetSeqNum(), header.GetId());
         if (monitor && n == ackOnSend)
@@ -465,10 +470,262 @@ static void RemoteDispatcher_Stop_FlushTimesOut_ClosesAnyway()
     watcher.join();
 
     DMQ_ASSERT_TRUE(closedBeforeStuckEnded.load());
+    // The transport closed at STOP_FLUSH_TIMEOUT while the network thread was
+    // still stuck; then Stop() waited for that thread to run what was queued
+    // (the send, on the closed transport) and exit
     DMQ_ASSERT_TRUE(transport.sentOpen.load() == 0);
     DMQ_ASSERT_TRUE(transport.sentClosed.load() == 1);
 
     std::cout << "RemoteDispatcher_Stop_FlushTimesOut_ClosesAnyway() complete!" << std::endl;
+}
+
+// A send error from an earlier call (never read with GetError()) must not make
+// a later, good RemoteInvokeWait() report failure. The error used to stick in
+// the channel and was read as this call's result.
+static void RemoteDispatcher_InvokeWait_EarlierErrorDoesNotFailNextCall()
+{
+    AckTestTransport transport;
+    RemoteDispatcher dispatcher(std::chrono::milliseconds(200));
+    transport.monitor = &dispatcher.GetTransportMonitor();
+    transport.addOnSend = true;
+    transport.failOnSend = 1;    // the fire-and-forget send fails
+    transport.ackOnSend = 2;     // the RemoteInvokeWait() send is ACKed
+    dispatcher.Attach(transport, transport);
+    dispatcher.Start();
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(dispatcher.GetSendTransport(), ser, 64);
+    std::atomic<int> errors{ 0 };
+    channel.SetErrorHandler(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            if (err != dmq::DelegateError::SUCCESS) errors++; }));
+
+    channel(1);   // fails, reported to the handler; GetError() never read
+    DMQ_ASSERT_TRUE(errors.load() == 1);
+    DMQ_ASSERT_TRUE(dispatcher.RemoteInvokeWait(channel, 2) == true);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_InvokeWait_EarlierErrorDoesNotFailNextCall() complete!" << std::endl;
+}
+
+// A send that fails returns false at once: no wait, and no stale ACK for an
+// earlier sequence number can be taken as its own. No error handler is set:
+// the error used to be thrown on the network thread, ending the program.
+static void RemoteDispatcher_InvokeWait_FailedSendReturnsFalseAtOnce()
+{
+    AckTestTransport transport;
+    RemoteDispatcher dispatcher(std::chrono::milliseconds(2000));
+    transport.monitor = &dispatcher.GetTransportMonitor();
+    transport.failOnSend = 1;
+    dispatcher.Attach(transport, transport);
+    dispatcher.Start();
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(dispatcher.GetSendTransport(), ser, 65);
+    const auto start = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(dispatcher.RemoteInvokeWait(channel, 5) == false);
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1000));
+    DMQ_ASSERT_TRUE(channel.GetError() == dmq::DelegateError::ERR_DISPATCH);   // still recorded
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_InvokeWait_FailedSendReturnsFalseAtOnce() complete!" << std::endl;
+}
+
+// RemoteInvokeWait() with lvalue arguments, and on a const T& signature. Both
+// failed to compile: the argument types were deduced twice and conflicted.
+static void RemoteDispatcher_InvokeWait_LvalueAndConstRefArgs()
+{
+    AckTestTransport transport;
+    RemoteDispatcher dispatcher(std::chrono::milliseconds(200));
+    transport.monitor = &dispatcher.GetTransportMonitor();
+    transport.addOnSend = true;
+    transport.ackOnSend = 1;
+    dispatcher.Attach(transport, transport);
+    dispatcher.Start();
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(dispatcher.GetSendTransport(), ser, 66);
+    int value = 7;
+    DMQ_ASSERT_TRUE(dispatcher.RemoteInvokeWait(channel, value) == true);
+
+    transport.ackOnSend = 2;
+    Serializer<void(const std::string&)> strSer;
+    RemoteChannel<void(const std::string&)> strChannel(dispatcher.GetSendTransport(), strSer, 67);
+    const std::string text = "hello";
+    DMQ_ASSERT_TRUE(dispatcher.RemoteInvokeWaitFor(strChannel, std::chrono::milliseconds(2000), text) == true);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_InvokeWait_LvalueAndConstRefArgs() complete!" << std::endl;
+}
+
+// UnregisterEndpoint(): the endpoint is no longer called, and a later message
+// for its id is reported as ERR_NO_DISPATCHER. OnError never fires with SUCCESS
+// (a registered channel's handler is called with it after every good send).
+static void RemoteDispatcher_UnregisterEndpoint_StopsDelivery()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId ID = 78;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    std::atomic<int> successReports{ 0 };
+    std::atomic<int> noDispatcher{ 0 };
+    auto conn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            if (err == dmq::DelegateError::SUCCESS) successReports++;
+            if (err == dmq::DelegateError::ERR_NO_DISPATCHER) noDispatcher++;
+        }));
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.RegisterEndpoint(79, sendChannel);   // wires its handler to OnError
+    dispatcher.Start();
+
+    sendChannel(1);
+    transport.InjectMessage(transport.lastSendId, transport.lastSendPayload);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.UnregisterEndpoint(ID);
+    transport.InjectMessage(ID, transport.lastSendPayload);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return noDispatcher.load() == 1; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(received.load() == 1);
+    DMQ_ASSERT_TRUE(successReports.load() == 0);
+
+    dispatcher.UnregisterEndpoint(ID);   // not registered: ignored
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_UnregisterEndpoint_StopsDelivery() complete!" << std::endl;
+}
+
+// A transport whose Receive() fails at once every time: reported once, and the
+// receive thread waits between calls instead of spinning.
+static void RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    std::atomic<int> errorCount{ 0 };
+    auto conn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            if (err == dmq::DelegateError::ERR_TRANSPORT_RECEIVE) errorCount++; }));
+
+    transport.errorOnce = 1000000;
+    dispatcher.Start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const int calls = transport.receiveCount.load();
+    const auto start = std::chrono::steady_clock::now();
+    dispatcher.Stop();   // ends the retry wait early
+
+    DMQ_ASSERT_TRUE(errorCount.load() == 1);
+    // About one call per DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS (100 ms); a spin
+    // would be many thousands
+    DMQ_ASSERT_TRUE(calls >= 2 && calls <= 20);
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1000));
+    std::cout << "RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin() complete!" << std::endl;
+}
+
+
+// A failed Receive() followed by idle polls (RECEIVE_NO_DATA) ends the run of
+// failures: the next failure is reported too. Only a message used to end it.
+static void RemoteDispatcher_ReceiveFailing_IdleEndsRun()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    std::atomic<int> errorCount{ 0 };
+    auto conn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            if (err == dmq::DelegateError::ERR_TRANSPORT_RECEIVE) errorCount++; }));
+
+    transport.errorOnce = 1;
+    dispatcher.Start();
+    DMQ_ASSERT_TRUE(WaitFor([&] { return errorCount.load() == 1; }, std::chrono::milliseconds(2000)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));   // retry wait, then idle polls
+    transport.errorOnce = 1;
+    DMQ_ASSERT_TRUE(WaitFor([&] { return errorCount.load() == 2; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_ReceiveFailing_IdleEndsRun() complete!" << std::endl;
+}
+
+// After Stop() returns nothing runs on the network thread: a call posted to it
+// is refused, and the ACK timer no longer fires (its Timeout() would reach the
+// transports and RetryMonitor the owner destroys next). UnregisterEndpoint()
+// after Stop() returns at once.
+static void RemoteDispatcher_Stop_EndsNetworkThread()
+{
+    AckTestTransport transport;
+    RemoteDispatcher dispatcher(std::chrono::milliseconds(100));
+    transport.monitor = &dispatcher.GetTransportMonitor();
+    transport.addOnSend = true;   // pending, never ACKed: Timeout() has work
+    dispatcher.Attach(transport, transport);
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(dispatcher.GetSendTransport(), ser, 70);
+    dispatcher.RegisterEndpoint(70, channel);
+    std::atomic<int> timeouts{ 0 };
+    auto conn = dispatcher.OnStatus.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, uint16_t, TransportMonitor::Status status) {
+            if (status == TransportMonitor::Status::TIMEOUT) timeouts++; }));
+    dispatcher.Start();
+
+    channel(1);
+    dispatcher.Stop();
+    const int timeoutsAtStop = timeouts.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    DMQ_ASSERT_TRUE(timeouts.load() == timeoutsAtStop);
+
+    std::atomic<int> ran{ 0 };
+    dmq::MakeDelegate([&ran]() { ran++; }, dispatcher.GetThread()).AsyncInvoke();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    DMQ_ASSERT_TRUE(ran.load() == 0);
+
+    const auto start = std::chrono::steady_clock::now();
+    dispatcher.UnregisterEndpoint(70);
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500));
+    std::cout << "RemoteDispatcher_Stop_EndsNetworkThread() complete!" << std::endl;
+}
+
+// UnregisterEndpoint() from an OnError handler on the receive thread, while
+// another thread is in Stop(): it returns at once instead of waiting on the
+// network thread and the lock Stop() holds while it joins the receive thread.
+static void RemoteDispatcher_UnregisterFromRecvThread_NoDeadlock()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(transport, ser);
+    channel.Bind([](int) {}, 71);
+    dispatcher.RegisterEndpoint(71, channel);
+    std::atomic<bool> inHandler{ false };
+    std::atomic<bool> stopping{ false };
+    std::atomic<int> unregistered{ 0 };
+    auto conn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, dmq::DelegateError err, dmq::DelegateErrorAux) {
+            if (err != dmq::DelegateError::ERR_TRANSPORT_RECEIVE) return;
+            inHandler = true;
+            WaitFor([&] { return stopping.load(); }, std::chrono::milliseconds(2000));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));   // Stop() is joining us
+            dispatcher.UnregisterEndpoint(71);
+            unregistered++;
+        }));
+
+    transport.errorOnce = 1;   // reported on the receive thread
+    dispatcher.Start();
+    DMQ_ASSERT_TRUE(WaitFor([&] { return inHandler.load(); }, std::chrono::milliseconds(2000)));
+    std::thread stopper([&] { stopping = true; dispatcher.Stop(); });
+    stopper.join();
+    DMQ_ASSERT_TRUE(unregistered.load() == 1);
+    std::cout << "RemoteDispatcher_UnregisterFromRecvThread_NoDeadlock() complete!" << std::endl;
 }
 
 void RemoteDispatcherTests()
@@ -485,6 +742,14 @@ void RemoteDispatcherTests()
     RemoteDispatcher_InvokeWait_RetriesExhausted_ReturnsFalse();
     RemoteDispatcher_InvokeWait_NoRetryMonitor_FirstTimeoutFinal();
     RemoteDispatcher_InvokeWaitFor_CallerLimit();
+    RemoteDispatcher_InvokeWait_EarlierErrorDoesNotFailNextCall();
+    RemoteDispatcher_InvokeWait_FailedSendReturnsFalseAtOnce();
+    RemoteDispatcher_InvokeWait_LvalueAndConstRefArgs();
+    RemoteDispatcher_UnregisterEndpoint_StopsDelivery();
+    RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin();
+    RemoteDispatcher_ReceiveFailing_IdleEndsRun();
+    RemoteDispatcher_Stop_EndsNetworkThread();
+    RemoteDispatcher_UnregisterFromRecvThread_NoDeadlock();
 
     std::cout << "RemoteDispatcherTests() complete!" << std::endl;
 }

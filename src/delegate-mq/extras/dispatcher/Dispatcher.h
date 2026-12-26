@@ -26,7 +26,6 @@
 #include "delegate-mq/delegate/IDispatcher.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
-#include <atomic>
 
 namespace dmq {
 
@@ -58,12 +57,13 @@ public:
             transport::DmqHeader header(id, seq);
             int err = m_transport->Send(os, header);
 
-            // Empty the buffer for the next message, keeping its capacity
+            // Empty the buffer for the next message, keeping its capacity.
+            // No log here: the caller holds its send lock, which a log handler
+            // that sends could take; a failure reaches it as ERR_DISPATCH.
             os.reset();
-
-            DMQ_LOG_DBG("Dispatcher", "sent id=%u seq=%u err=%d", static_cast<unsigned>(header.GetId()), static_cast<unsigned>(header.GetSeqNum()), err);
             return err;
         }
+        os.reset();   // nothing sent: don't carry the message into the next one
         return -1;
     }
 
