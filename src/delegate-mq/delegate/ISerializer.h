@@ -7,6 +7,7 @@
 /// David Lafreniere, 2025.
 
 #include "DelegateOpt.h"
+#include <type_traits>
 
 namespace dmq {
 
@@ -56,7 +57,8 @@ namespace dmq {
         /// deserialized data directly to `*arg` is ill-formed. As a workaround, implementations 
         /// must use `const_cast<T*>(arg)` to cast away constness and write to the underlying 
         /// mutable storage provided by the framework. Fill that storage; don't point the
-        /// pointer at a new object, which nothing would free.
+        /// pointer at a new object, which nothing would free. A `const T&` argument
+        /// refers to that storage too: `dmq::detail::ReadTarget(arg)` removes the const.
         /// 
         /// @param[in] is The received bytes. On bad or missing data, call `is.setfail()`
         /// (reading past the end sets it already).
@@ -64,6 +66,17 @@ namespace dmq {
         /// @return Reference to the reader.
         virtual ByteReader& Read(ByteReader& is, Args&... args) = 0;
     };
+
+    namespace detail {
+        /// @brief The storage behind an ISerializer::Read() argument, without the
+        /// const of a `const T&` parameter: DelegateRemote passes its own
+        /// non-const objects (see Read()), so a serializer can fill them.
+        template <class A>
+        constexpr std::remove_const_t<A>& ReadTarget(A& arg) noexcept
+        {
+            return const_cast<std::remove_const_t<A>&>(arg);
+        }
+    }
 }
 
 #endif

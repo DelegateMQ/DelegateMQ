@@ -10,22 +10,36 @@
 ///
 /// MessagePack reports errors by throwing (e.g. msgpack::type_error); the
 /// exception propagates to DelegateRemote, which reports ERR_SERIALIZE /
-/// ERR_DESERIALIZE_EXCEPTION.
+/// ERR_DESERIALIZE_EXCEPTION. So this adapter needs exceptions, with
+/// DMQ_ASSERTS off (an #error says so otherwise).
+///
+/// A received message can't make msgpack-c allocate for more array or map
+/// elements, string, binary or extension bytes, or nesting levels than it has
+/// bytes: each takes at least one.
 
 #include "msgpack.hpp"
 #include "delegate-mq/delegate/ISerializer.h"
 #include <type_traits>
 
+// msgpack-c reports bad input by throwing, and DelegateRemote turns that into
+// ERR_DESERIALIZE_EXCEPTION only in a build with exceptions and without
+// DMQ_ASSERTS. Otherwise a malformed message would end the program.
+#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
+#error "MsgpackSerializer.h needs C++ exceptions and DMQ_ASSERTS off: msgpack-c throws on bad input"
+#endif
+
 namespace dmq::serialization::msgpack {
 
-// make_serialized serializes each remote function argument
+namespace detail {
+// Serializes each remote function argument
 template<typename... Args>
 void make_serialized(::msgpack::sbuffer& buffer, Args&&... args) {
     (::msgpack::pack(buffer, args), ...);  // C++17 fold expression to serialize
 }
+} // namespace detail
 
 template <class R>
-struct Serializer; // Not defined
+class Serializer; // Not defined
 
 // Serialize all target function argument data using MessagePack library
 template<class RetType, class... Args>
@@ -38,13 +52,16 @@ public:
         os.reset();
 
         ::msgpack::sbuffer buffer;
-        make_serialized(buffer, args...);
+        detail::make_serialized(buffer, args...);
         os.write(buffer.data(), buffer.size());
         return os;
     }
 
     // Read arguments from the received bytes (unpacked in place, no copy)
     virtual dmq::ByteReader& Read(dmq::ByteReader& is, Args&... args) override {
+        if (!is.good())
+            return is;
+
         const char* data = is.data() + is.tellg();
         const size_t size = is.remaining();
 
@@ -57,13 +74,19 @@ public:
 
         size_t offset = 0;
 
+        // msgpack-c's defaults (0xffffffff) let a 5-byte array header request
+        // gigabytes: bound every count by the bytes received
+        const ::msgpack::unpack_limit limit(size, size, size, size, size, size);
+
         // Helper lambda to unpack one argument at a time from the buffer
         auto unpack_one = [&](auto& arg) {
             // msgpack::unpack parses one object and updates 'offset' to point to the next byte
-            ::msgpack::object_handle oh = ::msgpack::unpack(data, size, offset);
+            ::msgpack::object_handle oh = ::msgpack::unpack(data, size, offset, nullptr, nullptr, limit);
 
-            // Convert msgpack object to specific C++ type
-            arg = oh.get().as<std::decay_t<decltype(arg)>>();
+            // Convert msgpack object to specific C++ type. A const T& argument
+            // refers to DelegateRemote's own storage (ISerializer::Read()).
+            auto& target = dmq::detail::ReadTarget(arg);
+            target = oh.get().as<std::remove_reference_t<decltype(target)>>();
             };
 
         // Use C++17 fold expression to call unpack_one for each argument in 'args'
