@@ -1217,15 +1217,14 @@ public:
                     std::unique_ptr<T> object;
                     if (!read_pointer_element(is, object))
                         break;
-                    // A set ordered by value (not by pointer) can refuse one
-                    if (object && !container.insert(object.get()).second)
+                    // A set holds each element once: a repeat (a second null, or
+                    // an equal object in a set ordered by value) is malformed
+                    if (!container.insert(object.get()).second)
                     {
                         raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
                         is.setfail();
                         break;
                     }
-                    if (!object)
-                        container.insert(nullptr);
                     object.release();
                 }
                 if (is.good())

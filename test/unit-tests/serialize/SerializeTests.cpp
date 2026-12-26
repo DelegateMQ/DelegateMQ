@@ -1787,6 +1787,51 @@ static void HostileInputTests()
         DMQ_ASSERT_TRUE(CountedMsg::live == liveBefore);   // the first object was freed
     }
 
+    // 6a. A repeated element in a set of pointers ordered by value fails, and
+    //     frees both objects; so does a second null
+    {
+        struct ById { bool operator()(const CountedMsg* x, const CountedMsg* y) const {
+            if (!x || !y) return x < y;
+            return x->id < y->id; } };
+        std::set<CountedMsg*, ById> src;
+        CountedMsg a, c;
+        a.id = 1;
+        c.id = 2;
+        src.insert(&a);
+        src.insert(&c);
+        dmq::ByteWriter oss;
+        serialize ser;
+        ser.write(oss, src);
+        std::vector<char> b = Bytes(oss);
+        // SET tag(1) + count(2) + flag(1) + CountedMsg(13): the second object's id
+        // (its USER_DEFINED tag, size and LITERAL tag come first)
+        const size_t secondId = 3 + 1 + 13 + 1 + 3 + 1;
+        DMQ_ASSERT_TRUE(b[secondId] == 2);
+        b[secondId] = 1;
+        dmq::ByteReader iss(b.data(), b.size());
+        std::set<CountedMsg*, ById> dst;
+        const int liveBefore = CountedMsg::live;
+        ser.clearLastError();
+        ser.read(iss, dst);
+        DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
+        DMQ_ASSERT_TRUE(dst.empty());
+        DMQ_ASSERT_TRUE(CountedMsg::live == liveBefore);
+
+        std::set<CountedMsg*> nulls = { nullptr };
+        dmq::ByteWriter oss2;
+        ser.write(oss2, nulls);
+        std::vector<char> b2 = Bytes(oss2);   // SET, count 1, flag 0
+        SetU16(b2, 1, 2);
+        b2.push_back(0);                      // a second null
+        dmq::ByteReader iss2(b2.data(), b2.size());
+        std::set<CountedMsg*> dst2;
+        ser.clearLastError();
+        ser.read(iss2, dst2);
+        DMQ_ASSERT_TRUE(iss2.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
+    }
+
     // 6b. An object that ends right after a pointer's "not null" flag fails
     //     (the object read used to skip as a missing field: a phantom object)
     {
@@ -1880,6 +1925,14 @@ static void HostileInputTests()
         ser.clearLastError();
         ser.readEndian(iss, le);
         DMQ_ASSERT_TRUE(iss.fail());
+        DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
+
+        // On a reader that already failed it reads nothing and reports nothing
+        s_hostileErrors = 0;
+        ser.setErrorHandler(&CountHostileError);
+        ser.readEndian(iss, le);
+        ser.setErrorHandler(nullptr);
+        DMQ_ASSERT_TRUE(s_hostileErrors == 0);
         DMQ_ASSERT_TRUE(ser.getLastError() == serialize::ParsingError::INVALID_INPUT);
     }
 
