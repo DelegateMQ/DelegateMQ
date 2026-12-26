@@ -58,7 +58,7 @@ namespace dmq {
         /// must use `const_cast<T*>(arg)` to cast away constness and write to the underlying 
         /// mutable storage provided by the framework. Fill that storage; don't point the
         /// pointer at a new object, which nothing would free. A `const T&` argument
-        /// refers to that storage too: `dmq::detail::ReadTarget(arg)` removes the const.
+        /// refers to that storage too, so `const_cast` it the same way to fill it.
         /// 
         /// @param[in] is The received bytes. On bad or missing data, call `is.setfail()`
         /// (reading past the end sets it already).
@@ -71,6 +71,7 @@ namespace dmq {
         /// @brief The storage behind an ISerializer::Read() argument, without the
         /// const of a `const T&` parameter: DelegateRemote passes its own
         /// non-const objects (see Read()), so a serializer can fill them.
+        /// Internal: used by the serializer adapters under port/serialize/.
         template <class A>
         constexpr std::remove_const_t<A>& ReadTarget(A& arg) noexcept
         {
