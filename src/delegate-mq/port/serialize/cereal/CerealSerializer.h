@@ -20,19 +20,21 @@
 /// So this adapter needs exceptions, with DMQ_ASSERTS off (an #error says so
 /// otherwise).
 
-#include <cereal/archives/binary.hpp>
-#include <cereal/types/string.hpp>
-#include <cereal/types/vector.hpp>
 #include "delegate-mq/delegate/ISerializer.h"
-#include <istream>
-#include <ostream>
 
 // DelegateRemote turns Cereal's exceptions into ERR_DESERIALIZE_EXCEPTION only
 // in a build with exceptions and without DMQ_ASSERTS. Otherwise a malformed
-// message would end the program.
+// message would end the program. Checked before Cereal's headers, which don't
+// compile without exceptions.
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
 #error "CerealSerializer.h needs C++ exceptions and DMQ_ASSERTS off: Cereal throws on bad input"
 #endif
+
+#include <cereal/archives/binary.hpp>
+#include <cereal/types/string.hpp>
+#include <cereal/types/vector.hpp>
+#include <istream>
+#include <ostream>
 #include <streambuf>
 
 namespace dmq::serialization::cereal {
@@ -96,8 +98,10 @@ public:
 
     // Read arguments from the received bytes
     virtual dmq::ByteReader& Read(dmq::ByteReader& is, Args&... args) override {
-        if (!is.good())
+        if (!is.good()) {
+            is.setfail();   // nothing read: fail(), not just eof()
             return is;
+        }
         detail::ReaderStreamBuf buf(is);
         std::istream stream(&buf);
         {

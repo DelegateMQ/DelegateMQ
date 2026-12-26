@@ -83,8 +83,10 @@ public:
     }
 
     virtual dmq::ByteReader& Read(dmq::ByteReader& is, Args&... args) override {
-        if (!is.good())
+        if (!is.good()) {
+            is.setfail();   // nothing read: fail(), not just eof()
             return is;
+        }
 
         ::bitsery::Deserializer<InputAdapter> reader{ is.data() + is.tellg(), is.remaining() };
 

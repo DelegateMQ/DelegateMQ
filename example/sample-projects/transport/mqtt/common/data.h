@@ -33,7 +33,7 @@ public:
             std::cout << "Parse error: missing or invalid 'y' value." << std::endl;
     }
 
-    void Write(rapidjson::PrettyWriter<rapidjson::StringBuffer>& writer, const dmq::ByteWriter& os)
+    void Write(rapidjson::PrettyWriter<rapidjson::StringBuffer>& writer, const dmq::ByteWriter& os) const
     {
         writer.StartObject();
 
@@ -78,7 +78,7 @@ public:
         }
     }
 
-    void Write(rapidjson::PrettyWriter<rapidjson::StringBuffer>& writer, const dmq::ByteWriter& os)
+    void Write(rapidjson::PrettyWriter<rapidjson::StringBuffer>& writer, const dmq::ByteWriter& os) const
     {
         writer.StartObject();
 
