@@ -440,4 +440,8 @@
 /// serialize: max depth of serialize::I objects nested inside each other.
 #define DMQ_SERIALIZE_MAX_NESTING       5
 
+/// serialize: define to skip the compile-time rejection of unsupported std
+/// containers (std::deque, std::unordered_map, ...) and the headers it includes.
+// #define DMQ_SERIALIZE_NO_CONTAINER_CHECK
+
 #endif // DMQ_DELEGATEMQ_CONFIG_H
