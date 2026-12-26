@@ -92,7 +92,10 @@ public:
 
 private:
     NetworkMgr();
-    ~NetworkMgr() = default;
+    // Stop the dispatcher while the transports and channels it uses still
+    // exist: members are destroyed in reverse order, and m_dispatcher (declared
+    // first, since m_retryMonitor uses its TransportMonitor) would go last.
+    ~NetworkMgr() { m_dispatcher.Stop(); }
 
     // Opens the UART/serial link and wires ACK/status routing. Must run on
     // the network thread, same as the transport-creation calls RemoteDispatcher's

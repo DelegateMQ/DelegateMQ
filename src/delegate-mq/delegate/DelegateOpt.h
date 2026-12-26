@@ -357,6 +357,26 @@ namespace dmq
     inline constexpr std::chrono::milliseconds STOP_FLUSH_TIMEOUT{DMQ_STOP_FLUSH_TIMEOUT};
     static_assert(DMQ_STOP_FLUSH_TIMEOUT >= 0, "DMQ_STOP_FLUSH_TIMEOUT must not be negative");
 
+    /// @brief RemoteDispatcher's network thread queue capacity (FullPolicy::FAULT).
+    /// Override via DMQ_REMOTE_DISPATCHER_QUEUE_SIZE in DelegateMQConfig.h.
+    inline constexpr size_t REMOTE_DISPATCHER_QUEUE_SIZE = DMQ_REMOTE_DISPATCHER_QUEUE_SIZE;
+    static_assert(DMQ_REMOTE_DISPATCHER_QUEUE_SIZE >= 1, "DMQ_REMOTE_DISPATCHER_QUEUE_SIZE must be at least 1");
+
+    /// @brief How long RemoteDispatcher's receive thread waits for a message's
+    /// handler to run on the network thread. Override via DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS.
+    inline constexpr std::chrono::milliseconds REMOTE_DISPATCHER_RECV_TIMEOUT{DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS};
+    static_assert(DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS >= 1, "DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS must be at least 1");
+
+    /// @brief How often RemoteDispatcher's network thread checks for ACK timeouts.
+    /// Override via DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS.
+    inline constexpr std::chrono::milliseconds REMOTE_DISPATCHER_POLL_INTERVAL{DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS};
+    static_assert(DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS >= 1, "DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS must be at least 1");
+
+    /// @brief How long RemoteDispatcher's receive thread waits after a failed
+    /// Receive(). Override via DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS.
+    inline constexpr std::chrono::milliseconds REMOTE_DISPATCHER_RECV_RETRY{DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS};
+    static_assert(DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS >= 1, "DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS must be at least 1");
+
     /// @brief How long NetworkNode::Stop() and LinkNode::Stop() wait for a
     /// Stop() (or a NetworkNode's Start() or AddPeer()) running on another
     /// thread before giving up (reported).

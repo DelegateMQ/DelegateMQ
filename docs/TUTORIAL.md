@@ -211,7 +211,7 @@ motorChannel.SetErrorHandler(dmq::MakeDelegate(&OnMotorError));
 dmq::ScopedConnection errConn = dispatcher.OnError.Connect(dmq::MakeDelegate(&OnMotorError));
 ```
 
-Common errors are `ERR_SERIALIZE`/`ERR_DESERIALIZE` (serializer failure), `ERR_TRANSPORT_RECEIVE` (bad frame or socket error) and `ERR_NO_DISPATCHER`. For reliable delivery, a transport with ACK and retry reports lost messages through `dispatcher.OnDeliveryFailed` once retries run out, and `dispatcher.OnStatus` reports each `TIMEOUT` while a message is still being retried.
+Common errors are `ERR_SERIALIZE`/`ERR_DESERIALIZE` (serializer failure), `ERR_TRANSPORT_RECEIVE` (bad frame or socket error) and `ERR_NO_DISPATCHER` (no channel registered for the message's id). For reliable delivery, a transport with ACK and retry reports lost messages through `dispatcher.OnDeliveryFailed` once retries run out, and `dispatcher.OnStatus` reports each `TIMEOUT` while a message is still being retried.
 
 ---
 

@@ -58,6 +58,9 @@ DMQ_OPTIMIZE_ON
 
 namespace dmq {
 
+namespace rpc { class RemoteDispatcher; }
+template <class Sig> class RemoteChannel;
+
 enum class DelegateError {
     SUCCESS = 0,
     ERR_BUFFER = 1,             // The ByteWriter / ByteReader failed (bad or truncated data)
@@ -168,6 +171,7 @@ namespace detail {
 struct RemoteSendResult {
     DelegateError error = DelegateError::SUCCESS;
     DelegateErrorAux aux = 0;
+    uint16_t seqNum = 0;   ///< The sequence number the send was given (valid on SUCCESS)
 };
 
 /// @brief Fully non-template holder for a `DelegateXRemote<...>` instance's dispatch
@@ -269,9 +273,12 @@ public:
     /// Raise an error and callback the registered error handler.
     /// @param[in] error Error code.
     /// @param[in] auxCode Optional auxiliary code.
-    /// @throws std::runtime_error If no error handler is registered.
+    /// @param[in] throwIfUnhandled With no error handler: throw (true), or
+    /// only record and report the error (false, for a caller that returns it).
+    /// @throws std::runtime_error If no error handler is registered and
+    /// `throwIfUnhandled` is true (builds with exceptions, no `DMQ_ASSERTS`).
     /// @note Call with no library lock held: the handler may send again.
-    void RaiseError(DelegateError error, DelegateErrorAux auxCode = 0) {
+    void RaiseError(DelegateError error, DelegateErrorAux auxCode = 0, bool throwIfUnhandled = true) {
         // Under the same lock as GetError()'s read-and-reset, so an error
         // raised between its read and its reset isn't lost
         (void)detail::LockedExchange<RemoteDispatchState>(m_error, static_cast<uint32_t>(error));
@@ -279,13 +286,13 @@ public:
         if (m_errorHandler) {
             m_errorHandler(m_id, error, auxCode);
         }
-        else {
-#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
-            // No throw
-#else
+#if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
+        else if (throwIfUnhandled) {
             throw std::runtime_error("Delegate remote error " + std::to_string(static_cast<int>(error)) + " id " + std::to_string(m_id));
-#endif
         }
+#else
+        (void)throwIfUnhandled;   // never throws here
+#endif
     }
 
     /// Raise success and callback the registered error handler.
@@ -326,18 +333,19 @@ public:
         if (error)
             return { DelegateError::ERR_DISPATCH, error };
         m_lastSeqNum.store(seqNum);
-        return {};
+        return { DelegateError::SUCCESS, 0, seqNum };
     }
 
     /// @brief Report a send's outcome: the error, or success, to the handlers.
     /// @details Called after the send lock is released: a handler may send again
     /// on the same delegate or channel.
     /// @param[in] result The outcome `SendSerialized()` (or the write step) recorded.
-    void Report(const RemoteSendResult& result) {
+    /// @param[in] throwIfUnhandled See `RaiseError()`.
+    void Report(const RemoteSendResult& result, bool throwIfUnhandled = true) {
         if (result.error == DelegateError::SUCCESS)
             RaiseSuccess();
         else
-            RaiseError(result.error, result.aux);
+            RaiseError(result.error, result.aux, throwIfUnhandled);
     }
 
     bool Equal(const RemoteDispatchState& rhs) const noexcept {
@@ -555,18 +563,37 @@ public:
     /// target function. Do not use the return value.
     /// @post Do not use the return value as its not valid.
     virtual RetType operator()(Args... args) override {
-        if (!m_serializer) {
-            m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
-            return RetType();
-        }
-        if (!m_state.GetStream()) {
-            m_state.RaiseError(DelegateError::ERR_BUFFER);
-            return RetType();
-        }
+        (void)SendWithResult(true, std::forward<Args>(args)...);   // reported to the error handler
 
+        // Do not wait for remote to invoke function call
+        return RetType();
+    }
+
+private:
+    friend class dmq::rpc::RemoteDispatcher;
+    template <class> friend class dmq::RemoteChannel;
+
+    /// @brief `operator()` that also returns this call's own outcome and
+    /// sequence number, which `GetError()` / `GetLastSeqNum()` can't give when
+    /// several threads send through one delegate. Reports to the error handler
+    /// as `operator()` does. Used by `dmq::rpc::RemoteDispatcher::RemoteInvokeWait()`.
+    /// @param[in] throwIfUnhandled See `RemoteDispatchState::RaiseError()`:
+    /// false returns an error instead of throwing it when no handler is set.
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
         // The send's outcome, recorded under the send lock and reported once
         // after it: exactly one success or error callback per call
         detail::RemoteSendResult result;
+        if (!m_serializer) {
+            result.error = DelegateError::ERR_NO_SERIALIZER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+        if (!m_state.GetStream()) {
+            result.error = DelegateError::ERR_BUFFER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+
         {
             // Remote delegates may share one stream (e.g. every delegate made from
             // one RemoteChannel); the send mutex keeps their sends from interleaving.
@@ -599,12 +626,11 @@ public:
 
         // Handlers run with the send lock released: one may send again on this
         // delegate or its channel without deadlocking
-        m_state.Report(result);
-
-        // Do not wait for remote to invoke function call
-        return RetType();
+        m_state.Report(result, throwIfUnhandled);
+        return result;
     }
 
+public:
     /// @brief Invoke delegate function asynchronously. Do not wait for return value.
     /// Called by the remote sender. Always safe to call.
     /// @param[in] args The function arguments, if any.
@@ -723,7 +749,7 @@ public:
 
     /// @brief Get the remote identifier.
     /// @return The remote identifier.
-    DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
+    DelegateRemoteId GetRemoteId() const noexcept { return m_state.GetRemoteId(); }
 
     /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
@@ -1052,18 +1078,37 @@ public:
     /// target function. Do not use the return value.
     /// @post Do not use the return value as its not valid.
     virtual RetType operator()(Args... args) override {
-        if (!m_serializer) {
-            m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
-            return RetType();
-        }
-        if (!m_state.GetStream()) {
-            m_state.RaiseError(DelegateError::ERR_BUFFER);
-            return RetType();
-        }
+        (void)SendWithResult(true, std::forward<Args>(args)...);   // reported to the error handler
 
+        // Do not wait for remote to invoke function call
+        return RetType();
+    }
+
+private:
+    friend class dmq::rpc::RemoteDispatcher;
+    template <class> friend class dmq::RemoteChannel;
+
+    /// @brief `operator()` that also returns this call's own outcome and
+    /// sequence number, which `GetError()` / `GetLastSeqNum()` can't give when
+    /// several threads send through one delegate. Reports to the error handler
+    /// as `operator()` does. Used by `dmq::rpc::RemoteDispatcher::RemoteInvokeWait()`.
+    /// @param[in] throwIfUnhandled See `RemoteDispatchState::RaiseError()`:
+    /// false returns an error instead of throwing it when no handler is set.
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
         // The send's outcome, recorded under the send lock and reported once
         // after it: exactly one success or error callback per call
         detail::RemoteSendResult result;
+        if (!m_serializer) {
+            result.error = DelegateError::ERR_NO_SERIALIZER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+        if (!m_state.GetStream()) {
+            result.error = DelegateError::ERR_BUFFER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+
         {
             // Remote delegates may share one stream (e.g. every delegate made from
             // one RemoteChannel); the send mutex keeps their sends from interleaving.
@@ -1096,12 +1141,11 @@ public:
 
         // Handlers run with the send lock released: one may send again on this
         // delegate or its channel without deadlocking
-        m_state.Report(result);
-
-        // Do not wait for remote to invoke function call
-        return RetType();
+        m_state.Report(result, throwIfUnhandled);
+        return result;
     }
 
+public:
     /// @brief Invoke delegate function asynchronously. Do not wait for return value.
     /// Called by the remote sender. Always safe to call.
     /// @param[in] args The function arguments, if any.
@@ -1220,7 +1264,7 @@ public:
 
     /// @brief Get the remote identifier.
     /// @return The remote identifier.
-    DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
+    DelegateRemoteId GetRemoteId() const noexcept { return m_state.GetRemoteId(); }
 
     /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
@@ -1477,18 +1521,37 @@ public:
     /// target function. Do not use the return value.
     /// @post Do not use the return value as its not valid.
     virtual RetType operator()(Args... args) override {
-        if (!m_serializer) {
-            m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
-            return RetType();
-        }
-        if (!m_state.GetStream()) {
-            m_state.RaiseError(DelegateError::ERR_BUFFER);
-            return RetType();
-        }
+        (void)SendWithResult(true, std::forward<Args>(args)...);   // reported to the error handler
 
+        // Do not wait for remote to invoke function call
+        return RetType();
+    }
+
+private:
+    friend class dmq::rpc::RemoteDispatcher;
+    template <class> friend class dmq::RemoteChannel;
+
+    /// @brief `operator()` that also returns this call's own outcome and
+    /// sequence number, which `GetError()` / `GetLastSeqNum()` can't give when
+    /// several threads send through one delegate. Reports to the error handler
+    /// as `operator()` does. Used by `dmq::rpc::RemoteDispatcher::RemoteInvokeWait()`.
+    /// @param[in] throwIfUnhandled See `RemoteDispatchState::RaiseError()`:
+    /// false returns an error instead of throwing it when no handler is set.
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
         // The send's outcome, recorded under the send lock and reported once
         // after it: exactly one success or error callback per call
         detail::RemoteSendResult result;
+        if (!m_serializer) {
+            result.error = DelegateError::ERR_NO_SERIALIZER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+        if (!m_state.GetStream()) {
+            result.error = DelegateError::ERR_BUFFER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+
         {
             // Remote delegates may share one stream (e.g. every delegate made from
             // one RemoteChannel); the send mutex keeps their sends from interleaving.
@@ -1521,12 +1584,11 @@ public:
 
         // Handlers run with the send lock released: one may send again on this
         // delegate or its channel without deadlocking
-        m_state.Report(result);
-
-        // Do not wait for remote to invoke function call
-        return RetType();
+        m_state.Report(result, throwIfUnhandled);
+        return result;
     }
 
+public:
     /// @brief Invoke delegate function asynchronously. Do not wait for return value.
     /// Called by the remote sender. Always safe to call.
     /// @param[in] args The function arguments, if any.
@@ -1645,7 +1707,7 @@ public:
 
     /// @brief Get the remote identifier.
     /// @return The remote identifier.
-    DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
+    DelegateRemoteId GetRemoteId() const noexcept { return m_state.GetRemoteId(); }
 
     /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
