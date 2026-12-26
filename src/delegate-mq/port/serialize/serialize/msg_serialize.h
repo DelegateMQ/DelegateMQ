@@ -1,3 +1,6 @@
+#ifndef MSG_SERIALIZE_H_
+#define MSG_SERIALIZE_H_
+
 /// @file msg_serialize.h
 /// @see https://github.com/endurodave/MessageSerialize
 /// @author David Lafreniere
@@ -37,15 +40,13 @@
 /// User-defined classes must inherit from `serialize::I` and implement the `read()`
 /// and `write()` methods.
 
-#ifndef MSG_SERIALIZE_H_
-#define MSG_SERIALIZE_H_
-
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
 #include "delegate-mq/delegate/DelegateOpt.h"   // DMQ_ASSERT_TRUE, dmq::SERIALIZE_* limits
 #include <limits>
 #include <type_traits>
+#include <new>
 #if defined(DMQ_NO_RTTI)
     // No typeid: the parse handler gets the type's dmq::TypeId (DelegateCast.h)
     #define MSG_SERIALIZE_TYPE_ID(expr) dmq::TypeIdOf<decltype(expr)>()
@@ -73,10 +74,11 @@ namespace serialize_traits
     struct is_unsupported_container : std::false_type {};
 }
 
-// Define to enable compile-time checking of unsupported container types
-// Undefine for less compile-time include file dependencies
-#define CHECK_UNSUPPORTED_CONTAINER
-#ifdef CHECK_UNSUPPORTED_CONTAINER
+// Compile-time rejection of std containers this serializer doesn't support, so
+// they fail with a clear message rather than deep in a template. Define
+// DMQ_SERIALIZE_NO_CONTAINER_CHECK to skip it and the headers it includes
+// (<deque>, <unordered_map>, ...), which an MCU build may not want.
+#if !defined(DMQ_SERIALIZE_NO_CONTAINER_CHECK)
 
 #include <deque>
 #include <forward_list>
@@ -85,8 +87,8 @@ namespace serialize_traits
 #include <unordered_set>
 #include <unordered_map>
 
-    template <typename U>
-    struct serialize_traits::is_unsupported_container<std::multiset<U>> : std::true_type {};
+    template <typename T, typename Compare, typename Alloc>
+    struct serialize_traits::is_unsupported_container<std::multiset<T, Compare, Alloc>> : std::true_type {};
 
     template <typename U, typename V>
     struct serialize_traits::is_unsupported_container<std::pair<U, V>> : std::true_type {};
@@ -97,14 +99,17 @@ namespace serialize_traits
     template <typename T, typename Alloc>
     struct serialize_traits::is_unsupported_container<std::forward_list<T, Alloc>> : std::true_type {};
 
-    template <typename T, typename Alloc>
-    struct serialize_traits::is_unsupported_container<std::priority_queue<T, std::vector<T, Alloc>>> : std::true_type {};
+    template <typename T, typename Container, typename Compare>
+    struct serialize_traits::is_unsupported_container<std::priority_queue<T, Container, Compare>> : std::true_type {};
 
-    template <typename T, typename Alloc>
-    struct serialize_traits::is_unsupported_container<std::queue<T, Alloc>> : std::true_type {};
+    template <typename T, typename Container>
+    struct serialize_traits::is_unsupported_container<std::queue<T, Container>> : std::true_type {};
 
-    template <typename T, typename Alloc>
-    struct serialize_traits::is_unsupported_container<std::stack<T, Alloc>> : std::true_type {};
+    template <typename T, typename Container>
+    struct serialize_traits::is_unsupported_container<std::stack<T, Container>> : std::true_type {};
+
+    template <typename T, typename Hash, typename KeyEqual, typename Alloc>
+    struct serialize_traits::is_unsupported_container<std::unordered_set<T, Hash, KeyEqual, Alloc>> : std::true_type {};
 
     template <typename T, typename Hash, typename KeyEqual, typename Alloc>
     struct serialize_traits::is_unsupported_container<std::unordered_multiset<T, Hash, KeyEqual, Alloc>> : std::true_type {};
@@ -114,7 +119,37 @@ namespace serialize_traits
 
     template <typename Key, typename T, typename Hash, typename KeyEqual, typename Alloc>
     struct serialize_traits::is_unsupported_container<std::unordered_multimap<Key, T, Hash, KeyEqual, Alloc>> : std::true_type {};
-#endif  // CHECK_UNSUPPORTED_CONTAINER
+
+    template <typename Key, typename T, typename Compare, typename Alloc>
+    struct serialize_traits::is_unsupported_container<std::multimap<Key, T, Compare, Alloc>> : std::true_type {};
+#endif  // !DMQ_SERIALIZE_NO_CONTAINER_CHECK
+
+namespace serialize_traits
+{
+    /// True for a literal whose size differs between platforms and isn't on the
+    /// wire: long double, wchar_t, and long / unsigned long where they aren't the
+    /// platform's fixed-width type (int32_t is long on arm-none-eabi, int64_t is
+    /// long on 64-bit Linux, and those stay allowed). Use the <cstdint> types.
+    template <typename T, typename U = typename std::remove_cv<T>::type>
+    struct is_platform_sized : std::integral_constant<bool,
+        std::is_same<U, long double>::value ||
+        std::is_same<U, wchar_t>::value ||
+        ((std::is_same<U, long>::value || std::is_same<U, unsigned long>::value) &&
+         !std::is_same<U, int32_t>::value && !std::is_same<U, uint32_t>::value &&
+         !std::is_same<U, int64_t>::value && !std::is_same<U, uint64_t>::value)> {};
+
+    /// The fewest bytes one container element takes on the wire, used to
+    /// reject a count the remaining data can't hold before allocating for it:
+    /// a literal is sizeof(T) bytes (no type tag inside a container), a
+    /// pointer element a 1-byte null flag, anything else (string, container,
+    /// serialize::I object) a type tag and a 16-bit size.
+    template <typename T>
+    constexpr size_t min_wire_bytes()
+    {
+        return std::is_pointer<T>::value ? 1 :
+            (std::is_arithmetic<T>::value || std::is_enum<T>::value) ? sizeof(T) : 3;
+    }
+}
 
 /// @brief The serialize class binary serializes and deserializes C++ objects.
 /// @details Each class need to implement the serialize::I abstract interface
@@ -223,9 +258,7 @@ public:
     dmq::ByteReader& readEndian(dmq::ByteReader& is, bool& littleEndian)
     {
         if (read_type(is, Type::ENDIAN))
-        {
-            is.read(reinterpret_cast<char*>(&littleEndian), sizeof(littleEndian));
-        }
+            read_bool(is, littleEndian);
         return is;
     }
 
@@ -257,13 +290,13 @@ public:
                 uint16_t size = 0;
                 const size_t startPos = is.tellg();
 
-                read(is, size, false);
-                if (!check_stream(is))      // cut short inside the size field
+                if (!read_u16(is, size))    // cut short inside the size field
                     return is;
 
-                // Bounds check: ensure size does not exceed the data (compared as
-                // a remaining count, so startPos + size can't overflow)
-                if (size > is.size() - startPos) {
+                // The size counts its own 2 bytes, so less is malformed. And it
+                // must fit in the data (compared as a remaining count, so
+                // startPos + size can't overflow).
+                if (size < sizeof(uint16_t) || size > is.size() - startPos) {
                     raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
                     is.setfail();
                     return is;
@@ -293,15 +326,19 @@ public:
 
                 if (is.good())
                 {
+                    // Every read inside the object is bounded by its end
+                    // (frame_remaining()), so it can't have read past it.
                     const size_t endPos = is.tellg();
-                    uint16_t rcvdSize = static_cast<uint16_t>(endPos - startPos);
-
-                    // Did sender send a larger object than what receiver parsed?
-                    if (rcvdSize < size)
+                    if (endPos > targetStopPos)
                     {
-                        // Skip over the extra received data
-                        is.skip(static_cast<size_t>(size - rcvdSize));
+                        raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+                        is.setfail();
+                        return is;
                     }
+                    // A newer sender's larger object: skip the fields this
+                    // receiver doesn't know.
+                    if (endPos < targetStopPos)
+                        is.skip(targetStopPos - endPos);
                 }
                 return is;
             }
@@ -322,9 +359,8 @@ public:
         if (read_type(is, Type::STRING))
         {
             uint16_t size = 0;
-            read(is, size, false);
             s.clear();
-            if (check_stream(is) && check_slength(is, size))
+            if (read_u16(is, size) && check_slength(is, size))
             {
                 s.resize(size);
                 parseStatus(MSG_SERIALIZE_TYPE_ID(s), s.size());
@@ -347,18 +383,16 @@ public:
         if (read_type(is, Type::WSTRING))
         {
             uint16_t size = 0;
-            read(is, size, false);
             s.clear();
-            if (check_stream(is) && check_slength(is, size, WCHAR_SIZE))
+            if (read_u16(is, size) && check_slength(is, size, WCHAR_SIZE))
             {
                 s.resize(size);
                 parseStatus(MSG_SERIALIZE_TYPE_ID(s), s.size());
-                for (uint16_t ii = 0; ii < size; ii++)
+                for (uint16_t ii = 0; ii < size && is.good(); ii++)
                 {
-                    wchar_t c = 0;
-                    int offset = LE() ? 0 : (sizeof(wchar_t) - WCHAR_SIZE);
-                    read_internal(is, reinterpret_cast<char*>(&c) + offset, WCHAR_SIZE);
-                    s[ii] = c;
+                    uint16_t c = 0;
+                    read_internal(is, reinterpret_cast<char*>(&c), WCHAR_SIZE);
+                    s[ii] = static_cast<wchar_t>(c);
                 }
             }
         }
@@ -378,8 +412,7 @@ public:
         if (read_type(is, Type::STRING))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (!check_stream(is) || !check_pointer(is, str))
+            if (!read_u16(is, size) || !check_pointer(is, str))
                 return is;
             if (maxLen == 0)
             {
@@ -439,7 +472,11 @@ public:
     /// @param[in] is - the byte reader
     /// @param[in] container - the vector container to read into
     /// @return The byte reader
-    dmq::ByteReader& read(dmq::ByteReader& is, std::vector<bool>& container)
+    /// @note Each element goes out as a tagged literal (2 bytes), unlike a
+    /// std::array<bool, N> or a vector of another element type (untagged), so a
+    /// vector<bool> field can't be read as a std::array<bool, N> on the other side.
+    template <class Alloc>
+    dmq::ByteReader& read(dmq::ByteReader& is, std::vector<bool, Alloc>& container)
     {
         if (check_stop_parse(is))
             return is;
@@ -448,18 +485,20 @@ public:
         if (read_type(is, Type::VECTOR))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, 2))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 // One allocation of the final size instead of regrowing per element.
                 container.reserve(size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    bool t;
-                    read(is, t);
+                    bool t = false;
+                    if (!begin_element(is) || !read_type(is, Type::LITERAL) || !read_bool(is, t))
+                        break;
                     container.push_back(t);
                 }
+                if (!is.good())
+                    container.clear();
             }
         }
         return is;
@@ -469,8 +508,6 @@ public:
     /// @note The object size is backfilled with os.seekp() after writing.
     /// @param[in] os - the byte writer
     /// @param[in] t_ - the object to write
-    /// @param[in] prependType - true to write a type tag before the value, which
-    /// read() checks; false when the caller writes it (e.g. a container's size)
     /// @return The byte writer
     dmq::ByteWriter& write(dmq::ByteWriter& os, I* t_)
     {
@@ -549,6 +586,18 @@ public:
             os.setfail();
             return os;
         }
+        // Two bytes per character on the wire (UCS-2). Where wchar_t is 4 bytes
+        // (Linux, arm-none-eabi) a character above U+FFFF doesn't fit: fail
+        // rather than send it with its high bits dropped.
+        for (const wchar_t ch : s)
+        {
+            if (static_cast<typename std::make_unsigned<wchar_t>::type>(ch) > 0xFFFFu)
+            {
+                raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+                os.setfail();
+                return os;
+            }
+        }
         uint16_t size = static_cast<uint16_t>(s.size());
         write_type(os, Type::WSTRING);
         write(os, size, false);
@@ -556,9 +605,8 @@ public:
         {
             for (uint16_t ii = 0; ii < size; ii++)
             {
-                wchar_t c = s[ii];
-                int offset = LE() ? 0 : (sizeof(wchar_t) - WCHAR_SIZE);
-                write_internal(os, reinterpret_cast<char*>(&c) + offset, WCHAR_SIZE);
+                const uint16_t c = static_cast<uint16_t>(s[ii]);
+                write_internal(os, reinterpret_cast<const char*>(&c), WCHAR_SIZE);
             }
         }
         return os;
@@ -621,7 +669,8 @@ public:
     /// @param[in] os - the byte writer
     /// @param[in] container - the vector container to write
     /// @return The byte writer
-    dmq::ByteWriter& write(dmq::ByteWriter& os, const std::vector<bool>& container)
+    template <class Alloc>
+    dmq::ByteWriter& write(dmq::ByteWriter& os, const std::vector<bool, Alloc>& container)
     {
         if (container.size() > MAX_CONTAINER_SIZE) {
             raiseError(ParsingError::CONTAINER_TOO_MANY, __LINE__, __FILE__);
@@ -633,7 +682,7 @@ public:
         write(os, size, false);
         if (check_stream(os) && check_container_size(os, size))
         {
-            for (const bool& c : container)
+            for (const bool c : container)
             {
                 write(os, c);
             }
@@ -650,23 +699,11 @@ public:
     template<typename T>
     dmq::ByteReader& read(dmq::ByteReader& is, T& t_, bool readPrependedType = true)
     {
-        static_assert(!serialize_traits::is_unsupported_container<T>::value, "Unsupported C++ container type");
-
-        static_assert(!(std::is_pointer<T>::value &&
-            (std::is_arithmetic<typename std::remove_pointer<T>::type>::value ||
-                std::is_class<typename std::remove_pointer<T>::type>::value)),
-            "T cannot be a pointer to a built-in or custom data type. Use values instead.");
-
-        // Same check as write(): any other class type would be cast to I* below.
-        static_assert(!std::is_class<T>::value || std::is_base_of<serialize::I, T>::value,
-            "T must inherit from serialize::I");
+        check_literal_type<T>();
 
         if (check_stop_parse(is))
             return is;
 
-        // If C++17 or higher
-#if defined(_MSVC_LANG) && _MSVC_LANG >= 201703L || __cplusplus >= 201703L
-        // Check if T is a user-defined class
         if constexpr (std::is_class<T>::value)
         {
             // T may be const-qualified when called from a const context; the
@@ -676,76 +713,18 @@ public:
         }
         else
         {
-            // If T is not a class, handle built-in data types
-            if constexpr (std::is_pointer<T>::value == false)
+            if (readPrependedType)
             {
-                if (readPrependedType)
-                {
-                    if (!read_type(is, Type::LITERAL))
-                    {
-                        return is;
-                    }
-                }
-
-                if (readPrependedType)
-                    parseStatus(MSG_SERIALIZE_TYPE_ID(t_), sizeof(t_));
-                read_internal(is, reinterpret_cast<char*>(&t_), sizeof(t_));
-                return is;
+                if (!read_type(is, Type::LITERAL))
+                    return is;
+                parseStatus(MSG_SERIALIZE_TYPE_ID(t_), sizeof(t_));
             }
+            if constexpr (std::is_same<std::remove_cv_t<T>, bool>::value)
+                read_bool(is, const_cast<bool&>(t_));
             else
-            {
-                // Can't read pointers to built-in types
-                raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
-                is.setfail();
-                return is;
-            }
-        }
-#else
-        // Is T a built-in data type (e.g. float, int, ...)?
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable: 6326)
-#endif
-        if (std::is_class<T>::value == false)
-        {
-            // Is T is not a pointer type
-            if (std::is_pointer<T>::value == false)
-            {
-                if (readPrependedType)
-                {
-                    if (!read_type(is, Type::LITERAL))
-                    {
-                        return is;
-                    }
-                }
-
-                if (readPrependedType)
-                    parseStatus(MSG_SERIALIZE_TYPE_ID(t_), sizeof(t_));
-                read_internal(is, reinterpret_cast<char*>(&t_), sizeof(t_));
-                return is;
-            }
-            else
-            {
-                // Can't read pointers to built-in type
-                raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
-                is.setfail();
-                return is;
-            }
-        }
-        // Else T is a user defined data type (e.g. MyData)
-        else
-        {
-            // C-style cast required: without if constexpr (C++14) this branch is
-            // compiled for all T including primitives, so static_cast is rejected
-            // for non-class types. The branch is only reached when is_class<T> is
-            // true, making the cast safe at runtime.
-            read(is, (serialize::I*)(&t_));
+                read_internal(is, reinterpret_cast<char*>(const_cast<std::remove_cv_t<T>*>(&t_)), sizeof(t_));
             return is;
         }
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-#endif
     }
 
     /// Write an object to a byte writer.
@@ -757,22 +736,8 @@ public:
     template<typename T>
     dmq::ByteWriter& write(dmq::ByteWriter& os, T& t_, bool prependType = true)
     {
-        static_assert(!serialize_traits::is_unsupported_container<T>::value, "Unsupported C++ container type");
+        check_literal_type<T>();
 
-        static_assert(!(std::is_pointer<T>::value &&
-            (std::is_arithmetic<typename std::remove_pointer<T>::type>::value ||
-                std::is_class<typename std::remove_pointer<T>::type>::value)),
-            "T cannot be a pointer to a built-in or custom data type. Use values instead.");
-
-        // When T is a class it must inherit from serialize::I.
-        // The combined form (!is_class || is_base_of) is valid for all T — non-class
-        // types satisfy the first clause so the assertion always passes for them.
-        static_assert(!std::is_class<T>::value || std::is_base_of<serialize::I, T>::value,
-            "T must inherit from serialize::I");
-
-        // If C++17 or higher
-#if defined(_MSVC_LANG) && _MSVC_LANG >= 201703L || __cplusplus >= 201703L
-        // Check if T is a user-defined class
         if constexpr (std::is_class<T>::value)
         {
             // T may be const-qualified when called from a const context; the
@@ -781,61 +746,19 @@ public:
         }
         else
         {
-            // If T is not a class, handle built-in data types
-            if constexpr (std::is_pointer<T>::value == false)
+            if (prependType)
+                write_type(os, Type::LITERAL);
+            if constexpr (std::is_same<std::remove_cv_t<T>, bool>::value)
             {
-                if (prependType)
-                {
-                    write_type(os, Type::LITERAL);
-                }
-                return write_internal(os, reinterpret_cast<const char*>(&t_), sizeof(t_));
+                // One byte, 0 or 1, whatever the compiler's bool representation
+                const uint8_t b = t_ ? 1 : 0;
+                return write_internal(os, reinterpret_cast<const char*>(&b), sizeof(b));
             }
             else
             {
-                // Can't write pointers to built-in types
-                raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
-                os.setfail();
-                return os;
-            }
-        }
-#else
-        // Is T type a built-in data type (e.g. float, int, ...)?
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable: 6326)
-#endif
-        if (std::is_class<T>::value == false)
-        {
-            // Is T is not a pointer type
-            if (std::is_pointer<T>::value == false)
-            {
-                if (prependType)
-                {
-                    write_type(os, Type::LITERAL);
-                }
                 return write_internal(os, reinterpret_cast<const char*>(&t_), sizeof(t_));
             }
-            else
-            {
-                // Can't write pointers to built-in type
-                raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
-                os.setfail();
-                return os;
-            }
         }
-        // Else T type is a user defined data type (e.g. MyData)
-        else
-        {
-            // C-style cast required: without if constexpr (C++14) this branch is
-            // compiled for all T including primitives, so static_cast and static_assert
-            // are rejected for non-class types. The branch is only reached when
-            // is_class<T> is true, making the cast safe at runtime.
-            return write(os, (serialize::I*)(&t_));
-        }
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-#endif
     }
 
     /// Write a vector container to a byte writer. The items in vector are stored
@@ -883,18 +806,23 @@ public:
         if (read_type(is, Type::VECTOR))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<T>()))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 // One allocation of the final size instead of regrowing per element.
                 container.reserve(size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    T t;
+                    if (!begin_element(is))
+                        break;
+                    T t{};
                     read_element(is, t);
-                    container.push_back(t);
+                    if (!is.good())
+                        break;
+                    container.push_back(std::move(t));
                 }
+                if (!is.good())
+                    container.clear();
             }
         }
         return is;
@@ -959,29 +887,23 @@ public:
         if (read_type(is, Type::VECTOR))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 // One allocation of the final size instead of regrowing per element.
                 container.reserve(size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    bool notNULL = false;
-                    read(is, notNULL, false);
-
-                    if (notNULL)
-                    {
-                        T* object = new T;
-                        auto* iface = static_cast<I*>(object);
-                        read(is, iface);
-                        container.push_back(object);
-                    }
-                    else
-                    {
-                        container.push_back(nullptr);
-                    }
+                    if (!begin_element(is))
+                        break;
+                    T* object = nullptr;
+                    if (!read_pointer_element(is, object))
+                        break;
+                    container.push_back(object);
                 }
+                // Free what this read allocated, so a bad message leaks nothing
+                if (!is.good())
+                    free_pointers(container);
             }
         }
         return is;
@@ -1033,18 +955,25 @@ public:
         if (read_type(is, Type::MAP))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<K>() + serialize_traits::min_wire_bytes<V>()))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    K key;
-                    V value;
+                    if (!begin_element(is))
+                        break;
+                    K key{};
                     read_element(is, key);
+                    if (!begin_element(is))
+                        break;
+                    V value{};
                     read_element(is, value);
-                    container[key] = value;
+                    if (!is.good())
+                        break;
+                    container[key] = std::move(value);
                 }
+                if (!is.good())
+                    container.clear();
             }
         }
         return is;
@@ -1110,28 +1039,32 @@ public:
         if (read_type(is, Type::MAP))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<K>() + 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    K key;
+                    if (!begin_element(is))
+                        break;
+                    K key{};
                     read_element(is, key);
-                    bool notNULL;
-                    read(is, notNULL, false);
-                    if (notNULL)
+                    if (!begin_element(is))
+                        break;
+                    // A repeated key would replace (and leak) the object already stored
+                    if (container.find(key) != container.end())
                     {
-                        V* object = new V;
-                        auto* iface = static_cast<I*>(object);
-                        read(is, iface);
-                        container[key] = static_cast<V*>(object);
+                        raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+                        is.setfail();
+                        break;
                     }
-                    else
-                    {
-                        container[key] = nullptr;
-                    }
+                    V* object = nullptr;
+                    if (!read_pointer_element(is, object))
+                        break;
+                    container.emplace(key, object);
                 }
+                // Free what this read allocated, so a bad message leaks nothing
+                if (!is.good())
+                    free_pointers(container);
             }
         }
         return is;
@@ -1183,16 +1116,21 @@ public:
         if (read_type(is, Type::SET))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<T>()))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    T t;
+                    if (!begin_element(is))
+                        break;
+                    T t{};
                     read_element(is, t);
-                    container.insert(t);
+                    if (!is.good())
+                        break;
+                    container.insert(std::move(t));
                 }
+                if (!is.good())
+                    container.clear();
             }
         }
         return is;
@@ -1255,26 +1193,21 @@ public:
         if (read_type(is, Type::SET))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    bool notNULL = false;
-                    read(is, notNULL, false);
-                    if (notNULL)
-                    {
-                        T* object = new T;
-                        auto* iface = static_cast<I*>(object);
-                        read(is, iface);
-                        container.insert(object);
-                    }
-                    else
-                    {
-                        container.insert(nullptr);
-                    }
+                    if (!begin_element(is))
+                        break;
+                    T* object = nullptr;
+                    if (!read_pointer_element(is, object))
+                        break;
+                    container.insert(object);
                 }
+                // Free what this read allocated, so a bad message leaks nothing
+                if (!is.good())
+                    free_pointers(container);
             }
         }
         return is;
@@ -1326,16 +1259,21 @@ public:
         if (read_type(is, Type::LIST))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<T>()))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    T t;
+                    if (!begin_element(is))
+                        break;
+                    T t{};
                     read_element(is, t);
-                    container.push_back(t);
+                    if (!is.good())
+                        break;
+                    container.push_back(std::move(t));
                 }
+                if (!is.good())
+                    container.clear();
             }
         }
         return is;
@@ -1399,26 +1337,21 @@ public:
         if (read_type(is, Type::LIST))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, 1))
             {
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (uint16_t i = 0; i < size; ++i)
                 {
-                    bool notNULL = false;
-                    read(is, notNULL, false);
-                    if (notNULL)
-                    {
-                        T* object = new T;
-                        auto* iface = static_cast<I*>(object);
-                        read(is, iface);
-                        container.push_back(object);
-                    }
-                    else
-                    {
-                        container.push_back(nullptr);
-                    }
+                    if (!begin_element(is))
+                        break;
+                    T* object = nullptr;
+                    if (!read_pointer_element(is, object))
+                        break;
+                    container.push_back(object);
                 }
+                // Free what this read allocated, so a bad message leaks nothing
+                if (!is.good())
+                    free_pointers(container);
             }
         }
         return is;
@@ -1467,8 +1400,7 @@ public:
         if (read_type(is, Type::VECTOR))
         {
             uint16_t size = 0;
-            read(is, size, false);
-            if (check_stream(is) && check_container_size(is, size))
+            if (read_u16(is, size) && check_container_size(is, size, serialize_traits::min_wire_bytes<T>()))
             {
                 if (size != N)
                 {
@@ -1478,7 +1410,13 @@ public:
                 }
                 parseStatus(MSG_SERIALIZE_TYPE_ID(container), size);
                 for (auto& item : container)
+                {
+                    if (!begin_element(is))
+                        break;
                     read_element(is, item);
+                    if (!is.good())
+                        break;
+                }
             }
         }
         return is;
@@ -1487,9 +1425,10 @@ public:
     // Non-const containers forward to the const overloads above. Without these,
     // a non-const container binds better to the generic write(os, T&, bool)
     // template than to a const overload, and fails its static_assert.
-    dmq::ByteWriter& write(dmq::ByteWriter& os, std::vector<bool>& container)
+    template <class Alloc>
+    dmq::ByteWriter& write(dmq::ByteWriter& os, std::vector<bool, Alloc>& container)
     {
-        return write(os, static_cast<const std::vector<bool>&>(container));
+        return write(os, static_cast<const std::vector<bool, Alloc>&>(container));
     }
     template <class T, class Alloc>
     dmq::ByteWriter& write(dmq::ByteWriter& os, std::vector<T, Alloc>& container)
@@ -1655,13 +1594,26 @@ private:
     /// @param[in] size - number of bytes to read
     /// @param[in] no_swap - true suppresses byte-order reversal (used for char arrays)
     /// @return The byte reader.
+    /// Every read after a field's start goes through here, bounded by the end
+    /// of the data and of the enclosing object: a field that doesn't fit fails
+    /// (STREAM_ERROR when the data ends, INVALID_INPUT when it would run into
+    /// the next object). Only a field's start may be past the object's end,
+    /// which check_stop_parse() treats as a field an older sender didn't send.
     dmq::ByteReader& read_internal(dmq::ByteReader& is, char* p, uint32_t size, bool no_swap = false)
     {
-        if (check_stop_parse(is))
+        if (!is.good())
             return is;
 
         if (!check_pointer(is, p))
             return is;
+
+        if (size > frame_remaining(is))
+        {
+            raiseError(size > is.remaining() ? ParsingError::STREAM_ERROR : ParsingError::INVALID_INPUT,
+                __LINE__, __FILE__);
+            is.setfail();
+            return is;
+        }
 
         // Single read for all bytes, then reverse in-place when host is big-endian
         is.read(p, size);
@@ -1669,6 +1621,119 @@ private:
             std::reverse(p, p + size);
 
         return is;
+    }
+
+    /// Bytes left before the end of the data or of the object being read
+    size_t frame_remaining(const dmq::ByteReader& is) const
+    {
+        const size_t remaining = is.remaining();
+        if (stopParsePosIdx == 0)
+            return remaining;
+        const size_t stopPos = stopParsePosStack[stopParsePosIdx - 1];
+        const size_t pos = is.tellg();
+        const size_t inFrame = stopPos > pos ? stopPos - pos : 0;
+        return inFrame < remaining ? inFrame : remaining;
+    }
+
+    /// A 16-bit size or count that belongs to a field already started
+    bool read_u16(dmq::ByteReader& is, uint16_t& value)
+    {
+        read_internal(is, reinterpret_cast<char*>(&value), sizeof(value));
+        return is.good();
+    }
+
+    /// A bool on the wire is one byte, 0 or 1; anything else is malformed
+    /// (copying it into a bool would be undefined behavior)
+    bool read_bool(dmq::ByteReader& is, bool& value)
+    {
+        uint8_t byte = 0;
+        read_internal(is, reinterpret_cast<char*>(&byte), sizeof(byte));
+        if (!is.good())
+            return false;
+        if (byte > 1)
+        {
+            raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+            is.setfail();
+            return false;
+        }
+        value = (byte != 0);
+        return true;
+    }
+
+    /// Before each element of a container: the container's count promised it,
+    /// so the object ending first is malformed, not an older sender (whose
+    /// missing fields are whole fields, see check_stop_parse())
+    bool begin_element(dmq::ByteReader& is)
+    {
+        if (!is.good())
+            return false;
+        if (stopParsePosIdx > 0 && is.tellg() >= stopParsePosStack[stopParsePosIdx - 1])
+        {
+            raiseError(ParsingError::INVALID_INPUT, __LINE__, __FILE__);
+            is.setfail();
+            return false;
+        }
+        return true;
+    }
+
+    /// One element of a pointer container: its null flag, then the object,
+    /// allocated with operator new. On failure nothing is allocated.
+    template <class T>
+    bool read_pointer_element(dmq::ByteReader& is, T*& object)
+    {
+        object = nullptr;
+        bool notNULL = false;
+        if (!read_bool(is, notNULL))
+            return false;
+        if (!notNULL)
+            return true;
+        T* created = new (std::nothrow) T;
+        if (created == nullptr)
+        {
+            BAD_ALLOC();
+            is.setfail();   // BAD_ALLOC() faults or throws; never reached
+            return false;
+        }
+        read(is, static_cast<I*>(created));
+        if (!is.good())
+        {
+            delete created;
+            return false;
+        }
+        object = created;
+        return true;
+    }
+
+    template <class C>
+    static void free_pointers(C& container)
+    {
+        for (auto* p : container)
+            delete p;
+        container.clear();
+    }
+
+    template <class K, class V, class P, class Alloc>
+    static void free_pointers(std::map<K, V*, P, Alloc>& container)
+    {
+        for (auto& entry : container)
+            delete entry.second;
+        container.clear();
+    }
+
+    /// The types the generic read()/write() accept: literals of a fixed size,
+    /// and classes derived from serialize::I
+    template <typename T>
+    static constexpr void check_literal_type()
+    {
+        static_assert(!serialize_traits::is_unsupported_container<std::remove_cv_t<T>>::value, "Unsupported C++ container type");
+        static_assert(!std::is_pointer<T>::value,
+            "T cannot be a pointer. Use values instead (a container of serialize::I pointers is supported).");
+        static_assert(!std::is_array<T>::value,
+            "C arrays are not supported: use std::array, or read(is, buf, sizeof(buf)) for a char buffer.");
+        static_assert(!std::is_class<T>::value || std::is_base_of<serialize::I, std::remove_cv_t<T>>::value,
+            "T must inherit from serialize::I");
+        static_assert(!serialize_traits::is_platform_sized<T>::value,
+            "long, unsigned long, long double and wchar_t differ in size between platforms: use the <cstdint> fixed-width types.");
     }
 
     /// Write bytes from caller's buffer to the byte writer.
@@ -1711,8 +1776,8 @@ private:
     static constexpr uint16_t MAX_STRING_SIZE = dmq::SERIALIZE_MAX_STRING_SIZE;
     static constexpr uint16_t MAX_CONTAINER_SIZE = dmq::SERIALIZE_MAX_CONTAINER_SIZE;
 
-    // Keep wchar_t serialize size consistent on any platform
-    static const size_t WCHAR_SIZE = 2;
+    // A wstring character is 2 bytes on the wire on every platform (UCS-2)
+    static constexpr uint32_t WCHAR_SIZE = 2;
 
     // LIFO stack used to track stop-parse positions for versioned object reads.
     static constexpr size_t MAX_PARSE_STACK_DEPTH = dmq::SERIALIZE_MAX_NESTING;
@@ -1784,9 +1849,9 @@ private:
 
     // Write-side string length check (dmq::ByteWriter)
     template <typename Stream>
-    bool check_slength(Stream& stream, int stringSize)
+    bool check_slength(Stream& stream, size_t stringSize)
     {
-        bool sizeOk = stringSize >= 0 && stringSize <= MAX_STRING_SIZE;
+        bool sizeOk = stringSize <= MAX_STRING_SIZE;
         if (!sizeOk)
         {
             raiseError(ParsingError::STRING_TOO_LONG, __LINE__, __FILE__);
@@ -1797,11 +1862,11 @@ private:
         return sizeOk;
     }
 
-    // Read-side string length check: also requires enough unread bytes in ByteReader
-    // before s.resize(size) allocates memory on malformed/truncated input.
-    bool check_slength(dmq::ByteReader& is, int stringSize, size_t elemBytes = 1)
+    // Read-side string length check: also requires enough unread bytes, in the
+    // data and in the enclosing object, before s.resize(size) allocates.
+    bool check_slength(dmq::ByteReader& is, size_t stringSize, size_t elemBytes = 1)
     {
-        bool sizeOk = stringSize >= 0 && stringSize <= MAX_STRING_SIZE;
+        bool sizeOk = stringSize <= MAX_STRING_SIZE;
         if (!sizeOk)
         {
             raiseError(ParsingError::STRING_TOO_LONG, __LINE__, __FILE__);
@@ -1810,7 +1875,7 @@ private:
         }
         if (stringSize == 0)
             return false;
-        if (static_cast<size_t>(stringSize) > is.remaining() / elemBytes)
+        if (stringSize > frame_remaining(is) / elemBytes)
         {
             raiseError(ParsingError::STREAM_ERROR, __LINE__, __FILE__);
             is.setfail();
@@ -1821,9 +1886,9 @@ private:
 
     // Write-side container size check (dmq::ByteWriter)
     template <typename Stream>
-    bool check_container_size(Stream& stream, int containerSize)
+    bool check_container_size(Stream& stream, size_t containerSize)
     {
-        bool sizeOk = containerSize >= 0 && containerSize <= MAX_CONTAINER_SIZE;
+        bool sizeOk = containerSize <= MAX_CONTAINER_SIZE;
         if (!sizeOk)
         {
             raiseError(ParsingError::CONTAINER_TOO_MANY, __LINE__, __FILE__);
@@ -1832,18 +1897,21 @@ private:
         return sizeOk;
     }
 
-    // Read-side container size check: every element uses at least 1 byte on the
-    // wire, so reject any claimed size > is.remaining() before reserve() allocates.
-    bool check_container_size(dmq::ByteReader& is, int containerSize)
+    // Read-side container size check: each element takes at least minBytes on
+    // the wire (serialize_traits::min_wire_bytes()), so reject a count the rest
+    // of the data and of the enclosing object can't hold, before reserve()
+    // allocates for it.
+    bool check_container_size(dmq::ByteReader& is, size_t containerSize, size_t minBytes)
     {
-        bool sizeOk = containerSize >= 0 && containerSize <= MAX_CONTAINER_SIZE;
+        bool sizeOk = containerSize <= MAX_CONTAINER_SIZE;
         if (!sizeOk)
         {
             raiseError(ParsingError::CONTAINER_TOO_MANY, __LINE__, __FILE__);
             is.setfail();
             return false;
         }
-        if (static_cast<size_t>(containerSize) > is.remaining())
+        // containerSize <= 65535 and minBytes is small: no overflow
+        if (containerSize * minBytes > frame_remaining(is))
         {
             raiseError(ParsingError::STREAM_ERROR, __LINE__, __FILE__);
             is.setfail();
@@ -1886,13 +1954,13 @@ private:
         return stopParsePosStack[--stopParsePosIdx];
     }
 
+    /// At the start of a field: true to skip it, because the reader already
+    /// failed (reported once, where it failed) or the enclosing object ends
+    /// here (an older sender's smaller object: the field keeps its value).
     bool check_stop_parse(dmq::ByteReader& is)
     {
-        if (is.eof())
-        {
-            raiseError(ParsingError::END_OF_FILE, __LINE__, __FILE__);
+        if (!is.good())
             return true;
-        }
         if (stopParsePosIdx > 0)
         {
             size_t stopParsePos = stopParsePosStack[stopParsePosIdx - 1];
