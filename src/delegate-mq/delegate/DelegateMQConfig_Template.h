@@ -158,6 +158,13 @@
 // #define DMQ_XALLOC_POOL_64     8
 // #define DMQ_XALLOC_POOL_128    4
 
+/// DMQ_ALLOCATOR: don't give every C++ translation unit a static
+/// XallocInitDestroy (one byte of RAM, a static constructor and an atexit
+/// destructor each). For an embedded system that never exits: static pools are
+/// then constructed on first use or by dmq::Init(), and xalloc_destroy() never
+/// runs.
+// #define DMQ_XALLOCATOR_NO_AUTO_INIT
+
 /// DMQ_ALLOCATOR without static pools: max number of distinct block sizes
 /// (one bucket per power-of-two size). Most applications use 8-12; raise it
 /// only if xallocator faults at runtime.
@@ -185,6 +192,12 @@
 /// wait can last a Windows timer period (15.6 ms), and a thread can be
 /// scheduled late by other processes. RTOS ports use their kernel tick.
 #define DMQ_WATCHDOG_DESKTOP_TICK_MS    16
+
+/// Linux default FaultHandler(): seconds it waits for Enter after the crash
+/// report before it ends the process, only when stdin is a terminal (a
+/// terminal wrapper such as xterm -e would close the window at once). A
+/// daemon, service or CI run doesn't wait. 0: never wait.
+#define DMQ_FAULT_EXIT_WAIT_SEC         60
 
 /// Max threads registered for dmq::ThisThread::GetCurrent() at once on RTOS ports
 /// (one per running dmq::os::Thread or custom IThread worker). Exceeding it faults.

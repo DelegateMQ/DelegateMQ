@@ -34,6 +34,10 @@ public:
     /// Destructor
     ~Allocator();
 
+    // Owns its pool (heap-pool mode) and free list: a copy would free them twice
+    Allocator(const Allocator&) = delete;
+    Allocator& operator=(const Allocator&) = delete;
+
     /// The block size used for objects of 'size' bytes: room for the free-list
     /// pointer that a free block holds, rounded up to the pointer's alignment.
     static constexpr size_t BlockSize(size_t size)
@@ -57,6 +61,14 @@ public:
     /// Return a pointer to the memory pool.
     /// @param[in]  pBlock - block of memory deallocate (i.e push onto free-list)
     void Deallocate(void* pBlock);
+
+    /// With DMQ_ALLOCATOR_SAFEGUARDS, fault unless pBlock is a block of this
+    /// allocator's pool (a no-op otherwise, and for heap blocks). Reads only what
+    /// the constructor set, so a caller runs it before taking its lock: a fault
+    /// under the lock would deadlock a fault hook or log handler that allocates.
+    /// Deallocate() checks again.
+    /// @param[in]  pBlock - block about to be deallocated
+    void CheckBlock(const void* pBlock) const;
 
     /// Update allocation stats when xmalloc bypasses Allocate() to avoid holding
     /// the global lock during heap allocation. Must be called under the global lock.
@@ -121,6 +133,12 @@ private:
     const char* m_name;
 };
 
+/// The alignment of a static pool's memory: as ::operator new's (the heap
+/// pools), which can exceed alignof(std::max_align_t) (MSVC x64: 16 and 8).
+inline constexpr size_t ALLOCATOR_POOL_ALIGNMENT =
+    (alignof(std::max_align_t) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) ?
+    alignof(std::max_align_t) : __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+
 /// Template class to create external memory pool
 template <class T, uint32_t Objects>
 class AllocatorPool : public Allocator
@@ -134,30 +152,94 @@ private:
 	// pointer, pointer-aligned), so a T smaller than a pointer can't overflow
 	// the pool. Blocks are a multiple of the pointer alignment, so every block
 	// stays aligned.
-	alignas(std::max_align_t) char m_memory[Allocator::BlockSize(sizeof(T)) * Objects];
+	alignas(ALLOCATOR_POOL_ALIGNMENT) char m_memory[Allocator::BlockSize(sizeof(T)) * Objects];
 };
+
+namespace detail {
+
+/// @brief True once the RTOS can create and take a mutex. Before that only
+/// startup code runs (static constructors; on ThreadX also
+/// tx_application_define()), so the allocators skip their lock: creating or
+/// taking an RTOS mutex then faults or misbehaves (CMSIS-RTOS2 before
+/// osKernelStart(); ThreadX during initialization; FreeRTOS before the
+/// scheduler starts, where a mutex's critical section leaves interrupts
+/// masked until it does; Zephyr before the kernel). Once true it stays true.
+inline bool AllocatorLockUsable() noexcept
+{
+#if defined(DMQ_THREAD_CMSIS_RTOS2) && !defined(__ZEPHYR__)
+    // As CmsisRtos2Thread.cpp's KernelRunning(): Zephyr's CMSIS layer has no
+    // osKernelGetState(), and its kernel already runs before main()
+    return osKernelGetState() == osKernelRunning;
+#elif defined(DMQ_THREAD_THREADX)
+    // Single core: _tx_thread_system_state starts at TX_INITIALIZE_IN_PROGRESS,
+    // so IsThreadXInitializing() covers static constructors. SMP: the state is
+    // a zero-initialized array until tx_kernel_enter(), so state 0 also needs
+    // a current thread (there is none before the kernel runs)
+    if (dmq::os::detail::IsThreadXInitializing())
+        return false;
+    return dmq::os::detail::ThreadXSystemState() != 0 || tx_thread_identify() != nullptr;
+#elif defined(DMQ_THREAD_FREERTOS) && \
+    ((defined(INCLUDE_xTaskGetSchedulerState) && (INCLUDE_xTaskGetSchedulerState == 1)) || \
+     (defined(configUSE_TIMERS) && (configUSE_TIMERS == 1)))
+    // As FreeRTOSThread.cpp, which requires xTaskGetSchedulerState()
+    return xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
+#elif defined(DMQ_THREAD_ZEPHYR)
+    return !k_is_pre_kernel();
+#else
+    return true;
+#endif
+}
+
+/// @brief Locks a DECLARE_ALLOCATOR class's mutex for a scope, once the RTOS
+/// can use one (AllocatorLockUsable()).
+class AllocatorLockGuard
+{
+public:
+    explicit AllocatorLockGuard(dmq::Mutex& (*getMutex)()) :
+        m_mutex(AllocatorLockUsable() ? &getMutex() : nullptr)
+    {
+        if (m_mutex)
+            m_mutex->lock();
+    }
+    ~AllocatorLockGuard()
+    {
+        if (m_mutex)
+            m_mutex->unlock();
+    }
+    AllocatorLockGuard(const AllocatorLockGuard&) = delete;
+    AllocatorLockGuard& operator=(const AllocatorLockGuard&) = delete;
+private:
+    dmq::Mutex* m_mutex;
+};
+
+} // namespace detail
 
 } // namespace dmq
 
 /// macro to provide header file interface
+/// The mutex is created on first use (an Immortal, never destroyed), not by a
+/// static constructor: an RTOS mutex can't be created before the kernel starts.
 #define DECLARE_ALLOCATOR \
     public: \
         void* operator new(size_t size) { \
-            dmq::LockGuard<dmq::Mutex> lock(_allocatorMutex); \
+            dmq::detail::AllocatorLockGuard lock(&_allocatorMutex); \
             return _allocator.Allocate(size); \
         } \
         void operator delete(void* pObject) { \
-            dmq::LockGuard<dmq::Mutex> lock(_allocatorMutex); \
+            _allocator.CheckBlock(pObject); \
+            dmq::detail::AllocatorLockGuard lock(&_allocatorMutex); \
             _allocator.Deallocate(pObject); \
         } \
     private: \
-        static dmq::Allocator _allocator; \
-        static dmq::Mutex _allocatorMutex;
+        static dmq::Mutex& _allocatorMutex() { \
+            static dmq::detail::Immortal<dmq::Mutex> s_mutex; \
+            return s_mutex.Get(); \
+        } \
+        static dmq::Allocator _allocator;
 
 /// macro to provide source file interface
 #define IMPLEMENT_ALLOCATOR(class, objects, memory) \
-	dmq::Allocator class::_allocator(sizeof(class), objects, memory, #class); \
-	dmq::Mutex class::_allocatorMutex;
+	dmq::Allocator class::_allocator(sizeof(class), objects, memory, #class);
 
 #endif
 

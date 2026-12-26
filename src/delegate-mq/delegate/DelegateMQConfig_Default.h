@@ -176,6 +176,13 @@
     #define DMQ_WATCHDOG_DESKTOP_TICK_MS    16
 #endif
 
+// Linux default FaultHandler(): seconds it waits for Enter before it ends the
+// process, when stdin is a terminal (so a terminal wrapper's window stays open
+// to read the report). 0: no wait.
+#ifndef DMQ_FAULT_EXIT_WAIT_SEC
+    #define DMQ_FAULT_EXIT_WAIT_SEC         60
+#endif
+
 // Max threads registered for dmq::ThisThread::GetCurrent() at once on RTOS ports
 // (one per running dmq::os::Thread or custom IThread worker). Exceeding it faults.
 #ifndef DMQ_MAX_CURRENT_THREADS
