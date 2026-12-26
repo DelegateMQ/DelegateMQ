@@ -42,6 +42,8 @@
 #include "delegate-mq/delegate/Signal.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 
+namespace dmq::rpc { class RemoteDispatcher; }
+
 namespace dmq {
 
 template <class Sig>
@@ -59,11 +61,10 @@ class RemoteChannel; // Not defined
 ///   // Declare per signature — one channel replaces channel + separate delegate
 ///   std::optional<RemoteChannel<void(AlarmMsg&)>> m_alarmChannel;
 ///
-///   // In Create():
-///   m_alarmChannel.emplace(GetRecvTransport(), m_alarmSer);
+///   // In Create(), with a RemoteDispatcher m_dispatcher:
+///   m_alarmChannel.emplace(m_dispatcher.GetSendTransport(), m_alarmSer);
 ///   m_alarmChannel->Bind(this, &MyClass::OnAlarm, ALARM_ID);
-///   m_alarmChannel->SetErrorHandler(MakeDelegate(this, &MyClass::OnError));
-///   RegisterEndpoint(ALARM_ID, m_alarmChannel->GetEndpoint());
+///   m_dispatcher.RegisterEndpoint(ALARM_ID, *m_alarmChannel);   // also wires OnError
 /// @endcode
 ///
 /// **Send-side usage — no Bind() required:**
@@ -74,7 +75,7 @@ class RemoteChannel; // Not defined
 ///   (*m_alarmChannel)(msg);
 ///
 ///   // Send (blocking wait):
-///   RemoteInvokeWait(*m_alarmChannel, msg);
+///   m_dispatcher.RemoteInvokeWait(*m_alarmChannel, msg);
 /// @endcode
 ///
 /// **Legacy MakeDelegate pattern (still supported):**
@@ -84,6 +85,12 @@ class RemoteChannel; // Not defined
 ///
 /// `RemoteChannel` is non-copyable because it owns mutable stream state and the internal
 /// delegate holds raw pointers into the channel.
+///
+/// @note Sending (`operator()`) is thread-safe. The setters (`Bind()`,
+/// `SetErrorHandler()`, `SetRemoteId()`) are for setup: call them before the
+/// channel sends or is registered for receiving, not while other threads use it.
+/// An error handler runs on the sending thread (or, for a received message,
+/// the thread that calls `Invoke()`) with no lock held.
 ///
 /// @tparam RetType The return type of the remote function.
 /// @tparam Args    The argument types of the remote function.
@@ -120,19 +127,22 @@ public:
     RemoteChannel& operator=(const RemoteChannel&) = delete;
 
     // -----------------------------------------------------------------------
-    // Delegate binding — preferred user-facing API (Item 2 / Item 4)
+    // Delegate binding — preferred user-facing API
     // -----------------------------------------------------------------------
 
     /// @brief Bind a non-const member function as the receive-side handler.
     /// @details Wires the internal delegate (dispatcher, serializer, stream) and sets
     /// the target function in one call. Call this once in your Create()/Initialize().
+    /// A null `object` or `func` faults.
     /// @param[in] object  Raw pointer to the target object.
     /// @param[in] func    The non-const member function to call on receive.
     /// @param[in] id      The remote delegate identifier shared with the sender.
     template<class TClass>
     void Bind(TClass* object, RetType(TClass::* func)(Args...), DelegateRemoteId id) {
+        // A null target would be called through on the first received message
+        DMQ_ASSERT_TRUE(object != nullptr && func != nullptr);
         m_delegate.Bind([object, func](Args... args) -> RetType {
-            return (object->*func)(args...);
+            return (object->*func)(std::forward<Args>(args)...);
         }, id);
         ReconnectDelegate();
     }
@@ -140,8 +150,10 @@ public:
     /// @brief Bind a const member function as the receive-side handler.
     template<class TClass>
     void Bind(const TClass* object, RetType(TClass::* func)(Args...) const, DelegateRemoteId id) {
+        // A null target would be called through on the first received message
+        DMQ_ASSERT_TRUE(object != nullptr && func != nullptr);
         m_delegate.Bind([object, func](Args... args) -> RetType {
-            return (object->*func)(args...);
+            return (object->*func)(std::forward<Args>(args)...);
         }, id);
         ReconnectDelegate();
     }
@@ -178,10 +190,12 @@ public:
     /// @param[in] id The remote delegate identifier.
     void SetRemoteId(DelegateRemoteId id) noexcept { m_delegate.SetRemoteId(id); }
 
-    /// @brief The remote ID set by the most recent Bind() or SetRemoteId() call.
-    DelegateRemoteId GetRemoteId() noexcept { return m_delegate.GetRemoteId(); }
+    /// @brief The remote ID from the constructor or the most recent Bind() or
+    /// SetRemoteId() call.
+    DelegateRemoteId GetRemoteId() const noexcept { return m_delegate.GetRemoteId(); }
 
-    /// @brief The error status of the most recent invocation.
+    /// @brief The last error raised on this channel, from any thread, then
+    /// reset to SUCCESS (a read-and-reset: a success doesn't clear it).
     DelegateError GetError() noexcept { return m_delegate.GetError(); }
 
     /// @brief The sequence number assigned to the most recent send.
@@ -191,6 +205,14 @@ public:
     IRemoteInvoker* GetEndpoint() noexcept { return &m_delegate; }
 
 private:
+    friend class dmq::rpc::RemoteDispatcher;
+
+    /// @internal Send with this call's own outcome and sequence number, for
+    /// RemoteDispatcher::RemoteInvokeWait().
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
+        return m_delegate.SendWithResult(throwIfUnhandled, std::forward<Args>(args)...);
+    }
+
     template <class R, class... A>
     friend auto MakeDelegate(R(*)(A...), DelegateRemoteId, RemoteChannel<R(A...)>&);
 

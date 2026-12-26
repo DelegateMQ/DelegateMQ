@@ -81,7 +81,7 @@ dmq::RemoteChannel<void(int)> tx(transport, serializer, MSG_ID);
 tx(42);  // serialized and sent over the network
 ```
 
-`dmq::rpc::RemoteDispatcher` (`extras/rpc/`) is what an application holds to use `RemoteChannel` — it owns the network thread, the receive loop, and ACK/retry-status routing. Key methods: `Attach(sendTransport, recvTransport)`, `AttachRetryMonitor(retryMonitor)`, `SetCloseHandler(handler)`, `RegisterEndpoint(id, endpoint)`, `Start()`/`Stop()`, `RemoteInvokeWait(channel, args...)`.
+`dmq::rpc::RemoteDispatcher` (`extras/rpc/`) is what an application holds to use `RemoteChannel` — it owns the network thread, the receive loop, and ACK/retry-status routing. Key methods: `Attach(sendTransport, recvTransport)` (creates the network thread), `AttachRetryMonitor(retryMonitor)`, `SetCloseHandler(handler)`, `RegisterEndpoint(id, channel)`/`UnregisterEndpoint(id)`, `Start()` (creates the receive thread)/`Stop()`, `RemoteInvokeWait(channel, args...)`, `GetThread()`/`GetRecvThread()`. Single use: `Start()` after `Stop()` faults.
 
 ### DataBus publish/subscribe
 
@@ -143,6 +143,7 @@ The samples bind async delegates with a raw `this` (`MakeDelegate(this, &X::F, m
 - `NetworkNode` and `LinkNode` run on `Timer` ticks: with nothing calling `Timer::ProcessTimers()` they receive, ACK and retry nothing. They report `TIMER/NOT_DRIVEN` (and log an error) after `DMQ_TIMER_STALL_TIMEOUT` (2 s). The check is the node thread's idle handler: `LinkNode::Start()` replaces one set on `GetSendThread()`.
 - `dmq::WAIT_INFINITE` waits 1000 hours: a blocking call to a stuck or exited thread hangs the caller with no error. Prefer a timeout sized to the work and handle the failure (`AsyncInvoke()` returns an empty `std::optional`; a timed-out call is abandoned, not run later).
 - `RemoteDispatcher::Stop()` sends what is already queued on its network thread (up to `DMQ_STOP_FLUSH_TIMEOUT`, 2 s) but doesn't wait for ACKs: when the peer must confirm a final message, send it with `RemoteInvokeWait()` before `Stop()`.
+- Call `RemoteDispatcher::Stop()` in the owning class's destructor (the dispatcher member is usually declared first, so destroyed last, after the transports and channels its `Stop()` uses), never from one of its handlers (faults). `RegisterEndpoint()` faults on a duplicate, reserved (0, 65535) or null id. Its network thread queue faults when full (`DMQ_REMOTE_DISPATCHER_QUEUE_SIZE`, 25).
 - `DelegateAsync` (fire-and-forget) does not return the target function's return value. Use `DelegateAsyncWait` for blocking with return, or `Signal` for broadcast callbacks.
 - Out-parameters (pointer or reference arguments modified by the handler) are not reflected back to the caller for non-blocking async; deep-copying is one-way. Use blocking async if out-parameters are needed.
 - C-style array arguments decay to pointers per the C standard; pass `std::vector` or a struct instead.

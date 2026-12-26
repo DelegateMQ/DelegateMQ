@@ -32,7 +32,7 @@ These classes provide transport-layer reliability (ACKs and Retries) over unreli
 
 > The bounded binary buffers `ByteWriter`/`ByteReader` (`dmq`, `DMQ_MAX_MESSAGE_SIZE`) live in [`delegate/ByteWriter.h`](../../delegate/ByteWriter.h) and [`ByteReader.h`](../../delegate/ByteReader.h).
 
-> **`RemoteDispatcher`/`RemoteEndpoint`** (the point-to-point RPC pattern) live in [`extras/rpc`](../rpc/README.md). They share this directory's `TransportMonitor`/`RetryMonitor`/`ReliableTransport` reliability plumbing.
+> **`RemoteDispatcher`** (the point-to-point RPC pattern) lives in [`extras/rpc`](../rpc/README.md). They share this directory's `TransportMonitor`/`RetryMonitor`/`ReliableTransport` reliability plumbing.
 
 ### 5. Monotonic Messaging and Time
 * **`ClockHelper.h`** (`dmq::util`): Monotonic timestamp helpers (`TimestampMs()`, `TimestampUs()`) across all supported platforms.

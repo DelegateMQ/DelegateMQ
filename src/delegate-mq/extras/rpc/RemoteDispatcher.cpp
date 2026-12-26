@@ -15,12 +15,14 @@ using dmq::util::TransportMonitor;
 using dmq::util::RetryMonitor;
 
 RemoteDispatcher::RemoteDispatcher(dmq::Duration ackTimeout)
-    : m_thread("RemoteDispatcher", 25, dmq::os::FullPolicy::DROP)
+    : m_thread("RemoteDispatcher", dmq::REMOTE_DISPATCHER_QUEUE_SIZE, dmq::os::FullPolicy::FAULT)
     , m_transportMonitor(ackTimeout)
     , m_recvThread("NetworkRecv")
 {
+    // No thread is created here: Attach() creates the network thread and
+    // Start() the receive thread, so an MCU application can give them stacks
+    // (SetStackMem()) first.
     m_statusConn = m_transportMonitor.OnSendStatus.Connect(dmq::MakeDelegate(this, &RemoteDispatcher::InternalStatusHandler));
-    m_thread.CreateThread();
 }
 
 RemoteDispatcher::~RemoteDispatcher()
@@ -34,7 +36,11 @@ void RemoteDispatcher::Attach(dmq::transport::ITransport& sendTransport, dmq::tr
     DMQ_ASSERT_TRUE(m_txTransport == nullptr && m_rxTransport == nullptr); // Attach() called more than once
     m_txTransport = &sendTransport;
     m_rxTransport = &recvTransport;
-    m_dispatcher.SetTransport(&sendTransport);
+
+    // The object can't work without its network thread
+    const bool created = m_thread.CreateThread();
+    DMQ_ASSERT_TRUE(created);
+    (void)created;
 }
 
 void RemoteDispatcher::AttachRetryMonitor(RetryMonitor& retryMonitor)
@@ -62,90 +68,136 @@ dmq::transport::ITransport& RemoteDispatcher::GetSendTransport()
 
 void RemoteDispatcher::Start()
 {
-    // Blocking marshal (matches Stop()'s own self-marshal below): a caller on
-    // another thread must see m_recvThread fully created before Start()
-    // returns, or a Start()-then-Stop() sequence from that same thread races
-    // Stop()'s direct (non-marshaled) m_recvThread.ExitThread() call against
-    // this method's own CreateThread() still running asynchronously on
-    // m_thread -- caught by ThreadSanitizer as a data race on StdlibThread's
-    // internal std::optional<std::thread>.
-    if (!m_thread.IsCurrentThread())
-        return dmq::MakeDelegate(this, &RemoteDispatcher::Start, m_thread, dmq::WAIT_INFINITE)();
-
+    dmq::LockGuard<dmq::Mutex> lock(m_lifecycleMutex);
+    DMQ_ASSERT_TRUE(m_state != State::STOPPED);   // single use: Start() after Stop()
+    if (m_state == State::RUNNING)
+        return;
     DMQ_ASSERT_TRUE(m_txTransport != nullptr && m_rxTransport != nullptr); // Attach() must be called first
 
-    if (!m_recvThreadCreated)
-    {
-        m_recvThreadCreated = true;
-        m_recvThread.CreateThread();
+    // The object can't receive without its receive thread
+    const bool created = m_recvThread.CreateThread();
+    DMQ_ASSERT_TRUE(created);
+    (void)created;
 
-        // Post the "RecvThread" loop to run on this new thread.
-        dmq::MakeDelegate(this, &RemoteDispatcher::RecvThread, m_recvThread).AsyncInvoke();
-    }
+    // Post the "RecvThread" loop to run on this new thread.
+    dmq::MakeDelegate(this, &RemoteDispatcher::RecvThread, m_recvThread).AsyncInvoke();
 
     m_timeoutTimerConn = m_timeoutTimer.OnExpired.Connect(dmq::util::MakeTimerDelegate(this, &RemoteDispatcher::Timeout, m_thread));
     m_timeoutTimer.Start(TIMEOUT_POLL_INTERVAL);
+    m_state = State::RUNNING;
 }
 
 void RemoteDispatcher::Stop()
 {
-    if (!m_thread.IsCurrentThread()) {
-        if (m_recvThreadExit) return;
-
-        // 1. Signal exit flag FIRST so RecvThread knows it should terminate
-        m_recvThreadExit = true;
-
-        // 2. Let sends already queued on the network thread go out before the
-        // transports close: an application that sends and then calls Stop()
-        // (a final STOP command) otherwise has that send fail on a closed
-        // transport and reported as a delivery failure. Waits for the sends
-        // only, not for their ACKs, and at most STOP_FLUSH_TIMEOUT: a network
-        // thread stuck in a send must not hang shutdown. On timeout the no-op
-        // is abandoned, not run later, and the sends still queued fail on the
-        // closed transport, each reported by its own delivery-failure path.
-        const bool flushed = dmq::MakeDelegate(this, &RemoteDispatcher::FlushQueued, m_thread,
-                                               dmq::STOP_FLUSH_TIMEOUT).AsyncInvoke().has_value();
-        if (!flushed) {
-            DMQ_LOG_WRN("RemoteDispatcher", "Stop(): queued sends not done after %ld ms; closing anyway",
-                        static_cast<long>(dmq::STOP_FLUSH_TIMEOUT.count()));
-        }
-
-        // 3. Close transports to unblock any pending Receive() calls.
-        // This is necessary because some transports (like sockets) are blocking
-        // and won't return until a message arrives or the resource is closed.
-        // ITransport has no Close() of its own -- the owning class supplies a
-        // handler via SetCloseHandler() to close whichever concrete
-        // transport(s) it owns. Optional: if never set, this is a no-op.
-        if (m_closeHandler)
-            m_closeHandler();
-
-        // 4. Exit/Join the receive thread.
-        m_recvThread.ExitThread();
-
-        // 5. Marshal the rest of the cleanup to the Network Thread.
-        return dmq::MakeDelegate(this, &RemoteDispatcher::Stop, m_thread, dmq::WAIT_INFINITE)();
+    // On the network thread the flush below would wait for itself; on the
+    // receive thread ExitThread() would join itself
+    if (m_thread.IsCurrentThread() || m_recvThread.IsCurrentThread()) {
+        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::WOULD_DEADLOCK));
+        DMQ_ASSERT();   // Stop() called from a RemoteDispatcher thread: call it from another thread
     }
+
+    bool flushed = true;
+    {
+        // A second caller waits here until the first has finished
+        dmq::LockGuard<dmq::Mutex> lock(m_lifecycleMutex);
+        if (m_state == State::RUNNING)
+            flushed = StopRunning();
+        else if (m_state == State::IDLE)
+            m_thread.ExitThread();   // attached, never started (or not attached: no-op)
+        m_state = State::STOPPED;   // single use, also when never started
+    }
+
+    // Logged with no lock held
+    if (!flushed) {
+        DMQ_LOG_WRN("RemoteDispatcher", "Stop(): queued sends not done after %ld ms; closing anyway",
+                    static_cast<long>(dmq::STOP_FLUSH_TIMEOUT.count()));
+    }
+}
+
+bool RemoteDispatcher::StopRunning()
+{
+    // 1. Signal exit flag FIRST so RecvThread knows it should terminate, and
+    // Timeout() (already queued, or queued by a timer tick in progress) does
+    // nothing from here on
+    m_recvThreadExit = true;
+    m_recvRetryWake.Signal();   // ends a wait after a failed Receive()
     m_timeoutTimer.Stop();
     m_timeoutTimerConn.Disconnect();
+
+    // 2. Let sends already queued on the network thread go out before the
+    // transports close: an application that sends and then calls Stop()
+    // (a final STOP command) otherwise has that send fail on a closed
+    // transport and reported as a delivery failure. Waits for the sends
+    // only, not for their ACKs, and at most STOP_FLUSH_TIMEOUT: a network
+    // thread stuck in a send must not hang shutdown. On timeout the no-op
+    // is abandoned, not run later, and the sends still queued fail on the
+    // closed transport, each reported by its own delivery-failure path.
+    const bool flushed = dmq::MakeDelegate(this, &RemoteDispatcher::FlushQueued, m_thread,
+                                           dmq::STOP_FLUSH_TIMEOUT).AsyncInvoke().has_value();
+
+    // 3. Close transports to unblock any pending Receive() calls.
+    // This is necessary because some transports (like sockets) are blocking
+    // and won't return until a message arrives or the resource is closed.
+    // ITransport has no Close() of its own -- the owning class supplies a
+    // handler via SetCloseHandler() to close whichever concrete
+    // transport(s) it owns. Optional: if never set, this is a no-op.
+    if (m_closeHandler)
+        m_closeHandler();
+
+    // 4. Exit/Join the receive thread.
+    m_recvThread.ExitThread();
+
+    // 5. End the network thread, so nothing runs on it after Stop() returns
+    // and the owner can destroy the transports, channels and RetryMonitor.
+    // What is still queued runs first: a send fails on the closed transport
+    // (reported), a Timeout() does nothing. This waits for a send that the
+    // close handler didn't unblock; anything posted later is refused
+    // (THREAD/NOT_RUNNING).
+    m_thread.ExitThread();
+
+    // 6. Stop the forwarding
     m_statusConn.Disconnect();
     m_deliveryFailedConn.Disconnect();
+    return flushed;
 }
 
 void RemoteDispatcher::RegisterEndpoint(dmq::DelegateRemoteId id, dmq::IRemoteInvoker* endpoint)
 {
-    // Thread Safety: Ensure this runs on the Network Thread to avoid
-    // racing with 'Incoming()' which reads this map.
-    if (!m_thread.IsCurrentThread())
+    // Setup misuse: a null endpoint, or an id no message can carry (0 is the
+    // ACK id, 65535 means "none")
+    DMQ_ASSERT_TRUE(endpoint != nullptr);
+    DMQ_ASSERT_TRUE(id != dmq::ACK_REMOTE_ID && id != dmq::INVALID_REMOTE_ID);
+
+    dmq::LockGuard<dmq::Mutex> lock(m_endpointMutex);
+    const bool inserted = m_receiveIdMap.emplace(id, endpoint).second;
+    DMQ_ASSERT_TRUE(inserted);   // id already registered: UnregisterEndpoint() it first
+    (void)inserted;
+}
+
+void RemoteDispatcher::UnregisterEndpoint(dmq::DelegateRemoteId id)
+{
     {
-        // Marshal the call to the Network Thread. Cast disambiguates the overload
-        // set now that RegisterEndpoint() has a templated RemoteChannel<Sig> sibling.
-        using RegisterEndpointFn = void (RemoteDispatcher::*)(dmq::DelegateRemoteId, dmq::IRemoteInvoker*);
-        dmq::MakeDelegate(this, static_cast<RegisterEndpointFn>(&RemoteDispatcher::RegisterEndpoint), m_thread, dmq::WAIT_INFINITE)(id, endpoint);
-        return;
+        dmq::LockGuard<dmq::Mutex> lock(m_endpointMutex);
+        m_receiveIdMap.erase(id);
     }
 
-    // Actual insertion (Safe because we are now on the correct thread)
-    m_receiveIdMap[id] = endpoint;
+    // Incoming() may have looked the endpoint up just before the erase and be
+    // calling it now, on the network thread. Wait for that thread to finish
+    // what it's doing, so the caller can destroy the endpoint when this
+    // returns. WAIT_INFINITE: the caller frees the endpoint after returning.
+    // The network thread runs from Attach() to Stop(); before Attach() and
+    // after Stop() nothing can be calling an endpoint. On the receive thread
+    // (an OnStatus or OnError handler) no message is being handled: that
+    // thread waits for each one before it does anything else. Waiting there
+    // would also stall the ACKs, and deadlock with a Stop() joining it.
+    if (m_thread.IsCurrentThread() || m_recvThread.IsCurrentThread() || m_txTransport == nullptr)
+        return;
+    {
+        dmq::LockGuard<dmq::Mutex> lock(m_lifecycleMutex);
+        if (m_state == State::STOPPED)
+            return;
+    }
+    dmq::MakeDelegate(this, &RemoteDispatcher::FlushQueued, m_thread, dmq::WAIT_INFINITE)();
 }
 
 //------------------------------------------------------------------------------
@@ -154,8 +206,9 @@ void RemoteDispatcher::RegisterEndpoint(dmq::DelegateRemoteId id, dmq::IRemoteIn
 /// @brief The main loop for the background receive thread.
 void RemoteDispatcher::RecvThread()
 {
-    // Timeout for enqueuing the message to the main thread.
-    static const std::chrono::milliseconds INVOKE_TIMEOUT(1000);
+    // True while Receive() keeps failing: only the first failure of a run is
+    // reported (a dead link would otherwise report on every call)
+    bool receiveFailing = false;
 
     while (!m_recvThreadExit)
     {
@@ -167,6 +220,10 @@ void RemoteDispatcher::RecvThread()
 
         // Block reading from the physical transport
         int error = m_rxTransport->Receive(received, header);
+
+        // A message, or an idle poll: the link works again
+        if (error >= 0)
+            receiveFailing = false;
 
         if (error == 0 && !m_recvThreadExit)
         {
@@ -181,15 +238,26 @@ void RemoteDispatcher::RecvThread()
                 auto arg_data = dmq::xmake_shared<dmq::ByteWriter>();
                 if (received.size() > 0)
                     arg_data->write(received.data(), received.size());
-                const auto dispatched = dmq::MakeDelegate(this, &RemoteDispatcher::Incoming, m_thread, INVOKE_TIMEOUT)
+                if (!arg_data->good())
+                {
+                    // Longer than DMQ_MAX_MESSAGE_SIZE (a transport buffer larger
+                    // than the cap): the copy holds nothing, so don't dispatch it
+                    dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_MESSAGE_TOO_LARGE), 0, header.GetId(), header.GetSeqNum());
+                    InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_MESSAGE_TOO_LARGE, 0);
+                    continue;
+                }
+                // Waits until Incoming() has run on the network thread, at most
+                // REMOTE_DISPATCHER_RECV_TIMEOUT: a slow handler holds up receiving
+                // instead of piling received messages up in the queue
+                const auto dispatched = dmq::MakeDelegate(this, &RemoteDispatcher::Incoming, m_thread,
+                                                          dmq::REMOTE_DISPATCHER_RECV_TIMEOUT)
                     .AsyncInvoke(header, arg_data);
                 if (!dispatched.has_value() && !m_recvThreadExit)
                 {
-                    // The transport already ACKed this packet, so a full-queue drop
-                    // or invoke timeout is a real message loss. aux 0: no transport
-                    // error (a send-side ERR_DISPATCH carries the transport's code,
-                    // where -1 usually means "closed"); the thread's own
-                    // THREAD/QUEUE_DROPPED or QUEUE_TIMEOUT report says which.
+                    // The transport already ACKed this packet, so an invoke timeout
+                    // is a real message loss. aux 0: no transport error (a
+                    // send-side ERR_DISPATCH carries the transport's code, where -1
+                    // usually means "closed").
                     dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_DISPATCH), 0, header.GetId(), header.GetSeqNum());
                     InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_DISPATCH, 0);
                 }
@@ -201,8 +269,15 @@ void RemoteDispatcher::RecvThread()
             // ITransport::RECEIVE_NO_DATA (a receive timeout) is not reported.
             // The m_recvThreadExit guard excludes the one expected non-fault
             // case: Stop() closing the socket to unblock this call.
-            dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), error, dmq::INVALID_REMOTE_ID);
-            InternalErrorHandler(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, error);
+            if (!receiveFailing)
+            {
+                receiveFailing = true;
+                dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_TRANSPORT_RECEIVE), error, dmq::INVALID_REMOTE_ID);
+                InternalErrorHandler(dmq::INVALID_REMOTE_ID, dmq::DelegateError::ERR_TRANSPORT_RECEIVE, error);
+            }
+            // A transport that fails at once (a closed socket) would otherwise
+            // spin this thread. Stop() ends the wait early.
+            (void)m_recvRetryWake.Wait(dmq::REMOTE_DISPATCHER_RECV_RETRY);   // timeout or Stop(): either way, loop
         }
     }
 }
@@ -215,13 +290,22 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
 {
     // Filter out ACKs; we only dispatch application data here.
     if (header.GetId() != dmq::ACK_REMOTE_ID) {
-        // Find the registered endpoint for this Message ID
-        auto it = m_receiveIdMap.find(header.GetId());
+        // Find the registered endpoint for this Message ID. Called outside the
+        // lock: a handler may register or unregister endpoints. UnregisterEndpoint()
+        // waits for this thread, so the endpoint outlives the call.
+        dmq::IRemoteInvoker* endpoint = nullptr;
+        {
+            dmq::LockGuard<dmq::Mutex> lock(m_endpointMutex);
+            auto it = m_receiveIdMap.find(header.GetId());
+            if (it != m_receiveIdMap.end())
+                endpoint = it->second;
+        }
 
-        // If found and valid, let the endpoint handle deserialization and execution
-        if (it != m_receiveIdMap.end() && it->second) {
+        // If found, let the endpoint handle deserialization and execution. It
+        // reports a failure to its own error handler.
+        if (endpoint) {
             dmq::ByteReader reader(*arg_data);
-            it->second->Invoke(reader);
+            (void)endpoint->Invoke(reader);
         } else {
             dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_NO_DISPATCHER), 0, header.GetId(), header.GetSeqNum());
             InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_NO_DISPATCHER, 0);
@@ -229,9 +313,18 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
     }
 }
 
-void RemoteDispatcher::Timeout() { m_transportMonitor.Process(); }
+void RemoteDispatcher::Timeout()
+{
+    // Stop() has begun: the transports may be closed or about to be destroyed
+    if (m_recvThreadExit)
+        return;
+    m_transportMonitor.Process();
+}
 
 void RemoteDispatcher::InternalErrorHandler(dmq::DelegateRemoteId id, dmq::DelegateError error, dmq::DelegateErrorAux aux) {
+    // A channel's handler is also called with SUCCESS after every good send
+    if (error == dmq::DelegateError::SUCCESS)
+        return;
     OnError(id, error, aux);
 }
 

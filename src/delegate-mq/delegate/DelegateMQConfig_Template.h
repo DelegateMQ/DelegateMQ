@@ -48,6 +48,27 @@
 /// delivery failure.
 #define DMQ_STOP_FLUSH_TIMEOUT          2000
 
+/// RemoteDispatcher's network thread message queue capacity. A full queue
+/// faults (FullPolicy::FAULT): size it for the calls the application marshals
+/// to GetThread() at once, plus one per thread blocked in RemoteInvokeWait().
+#define DMQ_REMOTE_DISPATCHER_QUEUE_SIZE        25
+
+/// How long (milliseconds) RemoteDispatcher's receive thread waits for a
+/// received message's handler to finish on the network thread. A message still
+/// waiting after that is lost and reported (ERR_DISPATCH). The wait is what
+/// keeps a slow handler from piling up received messages.
+#define DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS   1000
+
+/// How often (milliseconds) RemoteDispatcher's network thread checks for ACK
+/// timeouts. A TIMEOUT can be reported up to this late.
+#define DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS  100
+
+/// How long (milliseconds) RemoteDispatcher's receive thread waits after a
+/// failed Receive() before calling it again, so a transport that fails at once
+/// (a closed socket) doesn't spin the thread. Only the first failure of a run
+/// is reported.
+#define DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS     100
+
 /// How long (milliseconds) a NetworkNode's or LinkNode's Stop() waits for a
 /// Stop() (or a NetworkNode's Start() or AddPeer()) already running on another
 /// thread to finish. It gives up, reporting RELIABILITY/STOP_WAIT_TIMEOUT,

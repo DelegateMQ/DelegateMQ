@@ -75,7 +75,7 @@ python run.py --tests-elf <build>/stm32_freertos_server.elf --network-elf <build
 
 It needs USART6 (PC6 TX, PC7 RX) wired to the PC's COM3 (a USB-UART adapter, or the base board's RS-232 port), and finds the board's ST-LINK by its target (an STM32F407), so another board's ST-LINK on the same PC is never flashed. `build_all.py` on Windows builds both firmware variants and the PC client and, when the board and COM3 are connected, runs this.
 
-In network mode the console is SWV ITM only (USART6 carries the messages). Without the IDE, STM32CubeProgrammer reads it: `STM32_Programmer_CLI -c port=SWD sn=<ST-LINK serial> mode=UR -swv freq=168 portnumber=0 swv.log -RA`. That is how the network firmware's startup fault was found: `NetworkMgr` gave the dispatcher thread a static stack after `RemoteDispatcher` had already started it, which `SetStackMem()` now refuses; `NetworkMgr` ends the thread, gives it the stack, and creates it again.
+In network mode the console is SWV ITM only (USART6 carries the messages). Without the IDE, STM32CubeProgrammer reads it: `STM32_Programmer_CLI -c port=SWD sn=<ST-LINK serial> mode=UR -swv freq=168 portnumber=0 swv.log -RA`. That is how the network firmware's startup fault was found: `NetworkMgr` gave the dispatcher thread a static stack after `RemoteDispatcher` had already started it, which `SetStackMem()` refuses. `RemoteDispatcher` now creates that thread in `Attach()`, so `NetworkMgr` gives it the stack first.
 
 ### 2. Selecting the Test Mode
 Open `server/Src/main.cpp` and uncomment exactly **ONE** of the following lines to choose the operating mode:

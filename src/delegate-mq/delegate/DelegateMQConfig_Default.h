@@ -25,6 +25,27 @@
     #define DMQ_STOP_FLUSH_TIMEOUT          2000    // milliseconds. See RemoteDispatcher::Stop()
 #endif
 
+// RemoteDispatcher (extras/rpc): network thread queue capacity (FullPolicy::FAULT)
+#ifndef DMQ_REMOTE_DISPATCHER_QUEUE_SIZE
+    #define DMQ_REMOTE_DISPATCHER_QUEUE_SIZE        25
+#endif
+
+// RemoteDispatcher: how long (ms) the receive thread waits for a message's
+// handler to run on the network thread; after that the message is lost (reported)
+#ifndef DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS
+    #define DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS   1000
+#endif
+
+// RemoteDispatcher: how often (ms) the network thread checks for ACK timeouts
+#ifndef DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS
+    #define DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS  100
+#endif
+
+// RemoteDispatcher: how long (ms) the receive thread waits after a failed Receive()
+#ifndef DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS
+    #define DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS     100
+#endif
+
 #ifndef DMQ_NODE_STOP_WAIT_TIMEOUT
     #define DMQ_NODE_STOP_WAIT_TIMEOUT      5000    // milliseconds. See NetworkNode::Stop(), LinkNode::Stop()
 #endif

@@ -36,15 +36,21 @@ public:
         m_dispatcher.SetCloseHandler(MakeDelegate(this, &NetworkMgr::CloseTransports));
     }
 
+    // Stop the dispatcher while everything it uses still exists (see below)
+    ~NetworkMgr() { m_dispatcher.Stop(); }
+
     int Create() {
         // Construct and open the concrete transport, then hand it up. Wrap in
         // ReliableTransport first if this transport needs ACK/retry reliability.
+        // Attach() creates the network thread.
         m_transport.Create(...);
         m_dispatcher.Attach(m_transport, m_transport);
 
         m_alarmChannel.emplace(m_dispatcher.GetSendTransport(), m_alarmSer);
         m_alarmChannel->Bind(this, &NetworkMgr::OnAlarm, ALARM_MSG_ID);
-        m_dispatcher.RegisterEndpoint(ALARM_MSG_ID, m_alarmChannel->GetEndpoint());
+        // The channel overload also routes the channel's errors to OnError
+        m_dispatcher.RegisterEndpoint(ALARM_MSG_ID, *m_alarmChannel);
+        m_dispatcher.Start();   // creates the receive thread
         return 0;
     }
 
@@ -60,7 +66,8 @@ private:
     void CloseTransports() { m_transport.Close(); }
     void OnAlarm(AlarmMsg& msg) { /* handle incoming alarm */ }
 
-    // Composed, not inherited.
+    // Composed, not inherited. Declared first, so destroyed last: the
+    // destructor above stops it before the channels and transport go.
     dmq::rpc::RemoteDispatcher m_dispatcher;
     dmq::transport::SomeTransport m_transport;
     dmq::serialization::serializer::Serializer<void(AlarmMsg&)> m_alarmSer;
@@ -75,7 +82,18 @@ private:
   * `Attach(sendTransport, recvTransport)` — call once (typically from the owning class's `Create()`, after its own transport member exists) to hand `RemoteDispatcher` the `ITransport&` it sends/receives through.
   * `AttachRetryMonitor(retryMonitor)` — call once, after `Attach()`, only if the owning class layered `RetryMonitor`/`ReliableTransport` on top of its transport. Skip it for a self-reliable transport (e.g. ZeroMQ) that has no `RetryMonitor`.
   * `SetCloseHandler(handler)` — supply a delegate that closes the concrete transport(s) the owning class owns; `ITransport` itself has no `Close()`. Called by `Stop()` before the receive thread is joined. Optional: if never set, this is a no-op.
-  * `GetThread()` / `GetTransportMonitor()` / `GetSendTransport()` — public accessors an owning class needs to marshal calls onto the network thread, wire a transport's `TransportMonitor`, and construct `RemoteChannel`s against the send transport.
+  * `GetThread()` / `GetTransportMonitor()` / `GetSendTransport()` — public accessors an owning class needs to marshal calls onto the network thread, wire a transport's `TransportMonitor`, and construct `RemoteChannel`s against the send transport. `GetRecvThread()` is the receive thread.
+  * `RegisterEndpoint(id, channel)` / `UnregisterEndpoint(id)` — route received messages with that id to the channel, and stop it (after `UnregisterEndpoint()` returns the channel can be destroyed). A null endpoint, a reserved id (0, 65535) or an id already registered faults. A message for an id with no endpoint is reported as `ERR_NO_DISPATCHER`. Registered with the raw `RegisterEndpoint(id, IRemoteInvoker*)` overload, an endpoint needs its own error handler: with none, a malformed message raises `std::runtime_error` on the network thread (desktop builds) and ends the program.
+
+### Lifecycle and threads
+
+- **Order:** construct, `Attach()` (creates the network thread), register endpoints, `Start()` (creates the receive thread), ..., `Stop()`. Single use: `Start()` after `Stop()` faults. A thread that can't be created faults.
+- **MCU stacks:** `GetThread().SetStackMem(...)` before `Attach()`, `GetRecvThread().SetStackMem(...)` before `Start()` (see `boards/stm32-freertos`'s `NetworkMgr`).
+- **Network thread:** runs received messages' handlers, `RemoteInvokeWait()`'s sends, ACK timeouts and whatever the application marshals to `GetThread()`. Its queue holds `DMQ_REMOTE_DISPATCHER_QUEUE_SIZE` (25) calls; a full queue faults. The receive thread waits up to `DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS` (1 s) for each received message's handler to finish there; a message still waiting after that is lost and reported (`ERR_DISPATCH`).
+- **Receive thread:** blocks in `Receive()`. A failing `Receive()` is reported once per run of failures, and retried every `DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS` (100 ms).
+- **Signals:** `OnError` fires on the thread that hit the error, never with `SUCCESS`. `OnStatus` fires `SUCCESS` on the thread that receives the ACK (the receive thread) and `TIMEOUT` on the network thread; `OnDeliveryFailed` on the network thread. A handler must not block. Error handlers run with no library lock held, so one may send again, but not in a loop on an error that repeats.
+- **`RemoteInvokeWait()`** returns `false` for a send that fails (reported, never thrown, also with no error handler). On the network or receive thread it sends without waiting for the ACK and returns the send's result.
+- **Stop:** `Stop()` sends what's queued on the network thread (up to `DMQ_STOP_FLUSH_TIMEOUT`, 2 s), calls the close handler, joins the receive thread and ends the network thread (what is still queued runs first, as failed sends or no-ops), so nothing runs on either thread once it returns. Call it from another thread than the dispatcher's own (it faults there), and before the transports, channels and handler targets are destroyed: in the owning class's destructor, as above. The destructor calls `Stop()` too, but members declared after the dispatcher are gone by then.
 * **`extras/dispatcher/RemoteChannel.h`**: The recommended way to configure a remote endpoint — aggregates the dispatcher, stream, serializer, and delegate binding for one message signature into a single object. `Bind()` registers the receive-side handler; `GetEndpoint()` returns the `IRemoteInvoker*` to pass to `RegisterEndpoint()`. See [`extras/dispatcher/README.md`](../dispatcher/README.md).
 
 ## Transport Support

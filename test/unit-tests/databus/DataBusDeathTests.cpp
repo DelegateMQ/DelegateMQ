@@ -23,6 +23,7 @@
 #include "delegate-mq/extras/databus/LinkNode.h"
 #include "delegate-mq/extras/databus/ServiceLink.h"
 #include "delegate-mq/port/transport/shm-ring/ShmRingTransport.h"
+#include "delegate-mq/extras/rpc/RemoteDispatcher.h"
 
 #if defined(_WIN32)
     #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
@@ -59,6 +60,19 @@ constexpr DelegateRemoteId RESERVED_HIGH = 0xFFFE;  // the library's diagnostics
 
 serialization::serializer::Serializer<void(int)> g_ser;
 
+// For the RemoteDispatcher cases: sends nothing, receives nothing
+class IdleTransport : public dmq::transport::ITransport {
+public:
+    int Send(const dmq::ByteWriter&, const dmq::transport::DmqHeader&) override { return 0; }
+    int Receive(dmq::ByteReader& is, dmq::transport::DmqHeader&) override {
+        is.assign(nullptr, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return RECEIVE_NO_DATA;
+    }
+};
+
+struct BindTarget { void On(int) {} };
+
 struct DeathCase {
     const char* name;
     const char* faultFile;   // the fault must come from this header
@@ -91,6 +105,48 @@ const DeathCase s_cases[] = {
         Participant participant(transport);
         ServiceLink link(participant, transport);
         link.AddService<int, int>(RESERVED_HIGH, g_ser, g_ser);
+    } },
+    // Issue #75: RegisterEndpoint() accepted null, reserved and duplicate ids
+    { "RemoteDispatcherRegisterNull", "RemoteDispatcher.cpp", [] {
+        dmq::rpc::RemoteDispatcher dispatcher;
+        dispatcher.RegisterEndpoint(5, nullptr);
+    } },
+    { "RemoteDispatcherRegisterReserved", "RemoteDispatcher.cpp", [] {
+        IdleTransport transport;
+        dmq::rpc::RemoteDispatcher dispatcher;
+        RemoteChannel<void(int)> channel(transport, g_ser);
+        dispatcher.RegisterEndpoint(RESERVED_ACK, channel);
+    } },
+    { "RemoteDispatcherRegisterDuplicate", "RemoteDispatcher.cpp", [] {
+        IdleTransport transport;
+        dmq::rpc::RemoteDispatcher dispatcher;
+        RemoteChannel<void(int)> a(transport, g_ser);
+        RemoteChannel<void(int)> b(transport, g_ser);
+        dispatcher.RegisterEndpoint(5, a);
+        dispatcher.RegisterEndpoint(5, b);
+    } },
+    // Single use: Start() after Stop() silently didn't restart
+    { "RemoteDispatcherStartAfterStop", "RemoteDispatcher.cpp", [] {
+        IdleTransport transport;
+        dmq::rpc::RemoteDispatcher dispatcher;
+        dispatcher.Attach(transport, transport);
+        dispatcher.Start();
+        dispatcher.Stop();
+        dispatcher.Start();
+    } },
+    // Stop() on the network thread did half the job and returned
+    { "RemoteDispatcherStopOnNetworkThread", "RemoteDispatcher.cpp", [] {
+        IdleTransport transport;
+        dmq::rpc::RemoteDispatcher dispatcher;
+        dispatcher.Attach(transport, transport);
+        dispatcher.Start();
+        dmq::MakeDelegate(&dispatcher, &dmq::rpc::RemoteDispatcher::Stop, dispatcher.GetThread(), dmq::WAIT_INFINITE)();
+    } },
+    // A null target was called through on the first received message
+    { "RemoteChannelBindNull", "RemoteChannel.h", [] {
+        IdleTransport transport;
+        RemoteChannel<void(int)> channel(transport, g_ser);
+        channel.Bind(static_cast<BindTarget*>(nullptr), &BindTarget::On, 5);
     } },
 };
 

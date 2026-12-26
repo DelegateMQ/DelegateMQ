@@ -9,7 +9,7 @@ The `dmq::Dispatcher` is responsible for taking the serialized payload (function
 ## Key Components
 
 * **`Dispatcher.h`**: The concrete implementation of the `dmq::IDispatcher` interface.
-* **`RemoteChannel.h`**: An aggregator that owns a `dmq::Dispatcher`, a `dmq::ByteWriter` (serialization buffer), and borrows an `dmq::ISerializer` for a single function signature. Use `dmq::RemoteChannel` to configure `dmq::DelegateMemberRemote` endpoints without manually wiring each component.
+* **`RemoteChannel.h`**: An aggregator that owns a `dmq::Dispatcher`, a `dmq::ByteWriter` (serialization buffer), and borrows an `dmq::ISerializer` for a single function signature. Use `dmq::RemoteChannel` to configure a remote endpoint (it owns a `dmq::DelegateFunctionRemote`) without manually wiring each component.
 
 ### Responsibilities
 
@@ -28,11 +28,13 @@ dmq::RemoteChannel<void(AlarmMsg&, AlarmNote&)> alarmChannel(transport, alarmSer
 // Bind a member function and remote ID — channel owns the delegate internally
 alarmChannel.Bind(this, &MyClass::ForwardAlarm, ALARM_MSG_ID);
 
-// Optionally register an error handler
-alarmChannel.SetErrorHandler(dmq::MakeDelegate(this, &MyClass::OnError));
-
-// Register the receive endpoint with the dmq::rpc::RemoteDispatcher
+// Register the receive endpoint with the dmq::rpc::RemoteDispatcher. This
+// overload also routes the channel's errors to dispatcher.OnError, replacing
+// any handler set before it
 dispatcher.RegisterEndpoint(ALARM_MSG_ID, alarmChannel);
+
+// Optionally, a per-channel error handler instead (after RegisterEndpoint())
+alarmChannel.SetErrorHandler(dmq::MakeDelegate(this, &MyClass::OnError));
 
 // Invoke (fire-and-forget)
 AlarmMsg msg; AlarmNote note;
@@ -46,7 +48,9 @@ Key accessors:
 - `Bind(obj, func, id)` — binds a member function and configures all internal plumbing.
 - `operator()(args...)` — invokes (sends) the remote message.
 - `GetEndpoint()` — returns `dmq::IRemoteInvoker*` for `RemoteDispatcher::RegisterEndpoint()`.
-- `GetError()` / `GetRemoteId()` — query last error and remote ID.
-- `SetErrorHandler(delegate)` — register an error notification callback.
+- `GetError()` / `GetRemoteId()` — the last error raised on the channel (read-and-reset: a success doesn't clear it), and the remote ID.
+- `SetErrorHandler(delegate)` — register an error notification callback. It runs on the sending thread (or the thread that handles a received message), with no lock held.
 
-> **Legacy accessors** (`GetDispatcher()`, `GetSerializer()`, `GetStream()`) remain available for code that manually wires a `dmq::DelegateMemberRemote`.
+Sending is thread-safe. `Bind()`, `SetErrorHandler()` and `SetRemoteId()` are for setup, before the channel is used from other threads. `Bind()` with a null object or function faults.
+
+`MakeDelegate(func, id, channel)` makes another remote delegate that shares the channel's dispatcher, buffer and serializer (and its send lock).
