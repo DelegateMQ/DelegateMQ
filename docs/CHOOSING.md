@@ -1,6 +1,6 @@
 # Choosing a Configuration
 
-DelegateMQ has many options: about ten OS ports, over a dozen transports, six serializers. This page answers "I have this system; which do I pick?" One table per choice, each row pointing to the details. The choices are independent: any OS port works with any transport and any serializer.
+DelegateMQ has many options: about ten OS ports, over a dozen transports, six serializers. This page answers "I have this system; which do I pick?" One table per choice, each row pointing to the details. The choices are mostly independent: any OS port works with any transport, and with any serializer except MessagePack and Cereal, which need C++ exceptions (a desktop build without `DMQ_ASSERTS`).
 
 Options are set in CMake (`set(DMQ_THREAD ...)` before including `DelegateMQ.cmake`) or, without CMake, as `#define`s in `DelegateMQConfig.h`. See [BUILD.md](BUILD.md#configuration-and-overrides).
 
@@ -54,9 +54,9 @@ How arguments become bytes for a transport. `DMQ_SERIALIZE_*` selects one; `raw:
 | You need | Use (`DMQ_SERIALIZE_*`) | Notes |
 | :--- | :--- | :--- |
 | No third-party library, C++ on both ends | built-in (`SERIALIZE`) | The default; one `serialize::I` per message class |
-| C# or Python peers | MessagePack (`MSGPACK`) | What [interop](INTEROP.md) uses |
-| Human-readable messages, JSON tools | RapidJSON (`RAPIDJSON`) | |
-| A library your code already uses | Cereal (`CEREAL`), Bitsery (`BITSERY`) | Bitsery is compact binary |
+| C# or Python peers | MessagePack (`MSGPACK`) | What [interop](INTEROP.md) uses; needs exceptions, `DMQ_ASSERTS` off |
+| Human-readable messages, JSON tools | RapidJSON (`RAPIDJSON`) | One argument per message (a class with `Write()`/`Read()`) |
+| A library your code already uses | Cereal (`CEREAL`), Bitsery (`BITSERY`) | Bitsery is compact little-endian binary. Cereal uses native byte order, trusts its peer (no bound on a received count) and needs exceptions |
 | Same build on both ends (cores of one chip, processes), lowest cost | `raw::Serializer` | Copies the bytes; trivially copyable types with fixed-width fields only |
 | No remote messages, only `raw::Serializer`, or your own `ISerializer` | `NONE` | Nothing selected; `raw::Serializer` is still available |
 
