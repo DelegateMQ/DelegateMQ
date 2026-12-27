@@ -347,9 +347,9 @@ A mask the platform can't honor (a core that doesn't exist, a subset ESP-IDF can
 
 ### Message Queueing
 
-`dmq::Priority::URGENT` messages run ahead of normal ones; each priority stays FIFO. Every port uses two queues (urgent and normal), always appends, and drains the urgent queue first:
+`dmq::Priority::URGENT` messages run ahead of normal ones; each priority stays FIFO (Qt has no priority: one FIFO queue). Every other port uses two queues (urgent and normal), always appends, and drains the urgent queue first:
 
-- stdlib/Win32/Qt: two `std::deque`s and one condition variable.
+- stdlib/Win32: two `std::deque`s and one condition variable. Qt: one `std::deque` (no priority) and a queued signal per message to wake the worker.
 - Zephyr: two `k_msgq`s drained with `k_poll` (`ZephyrDelegateQueue.h`).
 - FreeRTOS, ThreadX, CMSIS-RTOS2: two native queues and one counting semaphore (`FreeRTOSDelegateQueue.h`).
 
@@ -376,7 +376,7 @@ dmq::os::Thread sensorThread("SensorThread", /*maxQueueSize=*/10, dmq::FullPolic
 | `TIMEOUT` | Wait up to `dispatchTimeout` (default `dmq::DEFAULT_DISPATCH_TIMEOUT`, 2 s), then warn and drop | Commands, state changes: deliver if possible, never block forever. Keep the timeout below the watchdog timeout |
 | `DROP` | Discard and return at once | High-rate best-effort data (telemetry, display updates) |
 
-`maxQueueSize = 0` (default) means the port's default size, not unbounded: `DMQ_DEFAULT_QUEUE_SIZE` (20) on RTOS ports and Qt, `DMQ_THREAD_DESKTOP_QUEUE_SIZE` (1000) on stdlib, Win32 and POSIX. No queue is unbounded.
+`maxQueueSize = 0` (default) means the port's default size, not unbounded: `DMQ_DEFAULT_QUEUE_SIZE` (20) on RTOS ports, `DMQ_THREAD_DESKTOP_QUEUE_SIZE` (1000) on stdlib, Win32, POSIX and Qt. No queue is unbounded.
 
 The policy applies to the whole thread. To mix drop-tolerant and loss-intolerant subscribers, use separate threads.
 

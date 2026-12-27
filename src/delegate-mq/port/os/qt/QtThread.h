@@ -5,13 +5,15 @@
 /// @brief Qt implementation of the DelegateMQ IThread interface.
 ///
 /// @note No message priority: dmq::Priority is ignored, and messages run in the
-/// order they were dispatched (Qt's event queue). The other thread ports process
+/// order they were dispatched (one queue). The other thread ports process
 /// Priority::URGENT messages before NORMAL ones.
 ///
 /// **Key Features:**
 /// * **QThread Integration:** Wraps `QThread` and uses a Worker object to execute
-///   delegates in the target thread's event loop.
-/// * **FullPolicy Support:** Configurable back-pressure (DROP, FAULT, or TIMEOUT) using
+///   delegates in the target thread's event loop. Messages wait in the
+///   QtThread's own queue; a queued signal per message wakes the Worker to take
+///   the next one, so a message never sits where ExitThread() can't cancel it.
+/// * **FullPolicy Support:** Configurable back-pressure (FAULT, DROP or TIMEOUT) using
 ///   `QMutex` and `QWaitCondition`.
 /// * **Signal/Slot Dispatch:** Uses Qt's meta-object system to bridge delegate
 ///   execution across thread boundaries.
@@ -38,6 +40,7 @@
 #include <QTimer>
 #include <memory>
 #include <atomic>
+#include <deque>
 #include <optional>
 #include <string>
 
@@ -59,8 +62,12 @@ class Worker : public QObject
 {
     Q_OBJECT
 public:
-    Worker(QtThread* thread = nullptr) : m_thread(thread) {}
+    Worker(QtThread* thread, const char* threadName) : m_thread(thread) { m_name.Set(threadName); }
+
+    /// Detach from the QtThread on a self-exit: the event loop may outlive it.
+    /// On the worker's thread.
     void ClearThread() { m_thread = nullptr; }
+    bool HasThread() const { return m_thread != nullptr; }   ///< On the worker's thread
 
     /// Start the idle countdown. Must be called on the worker's thread.
     void StartIdleTimer(const dmq::UnicastDelegate<void()>& handler, dmq::Duration interval);
@@ -78,8 +85,10 @@ public:
     void BeginCurrentScope(dmq::IThread* thread) { m_currentScope.emplace(thread); }
     void EndCurrentScope() { m_currentScope.reset(); }
 
-    /// ExitPolicy::DISCARD: cancel messages instead of invoking them. Set by
-    /// ExitThread() from any thread before it queues the event loop's quit.
+    /// Take no more messages from the QtThread's queue: ExitThread() cancels
+    /// what is left once the thread has ended. Set by ExitThread() (a self-exit
+    /// while another call drains), or by the start lambda when the start gate
+    /// stayed closed.
     void SetDiscard(bool discard) { m_discard.store(discard); }
 
     /// ExitThread() was requested: the idle handler no longer runs. Set by
@@ -87,13 +96,13 @@ public:
     void SetExiting() { m_exiting.store(true); }
 
 public slots:
-    void OnDispatch(std::shared_ptr<dmq::DelegateMsg> msg);
-
-signals:
-    void MessageDequeued();
+    /// One dispatched message is waiting: take it from the QtThread and run it
+    void OnDispatch();
 
 private:
     QtThread* m_thread;
+    dmq::ErrorName m_name;   // for logs, also once m_thread is cleared
+    const char* Name() const;   // m_name, or "" if none
 
     // Idle handler copy and its single-shot timer, restarted by every message.
     // Created on the worker's thread by StartIdleTimer(); null if no idle handler.
@@ -180,7 +189,8 @@ public:
     /// this one too) has finished with it
     bool IsThreadCreated() const { return m_created.load(); }
 
-    /// Get the QThread pointer (used as the ID)
+    /// Get the QThread pointer (used as the ID): nullptr when the thread isn't
+    /// running
     QThread* GetThreadId();
 
     /// Get the current executing QThread pointer
@@ -212,15 +222,11 @@ public:
     /// FullPolicy::TIMEOUT (queue stayed full for dispatchTimeout, discarded).
     /// Optional; unset by default. Called synchronously on the calling (producer)
     /// thread, with the queue depth at the time of the drop.
+    /// @note Set it before CreateThread(): producers read it without a lock, so
+    /// changing it while other threads post is a data race.
     void SetDroppedHandler(const dmq::UnicastDelegate<void(size_t)>& handler) { m_droppedHandler = handler; }
     void SetDroppedHandler(dmq::UnicastDelegate<void(size_t)>&& handler) { m_droppedHandler = std::move(handler); }
 
-    /// @brief Register a handler invoked on the worker thread before it processes
-    /// any message. Use it for per-thread setup (COM, a language runtime attach,
-    /// thread-local state, affinity). CreateThread() returns only after it completes.
-    /// @details Must be called while the thread is not running (before CreateThread(),
-    /// or after ExitThread()); calling it on a running thread faults. It runs again
-    /// on each CreateThread(). Messages dispatched meanwhile are queued, not lost.
     /// Run the thread only on the cores in coreMask: bit 0 = core 0, bit 1 = core 1,
     /// ... 0 (the default) = any core. Call before CreateThread().
     /// The thread pins itself as it starts, before the start handler
@@ -242,6 +248,12 @@ public:
     /// accepted one.
     bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
 
+    /// @brief Register a handler invoked on the worker thread before it processes
+    /// any message. Use it for per-thread setup (COM, a language runtime attach,
+    /// thread-local state, affinity). CreateThread() returns only after it completes.
+    /// @details Must be called while the thread is not running (before CreateThread(),
+    /// or after ExitThread()); calling it on a running thread faults. It runs again
+    /// on each CreateThread(). Messages dispatched meanwhile are queued, not lost.
     void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!m_thread); m_startHandler = handler; }
     void SetStartHandler(dmq::UnicastDelegate<void()>&& handler) { DMQ_ASSERT_TRUE(!m_thread); m_startHandler = std::move(handler); }
 
@@ -313,20 +325,16 @@ public:
 #endif
 
 signals:
-    // Internal signal to bridge threads
-    void SignalDispatch(std::shared_ptr<dmq::DelegateMsg> msg);
-
-private slots:
-    // Runs on the worker thread (Qt::DirectConnection). Under m_mutex so a
-    // dispatcher between its queue-full check and m_cvNotFull.wait() can't
-    // miss the wake.
-    void OnMessageDequeued() {
-        QMutexLocker lock(&m_mutex);
-        m_queueSize--;
-        m_cvNotFull.wakeAll();
-    }
+    // Queued to the Worker once per message pushed to m_queue: wakes it to take one
+    void SignalDispatch();
 
 private:
+    friend class Worker;
+
+    /// The oldest queued message, or nullptr if none (taken by ExitThread()).
+    /// Called by the Worker on the worker thread.
+    std::shared_ptr<dmq::DelegateMsg> TakeNext();
+
     QtThread(const QtThread&) = delete;
     QtThread& operator=(const QtThread&) = delete;
 
@@ -351,9 +359,18 @@ private:
     // (ExitThread() clears m_thread)
     std::atomic<QThread*> m_currentQThread{ nullptr };
     Worker* m_worker = nullptr;
+
+    // Messages dispatched and not yet taken by the Worker, under m_mutex.
+    // m_queueSize mirrors its size for GetQueueSize() without the lock.
+    std::deque<std::shared_ptr<dmq::DelegateMsg>> m_queue;
     std::atomic<size_t> m_queueSize{0};
     QMutex m_mutex;
     QWaitCondition m_cvNotFull;
+
+    // ExitThread() in progress (under m_mutex): only one call waits for and
+    // deletes the QThread; another waits on m_cvExitDone until it is finished
+    bool m_exitClaimed = false;
+    QWaitCondition m_cvExitDone;
 
     // Released on the worker thread once the start handler has run
     QSemaphore m_startSem;
@@ -361,11 +378,6 @@ private:
     // Set by ExitThread(): DispatchDelegate() rejects new messages, which would
     // otherwise queue behind the event loop's quit and never run
     std::atomic<bool> m_exiting{ false };
-
-    // Messages the worker canceled (ExitPolicy::DISCARD) during this exit;
-    // written only by the worker thread, reported by ExitThread()
-    friend class Worker;
-    std::atomic<uint32_t> m_discardedAtExit{ 0 };
 
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)
     dmq::UnicastDelegate<void(size_t)> m_droppedHandler;
