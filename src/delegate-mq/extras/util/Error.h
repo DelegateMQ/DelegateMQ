@@ -138,9 +138,13 @@ enum class ThreadError : int
     ISR_POST_DROPPED = 5,   ///< IsrDelegate ring full: posts from the interrupt dropped. Reported
                             ///< by the next ProcessAll() (task context): aux = drops since the
                             ///< last report, name = IsrDelegate::SetName()
-    WOULD_DEADLOCK = 6      ///< A blocking async-wait delegate called on its own target thread:
+    WOULD_DEADLOCK = 6,     ///< A blocking async-wait delegate called on its own target thread:
                             ///< the call isn't made (it would wait for itself until the timeout),
                             ///< and the delegate reports failure. aux 0
+    PRIORITY_REFUSED = 7    ///< Desktop ports: the OS refused the priority band set before
+                            ///< CreateThread() as the thread started (Linux: raising it needs
+                            ///< CAP_SYS_NICE). The thread runs at its default priority.
+                            ///< aux = the band (dmq::os::ThreadPriority)
 };
 
 /// @brief Error codes for `ErrorSource::TIMER`.

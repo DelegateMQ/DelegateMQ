@@ -265,7 +265,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
              heartbeat = m_watchdog.HeartbeatWait(), coreMask = m_coreMask]() {
                 worker->BeginCurrentScope(self);
                 DMQ_ASSERT_TRUE(dmq::os::detail::SetCurrentThreadCoreAffinity(coreMask));
-                dmq::os::detail::StartDesktopPriority(qt->m_nativeThreadId, qt->m_priorityBand, qt->m_priorityBandSet);
+                dmq::os::detail::StartDesktopPriority(qt->m_priority, qt->m_threadName.c_str());
                 if (startHandler)
                     startHandler();
 
@@ -412,7 +412,7 @@ dmq::RecursiveMutex& QtThread::GetWatchdogLock()
 //----------------------------------------------------------------------------
 bool QtThread::SetPriority(ThreadPriority band, int /*step*/)
 {
-    return dmq::os::detail::SetDesktopPriority(m_nativeThreadId, m_priorityBand, m_priorityBandSet, band);
+    return dmq::os::detail::SetDesktopPriority(m_priority, band);
 }
 
 //----------------------------------------------------------------------------
@@ -421,8 +421,9 @@ bool QtThread::SetPriority(ThreadPriority band, int /*step*/)
 void QtThread::ExitThread(ExitPolicy policy)
 {
     // Stop SetPriority() from reaching this thread's OS id first, while the
-    // thread still holds it: once it ends, the OS may reuse the id
-    m_nativeThreadId.store(0);
+    // thread still holds it: once it ends, the OS may reuse the id. Waits for
+    // a SetPriority() in progress.
+    dmq::os::detail::StopDesktopPriority(m_priority);
 
     if (m_thread)
     {
