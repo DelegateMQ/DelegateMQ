@@ -28,6 +28,7 @@
 #include "delegate-mq/delegate/UnicastDelegate.h"
 #include "delegate-mq/port/os/common/StartGate.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/DesktopPriorityState.h"
 #include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include <QThread>
 #include <QObject>
@@ -231,11 +232,14 @@ public:
     /// Set the priority as a portable band (port/os/common/ThreadPriority.h),
     /// mapped to the OS's thread priorities (DesktopPriority.h). Can be called
     /// before or after CreateThread(); set before, it applies as the thread
-    /// starts, best effort.
+    /// starts, and an OS refusal then is reported (THREAD/PRIORITY_REFUSED,
+    /// dmq::SetErrorHandler) with the thread left at its default priority.
     /// @param band the band
     /// @param step ignored here (on an RTOS port, native levels within the band)
     /// @return false if the OS refused the running thread's new priority
     /// (Linux: raising it needs CAP_SYS_NICE; macOS: any band but NORMAL)
+    /// @note A refused band isn't stored: the next CreateThread() keeps the last
+    /// accepted one.
     bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
 
     void SetStartHandler(const dmq::UnicastDelegate<void()>& handler) { DMQ_ASSERT_TRUE(!m_thread); m_startHandler = handler; }
@@ -370,10 +374,8 @@ private:
     dmq::UnicastDelegate<void()> m_startHandler;
     uint32_t m_coreMask = 0;  // SetCoreAffinity(); 0 = any core
 
-    // SetPriority(): the thread's OS id while it runs (0 otherwise) and its band
-    std::atomic<uint64_t> m_nativeThreadId{0};
-    std::atomic<dmq::os::ThreadPriority> m_priorityBand{dmq::os::ThreadPriority::NORMAL};
-    std::atomic<bool> m_priorityBandSet{false};
+    // SetPriority(): the band, and the OS id while the thread runs
+    dmq::os::detail::DesktopPriorityState m_priority;
     dmq::UnicastDelegate<void()> m_exitHandler;
     dmq::UnicastDelegate<void()> m_idleHandler;
     dmq::Duration m_idleInterval = dmq::Duration::zero();

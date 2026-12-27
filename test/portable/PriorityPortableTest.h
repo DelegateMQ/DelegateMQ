@@ -14,6 +14,8 @@
 /// - SetPriority() on every band, before and after CreateThread(): the thread
 ///   still runs. On an RTOS port it always succeeds; on the desktop the OS may
 ///   refuse (Linux, raising a thread unprivileged), which is only reported.
+/// - StartRefusalReported: on a desktop port, a band set before CreateThread()
+///   that the OS refuses as the thread starts is reported (PRIORITY_REFUSED).
 /// - NativeRejected: on an RTOS port, a native priority the kernel refuses
 ///   returns false and leaves the stored priority as it was.
 /// - priorityOrder: two threads made ready together run the more urgent band
@@ -25,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 namespace PriorityPortableTest {
 
@@ -206,6 +209,59 @@ inline void EveryBand()
     printf("PriorityPortableTest: every band set before and after CreateThread() (%d refused by the OS)\n", refused);
 }
 
+inline std::atomic<int>& StartRefused() { static std::atomic<int> n{ 0 }; return n; }
+inline std::atomic<int>& StartRefusedBand() { static std::atomic<int> n{ -1 }; return n; }
+inline void OnStartError(const dmq::ErrorEvent& e)
+{
+    if (e.source == dmq::ErrorSource::THREAD &&
+        e.code == static_cast<int>(dmq::ThreadError::PRIORITY_REFUSED) &&
+        e.name != nullptr && std::strcmp(e.name, "PrioStart") == 0)
+    {
+        StartRefusedBand() = e.aux;
+        StartRefused()++;
+    }
+}
+
+/// Desktop ports: a band set before CreateThread() that the OS refuses as the
+/// thread starts is reported once, THREAD/PRIORITY_REFUSED with aux = the
+/// band; one it accepts isn't. Which bands the OS refuses depends on the
+/// platform and privileges (Linux unprivileged: raising), so each band is
+/// checked against the OS's answer for the same band on the running thread.
+inline void StartRefusalReported()
+{
+    if (ALWAYS_APPLIES)
+        return;   // an RTOS port creates the thread at the band: nothing to refuse later
+    int refusedAtStart = 0;
+    for (int r = 0; r < 7; r++) {
+        const auto band = static_cast<ThreadPriority>(r);
+        StartRefused() = 0;
+        StartRefusedBand() = -1;
+        const dmq::ErrorHandler previous = dmq::GetErrorHandler();
+        dmq::SetErrorHandler(&OnStartError);
+        bool accepted = false;
+        {
+            dmq::os::Thread t("PrioStart");
+            if (!t.SetPriority(band)) {
+                // No per-thread priority here (macOS): refused at once, not stored
+                dmq::SetErrorHandler(previous);
+                continue;
+            }
+            DMQ_ASSERT_TRUE(t.CreateThread());   // returns after the band was applied
+            accepted = t.SetPriority(band);
+            t.ExitThread();
+        }
+        dmq::SetErrorHandler(previous);
+        if (accepted) {
+            DMQ_ASSERT_TRUE(StartRefused() == 0);
+        } else {
+            DMQ_ASSERT_TRUE(StartRefused() == 1);
+            DMQ_ASSERT_TRUE(StartRefusedBand() == r);
+            refusedAtStart++;
+        }
+    }
+    printf("PriorityPortableTest: band refused at start reported (%d of 7 refused by the OS)\n", refusedAtStart);
+}
+
 /// Order(): who ran, in order. A thread claims a slot (OrderClaim()), writes
 /// it, then counts itself done (OrderDone(), release), so a reader that sees
 /// OrderDone() == 2 (acquire) sees both letters, even if it preempted a thread
@@ -306,6 +362,7 @@ inline void Run(bool priorityOrder)
 {
     BandMath();
     EveryBand();
+    StartRefusalReported();
     NativeRejected();
     if (priorityOrder)
         UrgentRunsFirst();

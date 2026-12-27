@@ -19,6 +19,7 @@
 /// | StackPortableTest.h | Thread::GetStackSize() and GetStackFreeMin() (run by DelegateThreadsPortableTests.cpp) |
 /// | ClockPortableTest.h | dmq::HighResClock and ThisThread::sleep_until() (run by DelegateThreadsPortableTests.cpp) |
 /// | PriorityPortableTest.h | dmq::os::ThreadPriority bands and Thread::SetPriority() (run by DelegateThreadsPortableTests.cpp) |
+/// | ExitPortableTest.h | Thread::ExitThread() during another exit, GetThreadId() when not running: desktop ports (run by DelegateThreadsPortableTests.cpp and the desktop unit tests) |
 /// | CountingSemaphorePortableTest.h | dmq::CountingSemaphore, and dmq::Semaphore still binary, on each port's native semaphore (run by DelegateThreadsPortableTests.cpp) |
 ///
 /// Requirements on the sample:

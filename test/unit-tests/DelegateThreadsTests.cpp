@@ -5,6 +5,7 @@
 #include "ClockPortableTest.h"
 #include "CountingSemaphorePortableTest.h"
 #include "PriorityPortableTest.h"
+#include "ExitPortableTest.h"
 #include "delegate-mq/port/os/common/CoreAffinity.h"
 #include <iostream>
 #include <random>
@@ -1470,6 +1471,9 @@ void DelegateThreadsTests()
     ExitPolicy_Drain_RunsQueuedMessages();
     ExitPolicy_Discard_SkipsQueuedMessages();
     ExitPolicy_Discard_ReleasesBlockedSender();
+#if !defined(DMQ_THREAD_QT)
+    ExitPortableTest::Run();   // Qt: issue #79
+#endif
 #endif
 
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)

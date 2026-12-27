@@ -24,6 +24,38 @@ namespace dmq::os {
 
 using namespace dmq::util;
 
+namespace {
+// Wait-forever lock and wait: they fail only on misuse (a destroyed or
+// uninitialized mutex), and carrying on would run the section unlocked
+void LockMutex(pthread_mutex_t* mutex)
+{
+    const int err = pthread_mutex_lock(mutex);
+    DMQ_ASSERT_TRUE(err == 0);
+    (void)err;
+}
+
+void WaitCond(pthread_cond_t* cond, pthread_mutex_t* mutex)
+{
+    const int err = pthread_cond_wait(cond, mutex);
+    DMQ_ASSERT_TRUE(err == 0);
+    (void)err;
+}
+
+// Holds a mutex for a scope, so an exception (a bad_alloc from a queue push
+// or a string copy) never leaves it held. Unlock() releases it early.
+class MutexLock
+{
+public:
+    explicit MutexLock(pthread_mutex_t* mutex) : m_mutex(mutex) { LockMutex(mutex); }
+    ~MutexLock() { if (m_mutex) pthread_mutex_unlock(m_mutex); }
+    void Unlock() { pthread_mutex_unlock(m_mutex); m_mutex = nullptr; }
+    MutexLock(const MutexLock&) = delete;
+    MutexLock& operator=(const MutexLock&) = delete;
+private:
+    pthread_mutex_t* m_mutex;
+};
+} // namespace
+
 //----------------------------------------------------------------------------
 // MakeAbsTimeout
 //----------------------------------------------------------------------------
@@ -71,6 +103,7 @@ PosixThread::PosixThread(const char* threadName, size_t maxQueueSize, FullPolicy
     DMQ_ASSERT_TRUE(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
     DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvNotEmpty, &attr) == 0);
     DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvNotFull, &attr) == 0);
+    DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvExitDone, &attr) == 0);
     pthread_condattr_destroy(&attr);
 }
 
@@ -99,6 +132,7 @@ PosixThread::~PosixThread()
         }
     }
 
+    pthread_cond_destroy(&m_cvExitDone);
     pthread_cond_destroy(&m_cvNotFull);
     pthread_cond_destroy(&m_cvNotEmpty);
     pthread_mutex_destroy(&m_mutex);
@@ -127,15 +161,20 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         }
         m_started = false;
 
+#if defined(__linux__)
+        // Built before the lock: copying a string may throw
+        const dmq::xstring shortName = THREAD_NAME.substr(0, 15);
+#endif
         // Held until m_thread is stored and named. Process() takes this lock
         // before running the start handler, which may call IsCurrentThread() or
         // dispatch to this thread (both read m_thread).
-        pthread_mutex_lock(&m_mutex);
+        LockMutex(&m_mutex);
         int rc = pthread_create(&m_thread, nullptr, &PosixThread::ThreadEntry, this);
         if (rc != 0) {
             pthread_mutex_unlock(&m_mutex);
             DisarmWatchdog();  // no thread to refresh the heartbeat
             m_startGate.OnCreateFailed();
+            DMQ_LOG_ERR("Thread", "'%s' create failed: pthread_create error %d", THREAD_NAME.c_str(), rc);
             return false;
         }
         m_threadCreated = true;
@@ -146,14 +185,15 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // 15 chars + NUL -- Linux's TASK_COMM_LEN limit). Not part of the POSIX
         // standard, so this is opportunistic and guarded rather than depended on.
 #if defined(__linux__)
-        pthread_setname_np(m_thread, THREAD_NAME.substr(0, 15).c_str());
+        // Result ignored: the name is only for tools, the thread works without it
+        (void)pthread_setname_np(m_thread, shortName.c_str());
 #endif
         pthread_mutex_unlock(&m_mutex);
 
         // Wait for the thread to enter the Process method
-        pthread_mutex_lock(&m_startMutex);
+        LockMutex(&m_startMutex);
         while (!m_started)
-            pthread_cond_wait(&m_startCv, &m_startMutex);
+            WaitCond(&m_startCv, &m_startMutex);
         pthread_mutex_unlock(&m_startMutex);
 
         // Caller wants a watchdog timer?
@@ -199,10 +239,9 @@ void* PosixThread::ThreadEntry(void* arg)
 //----------------------------------------------------------------------------
 pthread_t PosixThread::GetThreadId()
 {
-    if (!m_threadCreated)
-        throw std::invalid_argument("Thread pointer is null");
-
-    return m_thread;
+    // The atomic copy, not m_thread: CreateThread() writes m_thread while
+    // another thread may be asking. A value-initialized id when not running.
+    return m_hasCurrentId.load() ? m_currentId.load() : pthread_t{};
 }
 
 //----------------------------------------------------------------------------
@@ -230,7 +269,7 @@ bool PosixThread::IsCurrentThread()
 //----------------------------------------------------------------------------
 size_t PosixThread::GetQueueSize()
 {
-    pthread_mutex_lock(&m_mutex);
+    LockMutex(&m_mutex);
     size_t size = (m_highQueue.size() + m_normalQueue.size());
     pthread_mutex_unlock(&m_mutex);
     return size;
@@ -245,7 +284,7 @@ void PosixThread::Sleep(dmq::Duration timeout) {
 //----------------------------------------------------------------------------
 bool PosixThread::SetPriority(ThreadPriority band, int /*step*/)
 {
-    return dmq::os::detail::SetDesktopPriority(m_nativeThreadId, m_priorityBand, m_priorityBandSet, band);
+    return dmq::os::detail::SetDesktopPriority(m_priority, band);
 }
 
 //----------------------------------------------------------------------------
@@ -253,44 +292,74 @@ bool PosixThread::SetPriority(ThreadPriority band, int /*step*/)
 //----------------------------------------------------------------------------
 void PosixThread::ExitThread(ExitPolicy policy)
 {
-    // Stop SetPriority() from reaching this thread's OS id first, while the
-    // thread still holds it: once it ends, the OS may reuse the id
-    m_nativeThreadId.store(0);
+    // Messages taken off the queues without being invoked; canceled outside the
+    // lock. Created only once this call owns the exit: a std::deque may
+    // allocate as it is constructed, and ExitThread() on a thread that isn't
+    // running (the destructor after an exit, a static Thread) allocates nothing.
+    std::optional<decltype(m_highQueue)> discardedHigh;
+    std::optional<decltype(m_normalQueue)> discardedNormal;
 
-    if (!m_threadCreated) return;
+    MutexLock lock(&m_mutex);   // emplace() below may throw
 
-    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::EXIT_THREAD, nullptr);
+    if (!m_threadCreated) {
+        lock.Unlock();
+        return;
+    }
 
-    // Messages taken off the queues without being invoked; canceled outside the lock
-    decltype(m_highQueue) discardedHigh;
-    decltype(m_normalQueue) discardedNormal;
+    // Another ExitThread() is already shutting this thread down: only one call
+    // may join (or detach) it
+    if (m_exitClaimed)
+    {
+        // The atomic id: the claiming call joins m_thread outside the lock,
+        // and the OS may reuse an ended thread's pthread_t
+        if (IsCurrentThread())
+        {
+            // On the thread itself (a handler run by an ExitPolicy::DRAIN exit):
+            // end the loop after this handler. The other call joins, and
+            // cancels and reports what is still queued.
+            lock.Unlock();
+            if (t_self_exit) *t_self_exit = true;
+            return;
+        }
+        // From another thread: return once that exit is finished
+        while (m_exitClaimed)
+            WaitCond(&m_cvExitDone, &m_mutex);
+        lock.Unlock();
+        return;
+    }
+    // May throw (bad_alloc): before the claim, so the Thread is unchanged
+    discardedHigh.emplace();
+    discardedNormal.emplace();
+    m_exitClaimed = true;
 
-    pthread_mutex_lock(&m_mutex);
+    // Stop SetPriority() from reaching this thread's OS id before the exit
+    // flag is set: once set, the thread may end at once, and the OS may reuse
+    // its id (Linux frees a tid as the thread exits). Waits for a SetPriority()
+    // in progress. Its lock is a leaf: nothing is locked while it is held.
+    dmq::os::detail::StopDesktopPriority(m_priority);
 
     // Set exit flag INSIDE lock before notifying.
     // This ensures that when a blocked producer wakes up, it sees m_exit == true immediately.
     m_exit.store(true);
 
-    // DISCARD: empty the queues so the exit message is the next one processed
+    // DISCARD: empty the queues, so the loop ends after the message it is running
     if (policy == ExitPolicy::DISCARD)
     {
-        discardedHigh.swap(m_highQueue);
-        discardedNormal.swap(m_normalQueue);
+        discardedHigh->swap(m_highQueue);
+        discardedNormal->swap(m_normalQueue);
     }
 
-    // Explicitly allow Exit message to bypass the MAX_QUEUE_SIZE limit.
-    // We do not wait on m_cvNotFull here to prevent deadlock during shutdown.
-    // Queued last, so DRAIN invokes every message already queued first.
-    m_normalQueue.push_back(threadMsg);
+    // No exit message: the loop ends on m_exit once the queues are empty
+    // (DRAIN runs what is queued first)
 
     // Wake up consumers
     pthread_cond_signal(&m_cvNotEmpty);
     // Wake up blocked producers (DispatchDelegate)
     pthread_cond_broadcast(&m_cvNotFull);
 
-    pthread_mutex_unlock(&m_mutex);
+    lock.Unlock();
 
-    size_t discarded = CancelAll(discardedHigh) + CancelAll(discardedNormal);
+    size_t discarded = CancelAll(*discardedHigh) + CancelAll(*discardedNormal);
 
     // A thread held at its start gate isn't waiting on its queue: wake it so it
     // sees the exit flag (set above) and leaves. Never touches the gate itself,
@@ -300,14 +369,18 @@ void PosixThread::ExitThread(ExitPolicy policy)
     // Prevent deadlock if ExitThread is called from within the thread itself
     if (!pthread_equal(pthread_self(), m_thread))
     {
-        pthread_join(m_thread, nullptr);
+        // Fails only on misuse (a thread already joined or detached), which
+        // the claim above rules out
+        const int joined = pthread_join(m_thread, nullptr);
+        DMQ_ASSERT_TRUE(joined == 0);
+        (void)joined;
         // At once, so no thread created from here on can reuse the id
         m_hasCurrentId.store(false);
     }
     else
     {
         // We are killing ourselves. Detach so the OS cleans up the thread naturally.
-        pthread_detach(m_thread);
+        (void)pthread_detach(m_thread);   // a joinable thread, detached once: can't fail
         m_hasCurrentId.store(false);
         // Signal Process() (running on this thread) to exit without touching
         // 'this' again — the owning object is about to be freed.
@@ -320,18 +393,26 @@ void PosixThread::ExitThread(ExitPolicy policy)
     // ExitThread() waits for it is still reported.
     DisarmWatchdog();
 
-    pthread_mutex_lock(&m_mutex);
+    LockMutex(&m_mutex);
     m_threadCreated = false;
     // Normally empty. After a self-exit the loop returns without draining,
     // so anything still queued is discarded here.
-    discardedHigh.swap(m_highQueue);
-    discardedNormal.swap(m_normalQueue);
+    discardedHigh->swap(m_highQueue);
+    discardedNormal->swap(m_normalQueue);
     // Final cleanup notification
     pthread_cond_broadcast(&m_cvNotFull);
+    // The exit is finished: a concurrent ExitThread() returns, and the next
+    // CreateThread() may start the thread again. From here on nothing touches
+    // a member: that caller (the destructor) may free this object, so the
+    // report uses a copy of the name.
+    dmq::ErrorName name;
+    name.Set(THREAD_NAME.c_str());
+    m_exitClaimed = false;
+    pthread_cond_broadcast(&m_cvExitDone);
     pthread_mutex_unlock(&m_mutex);
 
-    discarded += CancelAll(discardedHigh) + CancelAll(discardedNormal);
-    ReportDiscarded(discarded, THREAD_NAME.c_str());
+    discarded += CancelAll(*discardedHigh) + CancelAll(*discardedNormal);
+    ReportDiscarded(discarded, name.Get());
 }
 
 //----------------------------------------------------------------------------
@@ -339,12 +420,29 @@ void PosixThread::ExitThread(ExitPolicy policy)
 //----------------------------------------------------------------------------
 bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 {
+    // A delegate always posts a message: null is a library bug
+    DMQ_ASSERT_TRUE(msg != nullptr);
+
     if (m_exit.load() || !m_threadCreated) {
         ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
 
-    pthread_mutex_lock(&m_mutex);
+    // Allocated before the lock: a bad_alloc (fixed-block pool empty) must not
+    // leave m_mutex held. If using XALLOCATOR explicit operator new required.
+    // See xallocator.h.
+    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
+
+    MutexLock lock(&m_mutex);
+
+    // Re-checked under the lock, before the full-queue policy (an exiting
+    // thread isn't full): ExitThread() sets m_exit, and clears
+    // m_threadCreated, under m_mutex
+    if (m_exit.load() || !m_threadCreated) {
+        lock.Unlock();
+        ReportNotRunning(THREAD_NAME.c_str());
+        return false;
+    }
 
     // [BACK PRESSURE / DROP / FAULT / TIMEOUT LOGIC]
     if (MAX_QUEUE_SIZE > 0 && (m_highQueue.size() + m_normalQueue.size()) >= MAX_QUEUE_SIZE)
@@ -352,7 +450,7 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         if (FULL_POLICY == FullPolicy::DROP)
         {
             size_t depth = m_highQueue.size() + m_normalQueue.size();
-            pthread_mutex_unlock(&m_mutex);
+            lock.Unlock();
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_DROPPED), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
             if (m_droppedHandler)
                 m_droppedHandler(depth);
@@ -361,7 +459,7 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 
         if (FULL_POLICY == FullPolicy::FAULT)
         {
-            pthread_mutex_unlock(&m_mutex);
+            lock.Unlock();
             printf("[Thread] CRITICAL: Queue full on thread '%s'! TRIGGERING FAULT.\n", THREAD_NAME.c_str());
             DMQ_ASSERT_TRUE(false);
             return false;
@@ -389,7 +487,7 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
             if (!hasSpace)
             {
                 size_t depth = m_highQueue.size() + m_normalQueue.size();
-                pthread_mutex_unlock(&m_mutex);
+                lock.Unlock();
                 DMQ_LOG_WRN("Thread", "queue post timed out on \'%s\' (possible deadlock): message dropped", THREAD_NAME.c_str());
                 dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::QUEUE_TIMEOUT), static_cast<int>(depth), 0, 0, THREAD_NAME.c_str());
                 if (m_droppedHandler)
@@ -400,20 +498,19 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
         }
     }
 
-    // If using XALLOCATOR explicit operator new required. See xallocator.h.
-    auto threadMsg = xmake_shared<ThreadMsg>(ThreadMsg::DISPATCH_DELEGATE, msg);
-#if defined(DMQ_DATABUS_TOOLS)
-    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
-#endif
-
-    // If we woke up because of exit (or exit happened while waiting), abort
-    if (m_exit.load())
+    // Exit started, or the thread ended (and a CreateThread() may have failed),
+    // while a TIMEOUT wait had the lock released: abort
+    if (m_exit.load() || !m_threadCreated)
     {
-        pthread_mutex_unlock(&m_mutex);
+        lock.Unlock();
         ReportNotRunning(THREAD_NAME.c_str());
         return false;
     }
 
+#if defined(DMQ_DATABUS_TOOLS)
+    // Stamped once queued: a TIMEOUT wait isn't queue latency
+    threadMsg->SetEnqueueTime(dmq::HighResClock::now());
+#endif
     if (threadMsg->GetPriority() == dmq::Priority::URGENT)
         m_highQueue.push_back(threadMsg);
     else
@@ -427,7 +524,7 @@ bool PosixThread::DispatchDelegate(std::shared_ptr<dmq::DelegateMsg> msg)
 #endif
 
     pthread_cond_signal(&m_cvNotEmpty);
-    pthread_mutex_unlock(&m_mutex);
+    lock.Unlock();
 
     return true;
 }
@@ -448,7 +545,7 @@ void PosixThread::Process()
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // Wait for CreateThread() to finish storing m_thread
-    pthread_mutex_lock(&m_mutex);
+    LockMutex(&m_mutex);
     pthread_mutex_unlock(&m_mutex);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Declared
@@ -456,10 +553,12 @@ void PosixThread::Process()
     dmq::CurrentThreadScope currentScope(this);
 
     // Pin to the cores set by SetCoreAffinity(), before any user code runs here
-    DMQ_ASSERT_TRUE(dmq::os::detail::SetCurrentThreadCoreAffinity(m_coreMask));
+    const bool pinned = dmq::os::detail::SetCurrentThreadCoreAffinity(m_coreMask);
+    DMQ_ASSERT_TRUE(pinned);
+    (void)pinned;
 
     // Record the OS id for SetPriority(), and apply a band set before CreateThread()
-    dmq::os::detail::StartDesktopPriority(m_nativeThreadId, m_priorityBand, m_priorityBandSet);
+    dmq::os::detail::StartDesktopPriority(m_priority, THREAD_NAME.c_str());
 
     if (m_startHandler)
         m_startHandler();
@@ -470,7 +569,7 @@ void PosixThread::Process()
     const bool exitedInStart = selfExit;
 
     // Signal that the thread has started processing to notify CreateThread
-    pthread_mutex_lock(&m_startMutex);
+    LockMutex(&m_startMutex);
     m_started = true;
     pthread_cond_signal(&m_startCv);
     pthread_mutex_unlock(&m_startMutex);
@@ -501,7 +600,7 @@ void PosixThread::Process()
 
         std::shared_ptr<ThreadMsg> msg;
 
-        pthread_mutex_lock(&m_mutex);
+        LockMutex(&m_mutex);
 
         auto queueReady = [this]() { return !(m_highQueue.empty() && m_normalQueue.empty()) || m_exit.load(); };
 
@@ -524,7 +623,7 @@ void PosixThread::Process()
         else
         {
             while (!queueReady())
-                pthread_cond_wait(&m_cvNotEmpty, &m_mutex);
+                WaitCond(&m_cvNotEmpty, &m_mutex);
         }
 
         // Whatever runs next (a message, the idle handler) gets the full timeout
@@ -565,7 +664,7 @@ void PosixThread::Process()
                 // Update latency stats before invoking
                 const dmq::HighResClock::duration latency = dmq::HighResClock::now() - msg->GetEnqueueTime();
                 {
-                    pthread_mutex_lock(&m_mutex);
+                    LockMutex(&m_mutex);
                     m_latencyTotalWindow += latency;
                     m_latencyCountWindow++;
                     if (latency > m_latencyMaxWindow) m_latencyMaxWindow = latency;
@@ -618,8 +717,8 @@ void PosixThread::Process()
                 }
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
-                if (!selfExit) {
-                    pthread_mutex_lock(&m_mutex);
+                {
+                    LockMutex(&m_mutex);
                     m_invokeTotalWindow += invokeTime;
                     m_invokeCountWindow++;
                     if (invokeTime > m_invokeMaxWindow) m_invokeMaxWindow = invokeTime;
@@ -628,13 +727,6 @@ void PosixThread::Process()
                 }
 #endif
                 break;
-            }
-
-            case ThreadMsg::EXIT_THREAD:
-            {
-                t_self_exit = nullptr;
-                m_watchdog.Beat();   // the exit handler (exitGuard) gets the full timeout
-                return;
             }
 
             default:
@@ -718,7 +810,7 @@ dmq::RecursiveMutex& PosixThread::GetWatchdogLock()
 //----------------------------------------------------------------------------
 PosixThread::ThreadStats PosixThread::SnapshotStats()
 {
-    pthread_mutex_lock(&m_mutex);
+    MutexLock lock(&m_mutex);   // the stats copy strings: may throw
     ThreadStats stats;
     stats.cpu_name = CPU_NAME;
     stats.thread_name = THREAD_NAME;
@@ -759,7 +851,6 @@ PosixThread::ThreadStats PosixThread::SnapshotStats()
     m_invokeCountWindow = 0;
     m_invokeMaxWindow = dmq::HighResClock::duration::zero();
 
-    pthread_mutex_unlock(&m_mutex);
     return stats;
 }
 #endif
