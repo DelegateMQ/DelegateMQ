@@ -108,6 +108,8 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         } undo{ *this };
 
         int createError = 0;   // std::system_error code, when the thread wasn't created
+        bool created = false;  // read under m_mutex: once it is released, a start
+                               // handler that exits the thread resets m_thread
         {
             // Held until m_thread is fully constructed and named, and its id
             // stored. Process() takes this lock before running the start
@@ -129,13 +131,14 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 #else
             m_thread.emplace(&StdlibThread::Process, this);
 #endif
-            if (m_thread)
+            created = m_thread.has_value();
+            if (created)
             {
                 m_threadId.store(m_thread->get_id());
                 SetThreadName(m_thread->native_handle(), THREAD_NAME);
             }
         }
-        if (!m_thread)
+        if (!created)
         {
             // undo disarms the watchdog and releases the start gate. Logged
             // here, with m_mutex released.
