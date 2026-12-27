@@ -1471,9 +1471,7 @@ void DelegateThreadsTests()
     ExitPolicy_Drain_RunsQueuedMessages();
     ExitPolicy_Discard_SkipsQueuedMessages();
     ExitPolicy_Discard_ReleasesBlockedSender();
-#if !defined(DMQ_THREAD_QT)
-    ExitPortableTest::Run();   // Qt: issue #79
-#endif
+    ExitPortableTest::Run();
 #endif
 
 #if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_QT) || defined(DMQ_THREAD_POSIX)

@@ -3,15 +3,15 @@
 
 /// @file
 /// @brief Thread::ExitThread() called again while an exit is in progress, on
-/// the desktop thread ports (stdlib, Win32, POSIX), with portable APIs only.
-/// Run by DelegateThreadsPortableTests.cpp (os/win32, os/posix) and by the
-/// desktop unit tests (stdlib). A failed check faults through DMQ_ASSERT_TRUE.
+/// the desktop thread ports (stdlib, Win32, POSIX, Qt), with portable APIs
+/// only. Run by DelegateThreadsPortableTests.cpp (os/win32, os/posix, os/qt)
+/// and by the desktop unit tests. A failed check faults through DMQ_ASSERT_TRUE.
 ///
 /// - SelfExitDuringDrain: a handler run by another thread's ExitThread()
 ///   (ExitPolicy::DRAIN) calls ExitThread() on its own thread. It ends the
 ///   loop after that handler; the other call waits for the thread and
-///   discards what is still queued. Only one of the two may join the thread:
-///   both did, or one detached it while the other joined.
+///   discards what is still queued. Only one of the two may join (Qt: delete)
+///   the thread: both did, or one detached it while the other joined.
 /// - TwoExternalExits: two threads call ExitThread() at once; both return
 ///   only once the thread has ended.
 /// - GetThreadIdNotRunning: a default id before CreateThread() and after
