@@ -105,8 +105,11 @@ struct CoreDumpMsg : public MessageBase
         ms.write(os, static_cast<const char*>(task));
         for (auto& r : regs)      ms.write(os, r);
         for (auto& r : faultRegs) ms.write(os, r);
-        ms.write(os, callStackCount);
-        for (uint8_t i = 0; i < callStackCount && i < CALL_STACK_LEN; ++i)
+        // The count written is the count of addresses that follow
+        const uint8_t count = callStackCount < CALL_STACK_LEN
+            ? callStackCount : static_cast<uint8_t>(CALL_STACK_LEN);
+        ms.write(os, count);
+        for (uint8_t i = 0; i < count; ++i)
             ms.write(os, callStack[i]);
         return os;
     }

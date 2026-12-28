@@ -2,6 +2,7 @@
 #include "util/Constants.h"
 #include "system/System.h"
 #include "util/Stringifiers.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/screen_interactive.hpp>
@@ -128,6 +129,8 @@ void UI::SendCommand(PumpCommand command, uint16_t setpointRpm)
 
 void UI::OnStatus(const PumpStatusMsg& msg)
 {
+    if (!m_statusGuard.IsNewer(msg.seq))
+        return;     // an older status, retried after a newer one
     {
         LockGuard<Mutex> lock(m_mutex);
         const bool changed = !m_haveStatus || m_status.state != msg.state;
@@ -160,6 +163,8 @@ void UI::OnTelemetry(const TelemetryMsg& msg)
 void UI::OnAlarm(const AlarmMsg& msg)
 {
     const size_t idx = static_cast<size_t>(msg.code);
+    if (idx < m_alarmGuards.size() && !m_alarmGuards[idx].IsNewer(msg.seq))
+        return;     // an older raise or clear of this alarm, retried after a newer one
     {
         LockGuard<Mutex> lock(m_mutex);
         if (idx < m_alarmActive.size()) {
@@ -173,22 +178,44 @@ void UI::OnAlarm(const AlarmMsg& msg)
     Refresh();
 }
 
-void UI::OnControllerHeartbeat(const HeartbeatMsg&)
+void UI::OnControllerHeartbeat(const HeartbeatMsg& msg)
 {
     bool cameOnline = false;
+    bool restarted = false;
     {
         LockGuard<Mutex> lock(m_mutex);
+        // Its counter starts over at 1: the controller restarted, maybe
+        // faster than HEARTBEAT_TIMEOUT, so the link never looked down
+        restarted = m_heartbeatsSeen > 0 && msg.counter < m_lastHeartbeat;
+        m_lastHeartbeat = msg.counter;
         m_heartbeatsSeen++;
         if (!m_online) {
             m_online = true;
             cameOnline = true;
         }
     }
-    if (cameOnline) {
+    if (cameOnline)
         AddEvent("Controller link UP");
-        SendCommand(PumpCommand::QUERY);    // resync state + active alarms
-        Refresh();
+    if (cameOnline || restarted)
+        Resync(restarted ? "Controller restarted" : nullptr);
+}
+
+void UI::Resync(const char* why)
+{
+    if (why)
+        AddEvent(why);
+    // Start over: the alarms shown may be from before a restart (cleared by
+    // it, never by a message), and its sequence numbers start again from 1.
+    // The QUERY brings back the state and the alarms still active.
+    m_statusGuard.Reset();
+    for (auto& guard : m_alarmGuards)
+        guard.Reset();
+    {
+        LockGuard<Mutex> lock(m_mutex);
+        m_alarmActive.fill(false);
     }
+    SendCommand(PumpCommand::QUERY);
+    Refresh();
 }
 
 void UI::OnControllerLost()
@@ -248,6 +275,22 @@ void UI::Refresh()
 {
     if (auto* screen = ScreenInteractive::Active())
         screen->PostEvent(Event::Custom);
+}
+
+void UI::LogSink(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    UI& ui = GetInstance();
+    if (!ui.m_screenActive.load()) {
+        dmq::log::StdioSink(level, tag, msg);
+        return;
+    }
+    // The link and the library log their failures; the Events pane already
+    // has System's line for most, so only warnings and errors go there
+    if (level > dmq::LogLevel::WRN)
+        return;
+    ui.AddEvent(std::string(level == dmq::LogLevel::ERR ? "ERROR  " : "WARN   ") +
+                (tag ? tag : "") + ": " + (msg ? msg : ""));
+    ui.Refresh();
 }
 
 // ---------------------------------------------------------------------------
@@ -448,18 +491,22 @@ void UI::Run(const std::string& linkDescription)
         return false;
     });
 
+    m_screenActive = true;
     screen.Loop(app);
+    m_screenActive = false;
 }
 
 void UI::Shutdown()
 {
-    m_controllerWatch.reset();
+    // The sources first, then the thread they post to; the deadline watch
+    // only after the thread that runs its callbacks has exited
     m_statusConn.Disconnect();
     m_telemetryConn.Disconnect();
     m_alarmConn.Disconnect();
     m_monitorConn.Disconnect();
     m_systemEventConn.Disconnect();
     m_thread.ExitThread();
+    m_controllerWatch.reset();
 }
 
 } // namespace gui

@@ -111,6 +111,14 @@ static void MainTask(void*)
     // DataBus + link errors -> LINK_DEGRADED alarm / status resync.
     static pump::LinkErrorReporter errorReporter(link, pumpController);
 
+    // The pump before the link: Start() returns once it subscribes, so no
+    // command from an already-running GUI arrives with no subscriber
+    pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
+    if (!pumpController.Start(WATCHDOG_TIMEOUT)) {
+        DMQ_LOG_ERR("Controller", "could not start the pump controller");
+        DMQ_ASSERT();
+    }
+
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
@@ -122,9 +130,6 @@ static void MainTask(void*)
         DMQ_LOG_ERR("Controller", "could not add GUI peer on UDP %u", GUI_UDP_PORT);
         DMQ_ASSERT();
     }
-
-    pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
-    pumpController.Start(WATCHDOG_TIMEOUT);
 
     printf("Pumptron controller (FreeRTOS simulator) listening on UDP %u, GUI at %u\n",
            CONTROLLER_UDP_PORT, GUI_UDP_PORT);
@@ -174,9 +179,15 @@ int main()
     TimerHandle_t sysTimer = xTimerCreate("SysTimer",
         pdMS_TO_TICKS(std::chrono::duration_cast<std::chrono::milliseconds>(TIMER_TICK_PERIOD).count()),
         pdTRUE, nullptr, [](TimerHandle_t) { dmq::util::Timer::ProcessTimers(); });
-    xTimerStart(sysTimer, 0);
+    if (!sysTimer || xTimerStart(sysTimer, 0) != pdPASS) {
+        printf("FreeRTOS: could not start the system timer\n");
+        DMQ_ASSERT();
+    }
 
-    xTaskCreate(MainTask, "Main", 4096, nullptr, configMAX_PRIORITIES - 1, nullptr);
+    if (xTaskCreate(MainTask, "Main", 4096, nullptr, configMAX_PRIORITIES - 1, nullptr) != pdPASS) {
+        printf("FreeRTOS: could not create the main task\n");
+        DMQ_ASSERT();
+    }
 
     vTaskStartScheduler();
     for (;;);

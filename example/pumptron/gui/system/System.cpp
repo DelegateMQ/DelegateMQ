@@ -34,8 +34,11 @@ bool System::Initialize(const Options& options, std::string& error)
     // Timer::ProcessTimers() drives every dmq::util::Timer in the process
     // (heartbeat, deadline watches, link receive/retry polling).
     m_timerRunning = true;
-    m_timerThread.CreateThread();
-    (void)MakeDelegate(this, &System::TimerLoop, m_timerThread).AsyncInvoke();
+    if (!m_timerThread.CreateThread()) {
+        error = "failed to create timer thread";
+        return false;
+    }
+    MakeDelegate(this, &System::TimerLoop, m_timerThread).AsyncInvoke();
 
     if (options.link == LinkType::SERIAL) {
 #if defined(PUMPTRON_HAVE_SERIAL)
@@ -117,6 +120,17 @@ void System::Shutdown()
 #endif
     if (m_udp) m_udp->Stop();
 
+    // Then every other source, before the threads they post to exit
+    m_sendStatusConn.Disconnect();
+    m_deliveryFailedConn.Disconnect();
+    m_sendDroppedConn.Disconnect();
+    m_capExceededConn.Disconnect();
+    m_pendingExceededConn.Disconnect();
+    m_dupDroppedConn.Disconnect();
+    m_busErrorConn.Disconnect();
+    m_unhandledConn.Disconnect();
+    m_coreDumpConn.Disconnect();
+
     m_thread.ExitThread();
     m_timerRunning = false;
     m_timerThread.ExitThread();
@@ -141,26 +155,18 @@ void System::OnDmqError(const dmq::ErrorEvent& e)
         e.aux != 1 && (e.aux % 100) != 0)
         return;
 
+    // A reporter (dmq-spy, dmq-monitor) that can't send: aux is its drop
+    // count. The first and every 100th: with --spy the line goes to dmq-spy
+    // through the same reporter (SpyLogSink).
+    if (e.source == dmq::ErrorSource::REPORTER && e.aux != 1 && (e.aux % 100) != 0)
+        return;
+
+    // In the UI, the log handler (UI::LogSink) puts this line in the Events
+    // pane; in the self-test it goes to stdout
     DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",
                 dmq::ErrorSourceName(e.source), e.code, e.aux,
                 static_cast<unsigned>(e.id), static_cast<unsigned>(e.seq),
                 e.name ? e.name : "");
-
-    // Surface transport, remote, service, thread, and reporter errors in the
-    // Events pane (DATABUS and RELIABILITY already have dedicated handlers).
-    if (e.source == dmq::ErrorSource::TRANSPORT ||
-        e.source == dmq::ErrorSource::REMOTE ||
-        e.source == dmq::ErrorSource::SERVICE ||
-        e.source == dmq::ErrorSource::THREAD ||
-        e.source == dmq::ErrorSource::REPORTER) {
-        std::string msg = std::string("ERROR  ") + dmq::ErrorSourceName(e.source) +
-                          " code=" + std::to_string(e.code);
-        if (e.aux != 0)
-            msg += " aux=" + std::to_string(e.aux);
-        if (e.name && *e.name)
-            msg += std::string(" (") + e.name + ")";
-        GetInstance().Emit(msg);
-    }
 }
 
 void System::OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId)

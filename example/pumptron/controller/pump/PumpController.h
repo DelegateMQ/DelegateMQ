@@ -22,6 +22,13 @@ namespace pump {
 /// heartbeat publish and the GUI-link deadline -- is dispatched onto that
 /// thread by DelegateMQ, so the state machine needs no locks.
 ///
+/// The thread's queue faults when full (dmq::os::FullPolicy::FAULT): a pump
+/// that can't keep up with its own control loop is a fault, not something to
+/// shed silently. Commands from the network (the GUI, or MQTT through it)
+/// arrive at the rate an operator sends them, and the link's own queue and
+/// ACKs pace them, so they don't fill it in normal use; the thread watchdog
+/// and the board's hardware watchdog turn a fault into a reset.
+///
 /// The controller talks to the outside world only through the DataBus:
 /// - Subscribes: topics::CMD, topics::HB_GUI (deadline-watched)
 /// - Publishes:  topics::STATUS, topics::TELEMETRY, topics::ALARM,
@@ -51,9 +58,14 @@ public:
     /// controller's thread. Call once, after ConfigureControllerLink().
     void Serve(dmq::databus::ServiceLink& services);
 
-    /// Create the thread, subscribe to the DataBus and start the control loop.
+    /// Create the thread, then initialize the board, subscribe to the DataBus
+    /// and start the control loop on it. Returns once that is done, so a link
+    /// started after Start() never delivers a command with no subscriber.
+    /// @return false if the thread could not be created or Init() didn't run.
     bool Start(std::optional<dmq::Duration> watchdog = std::nullopt);
 
+    /// Stop the timers and the subscriptions, then the thread. Start() may
+    /// be called again afterwards.
     void Stop();
 
     /// @brief Report a link or DataBus error (delivery failure, dropped frame,

@@ -38,7 +38,11 @@ idf_component_register(
 # sockets instead of the STM32 UART. DMQ_DATABUS_TOOLS: per-thread statistics
 # (queue depth, dispatch latency) for ThreadMonitor -> dmq-thread
 # (CONFIG_APP_MONITOR); it times every dispatch, a small cost on each thread. DMQ_FREERTOS_STACK_WORDS: on ESP-IDF a
-# stack is sized in bytes (StackType_t is one byte).
+# stack is sized in bytes (StackType_t is one byte). DMQ_FREERTOS_THREAD_PRIORITY:
+# the priority of a thread nobody sets one for (ThreadMonitor's; the link's
+# until main.cpp raises it), PRIORITY_SYSTEM in Constants.h. The library's
+# default, configMAX_PRIORITIES - 2, is 23 on ESP-IDF: above app_main, which
+# drives the timers and the task watchdog, and above lwIP's tcpip task (18).
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     DMQ_THREAD_FREERTOS
     DMQ_SERIALIZE_SERIALIZE
@@ -48,5 +52,6 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     DMQ_ALLOCATOR
     DMQ_USER_CONFIG="DelegateMQConfig.h"
     DMQ_FREERTOS_STACK_WORDS=8192
+    DMQ_FREERTOS_THREAD_PRIORITY=3
 )
 target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>)

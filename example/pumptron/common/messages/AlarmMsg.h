@@ -20,6 +20,8 @@ enum class AlarmCode : uint8_t {
     ESTOP_LOCAL,        ///< Fault: user button pressed on the controller board
     GUI_LINK_LOST,      ///< Warning: GUI heartbeat lost; pump safe-stopped
     LINK_DEGRADED,      ///< Warning: link/DataBus errors (delivery failures, drops, backlog)
+    CONTROLLER_LINK_DEGRADED,   ///< Warning, from a gateway (NUCLEO-H755 M7): its link to
+                                ///< the controller is down or failing deliveries
     COUNT               ///< Number of codes -- not an alarm; keep last
 };
 
@@ -69,6 +71,7 @@ inline const char* ToString(AlarmCode c) {
         case AlarmCode::ESTOP_LOCAL:    return "E-STOP (BOARD BUTTON)";
         case AlarmCode::GUI_LINK_LOST:  return "GUI LINK LOST - SAFE STOP";
         case AlarmCode::LINK_DEGRADED:  return "LINK DEGRADED";
+        case AlarmCode::CONTROLLER_LINK_DEGRADED: return "GATEWAY-CONTROLLER LINK DEGRADED";
         case AlarmCode::COUNT:          break;
     }
     return "UNKNOWN";
