@@ -87,8 +87,9 @@ bool WaitFor(Pred pred, std::chrono::milliseconds timeout,
 // Send side for the RemoteInvokeWait tests. Never ACKs unless told to: with
 // `ackOnSend` = N, the Nth Send() (counting retries) is ACKed by removing it
 // from `monitor`, as a real transport does when the peer's ACK arrives. With
-// `addOnSend`, Send() registers the message itself, as a raw transport with a
-// TransportMonitor does when no RetryMonitor is in the stack.
+// `addOnSend`, Send() registers the message itself, so a fire-and-forget send
+// leaves a pending entry that times out. Not for RemoteInvokeWait() without a
+// RetryMonitor: the dispatcher registers that send itself.
 class AckTestTransport : public ITransport {
 public:
     std::atomic<int> sendCount{ 0 };
@@ -158,7 +159,12 @@ static void RemoteDispatcher_AttachStartStop_Lifecycle()
     RemoteDispatcher dispatcher;
 
     dispatcher.Attach(transport, transport);
-    DMQ_ASSERT_TRUE(&dispatcher.GetSendTransport() == &transport);
+    // GetSendTransport() is a wrapper that forwards each send to `transport`
+    {
+        dmq::ByteWriter os;
+        DMQ_ASSERT_TRUE(dispatcher.GetSendTransport().Send(os, DmqHeader(9, 1)) == 0);
+        DMQ_ASSERT_TRUE(transport.sendCount.load() == 1 && transport.lastSendId == 9);
+    }
 
     dispatcher.Start();
     // Let RecvThread poll at least once and the 100ms timeout timer fire at
@@ -331,7 +337,6 @@ static void RemoteDispatcher_InvokeWait_NoRetryMonitor_FirstTimeoutFinal()
     AckTestTransport transport;
     RemoteDispatcher dispatcher(std::chrono::milliseconds(50));
     transport.monitor = &dispatcher.GetTransportMonitor();
-    transport.addOnSend = true;
     dispatcher.Attach(transport, transport);
     dispatcher.Start();
 
@@ -344,6 +349,58 @@ static void RemoteDispatcher_InvokeWait_NoRetryMonitor_FirstTimeoutFinal()
 
     dispatcher.Stop();
     std::cout << "RemoteDispatcher_InvokeWait_NoRetryMonitor_FirstTimeoutFinal() complete!" << std::endl;
+}
+
+// No RetryMonitor and a transport that doesn't register its sends (none does):
+// the peer's ACK completes RemoteInvokeWait(), because the dispatcher's send
+// transport registers the send itself. It used to time out every time (#86).
+static void RemoteDispatcher_InvokeWait_NoRetryMonitor_AckReturnsTrue()
+{
+    AckTestTransport transport;
+    RemoteDispatcher dispatcher(std::chrono::milliseconds(2000));
+    transport.monitor = &dispatcher.GetTransportMonitor();
+    transport.ackOnSend = 1;   // ACKed inside Send(): before the send returns
+    dispatcher.Attach(transport, transport);
+    dispatcher.Start();
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(dispatcher.GetSendTransport(), ser, 71);
+    const auto start = std::chrono::steady_clock::now();
+    DMQ_ASSERT_TRUE(dispatcher.RemoteInvokeWait(channel, 5) == true);
+    DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1000));
+
+    // The next one is ACKed too: nothing was left pending
+    transport.ackOnSend = 2;
+    DMQ_ASSERT_TRUE(dispatcher.RemoteInvokeWait(channel, 6) == true);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_InvokeWait_NoRetryMonitor_AckReturnsTrue() complete!" << std::endl;
+}
+
+// Only RemoteInvokeWait() sends are registered: a fire-and-forget send through
+// GetSendTransport(), never ACKed, reports no TIMEOUT.
+static void RemoteDispatcher_NoRetryMonitor_FireAndForgetNotTracked()
+{
+    AckTestTransport transport;
+    RemoteDispatcher dispatcher(std::chrono::milliseconds(50));
+    transport.monitor = &dispatcher.GetTransportMonitor();
+    dispatcher.Attach(transport, transport);
+    std::atomic<int> timeouts{ 0 };
+    auto conn = dispatcher.OnStatus.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId, uint16_t, TransportMonitor::Status status) {
+            if (status == TransportMonitor::Status::TIMEOUT) timeouts++; }));
+    dispatcher.Start();
+
+    Serializer<void(int)> ser;
+    RemoteChannel<void(int)> channel(dispatcher.GetSendTransport(), ser, 72);
+    channel(1);   // from this thread
+    dmq::MakeDelegate([&channel]() { channel(2); }, dispatcher.GetThread(), dmq::WAIT_INFINITE)();   // and from the network thread
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    DMQ_ASSERT_TRUE(transport.sendCount.load() == 2);
+    DMQ_ASSERT_TRUE(timeouts.load() == 0);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_NoRetryMonitor_FireAndForgetNotTracked() complete!" << std::endl;
 }
 
 // RemoteInvokeWaitFor(): the caller's limit ends the wait early, well before
@@ -487,7 +544,6 @@ static void RemoteDispatcher_InvokeWait_EarlierErrorDoesNotFailNextCall()
     AckTestTransport transport;
     RemoteDispatcher dispatcher(std::chrono::milliseconds(200));
     transport.monitor = &dispatcher.GetTransportMonitor();
-    transport.addOnSend = true;
     transport.failOnSend = 1;    // the fire-and-forget send fails
     transport.ackOnSend = 2;     // the RemoteInvokeWait() send is ACKed
     dispatcher.Attach(transport, transport);
@@ -538,7 +594,6 @@ static void RemoteDispatcher_InvokeWait_LvalueAndConstRefArgs()
     AckTestTransport transport;
     RemoteDispatcher dispatcher(std::chrono::milliseconds(200));
     transport.monitor = &dispatcher.GetTransportMonitor();
-    transport.addOnSend = true;
     transport.ackOnSend = 1;
     dispatcher.Attach(transport, transport);
     dispatcher.Start();
@@ -741,6 +796,8 @@ void RemoteDispatcherTests()
     RemoteDispatcher_InvokeWait_AckedOnRetry_ReturnsTrue();
     RemoteDispatcher_InvokeWait_RetriesExhausted_ReturnsFalse();
     RemoteDispatcher_InvokeWait_NoRetryMonitor_FirstTimeoutFinal();
+    RemoteDispatcher_InvokeWait_NoRetryMonitor_AckReturnsTrue();
+    RemoteDispatcher_NoRetryMonitor_FireAndForgetNotTracked();
     RemoteDispatcher_InvokeWaitFor_CallerLimit();
     RemoteDispatcher_InvokeWait_EarlierErrorDoesNotFailNextCall();
     RemoteDispatcher_InvokeWait_FailedSendReturnsFalseAtOnce();

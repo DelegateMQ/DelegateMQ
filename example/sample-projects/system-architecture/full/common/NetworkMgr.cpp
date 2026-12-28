@@ -6,10 +6,6 @@ using namespace dmq::util;
 using namespace std;
 
 NetworkMgr::NetworkMgr()
-    // ZeroMQ delivers reliably, so no retries: the RetryMonitor only registers
-    // each send with the TransportMonitor, which the peer's ACK then clears
-    : m_retryMonitor(m_sendTransport, m_dispatcher.GetTransportMonitor(), 0)
-    , m_reliableTransport(m_sendTransport, m_retryMonitor)
 {
     m_dispatcher.SetCloseHandler(MakeDelegate(this, &NetworkMgr::CloseTransports));
 
@@ -22,14 +18,12 @@ NetworkMgr::NetworkMgr()
 
 int NetworkMgr::Create()
 {
-    // Hand our transports to m_dispatcher. ZeroMQ delivers reliably, but the
-    // blocking Send*Wait() calls (RemoteInvokeWait()) need each send registered
-    // with the TransportMonitor so the peer's ACK completes them: only
-    // RetryMonitor does that, so the send side is the ReliableTransport
-    // wrapper, and AttachRetryMonitor() routes a missing ACK to
-    // OnDeliveryFailed() (see class doc comment).
-    m_dispatcher.Attach(m_reliableTransport, m_recvTransport);
-    m_dispatcher.AttachRetryMonitor(m_retryMonitor);
+    // Hand our transports to m_dispatcher. ZeroMQ handles its own
+    // reliability, so send/recv are attached directly (no ReliableTransport
+    // wrapping, no AttachRetryMonitor() call -- see class doc comment). The
+    // blocking Send*Wait() calls still see the ACK: the dispatcher registers
+    // those sends itself, so the channels below are built on GetSendTransport().
+    m_dispatcher.Attach(m_sendTransport, m_recvTransport);
 
     // Initialize one RemoteChannel per message signature.
     // Each channel owns its Dispatcher, stream, and serializer — and now also

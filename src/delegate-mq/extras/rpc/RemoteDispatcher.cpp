@@ -63,7 +63,37 @@ dmq::Duration RemoteDispatcher::GetInvokeWaitLimit() const
 dmq::transport::ITransport& RemoteDispatcher::GetSendTransport()
 {
     DMQ_ASSERT_TRUE(m_txTransport != nullptr); // Attach() must be called first
-    return *m_txTransport;
+    return m_sendTracker;
+}
+
+int RemoteDispatcher::SendTracker::Send(const dmq::ByteWriter& os, const DmqHeader& header)
+{
+    ITransport* const tx = m_owner.m_txTransport;
+    DMQ_ASSERT_TRUE(tx != nullptr); // Attach() must be called first
+
+    // Only a RemoteInvokeWait() send, on the network thread. The thread check
+    // comes first: m_trackNextSend is only ever touched on that thread.
+    if (!m_owner.m_thread.IsCurrentThread() || !m_owner.m_trackNextSend)
+        return tx->Send(os, header);
+    m_owner.m_trackNextSend = false;
+
+    // Register before sending, so the ACK can't arrive first. A failed Add()
+    // (pending map full, sequence collision) is reported by the monitor; the
+    // send fails with it, and RemoteInvokeWait() returns false at once.
+    if (!m_owner.m_transportMonitor.Add(header.GetSeqNum(), header.GetId()))
+        return -1;
+    const int err = tx->Send(os, header);
+    if (err != 0)
+        // Nothing went out: free the entry without a false SUCCESS or TIMEOUT
+        (void)m_owner.m_transportMonitor.Cancel(header.GetSeqNum(), header.GetId());
+    return err;
+}
+
+int RemoteDispatcher::SendTracker::Receive(dmq::ByteReader& is, DmqHeader& header)
+{
+    ITransport* const tx = m_owner.m_txTransport;
+    DMQ_ASSERT_TRUE(tx != nullptr); // Attach() must be called first
+    return tx->Receive(is, header);
 }
 
 void RemoteDispatcher::Start()

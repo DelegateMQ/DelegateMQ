@@ -12,8 +12,6 @@
 #include "DataMsg.h"
 #include "CommandMsg.h"
 #include "ActuatorMsg.h"
-#include "delegate-mq/extras/util/ReliableTransport.h"
-#include "delegate-mq/extras/util/RetryMonitor.h"
 #include "delegate-mq/port/transport/zeromq/ZeroMqTransport.h"
 #include <optional>
 
@@ -29,12 +27,9 @@
 ///
 /// NetworkMgr owns the ZeroMQ transport itself and hands it to m_dispatcher via
 /// Attach() -- RemoteDispatcher only ever sees dmq::transport::ITransport, it
-/// neither constructs nor knows the concrete transport type. ZeroMQ delivers
-/// reliably, but a blocking Send*Wait() completes only when the peer's ACK
-/// clears the send in the TransportMonitor, and only RetryMonitor registers
-/// sends there. So the send transport is wrapped in ReliableTransport with a
-/// RetryMonitor that never retries (0 retries), attached with
-/// AttachRetryMonitor(): a send not ACKed in time reaches OnDeliveryFailed().
+/// neither constructs nor knows the concrete transport type. ZeroMQ provides
+/// its own reliability, so send/recv are attached directly (no ReliableTransport
+/// wrapping, no AttachRetryMonitor() call).
 ///
 /// The underlying ZeroMQ transport layer managed by RemoteDispatcher is accessed only by a
 /// single internal thread. Therefore, when invoking a remote delegate, the call is
@@ -108,9 +103,10 @@ private:
 
     // Forward m_dispatcher's OnError/OnStatus/OnDeliveryFailed Signals (and,
     // for ForwardError, each channel's SetErrorHandler() too) to our own
-    // OnNetworkError/OnSendStatus/OnDeliveryFailure. OnDeliveryFailed fires
-    // when a send isn't ACKed in time (the RetryMonitor has no retries left,
-    // see class doc comment).
+    // OnNetworkError/OnSendStatus/OnDeliveryFailure. OnDeliveryFailed never
+    // actually fires for ZeroMQ (no AttachRetryMonitor() call -- ZeroMQ has
+    // no RetryMonitor, see class doc comment), but connecting it anyway costs
+    // nothing and keeps this class's wiring uniform with the other samples.
     void ForwardError(dmq::DelegateRemoteId id, dmq::DelegateError error, dmq::DelegateErrorAux aux) { OnNetworkError(id, error, aux); }
     void ForwardStatus(dmq::DelegateRemoteId id, uint16_t seq, dmq::util::TransportMonitor::Status status) { OnSendStatus(id, seq, status); }
     void ForwardDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seqNum) { OnDeliveryFailure(id, seqNum); }
@@ -135,10 +131,6 @@ private:
     // the ITransport& passed to Attach().
     dmq::transport::ZeroMqTransport m_sendTransport;
     dmq::transport::ZeroMqTransport m_recvTransport;
-    // Registers each send with the TransportMonitor (no retries: ZeroMQ is
-    // reliable), so Send*Wait() sees the ACK
-    dmq::util::RetryMonitor m_retryMonitor;
-    dmq::util::ReliableTransport m_reliableTransport;
 
     // Connections for the ForwardError/Status/DeliveryFailed forwarding
     // wired in the constructor -- see those methods' comment above.
