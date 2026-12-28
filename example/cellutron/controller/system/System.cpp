@@ -192,16 +192,18 @@ void System::SetupNetwork() {
         DMQ_LOG_ERR("Controller", "failed to add Safety peer");
 
     // Outgoing Topics — critical messages use RELIABLE (ACK + retry); telemetry uses UNRELIABLE
+    // Status topics only the GUI displays go to the GUI alone: Safety doesn't
+    // Receive() them, and would report each frame as ERR_NO_DISPATCHER.
     using Rel = dmq::databus::Reliability;
-    m_network.Send<RunStatusMsg>     (topics::STATUS_RUN,           RID_RUN_STATUS,       serRun,      Rel::RELIABLE);
+    m_network.Send<RunStatusMsg>     (topics::STATUS_RUN,           RID_RUN_STATUS,       serRun,      Rel::RELIABLE,   {"GUI"});
     m_network.Send<FaultMsg>         (topics::FAULT,                RID_FAULT_EVENT,      serFault,    Rel::RELIABLE);
     m_network.Send<HeartbeatMsg>     (topics::CONTROLLER_HEARTBEAT, RID_CONTROLLER_HB,    serHeartbeat);
     m_network.Send<CentrifugeSpeedMsg>(topics::CMD_CENTRIFUGE_SPEED, RID_CENTRIFUGE_SPEED, serSpeed);
-    m_network.Send<ActuatorStatusMsg>(topics::STATUS_ACTUATOR,      RID_ACTUATOR_STATUS,  serActuator);
+    m_network.Send<ActuatorStatusMsg>(topics::STATUS_ACTUATOR,      RID_ACTUATOR_STATUS,  serActuator, Rel::UNRELIABLE, {"GUI"});
     // Sensor events (Sensors' pressure and air checks) go to the GUI's logs.
     // The raw 50 ms readings (hw/sensor/{air,pressure}_{inlet,outlet}) stay
     // local: dmq-spy and PlotJuggler see them through this node's SpyReporter.
-    m_network.Send<SensorStatusMsg>  (topics::STATUS_SENSOR,        RID_SENSOR_STATUS,    serSensor);
+    m_network.Send<SensorStatusMsg>  (topics::STATUS_SENSOR,        RID_SENSOR_STATUS,    serSensor,   Rel::UNRELIABLE, {"GUI"});
     m_network.Send<CentrifugeSpeedMsg>(topics::RPM,                 RID_CENTRIFUGE_STATUS, serSpeed);
 }
 

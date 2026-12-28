@@ -62,6 +62,8 @@
 #include "delegate-mq/delegate/DelegateAsyncWait.h"   // dmq::WAIT_INFINITE
 #include <array>
 #include <atomic>
+#include <bitset>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -443,9 +445,27 @@ public:
             }
         }
 
+        // Names a Send() lists that are no peer yet (a typo would send
+        // nothing, silently); collected under m_mutex, logged below
+        std::array<TargetName, MaxPeers> unmatched{};
+        size_t unmatchedCount = 0;
+        if (failure == StartFailure::NONE) {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            for (size_t t = 0; t < m_targetCount; ++t) {
+                bool found = false;
+                for (const auto& node : m_peers)
+                    found = found || (node.active && std::strcmp(node.name, m_targetNames[t].name) == 0);
+                if (!found)
+                    unmatched[unmatchedCount++] = m_targetNames[t];
+            }
+        }
+
         // Logged with m_mutex released
         for (size_t i = 0; i < noRouteCount; ++i)
             LogNoServiceRoute(noRoute[i].name);
+        for (size_t i = 0; i < unmatchedCount; ++i)
+            DMQ_LOG_WRN("NetworkNode", "[%s] Send() lists peer \"%s\", which isn't added (yet): nothing goes to it until AddPeer(\"%s\")",
+                        nodeName, unmatched[i].name, unmatched[i].name);
         if (failure == StartFailure::PORT)
             DMQ_LOG_ERR("NetworkNode", "[%s] failed to open receive port %u", nodeName, static_cast<unsigned>(listenPort));
         else if (failure == StartFailure::RECV_TIMEOUT)
@@ -950,13 +970,8 @@ public:
                     DataBus::AddParticipant(node.unreliableParticipant);
 
                     // Apply outgoing topics registered before this peer was added.
-                    for (size_t i = 0; i < m_outCount; ++i) {
-                        const OutgoingTopic& out = m_outTopics[i];
-                        if (out.reliability == Reliability::RELIABLE)
-                            node.reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
-                        else
-                            node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
-                    }
+                    for (size_t i = 0; i < m_outCount; ++i)
+                        ApplyOutgoingLocked(node, m_outTopics[i]);
 
                     node.up = false;
                     node.heard = false;
@@ -1148,21 +1163,43 @@ public:
               dmq::ISerializer<void(T)>& serializer,
               Reliability rel = Reliability::UNRELIABLE)
     {
-        // Here, not later at AddPeer()/Start(): a reserved ID faults at the bad call
-        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(remoteId));
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        DMQ_ASSERT_TRUE(m_outCount < MaxTopics);
-        DataBus::RegisterSerializer<T>(topic, serializer);
-        m_outTopics[m_outCount++] = {topic, remoteId, rel};
+        SendImpl<T>(topic, remoteId, serializer, rel, nullptr);
+    }
 
-        // Apply to peers already added.
-        for (auto& node : m_peers) {
-            if (!node.active) continue;
-            if (rel == Reliability::RELIABLE)
-                node.reliableParticipant->AddRemoteTopic(topic, remoteId);
-            else
-                node.unreliableParticipant->AddRemoteTopic(topic, remoteId);
-        }
+    /// @brief Register a topic this node publishes to the named peers only.
+    ///
+    /// As Send() above, but the topic is mapped onto a peer only if its
+    /// AddPeer() name is in `peers`: one already added, or one added later
+    /// (also after a RemovePeer() under the same name). Other peers never
+    /// receive it, so a peer that doesn't Receive() the topic isn't sent
+    /// frames it would report as ERR_NO_DISPATCHER. A topic received with
+    /// Delivery::RELAY is forwarded to these peers only, too.
+    ///
+    /// @code
+    /// m_network.Send<StatusMsg>(topics::STATUS, RID_STATUS, serStatus,
+    ///                           Reliability::UNRELIABLE, {"GUI"});
+    /// @endcode
+    ///
+    /// @param topic      DataBus topic string.
+    /// @param remoteId   Wire ID embedded in the serialized frame.
+    /// @param serializer Serializer instance for type T.
+    /// @param rel        Reliability tier.
+    /// @param peers      Peer names, as passed to AddPeer(). Faults if empty,
+    ///                   if a name is null, empty or longer than 47 chars, or
+    ///                   if the node's distinct target names would exceed
+    ///                   MaxPeers.
+    /// @note A name that matches no peer sends nothing and is not an error
+    ///       here: the peer may be added later. Start() logs a warning for
+    ///       each listed name that isn't a peer by then, so a typo shows.
+    template <typename T>
+    void Send(const dmq::xstring& topic,
+              dmq::DelegateRemoteId remoteId,
+              dmq::ISerializer<void(T)>& serializer,
+              Reliability rel,
+              std::initializer_list<const char*> peers)
+    {
+        DMQ_ASSERT_TRUE(peers.size() > 0);
+        SendImpl<T>(topic, remoteId, serializer, rel, &peers);
     }
 
     /// @brief Register a topic this node receives from the network.
@@ -1640,7 +1677,78 @@ private:
         dmq::xstring          topic;
         dmq::DelegateRemoteId remoteId    = 0;
         Reliability           reliability = Reliability::UNRELIABLE;
+        bool                  allPeers    = true;   ///< Send() without a peer list
+        std::bitset<MaxPeers> peers;                ///< Else: indexes into m_targetNames
     };
+
+    /// A peer name some Send() lists (RemoteNode::name's size)
+    struct TargetName {
+        char name[48] = {};
+    };
+
+    template <typename T>
+    void SendImpl(const dmq::xstring& topic,
+                  dmq::DelegateRemoteId remoteId,
+                  dmq::ISerializer<void(T)>& serializer,
+                  Reliability rel,
+                  const std::initializer_list<const char*>* peers)
+    {
+        // Here, not later at AddPeer()/Start(): a reserved ID faults at the bad call
+        DMQ_ASSERT_TRUE(!Participant::IsReservedRemoteId(remoteId));
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        DMQ_ASSERT_TRUE(m_outCount < MaxTopics);
+
+        OutgoingTopic out;
+        out.topic = topic;
+        out.remoteId = remoteId;
+        out.reliability = rel;
+        if (peers) {
+            out.allPeers = false;
+            for (const char* name : *peers)
+                out.peers.set(TargetIndexLocked(name));
+        }
+
+        DataBus::RegisterSerializer<T>(topic, serializer);
+        m_outTopics[m_outCount++] = out;
+
+        // Apply to peers already added.
+        for (auto& node : m_peers) {
+            if (node.active)
+                ApplyOutgoingLocked(node, m_outTopics[m_outCount - 1]);
+        }
+    }
+
+    /// Index of `name` in m_targetNames, added if new. Faults on a null,
+    /// empty or over-long name, or when the table (MaxPeers) is full.
+    size_t TargetIndexLocked(const char* name)
+    {
+        DMQ_ASSERT_TRUE(name != nullptr && *name != '\0');
+        const size_t len = std::strlen(name);
+        DMQ_ASSERT_TRUE(len < sizeof(TargetName::name));   // AddPeer() rejects it too
+        for (size_t i = 0; i < m_targetCount; ++i) {
+            if (std::strcmp(m_targetNames[i].name, name) == 0)
+                return i;
+        }
+        DMQ_ASSERT_TRUE(m_targetCount < MaxPeers);   // more distinct names than peers
+        std::memcpy(m_targetNames[m_targetCount].name, name, len + 1);
+        return m_targetCount++;
+    }
+
+    /// Map `out` onto `node`'s participant, if `out` goes to that peer.
+    void ApplyOutgoingLocked(RemoteNode& node, const OutgoingTopic& out)
+    {
+        if (!out.allPeers) {
+            bool listed = false;
+            for (size_t i = 0; i < m_targetCount && !listed; ++i)
+                listed = out.peers.test(i) && std::strcmp(m_targetNames[i].name, node.name) == 0;
+            if (!listed)
+                return;
+        }
+        if (out.reliability == Reliability::RELIABLE)
+            node.reliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+        else
+            node.unreliableParticipant->AddRemoteTopic(out.topic, out.remoteId);
+    }
 
     // Inbound path — one participant handles all incoming traffic on listenPort.
     Transport                    m_recvTransport;
@@ -1663,6 +1771,9 @@ private:
     size_t m_inCount = 0;
     std::array<OutgoingTopic, MaxTopics> m_outTopics{};
     size_t m_outCount = 0;
+    // Peer names listed by Send() with a peer list, each once
+    std::array<TargetName, MaxPeers> m_targetNames{};
+    size_t m_targetCount = 0;
 
     // Receive thread. Delay construction until Start() via std::optional to
     // avoid heap allocation while allowing runtime thread naming.

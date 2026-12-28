@@ -173,6 +173,7 @@ void SetupNetwork() {
 ### Key points
 
 - **Order-independent**: `Receive()` and `Send()` may be called before or after `Start()` / `AddPeer()`. Registrations are stored and applied retroactively.
+- **Per-peer topics**: `Send<T>(topic, id, ser, rel, {"GUI", "Logger"})` sends a topic to the named peers only (added before or after; `Start()` warns about a name that isn't a peer by then). Without the list a topic goes to every peer, and a peer that doesn't `Receive()` it reports each frame as `ERR_NO_DISPATCHER`.
 - **Reliability tiers**: `Reliability::UNRELIABLE` (default) sends raw UDP; `Reliability::RELIABLE` adds ACK + automatic retry via `RetryMonitor`.
 - **Transport-agnostic**: Pass any `ITransport`-derived type as the template argument — `Win32UdpTransport`, `LinuxUdpTransport`, `ZephyrUdpTransport`, etc.
 - **Local delivery by default**: a topic registered with `Receive()` reaches this node's subscribers only. Pass `Delivery::RELAY` (`Receive<T>(topic, id, ser, Delivery::RELAY)`) on a gateway node to also forward it out every other link that `Send()`s it. See [Relay Nodes](../../../../docs/DATABUS.md#relay-nodes).
