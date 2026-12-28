@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <cstring>
 
 #if defined(DMQ_DATABUS)
 
@@ -103,6 +104,142 @@ private:
 #endif
     bool m_bound = false;
 };
+
+// Log lines that name the peer "Ghost" (Start()'s unmatched-name warning)
+std::atomic<int> g_ghostWarnings{0};
+void CountGhostWarning(dmq::LogLevel level, const char*, const char* msg) {
+    if (level == dmq::LogLevel::WRN && msg && std::strstr(msg, "\"Ghost\""))
+        g_ghostWarnings++;
+}
+
+// Send() with a peer list (#88), in its own frame (each node is large)
+void TestPeerListCases() {
+    using Node = NetworkNode<NetworkNodeTestTransport>;
+    Serializer<void(int)> serializer;   // before the nodes that use it
+
+    // A listed topic reaches the listed peers only, whether Send() runs
+    // before or after AddPeer(); a topic with no list still reaches every
+    // peer; a peer re-added under the same name gets its topics again.
+    {
+        DataBus::ResetForTesting();
+        auto hub = std::make_unique<Node>();
+        auto gui = std::make_unique<Node>();
+        auto safety = std::make_unique<Node>();
+        DMQ_ASSERT_TRUE(hub->Start("PlHub", 15370));
+        DMQ_ASSERT_TRUE(gui->Start("PlGui", 15371));
+        DMQ_ASSERT_TRUE(safety->Start("PlSafety", 15372));
+
+        // Each peer receives all three IDs, under its own topic names, so a
+        // frame that reaches the wrong peer is counted
+        for (auto* n : { gui.get(), safety.get() }) {
+            const char* sfx = (n == gui.get()) ? "g" : "s";
+            n->Receive<int>(dmq::xstring("nn/pl/all/") + sfx, 8001, serializer);
+            n->Receive<int>(dmq::xstring("nn/pl/gui/") + sfx, 8002, serializer);
+            n->Receive<int>(dmq::xstring("nn/pl/rel/") + sfx, 8003, serializer);
+        }
+        std::atomic<int> allG{0}, allS{0}, guiG{0}, guiS{0}, relG{0}, relS{0};
+        auto c1 = DataBus::Subscribe<int>("nn/pl/all/g", [&](int) { allG++; });
+        auto c2 = DataBus::Subscribe<int>("nn/pl/all/s", [&](int) { allS++; });
+        auto c3 = DataBus::Subscribe<int>("nn/pl/gui/g", [&](int) { guiG++; });
+        auto c4 = DataBus::Subscribe<int>("nn/pl/gui/s", [&](int) { guiS++; });
+        auto c5 = DataBus::Subscribe<int>("nn/pl/rel/g", [&](int) { relG++; });
+        auto c6 = DataBus::Subscribe<int>("nn/pl/rel/s", [&](int) { relS++; });
+
+        hub->Send<int>("nn/pl/all", 8001, serializer);                                   // every peer
+        hub->Send<int>("nn/pl/gui", 8002, serializer, Reliability::UNRELIABLE, {"GUI"}); // before AddPeer()
+        DMQ_ASSERT_TRUE(hub->AddPeer("GUI", "127.0.0.1", 15371));
+        DMQ_ASSERT_TRUE(hub->AddPeer("Safety", "127.0.0.1", 15372));
+        // After AddPeer(), with a name that matches no peer
+        hub->Send<int>("nn/pl/rel", 8003, serializer, Reliability::RELIABLE, {"GUI", "NotAPeer"});
+
+        // Unreliable: publish until one arrives (the first can beat the socket)
+        DMQ_ASSERT_TRUE(WaitFor([&] {
+            DataBus::Publish<int>("nn/pl/all", 1);
+            DataBus::Publish<int>("nn/pl/gui", 2);
+            return allG.load() > 0 && allS.load() > 0 && guiG.load() > 0;
+        }, std::chrono::milliseconds(3000), std::chrono::milliseconds(50)));
+        DataBus::Publish<int>("nn/pl/rel", 3);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return relG.load() > 0; }, std::chrono::milliseconds(3000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        DMQ_ASSERT_TRUE(guiS.load() == 0 && relS.load() == 0);   // never to Safety
+
+        // Re-added under the same name: its listed topics are mapped again
+        DMQ_ASSERT_TRUE(hub->RemovePeer("GUI"));
+        DMQ_ASSERT_TRUE(hub->AddPeer("GUI", "127.0.0.1", 15371));
+        const int guiBefore = guiG.load();
+        DMQ_ASSERT_TRUE(WaitFor([&] {
+            DataBus::Publish<int>("nn/pl/gui", 4);
+            return guiG.load() > guiBefore;
+        }, std::chrono::milliseconds(3000), std::chrono::milliseconds(50)));
+        DMQ_ASSERT_TRUE(guiS.load() == 0);
+
+        hub->Stop();
+        gui->Stop();
+        safety->Stop();
+        DataBus::ResetForTesting();
+    }
+
+    // Start() warns about a listed name that isn't a peer by then (a typo
+    // would otherwise send nothing, silently); a name that is one isn't named
+    {
+        DataBus::ResetForTesting();
+        auto node = std::make_unique<Node>();
+        DMQ_ASSERT_TRUE(node->AddPeer("Real", "127.0.0.1", 15378));
+        node->Send<int>("nn/pl/ghost", 8005, serializer, Reliability::UNRELIABLE, {"Real", "Ghost"});
+        const dmq::LogHandler saved = dmq::GetLogHandler();
+        g_ghostWarnings = 0;
+        dmq::SetLogHandler(&CountGhostWarning);
+        DMQ_ASSERT_TRUE(node->Start("PlWarn", 15377));
+        dmq::SetLogHandler(saved);
+        DMQ_ASSERT_TRUE(g_ghostWarnings.load() == 1);
+        node->Stop();
+        DataBus::ResetForTesting();
+    }
+
+    // Delivery::RELAY forwards a topic only to the peers its Send() lists
+    {
+        DataBus::ResetForTesting();
+        auto gwIn = std::make_unique<Node>();
+        auto gwOut = std::make_unique<Node>();
+        auto sink = std::make_unique<Node>();
+        auto other = std::make_unique<Node>();
+        DMQ_ASSERT_TRUE(gwIn->Start("PlGwIn", 15373));
+        DMQ_ASSERT_TRUE(gwOut->Start("PlGwOut", 15374));
+        DMQ_ASSERT_TRUE(sink->Start("PlSink", 15375));
+        DMQ_ASSERT_TRUE(other->Start("PlOther", 15376));
+
+        gwIn->Receive<int>("nn/pl/relay", 8004, serializer, Delivery::RELAY);
+        DMQ_ASSERT_TRUE(gwOut->AddPeer("Sink", "127.0.0.1", 15375));
+        DMQ_ASSERT_TRUE(gwOut->AddPeer("Other", "127.0.0.1", 15376));
+        gwOut->Send<int>("nn/pl/relay", 8004, serializer, Reliability::UNRELIABLE, {"Sink"});
+        sink->Receive<int>("nn/pl/relay/sink", 8004, serializer);
+        other->Receive<int>("nn/pl/relay/other", 8004, serializer);
+
+        std::atomic<int> sinkCount{0}, otherCount{0};
+        auto sc = DataBus::Subscribe<int>("nn/pl/relay/sink", [&](int v) { if (v == 66) sinkCount++; });
+        auto oc = DataBus::Subscribe<int>("nn/pl/relay/other", [&](int v) { if (v == 66) otherCount++; });
+
+        // A bare Participant as the source, so the frame reaches gwIn
+        // without going through the shared DataBus
+        NetworkNodeTestTransport srcTransport;
+        DMQ_ASSERT_TRUE(srcTransport.Create(NetworkNodeTestTransport::Type::PUB, "127.0.0.1", 15373) == 0);
+        Participant source(srcTransport);
+        source.AddRemoteTopic("nn/pl/relay", 8004);
+        DMQ_ASSERT_TRUE(WaitFor([&] {
+            source.Send<int>("nn/pl/relay", 66, serializer);
+            return sinkCount.load() > 0;
+        }, std::chrono::milliseconds(3000), std::chrono::milliseconds(50)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        DMQ_ASSERT_TRUE(otherCount.load() == 0);
+
+        srcTransport.Close();
+        gwIn->Stop();
+        gwOut->Stop();
+        sink->Stop();
+        other->Stop();
+        DataBus::ResetForTesting();
+    }
+}
 
 // Start() cases, in their own frame: NetworkNodeTestMain()'s blocks don't
 // share stack space in a Debug build, and each node is large
@@ -993,6 +1130,7 @@ int NetworkNodeTestMain() {
 
     TestStartCases();
     TestIssue54Cases();
+    TestPeerListCases();
 
     std::cout << "NetworkNodeTest PASSED!" << std::endl;
 #endif
