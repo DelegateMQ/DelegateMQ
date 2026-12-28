@@ -5,6 +5,7 @@
 #include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <functional>
+#include <mutex>
 #include <string>
 
 using namespace dmq;
@@ -66,7 +67,7 @@ namespace Example
                 property2.set(new_value * 2);
             };
 
-            // Bind property2 to property1's changes (synchonous binding)
+            // Bind property2 to property1's changes (synchronous binding)
             property1.bind(MakeDelegate(lambda2));  
 
             auto lambda3 = [this](int new_value) {
@@ -100,7 +101,9 @@ namespace Example
         }
 
         int getProperty3() {
-            // Protect property3 from cross-threading
+            // The WAIT_INFINITE binding finishes before setProperty1() returns, so
+            // this lock matters only if the binding is made non-blocking or another
+            // thread reads property3
             const std::lock_guard<std::mutex> lk(lock);
             return property3.get();
         }

@@ -4,7 +4,8 @@
 namespace Example
 {
     /// Dispatch work to multiple threads in parallel and collect all results.
-    void ScatterGatherExample();
+    /// @return true if both the sequential and the scatter-gather runs returned the expected values.
+    bool ScatterGatherExample();
 }
 
 #endif

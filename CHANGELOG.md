@@ -10,6 +10,18 @@ Versions correspond to git tags. Changes are from the perspective of library use
 ## [Unreleased]
 
 ### Added
+- **`example/sample-code`: four new samples and a review** ([#91](https://github.com/DelegateMQ/DelegateMQ/issues/91)).
+  - **New samples:**
+    - `ErrorHandling.cpp`: the app-wide `dmq::SetErrorHandler()` and `SetLogHandler()` hooks, with a full `FullPolicy::DROP` queue and a post to a stopped thread.
+    - `LatestValue.cpp`: `MakeLatestDelegate` and `DataBus::SubscribeLatest` for a slow consumer that needs only the newest value.
+    - `IsrToThread.cpp`: `IsrDelegate` and `SpscRing` from an "interrupt" to a thread, woken by a `dmq::Semaphore`.
+    - `PeriodicTask.cpp`: a drift-free `ThisThread::sleep_until()` loop, compared with a drifting `sleep_for()` loop.
+  - **Fixes to existing samples:**
+    - `AsyncAPI.cpp`'s timeout demo now times out. The slow call started at once on an idle thread, and a call that has already started counts as a success. It also now shows a call to a stopped thread.
+    - `ReplyToCaller.cpp` could finish its wait before two of its requests were made.
+    - `RemoteCommunication.cpp`'s mock transport returned -1 instead of `RECEIVE_NO_DATA` when nothing had arrived.
+    - Smaller fixes: comments that didn't match the code, a lock held while handlers ran (`Reactor.cpp`), a wait with no timeout (`Proactor.cpp`), and `std::cout` in the no-heap sample.
+    - `ReplyToCaller`, `ScatterGather`, `SystemLifecycle` and the new samples return `bool`, and the unit-test app fails when one of them returns `false`.
 - **`NetworkNode::Send()` to selected peers** ([#88](https://github.com/DelegateMQ/DelegateMQ/issues/88)): `Send<T>(topic, id, ser, rel, {"GUI"})` maps the topic onto the named peers only, those already added and any added later (also after a `RemovePeer()` under the same name), so a peer that doesn't `Receive()` a topic is no longer sent frames it reports as `ERR_NO_DISPATCHER`. A topic received with `Delivery::RELAY` is forwarded to the listed peers only, too. `Send()` without a list sends to every peer, as before. The names are stored once per node in a fixed table of `MaxPeers` entries (no heap); an empty list, an empty or over-long name, or more distinct names than `MaxPeers` faults. A listed name that isn't a peer when `Start()` runs is logged as a warning, so a typo doesn't silently send nothing. `example/cellutron`'s Controller now sends run, actuator and sensor status to the GUI only, which ends Safety's `ERR_NO_DISPATCHER` errors for ids 103, 106 and 107. Verified by new `NetworkNodeTests` cases over UDP (listed peers only, before and after `AddPeer()`, re-adding a peer, relay, the `Start()` warning).
 - **`ThreadError::PRIORITY_REFUSED`** (7) ([#78](https://github.com/DelegateMQ/DelegateMQ/issues/78)): on the desktop ports, a band set with `SetPriority()` before `CreateThread()` that the OS refuses as the thread starts (Linux: raising it needs `CAP_SYS_NICE`) is reported through `dmq::SetErrorHandler`, aux = the band, and logged; the thread runs at its default priority. It was silent.
 - **`RemoteDispatcher::UnregisterEndpoint(id)` and `GetRecvThread()`** ([#75](https://github.com/DelegateMQ/DelegateMQ/issues/75)). When `UnregisterEndpoint()` returns, the endpoint is no longer called (a message being handled has finished), so its channel can be destroyed while the dispatcher lives on. `GetRecvThread()` gives an MCU application the receive thread, to set its stack before `Start()`. New settings: `DMQ_REMOTE_DISPATCHER_QUEUE_SIZE` (25), `DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS` (1000), `DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS` (100) and `DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS` (100), which were fixed numbers.

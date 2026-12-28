@@ -49,7 +49,9 @@ namespace Example
             m_timerConn = m_timer.OnExpired.Connect(MakeTimerDelegate(this, &LifecycleSensor::OnTick, m_thread));
         }
 
-        void Run() { m_timer.Start(10ms); }      // ticks queue until the gate opens
+        // Until the gate opens, at most one tick waits in the queue: the
+        // TimerDelegate keeps one tick in flight and drops the rest
+        void Run() { m_timer.Start(10ms); }
 
         void Stop()
         {
@@ -122,7 +124,7 @@ namespace Example
         int m_handled = 0;
     };
 
-    void SystemLifecycleExample()
+    bool SystemLifecycleExample()
     {
         // --- Startup ---------------------------------------------------------
         StartGate gate;
@@ -151,10 +153,12 @@ namespace Example
         controller.Stop();                      // 2. disconnect, run what is queued
         logger.Stop();                          //    disconnect, drop what is queued
 
+        const bool ok = controller.ConfiguredFirst() && logger.ConfiguredFirst();
         cout << "[System] stopped: Controller handled " << controller.Handled()
              << " readings, Logger " << logger.Handled() << "; both configured first: "
-             << (controller.ConfiguredFirst() && logger.ConfiguredFirst() ? "yes" : "NO") << endl;
-        // 3. the objects are destroyed here, with nothing left to call them
+             << (ok ? "yes" : "NO") << endl;
+        // 3. the objects are destroyed on return, with nothing left to call them
+        return ok;
     }
 }
 
@@ -162,7 +166,7 @@ namespace Example
 
 namespace Example
 {
-    void SystemLifecycleExample() { }
+    bool SystemLifecycleExample() { return true; }
 }
 
 #endif

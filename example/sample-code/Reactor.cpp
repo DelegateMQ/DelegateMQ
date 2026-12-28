@@ -6,6 +6,7 @@
 #include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <map>
+#include <vector>
 #include <functional>
 #include <chrono>
 #include <thread>
@@ -77,9 +78,16 @@ namespace Example
             while (true) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));  // Wait for events
 
-                // For demonstration, just call each handler in the event map
-                std::lock_guard<std::mutex> lock(mutex_);
-                for (auto& [eventType, handler] : eventHandlers_) {
+                // For demonstration, just call each handler in the event map.
+                // Copy them under the lock and call them outside it, so a handler
+                // can register or deregister events without deadlocking.
+                std::vector<DelegateMemberSp<EventHandler, void(void)>> handlers;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    for (auto& [eventType, handler] : eventHandlers_)
+                        handlers.push_back(handler);
+                }
+                for (auto& handler : handlers) {
                     handler();  // Trigger the event handler
                 }
 

@@ -79,12 +79,12 @@ namespace Example
 
         /// @brief Asynchronously sends data using a lambda.
         ///
-        /// Captures `self` to ensure the Communication object stays alive.
+        /// WAIT_INFINITE blocks until the lambda returns, so the object outlives the
+        /// call without capturing `shared_from_this()` (only a non-blocking call needs it).
         /// @param data The data string.
         /// @return Size of data sent.
         size_t SendDataV3(const std::string& data) {
-            auto self = shared_from_this();
-            auto sendDataLambda = [self](const std::string& data) -> size_t {
+            auto sendDataLambda = [](const std::string& data) -> size_t {
                 cout << data << endl;
                 return data.size();
                 };
@@ -123,6 +123,7 @@ namespace Example
     // -------------------------------------------------------------------------
     // Timeout helpers
     // fast_op completes well within the timeout; slow_op deliberately exceeds it.
+    // busy_op keeps the worker busy so a timed call is still queued at the timeout.
     // -------------------------------------------------------------------------
     static size_t fast_op(const std::string& data) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -132,6 +133,10 @@ namespace Example
     static size_t slow_op(const std::string& data) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         return data.size();
+    }
+
+    static void busy_op() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
     // -------------------------------------------------------------------------
@@ -177,23 +182,34 @@ namespace Example
         //
         //   2. operator()() + IsSuccess() — returns default Ret{} on timeout.
         //      Useful when the delegate is stored and reused across multiple calls.
+        //
+        // A call already running when the timeout expires is waited for and counts
+        // as success; only a call still queued is abandoned (it never runs).
         // -------------------------------------------------------------------------
         Thread work_thread("WorkThread");
         work_thread.CreateThread();
 
         constexpr auto kTimeout = std::chrono::milliseconds(50);
 
+        // Fire-and-forget: keeps work_thread busy for 200ms
+        auto busy = MakeDelegate(&busy_op, work_thread);
+
+        // Blocks until work_thread has run everything queued before it
+        auto drain = [&work_thread]() { (void)AsyncInvoke([]() {}, work_thread, WAIT_INFINITE); };
+
         // -- Pattern 1: AsyncInvoke() -> std::optional ---------------------------
         auto delegate = MakeDelegate(&slow_op, work_thread, kTimeout);
 
-        // slow_op sleeps 200ms; timeout is 50ms -> times out
+        // Worker busy -> slow_op is still queued at 50ms -> times out, never runs
+        busy.AsyncInvoke();
         auto result = delegate.AsyncInvoke(std::string("hello"));
         if (result.has_value())
             cout << "AsyncInvoke slow_op: success, bytes=" << result.value() << "\n";
         else
-            cout << "AsyncInvoke slow_op: timed out after 50ms\n";
+            cout << "AsyncInvoke slow_op: timed out after 50ms (not run)\n";
+        drain();
 
-        // fast_op sleeps 10ms; timeout is 50ms -> succeeds
+        // Worker idle; fast_op sleeps 10ms; timeout is 50ms -> succeeds
         auto delegate2 = MakeDelegate(&fast_op, work_thread, kTimeout);
         auto result2 = delegate2.AsyncInvoke(std::string("hello"));
         if (result2.has_value())
@@ -203,12 +219,26 @@ namespace Example
 
         // -- Pattern 2: operator()() + IsSuccess() -------------------------------
         auto delegate3 = MakeDelegate(&slow_op, work_thread, kTimeout);
+
+        // Worker busy -> times out, returns size_t{} (0)
+        busy.AsyncInvoke();
         size_t rv = delegate3(std::string("hello"));
         if (delegate3.IsSuccess())
             cout << "operator() slow_op: success, bytes=" << rv << "\n";
         else
             cout << "operator() slow_op: timed out, default return=" << rv << "\n";
+        drain();
 
         work_thread.ExitThread();
+
+        // -- Stopped thread ------------------------------------------------------
+        // Posting to a thread that isn't running fails at once (no wait): the call
+        // never runs, AsyncInvoke() returns an empty std::optional, and the thread
+        // reports THREAD/NOT_RUNNING through dmq::ReportError (the error handler).
+        auto result4 = delegate2.AsyncInvoke(std::string("hello"));
+        if (result4.has_value())
+            cout << "AsyncInvoke on stopped thread: success (unexpected)\n";
+        else
+            cout << "AsyncInvoke on stopped thread: not run\n";
     }
 }

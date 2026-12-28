@@ -4,7 +4,7 @@ using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
 
-Thread workerThread2("WorkerThread2");
+static Thread workerThread2("WorkerThread2");
 
 //----------------------------------------------------------------------------
 // GetInstance
@@ -76,7 +76,11 @@ SystemMode::Type SysDataNoLock::SetSystemModeAsyncWaitAPI(SystemMode::Type syste
 	// Is the caller executing on workerThread2?
 	if (!workerThread2.IsCurrentThread())
 	{
-		// Create an asynchronous delegate and reinvoke the function call on workerThread2
+		// Create an asynchronous delegate and reinvoke the function call on workerThread2.
+		// The IsCurrentThread() check above avoids a self-deadlock. With WAIT_INFINITE
+		// a stuck worker blocks the caller forever, and if the dispatch fails (e.g. the
+		// worker has exited) the call returns a default value: in production code use a
+		// timeout and check delegate.IsSuccess() before trusting the result.
 		auto delegate =
 			MakeDelegate(this, &SysDataNoLock::SetSystemModeAsyncWaitAPI, workerThread2, dmq::WAIT_INFINITE);
 		return delegate(systemMode);

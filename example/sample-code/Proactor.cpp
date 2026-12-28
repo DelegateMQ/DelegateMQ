@@ -10,6 +10,7 @@
 #include <future>
 #include <functional>
 #include <memory>
+#include <chrono>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -41,7 +42,7 @@ namespace Example
             // Simulating an asynchronous file read operation using m_fileThread thread 
             MakeDelegate(this, &Proactor::readFile, m_fileThread).AsyncInvoke(filename, handler);
 
-            // Alternative, but std::async uses a random thread from a thread poll
+            // Alternative, but std::async uses a random thread from a thread pool
             //std::async(std::launch::async, &Proactor::readFile, this, filename, handler);
         }
 
@@ -71,7 +72,8 @@ namespace Example
     public:
         void handleCompletion(const std::string& result) override {
             // Process the result of the asynchronous operation (e.g., print content).
-            // Callback invoked from the m_fileThread context.
+            // Callback invoked from the m_fileThread context (the worker thread);
+            // ReplyToCaller.cpp shows delivering the completion on the caller's thread.
             std::cout << "File read completed with result: \n" << result << std::endl;
             m_done.set_value();
         }
@@ -100,8 +102,9 @@ namespace Example
         // The main thread is free while the read runs on m_fileThread
         std::cout << "Main thread doing other work..." << std::endl;
 
-        // Wait for the completion, then clean up
-        done.wait();
+        // Wait (bounded) for the completion, then clean up
+        if (done.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            std::cout << "Error: file read did not complete within 5 seconds" << std::endl;
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }

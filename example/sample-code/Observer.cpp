@@ -80,16 +80,16 @@ namespace Example
         }
     };
 
-    void SubjectFree(int state) {
+    static void SubjectFree(int state) {
         std::cout << "ConcreteSubjectFree: State updated to " << state << std::endl;
     }
 
-    auto SubjectLambda = +[](int state) {
+    static auto SubjectLambda = +[](int state) {
         std::cout << "ConcreteSubjectLambda: State updated to " << state << std::endl;
     };
 
-    auto SubjectLambda2 = [](int state) {
-        std::cout << "ConcreteSubjectLambda: State updated to " << state << std::endl;
+    static auto SubjectLambda2 = [](int state) {
+        std::cout << "ConcreteSubjectLambda2: State updated to " << state << std::endl;
     };
 
     void ObserverExample()

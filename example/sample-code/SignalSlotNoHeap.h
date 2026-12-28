@@ -3,7 +3,7 @@
 
 namespace Example
 {
-    /// @brief Demonstrates Signal as a local or member variable (allocation-free emits).
+    /// @brief Demonstrates Signal as a local variable (allocation-free emits); a class member works the same way.
     void SignalSlotMemberExample();
 
     /// @brief Demonstrates Signal as a static variable (allocation-free emits).

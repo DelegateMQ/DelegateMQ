@@ -14,6 +14,7 @@
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -64,7 +65,7 @@ namespace Example
     // -------------------------------------------------------------------------
     // Example
     // -------------------------------------------------------------------------
-    void ReplyToCallerExample()
+    bool ReplyToCallerExample()
     {
         Thread uiThread("UiThread");
         Thread netThread("NetThread");
@@ -73,7 +74,11 @@ namespace Example
 
         PrimeService service;
         ReplyScope scope;
-        std::atomic<int> pending{ 0 };
+
+        // Set to the total up front: two of the request() calls below run later
+        // on uiThread/netThread, so counting inside request() could let the wait
+        // loop see zero after the first reply and stop early.
+        std::atomic<int> pending{ 4 };
         std::atomic<int> wrongThread{ 0 };
 
         // Names for printing where each callback ran
@@ -87,7 +92,6 @@ namespace Example
         // Each client asks from its own thread, then checks where the reply arrives
         auto request = [&](int n) {
             IThread* requester = ThisThread::GetCurrent();
-            pending++;
             service.IsPrimeAsync(n, scope.MakeReply([&, requester](int value, bool isPrime) {
                 IThread* here = ThisThread::GetCurrent();
 
@@ -115,7 +119,8 @@ namespace Example
         while (pending > 0 && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-        if (pending == 0 && wrongThread == 0)
+        const bool ok = (pending == 0 && wrongThread == 0);
+        if (ok)
             cout << "[ReplyToCaller] All replies arrived on the requesting thread" << endl;
         else
             cout << "[ReplyToCaller] ERROR: " << pending << " missing, " << wrongThread << " on the wrong thread" << endl;
@@ -123,5 +128,6 @@ namespace Example
         scope.CancelAll();
         uiThread.ExitThread();
         netThread.ExitThread();
+        return ok;
     }
 }
