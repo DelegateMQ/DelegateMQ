@@ -47,11 +47,6 @@ if(DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_ZEROMQ")
     endif()
 endif()
 
-# Link NNG if selected
-if(DMQ_TRANSPORT STREQUAL "DMQ_TRANSPORT_NNG")
-    target_link_libraries(DmqInterop PRIVATE "${NNG_LIBRARY_DIR}/nng.lib")
-endif()
-
 # Set output directory to a common build folder
 set_target_properties(DmqInterop PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"

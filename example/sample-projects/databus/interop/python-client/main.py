@@ -89,6 +89,11 @@ if __name__ == "__main__":
     # duplicate filter to tell them apart.
     bus.set_node_id(11)
     bus.register_callback(DATA_MSG_ID, on_data_msg)
+    # Every error the native core and the C++ library detect, and the library's log
+    bus.register_error_callback(
+        lambda code, remote_id, message: print(f"[ERROR] {code} (remote ID {remote_id}): {message}"))
+    bus.register_log_callback(
+        lambda level, tag, message: print(f"[LOG]  {level.name} {tag}: {message}"))
     bus.start(SERVER_HOST, DATA_RECV_PORT, CMD_SEND_PORT, MULTICAST_GROUP)
 
     print(f"DataBus Python Client — connected to {SERVER_HOST}")

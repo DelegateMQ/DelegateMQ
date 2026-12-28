@@ -525,7 +525,7 @@ Bridges an application links in (`tools/bridge/`):
 
 ## Cross-Language Interop
 
-`interop/native` builds `DmqInterop`, a C API over DelegateMQ transports with reliable sends (ACK + retry, per-message `ACKED` / `TIMEOUT` / `DELIVERY_FAILED` status via `DmqInterop_RegisterStatusCallback`; `DmqInterop_Send` returns the sequence number). `interop/python` (`dmq_databus.DmqDataBus`) and `interop/csharp` (`DelegateMQ.Interop.DmqDataBus`) wrap it. Cross-language messages use MessagePack (`MSGPACK_DEFINE` in C++). See [INTEROP](docs/INTEROP.md).
+`interop/native` builds `DmqInterop`, a C API over DelegateMQ transports with reliable sends (ACK + retry, per-message `ACKED` / `TIMEOUT` / `DELIVERY_FAILED` status via `DmqInterop_RegisterStatusCallback`; `DmqInterop_Send` returns the sequence number; `DmqInterop_Stop` ends each unacknowledged message as `DELIVERY_FAILED`). Errors go to `DmqInterop_RegisterErrorCallback`, including the C++ library's own (`DMQ_ERR_LIBRARY`) and rejected incoming frames (`DMQ_ERR_RECEIVE`); its log lines go to `DmqInterop_RegisterLogCallback`. `interop/python` (`dmq_databus.DmqDataBus`) and `interop/csharp` (`DelegateMQ.Interop.DmqDataBus`) wrap it. Cross-language messages use MessagePack (`MSGPACK_DEFINE` in C++). See [INTEROP](docs/INTEROP.md).
 
 ## Documentation
 

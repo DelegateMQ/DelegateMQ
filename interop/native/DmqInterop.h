@@ -18,7 +18,16 @@
 ///
 /// Threading: callbacks run on native threads -- the receive thread, the
 /// send-monitor thread, or (for an immediate send failure) the thread calling
-/// DmqInterop_Send. Keep them short and thread-safe.
+/// DmqInterop_Send. Keep them short and thread-safe. A callback may call
+/// DmqInterop_Send(), but not DmqInterop_Start() or DmqInterop_Stop(): a Stop()
+/// from a callback thread is ignored and reported (DMQ_ERR_EXCEPTION), because it
+/// would wait for the thread it runs on.
+///
+/// Errors: everything the DLL and the C++ library under it detect reaches the
+/// error callback -- its own failures, the library's recoverable errors
+/// (DMQ_ERR_LIBRARY) and rejected incoming frames (DMQ_ERR_RECEIVE). The library's
+/// log lines go to the log callback. With no error callback, errors are written
+/// to stderr.
 ///
 /// Context: every Register* function takes a `void* context` that is passed
 /// back unchanged as the first argument of its callback, so a caller can reach
@@ -33,14 +42,19 @@
 #define DMQ_CALL
 #endif
 
+#ifdef __cplusplus
 extern "C" {
+#endif
     /// @brief Outcome of one outgoing message, reported via DmqStatusCallback.
+    /// @details With reliability on, every DmqInterop_Send() that returns 0 ends in
+    /// exactly one final status: ACKED or DELIVERY_FAILED.
     enum DmqSendStatus {
         DMQ_STATUS_ACKED = 0,            ///< Peer acknowledged the message. Final.
         DMQ_STATUS_TIMEOUT = 1,          ///< An attempt timed out without an ACK. A retry follows
                                          ///< unless DMQ_STATUS_DELIVERY_FAILED is reported next.
-        DMQ_STATUS_DELIVERY_FAILED = 2   ///< Abandoned: retries exhausted, or the send failed
-                                         ///< immediately. Final.
+        DMQ_STATUS_DELIVERY_FAILED = 2   ///< Abandoned: retries exhausted, the send failed
+                                         ///< immediately, or DmqInterop_Stop() ran before the
+                                         ///< ACK arrived. Final.
     };
 
     /// @brief Error categories reported via DmqErrorCallback.
@@ -56,8 +70,26 @@ extern "C" {
                                          ///< callback returns.
         DMQ_ERR_CALLBACK = 6,            ///< Reserved for language wrappers: an exception in a user
                                          ///< callback or payload deserialization. Never raised natively.
-        DMQ_ERR_TRANSPORT = 7            ///< A transport couldn't be created (bind/join failed);
+        DMQ_ERR_TRANSPORT = 7,           ///< A transport couldn't be created (bind/join failed);
                                          ///< DmqInterop_Start() returns non-zero.
+        DMQ_ERR_LIBRARY = 8,             ///< A recoverable error the C++ library reported
+                                         ///< (dmq::ReportError), e.g. a sequence-number collision
+                                         ///< that made DmqInterop_Send() fail. remoteId = the
+                                         ///< event's id; msg = "<SOURCE> code=<n> aux=<n> seq=<n>
+                                         ///< name=<name>", with the codes of extras/util/Error.h.
+                                         ///< Errors already reported another way (CAP_EXCEEDED,
+                                         ///< PENDING_EXCEEDED, delivery failures) aren't repeated.
+        DMQ_ERR_RECEIVE = 9              ///< An incoming frame was rejected (malformed, truncated,
+                                         ///< wrong version) or the receive failed. At most one
+                                         ///< report a second per channel; msg counts the rest.
+    };
+
+    /// @brief Severity of a library log line, reported via DmqLogCallback.
+    enum DmqLogLevel {
+        DMQ_LOG_LEVEL_ERR = 1,
+        DMQ_LOG_LEVEL_WRN = 2,
+        DMQ_LOG_LEVEL_INF = 3,
+        DMQ_LOG_LEVEL_DBG = 4
     };
 
     /// @brief Callback signature for received messages.
@@ -80,6 +112,13 @@ extern "C" {
     /// @param remoteId The related DelegateRemoteId, or 0 if none.
     /// @param msg Human-readable description. Valid only during the call.
     typedef void (DMQ_CALL *DmqErrorCallback)(void* context, int code, uint16_t remoteId, const char* msg);
+
+    /// @brief Callback signature for the library's log lines (DMQ_LOG_*).
+    /// @param context The context given to DmqInterop_RegisterLogCallback().
+    /// @param level A DmqLogLevel value.
+    /// @param tag The subsystem that logged the line, e.g. "RetryMonitor". Valid only during the call.
+    /// @param msg The line, without a trailing newline. Valid only during the call.
+    typedef void (DMQ_CALL *DmqLogCallback)(void* context, int level, const char* tag, const char* msg);
 
     /// @brief Configure outgoing reliability. Call before DmqInterop_Start().
     /// @param enabled 1 (default) tracks ACKs and retries; 0 sends fire-and-forget with no
@@ -126,6 +165,14 @@ extern "C" {
     /// @param context Passed back as the callback's first argument. May be NULL.
     DMQ_EXPORT void DMQ_CALL DmqInterop_RegisterErrorCallback(DmqErrorCallback cb, void* context);
 
+    /// @brief Register the log callback for the library's DMQ_LOG_* lines. May be called
+    /// before Start().
+    /// @details Without one, lines are printed to stdout ("[ERR] tag: text"), as in a C++
+    /// application. The library compiles out levels above DMQ_LOG_LEVEL (default 3, INF).
+    /// @param cb The function to call for each line, or NULL to print to stdout again.
+    /// @param context Passed back as the callback's first argument. May be NULL.
+    DMQ_EXPORT void DMQ_CALL DmqInterop_RegisterLogCallback(DmqLogCallback cb, void* context);
+
     /// @brief Send raw bytes to a Remote ID.
     /// @details The DLL handles the DmqHeader framing and sequence numbers. With reliability
     /// enabled, the message is tracked and its outcome reported via the status callback.
@@ -139,8 +186,12 @@ extern "C" {
     DMQ_EXPORT int DMQ_CALL DmqInterop_Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum);
 
     /// @brief Stop the transport and cleanup resources. Blocks until native threads exit.
-    /// Messages still awaiting an ACK are dropped without a final status.
+    /// @details Each message still awaiting an ACK is reported as DMQ_STATUS_DELIVERY_FAILED
+    /// before this returns. Called from a callback (a native thread of this DLL), it is
+    /// ignored and reported as DMQ_ERR_EXCEPTION.
     DMQ_EXPORT void DMQ_CALL DmqInterop_Stop();
+#ifdef __cplusplus
 }
+#endif
 
 #endif

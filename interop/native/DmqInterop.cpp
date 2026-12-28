@@ -12,15 +12,23 @@
 /// transport. A dedicated send-monitor thread drains ACKs and runs
 /// TransportMonitor::Process(), so ACK handling isn't held up by the recv
 /// channel's blocking receive.
+///
+/// Every failure reaches the caller's error callback: the DLL's own, the C++
+/// library's recoverable errors (dmq::SetErrorHandler, as DMQ_ERR_LIBRARY) and
+/// rejected incoming frames (DMQ_ERR_RECEIVE). The library's log lines go to the
+/// log callback (dmq::SetLogHandler).
 
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <atomic>
 #include <thread>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 // DelegateMQ core includes
 #include "delegate-mq/delegate/IDispatcher.h"  // For DelegateRemoteId and ACK_REMOTE_ID
@@ -32,6 +40,8 @@
 #include "delegate-mq/extras/util/TransportMonitor.h"
 #include "delegate-mq/extras/util/RetryMonitor.h"
 #include "delegate-mq/extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/Error.h"
+#include "delegate-mq/extras/util/Log.h"
 
 #include "DmqInterop.h"
 
@@ -70,6 +80,14 @@ namespace {
     // matching NetworkNode.
     constexpr auto MONITOR_PROCESS_INTERVAL = std::chrono::milliseconds(100);
 
+    // At most one DMQ_ERR_RECEIVE report per channel in this interval; the rest
+    // are counted into the next report.
+    constexpr auto RECEIVE_ERROR_REPORT_INTERVAL = std::chrono::seconds(1);
+
+    // Pause after a failed receive, so a socket that fails at once every time
+    // doesn't turn the receive loop into a spin.
+    constexpr auto RECEIVE_ERROR_BACKOFF = std::chrono::milliseconds(10);
+
     // ---- Process-wide settings and callbacks (survive Start/Stop) ----------
 
     /// A registered callback and the caller's context, passed back unchanged.
@@ -83,6 +101,11 @@ namespace {
     std::map<uint16_t, Registered<DmqMessageCallback>> g_msgCallbacks;
     Registered<DmqStatusCallback> g_statusCallback;
     Registered<DmqErrorCallback> g_errorCallback;
+    Registered<DmqLogCallback> g_logCallback;
+
+    // The library's log handler before ours was installed (prints to stdout),
+    // put back when the log callback is unregistered.
+    dmq::LogHandler g_defaultLogHandler = nullptr;   // guarded by g_cbMutex
 
     struct ReliabilityConfig {
         bool enabled = true;
@@ -118,6 +141,70 @@ namespace {
         }
     }
 
+    /// @brief dmq::SetErrorHandler() hook: the library's recoverable errors, as
+    /// DMQ_ERR_LIBRARY. Runs on the thread that hit the error, outside the
+    /// library's locks.
+    void OnLibraryError(const dmq::ErrorEvent& e) {
+        // Already reported through their own path: CAP_EXCEEDED and
+        // PENDING_EXCEEDED as error codes, DELIVERY_FAILED as a status
+        if (e.source == dmq::ErrorSource::RELIABILITY &&
+            (e.code == static_cast<int>(dmq::ReliabilityError::CAP_EXCEEDED) ||
+             e.code == static_cast<int>(dmq::ReliabilityError::PENDING_EXCEEDED) ||
+             e.code == static_cast<int>(dmq::ReliabilityError::DELIVERY_FAILED)))
+            return;
+
+        std::ostringstream ss;
+        ss << dmq::ErrorSourceName(e.source) << " code=" << e.code << " aux=" << e.aux
+           << " seq=" << e.seq << " name=" << (e.name ? e.name : "");
+        RaiseError(DMQ_ERR_LIBRARY, e.id, ss.str());
+    }
+
+    /// @brief dmq::SetLogHandler() hook, installed while a log callback is registered.
+    void OnLibraryLog(dmq::LogLevel level, const char* tag, const char* msg) {
+        Registered<DmqLogCallback> cb;
+        {
+            std::lock_guard<std::mutex> lock(g_cbMutex);
+            cb = g_logCallback;
+        }
+        if (cb.fn)
+            cb.fn(cb.context, static_cast<int>(level), tag ? tag : "", msg ? msg : "");
+    }
+
+    /// Installs the error hook when the DLL loads, so errors raised during
+    /// Start() reach the caller too. The DLL has its own copy of the library,
+    /// so this doesn't touch a host application's handler.
+    struct InstallErrorHook {
+        InstallErrorHook() { dmq::SetErrorHandler(&OnLibraryError); }
+    } g_installErrorHook;
+
+    /// @brief Rate-limits DMQ_ERR_RECEIVE for one channel (one thread only).
+    class ReceiveErrorReporter {
+    public:
+        explicit ReceiveErrorReporter(const char* channel) : m_channel(channel) {}
+
+        void Report(int rc) {
+            const auto now = dmq::Clock::now();
+            if (m_reported && now - m_lastReport < RECEIVE_ERROR_REPORT_INTERVAL) {
+                m_suppressed++;
+                return;
+            }
+            std::string msg = std::string(m_channel) + ": incoming frame rejected or receive failed (rc="
+                + std::to_string(rc) + ")";
+            if (m_suppressed > 0)
+                msg += "; " + std::to_string(m_suppressed) + " more since the last report";
+            m_suppressed = 0;
+            m_lastReport = now;
+            m_reported = true;
+            RaiseError(DMQ_ERR_RECEIVE, 0, msg);
+        }
+
+    private:
+        const char* m_channel;
+        bool m_reported = false;
+        dmq::TimePoint m_lastReport{};
+        uint32_t m_suppressed = 0;
+    };
+
     /// @brief Native transports, reliability stack and background threads for one
     /// Start()/Stop() session.
     struct InteropState {
@@ -140,17 +227,36 @@ namespace {
         std::atomic<bool> running{false};
         std::atomic<uint16_t> nextSeqNum{1};
 
+        // Sends hold it shared for their whole call; Stop() takes it exclusively,
+        // so no send is half done when Stop() reports what is still pending.
+        std::shared_mutex sendGate;
+
+        // Reliable messages sent and not yet ACKed or failed: seq -> remote ID.
+        // Whatever is left at Stop() is reported as DELIVERY_FAILED.
+        std::mutex unackedMutex;
+        std::map<uint16_t, uint16_t> unacked;
+
         ~InteropState() {
             Stop();
         }
 
-        /// @brief Shuts down threads and transports.
-        /// @details Stops the send-monitor thread first so no retries or status
-        /// callbacks race with closing the sockets, then closes the transports to
-        /// unblock the recv thread's receive.
+        /// @brief True on one of this session's own threads (inside a callback).
+        bool IsOwnThread() const {
+            const auto self = std::this_thread::get_id();
+            return self == recvThread.get_id() || self == sendMonitorThread.get_id();
+        }
+
+        /// @brief Shuts down threads and transports, then reports each message
+        /// still awaiting an ACK as DELIVERY_FAILED.
+        /// @details Waits for sends in progress, stops the send-monitor thread so no
+        /// retries or status callbacks race with closing the sockets, then closes the
+        /// transports to unblock the recv thread's receive.
         void Stop() {
             if (!running.exchange(false))
                 return;
+            {
+                std::unique_lock<std::shared_mutex> gate(sendGate);
+            }
             if (sendMonitorThread.joinable()) sendMonitorThread.join();
             statusConn.Disconnect();
             deliveryFailedConn.Disconnect();
@@ -159,8 +265,49 @@ namespace {
             if (recvTransport) recvTransport->Close();
             if (sendTransport) sendTransport->Close();
             if (recvThread.joinable()) recvThread.join();
+
+            std::map<uint16_t, uint16_t> abandoned;
+            {
+                std::lock_guard<std::mutex> lock(unackedMutex);
+                abandoned.swap(unacked);
+            }
+            for (const auto& [seq, id] : abandoned)
+                RaiseStatus(id, seq, DMQ_STATUS_DELIVERY_FAILED);
         }
 
+        /// @brief TransportMonitor::OnSendStatus: an ACK (final) or a timeout.
+        void OnSendStatus(dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
+            if (status == TransportMonitor::Status::SUCCESS) {
+                Settle(seq);
+                RaiseStatus(id, seq, DMQ_STATUS_ACKED);
+            } else {
+                RaiseStatus(id, seq, DMQ_STATUS_TIMEOUT);
+            }
+        }
+
+        /// @brief RetryMonitor::OnDeliveryFailed: abandoned (final).
+        void OnDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq) {
+            Settle(seq);
+            RaiseStatus(id, seq, DMQ_STATUS_DELIVERY_FAILED);
+        }
+
+        void OnCapExceeded(size_t count) {
+            RaiseError(DMQ_ERR_CAP_EXCEEDED, 0, "Unacknowledged message limit reached ("
+                + std::to_string(count) + " pending); send rejected");
+        }
+
+        void OnPendingExceeded(size_t remaining) {
+            RaiseError(DMQ_ERR_PENDING_EXCEEDED, 0, "Timed-out messages accumulating ("
+                + std::to_string(remaining) + " still expired after one pass)");
+        }
+
+        /// @brief A message got its final status: stop tracking it.
+        void Settle(uint16_t seq) {
+            std::lock_guard<std::mutex> lock(unackedMutex);
+            unacked.erase(seq);
+        }
+
+        int Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum);
         void RecvLoop();
         void SendMonitorLoop();
     };
@@ -178,15 +325,50 @@ namespace {
         return g_state;
     }
 
+    int InteropState::Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum) {
+        std::shared_lock<std::shared_mutex> gate(sendGate);
+        if (!running) return -1;
+
+        dmq::ByteWriter os;
+        os.write((const char*)data, len);
+
+        DmqHeader header;
+        header.SetId(remoteId);
+        const uint16_t seq = nextSeqNum++;
+        header.SetSeqNum(seq);
+        if (seqNum) *seqNum = seq;
+
+        if (!reliableTransport)
+            return sendTransport->Send(os, header);
+
+        // Tracked before the send, so an ACK or failure reported during it finds the
+        // entry. A seq still in flight (16-bit wrap) isn't tracked twice: the library
+        // rejects that send (DMQ_ERR_LIBRARY, SEQ_COLLISION).
+        bool tracked = false;
+        {
+            std::lock_guard<std::mutex> lock(unackedMutex);
+            tracked = unacked.emplace(seq, remoteId).second;
+        }
+
+        // RetryMonitor tracks the message and reports its outcome (including an
+        // immediate failure) through the status callback.
+        const int rc = reliableTransport->Send(os, header);
+        if (rc != 0 && tracked)
+            Settle(seq);    // Failed at once: reported as DELIVERY_FAILED, or rejected
+        return rc;
+    }
+
     /// @brief Receives incoming data and dispatches it to registered callbacks.
     void InteropState::RecvLoop() {
+        ReceiveErrorReporter errors("recv channel");
         while (running) {
             try {
                 dmq::ByteReader is;
                 DmqHeader header;
 
                 // Receive blocks up to the transport's receive timeout
-                if (recvTransport->Receive(is, header) == 0) {
+                const int rc = recvTransport->Receive(is, header);
+                if (rc == 0) {
                     // ACKs are consumed by the transport (TransportMonitor::Remove)
                     if (header.GetId() != dmq::ACK_REMOTE_ID) {
                         std::string payload(is.data(), is.size());
@@ -202,6 +384,11 @@ namespace {
                             cb.fn(cb.context, header.GetId(), (const uint8_t*)payload.data(), (uint32_t)payload.size());
                         }
                     }
+                } else if (rc < 0 && running) {
+                    // RECEIVE_NO_DATA (> 0) is an idle timeout, not an error. After
+                    // Stop() closes the socket, a failed receive is expected.
+                    errors.Report(rc);
+                    std::this_thread::sleep_for(RECEIVE_ERROR_BACKOFF);
                 }
             } catch (const std::exception& e) {
                 RaiseError(DMQ_ERR_EXCEPTION, 0, std::string("Exception in receive loop: ") + e.what());
@@ -220,6 +407,7 @@ namespace {
     /// Receive() calls TransportMonitor::Remove() on each ACK. Process() then fires
     /// timeouts, which RetryMonitor turns into resends or a final delivery failure.
     void InteropState::SendMonitorLoop() {
+        ReceiveErrorReporter errors("send channel (ACKs)");
         auto lastProcess = dmq::Clock::now();
         while (running) {
             try {
@@ -229,7 +417,10 @@ namespace {
                 for (int i = 0; i < 16; ++i) {
                     DmqHeader ackHeader;
                     dmq::ByteReader ackStream;
-                    if (sendTransport->Receive(ackStream, ackHeader) != 0) break;
+                    const int rc = sendTransport->Receive(ackStream, ackHeader);
+                    if (rc < 0 && running)
+                        errors.Report(rc);
+                    if (rc != 0) break;
                 }
 #endif
                 // Paces the loop when Receive() returns at once instead of waiting its
@@ -341,11 +532,8 @@ extern "C" {
 
                 // Connect before RetryMonitor does (it connects in its constructor), so
                 // a timeout is reported before the retry or DELIVERY_FAILED it causes.
-                state->statusConn = state->monitor->OnSendStatus.Connect(dmq::MakeDelegate(
-                    [](dmq::DelegateRemoteId id, uint16_t seq, TransportMonitor::Status status) {
-                        RaiseStatus(id, seq, status == TransportMonitor::Status::SUCCESS
-                            ? DMQ_STATUS_ACKED : DMQ_STATUS_TIMEOUT);
-                    }));
+                state->statusConn = state->monitor->OnSendStatus.Connect(
+                    dmq::MakeDelegate(state.get(), &InteropState::OnSendStatus));
 
                 state->retry = std::make_unique<RetryMonitor>(*state->sendTransport, *state->monitor,
                     g_reliability.maxRetries >= 0 ? g_reliability.maxRetries : dmq::RETRY_MONITOR_MAX_RETRIES);
@@ -361,20 +549,12 @@ extern "C" {
                 state->sendTransport->SetTransportMonitor(state->monitor.get());
 #endif
 
-                state->deliveryFailedConn = state->retry->OnDeliveryFailed.Connect(dmq::MakeDelegate(
-                    [](dmq::DelegateRemoteId id, uint16_t seq) {
-                        RaiseStatus(id, seq, DMQ_STATUS_DELIVERY_FAILED);
-                    }));
-                state->capConn = state->monitor->OnCapExceeded.Connect(dmq::MakeDelegate(
-                    [](size_t count) {
-                        RaiseError(DMQ_ERR_CAP_EXCEEDED, 0, "Unacknowledged message limit reached ("
-                            + std::to_string(count) + " pending); send rejected");
-                    }));
-                state->pendingConn = state->monitor->OnPendingExceeded.Connect(dmq::MakeDelegate(
-                    [](size_t remaining) {
-                        RaiseError(DMQ_ERR_PENDING_EXCEEDED, 0, "Timed-out messages accumulating ("
-                            + std::to_string(remaining) + " still expired after one pass)");
-                    }));
+                state->deliveryFailedConn = state->retry->OnDeliveryFailed.Connect(
+                    dmq::MakeDelegate(state.get(), &InteropState::OnDeliveryFailed));
+                state->capConn = state->monitor->OnCapExceeded.Connect(
+                    dmq::MakeDelegate(state.get(), &InteropState::OnCapExceeded));
+                state->pendingConn = state->monitor->OnPendingExceeded.Connect(
+                    dmq::MakeDelegate(state.get(), &InteropState::OnPendingExceeded));
             }
 
             state->running = true;
@@ -412,25 +592,20 @@ extern "C" {
         g_errorCallback = { cb, context };
     }
 
+    void DMQ_CALL DmqInterop_RegisterLogCallback(DmqLogCallback cb, void* context) {
+        std::lock_guard<std::mutex> lock(g_cbMutex);
+        if (dmq::GetLogHandler() != &OnLibraryLog)
+            g_defaultLogHandler = dmq::GetLogHandler();
+        g_logCallback = { cb, context };
+        dmq::SetLogHandler(cb ? &OnLibraryLog : g_defaultLogHandler);
+    }
+
     int DMQ_CALL DmqInterop_Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum) {
         auto state = GetState();
-        if (!state || !state->running) return -1;
+        if (!state) return -1;
 
         try {
-            dmq::ByteWriter os;
-            os.write((const char*)data, len);
-
-            DmqHeader header;
-            header.SetId(remoteId);
-            uint16_t seq = state->nextSeqNum++;
-            header.SetSeqNum(seq);
-            if (seqNum) *seqNum = seq;
-
-            // With reliability, RetryMonitor tracks the message and reports its
-            // outcome (including an immediate failure) through the status callback.
-            if (state->reliableTransport)
-                return state->reliableTransport->Send(os, header);
-            return state->sendTransport->Send(os, header);
+            return state->Send(remoteId, data, len, seqNum);
         } catch (const std::exception& e) {
             RaiseError(DMQ_ERR_EXCEPTION, remoteId, std::string("Exception in DmqInterop_Send: ") + e.what());
             return -1;
@@ -441,14 +616,27 @@ extern "C" {
     }
 
     void DMQ_CALL DmqInterop_Stop() {
-        std::lock_guard<std::mutex> lifecycleLock(g_lifecycleMutex);
-        std::shared_ptr<InteropState> state;
-        {
-            std::lock_guard<std::mutex> lock(g_stateMutex);
-            state = std::move(g_state);
+        // From a callback, Stop() would wait for the thread it runs on
+        if (auto current = GetState(); current && current->IsOwnThread()) {
+            RaiseError(DMQ_ERR_EXCEPTION, 0, "DmqInterop_Stop() called from a DmqInterop callback: ignored "
+                "(it would wait for its own thread); call it from an application thread");
+            return;
         }
-        // Outside g_stateMutex, so a callback calling DmqInterop_Send while the
-        // threads are being joined can't deadlock.
-        if (state) state->Stop();
+
+        try {
+            std::lock_guard<std::mutex> lifecycleLock(g_lifecycleMutex);
+            std::shared_ptr<InteropState> state;
+            {
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                state = std::move(g_state);
+            }
+            // Outside g_stateMutex, so a callback calling DmqInterop_Send while the
+            // threads are being joined can't deadlock.
+            if (state) state->Stop();
+        } catch (const std::exception& e) {
+            RaiseError(DMQ_ERR_EXCEPTION, 0, std::string("Exception in DmqInterop_Stop: ") + e.what());
+        } catch (...) {
+            RaiseError(DMQ_ERR_EXCEPTION, 0, "Unknown exception in DmqInterop_Stop");
+        }
     }
 }

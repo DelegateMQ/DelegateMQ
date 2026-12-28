@@ -46,11 +46,14 @@ void DmqInterop_RegisterStatusCallback(DmqStatusCallback cb, void* context);
 // Errors: callback(context, DmqErrorCode, remoteId or 0, message)
 void DmqInterop_RegisterErrorCallback(DmqErrorCallback cb, void* context);
 
+// The C++ library's log lines: callback(context, DmqLogLevel, tag, message); NULL prints to stdout again
+void DmqInterop_RegisterLogCallback(DmqLogCallback cb, void* context);
+
 // Sends raw bytes; the sequence number (for matching status callbacks) is returned via seqNum
 int DmqInterop_Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum);
 
-// Stops the transport (blocks until native threads exit)
+// Stops the transport (blocks until native threads exit); unacknowledged messages end as DELIVERY_FAILED
 void DmqInterop_Stop();
 ```
 
-See `DmqInterop.h` for the status and error code values, and [docs/INTEROP.md](../../docs/INTEROP.md) for the reliability model.
+See `DmqInterop.h` for the status and error code values, and [docs/INTEROP.md](../../docs/INTEROP.md) for the reliability model and error handling. Every failure the DLL and the C++ library detect reaches the error callback, including the library's own recoverable errors (`DMQ_ERR_LIBRARY`) and rejected incoming frames (`DMQ_ERR_RECEIVE`).

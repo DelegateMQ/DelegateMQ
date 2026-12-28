@@ -59,6 +59,11 @@ using var bus = new DmqDataBus();
 // duplicate filter to tell them apart.
 bus.SetNodeId(10);
 bus.RegisterCallback(DataMsgId, OnDataMsg);
+// Every error the native core and the C++ library detect, and the library's log
+bus.RegisterErrorCallback((code, remoteId, message) =>
+    Console.WriteLine($"[ERROR] {code} (remote ID {remoteId}): {message}"));
+bus.RegisterLogCallback((level, tag, message) =>
+    Console.WriteLine($"[LOG]  {level} {tag}: {message}"));
 bus.Start(ServerHost, DataRecvPort, CmdSendPort, MulticastGroup);
 
 Console.WriteLine($"DataBus C# Client — connected to {ServerHost}");
