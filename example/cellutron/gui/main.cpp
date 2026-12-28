@@ -14,6 +14,7 @@
 #include "ui/UI.h"
 #include "delegate-mq/extras/util/NetworkConnect.h"
 #include "delegate-mq/DelegateMQ.h"
+#include <atomic>
 #include <iostream>
 
 using namespace cellutron;
@@ -34,15 +35,11 @@ static void OnDmqError(const dmq::ErrorEvent& e) {
                 e.name ? e.name : "");
 }
 
-static void OnTick() {
-    while (true) {
-        cellutron::System::GetInstance().Tick(50);
-        dmq::os::Thread::Sleep(std::chrono::milliseconds(50));
-    }
-}
+// Cleared at shutdown: a handler that never returns would block ExitThread().
+static std::atomic<bool> s_watchdogRunning{true};
 
 static void OnWatchdog() {
-    while (true) {
+    while (s_watchdogRunning.load()) {
         dmq::os::Thread::WatchdogCheckAll();
         dmq::os::Thread::Sleep(std::chrono::milliseconds(100));
     }
@@ -54,28 +51,29 @@ int main() {
     static dmq::util::NetworkContext networkContext;
     std::cout << "Cellutron GUI Processor starting..." << std::endl;
 
+    // 1. Subscribers first, so nothing that arrives once the network starts
+    //    finds no subscriber
+    cellutron::gui::UI::GetInstance().Initialize();
+    dmq::ScopedConnection unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(dmq::MakeDelegate(&OnUnhandledTopic));
+
+    // 2. The system, the network and the other subsystems
     cellutron::System::GetInstance().Initialize();
 
-    // Catch unhandled topics (sent but no subscribers)
-    static auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(dmq::MakeDelegate(&OnUnhandledTopic));
+    // 3. Watchdog thread
+    dmq::os::Thread watchdogThread{"Watchdog", 0, dmq::os::FullPolicy::FAULT, dmq::DEFAULT_DISPATCH_TIMEOUT, "GUI"};
+    if (watchdogThread.CreateThread())
+        (void)dmq::MakeDelegate(&OnWatchdog, watchdogThread).AsyncInvoke();
+    else
+        DMQ_LOG_ERR("GUI", "failed to create the Watchdog thread");
 
-    // Start a background thread to tick the system (heartbeat warmup, etc.)
-    // since UI::Start() is a blocking call.
-    static dmq::os::Thread tickThread{"TickThread"};
-    tickThread.CreateThread();
+    // 4. The User Interface (blocks until the operator quits)
+    cellutron::gui::UI::GetInstance().Run();
 
-    dmq::MakeDelegate(&OnTick, tickThread).AsyncInvoke();
-
-    // Start a watchdog thread
-    static dmq::os::Thread watchdogThread{"Watchdog", 0, dmq::os::FullPolicy::FAULT, dmq::DEFAULT_DISPATCH_TIMEOUT, "GUI"};
-    watchdogThread.CreateThread();
-
-    dmq::MakeDelegate(&OnWatchdog, watchdogThread).AsyncInvoke();
-
-    // 4. Start the User Interface (blocks until UI exit)
-    cellutron::gui::UI::GetInstance().Start();
-
+    // 5. Shutdown: the watchdog, then the system (network first, UI last)
+    s_watchdogRunning = false;
+    watchdogThread.ExitThread();
     cellutron::System::GetInstance().Shutdown();
+    unhandledConn.Disconnect();
     dmq::SetErrorHandler(nullptr);
 
     return 0;

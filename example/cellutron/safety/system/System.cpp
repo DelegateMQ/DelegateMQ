@@ -48,12 +48,14 @@ void System::Initialize() {
 }
 
 void System::Shutdown() {
-    m_thread.ExitThread();
+    // Stop the sources first: the network, then this thread's emitters; the
+    // RPM watch goes only after the thread that runs its callbacks has exited
     m_network.Stop();
-}
-
-void System::Tick(uint32_t ms) {
-    m_heartbeat.Tick(ms);
+    m_heartbeat.Stop();
+    m_speedConn.Disconnect();
+    m_faultConn.Disconnect();
+    m_thread.ExitThread();
+    m_rpmWatch.reset();
 }
 
 void System::SetupLocalSubscriptions() {
@@ -62,25 +64,54 @@ void System::SetupLocalSubscriptions() {
     // the safety node from silently resuming enforcement after a fault event.
     m_speedConn = dmq::databus::DataBus::Subscribe<CentrifugeSpeedMsg>(topics::CMD_CENTRIFUGE_SPEED, dmq::MakeDelegate(this, &System::OnSpeed), &m_thread);
     m_faultConn = dmq::databus::DataBus::Subscribe<FaultMsg>(topics::FAULT, dmq::MakeDelegate(this, &System::OnFault), &m_thread);
+
+    // The measured speed, independent of what the controller commands. Use
+    // explicit 'new' so the XALLOCATOR operator new is called.
+    m_rpmWatch.reset(new dmq::databus::DeadlineSubscription<CentrifugeSpeedMsg>(
+        topics::RPM,
+        RPM_TIMEOUT,
+        dmq::MakeDelegate(this, &System::OnRpm),
+        dmq::MakeDelegate(this, &System::OnRpmLost),
+        &m_thread));
 }
 
-void System::OnSpeed(CentrifugeSpeedMsg msg) {
-    if (!m_speedGuard.IsNewer(msg.seq)) {
+void System::OnSpeed(const CentrifugeSpeedMsg& msg) {
+    if (!m_speedGuard.IsNewer(msg)) {
         return;
     }
+    CheckSpeed("setpoint", msg.rpm);
+}
 
-    if (msg.rpm > MAX_CENTRIFUGE_RPM) {
+void System::OnRpm(const CentrifugeSpeedMsg& msg) {
+    // No sequence guard: each reading is a fresh measurement, and an old one
+    // arriving late is still a real speed the centrifuge had
+    CheckSpeed("measured speed", msg.rpm);
+}
+
+void System::CheckSpeed(const char* what, uint16_t rpm) {
+    if (rpm > MAX_CENTRIFUGE_RPM) {
         if (!m_faulted) {
             m_faulted = true;
-            DMQ_LOG_ERR("Safety", "Centrifuge speed exceeded limit! (%u RPM). TRIGGERING FAULT.", msg.rpm);
+            DMQ_LOG_ERR("Safety", "Centrifuge %s exceeded limit! (%u RPM). TRIGGERING FAULT.", what, rpm);
             dmq::databus::DataBus::Publish<FaultMsg>(topics::FAULT, { FAULT_OVERSPEED });
         } else {
-            DMQ_LOG_INF("Safety", "Overspeed still active (%u RPM). System already faulted.", msg.rpm);
+            DMQ_LOG_INF("Safety", "Overspeed still active (%s %u RPM). System already faulted.", what, rpm);
         }
     }
 }
 
-void System::OnFault(FaultMsg) {
+void System::OnRpmLost() {
+    // Compare durations, not .count(): dmq::Duration is the clock's own unit
+    if (m_faulted || dmq::Clock::now() - m_startTime < HEARTBEAT_WARMUP) {
+        return;
+    }
+    m_faulted = true;
+    DMQ_LOG_ERR("Safety", "No measured centrifuge RPM for %lld ms. TRIGGERING FAULT.",
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(RPM_TIMEOUT).count());
+    dmq::databus::DataBus::Publish<FaultMsg>(topics::FAULT, { FAULT_RPM_LOST });
+}
+
+void System::OnFault(const FaultMsg&) {
     // NOTE: IsNewer() guard intentionally omitted for faults. Prioritize safety
     // over ordering; a "nuisance trip" from an old fault is safer than missing 
     // a trip due to a sequencing race.
@@ -152,6 +183,7 @@ void System::SetupNetwork() {
 
     // Incoming Topics
     m_network.Receive<CentrifugeSpeedMsg>(topics::CMD_CENTRIFUGE_SPEED, RID_CENTRIFUGE_SPEED, serSpeed);
+    m_network.Receive<CentrifugeSpeedMsg>(topics::RPM,                  RID_CENTRIFUGE_STATUS, serSpeed);
     m_network.Receive<HeartbeatMsg>      (topics::CONTROLLER_HEARTBEAT,  RID_CONTROLLER_HB,   serHeartbeat);
     m_network.Receive<HeartbeatMsg>      (topics::GUI_HEARTBEAT,          RID_GUI_HB,          serHeartbeat);
     m_network.Receive<FaultMsg>          (topics::FAULT,                  RID_FAULT_EVENT,     serFault);

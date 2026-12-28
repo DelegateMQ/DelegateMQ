@@ -11,7 +11,6 @@
 #include "delegate-mq/extras/databus/SpyLogSink.h"
 #include "delegate-mq/extras/util/LogSinks.h"
 #include "NodeBridge.h"
-#include <cstdio>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -31,7 +30,9 @@ System::~System() {
 }
 
 void System::Initialize() {
-    printf("GUI: System initializing...\n");
+    if (m_initialized) return;
+    m_initialized = true;
+    DMQ_LOG_INF("GUI", "System initializing...");
 
     cellutron::RegisterSerializers();
     cellutron::RegisterStringifiers();
@@ -39,12 +40,15 @@ void System::Initialize() {
     // Register threads for monitoring
     ThreadMonitor::Register(&m_thread);
     ThreadMonitor::Register(&m_backgroundTimer);
-    ThreadMonitor::Enable();
 
-    m_thread.CreateThread(WATCHDOG_TIMEOUT);
+    if (!m_thread.CreateThread(WATCHDOG_TIMEOUT))
+        DMQ_LOG_ERR("GUI", "failed to create GUI_SystemThread");
 
     SetupNetwork();
     SetupWatchdog();
+
+    // After SetupNetwork(): NodeBridge subscribes to the ThreadStats it publishes
+    ThreadMonitor::Enable();
     
     util::Logs::GetInstance().Initialize();
     util::Alarms::GetInstance().Initialize();
@@ -53,23 +57,43 @@ void System::Initialize() {
 
     m_heartbeat.Start();
 
-    printf("GUI: System ready.\n");
+    DMQ_LOG_INF("GUI", "System ready.");
 }
 
 void System::Shutdown() {
-    if (m_timerRunning) {
-        m_timerRunning = false;
-        m_backgroundTimer.ExitThread();
-        m_thread.ExitThread();
+    if (!m_initialized) return;
+    m_initialized = false;
 
-        util::Alarms::GetInstance().Shutdown();
-        util::Logs::GetInstance().Shutdown();
-        m_network.Stop();
-    }
-}
+    // Stop the sources first and the sinks last (APP-GUIDE, Shutdown order).
+    // 1. The tools and the network: no more inbound publishes or reports
+    ThreadMonitor::Disable();
+    NodeBridge::Stop();
+    dmq::databus::SpyLogSink::Detach();
+    SpyBridge::Stop();
+    m_network.Stop();
 
-void System::Tick(uint32_t ms) {
-    m_heartbeat.Tick(ms);
+    // 2. The timer loop: no timer fires after this
+    m_timerRunning = false;
+    m_backgroundTimer.ExitThread();
+
+    // 3. The subsystems: each disconnects, exits its thread, then destroys
+    //    what its queued callbacks use
+    gui::UI::GetInstance().Shutdown();
+    util::Alarms::GetInstance().Shutdown();
+    util::Logs::GetInstance().Shutdown();
+
+    m_heartbeat.Stop();
+    m_dataBusErrorConn.Disconnect();
+    m_deliveryFailedConn.Disconnect();
+    m_peerStateConn.Disconnect();
+    m_capExceededConn.Disconnect();
+    m_pendingExceededConn.Disconnect();
+    m_sendStatusConn.Disconnect();
+    m_dupDroppedConn.Disconnect();
+    m_thread.ExitThread();
+
+    // The UI is gone: log to the console again
+    dmq::SetLogHandler(&dmq::log::StdioSink);
 }
 
 void System::OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error) {
@@ -114,10 +138,13 @@ void System::OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seqNum, uint8
 
 void System::SetupNetwork() {
     SpyBridge::Start("127.0.0.1", 9999, "GUI");
-    // DMQ_LOG_* lines (this app's and the library's) to the console, and to
-    // dmq-spy as "log/<level>/<tag>", next to this node's DataBus traffic
+    // DMQ_LOG_* lines (this app's and the library's) to the UI's System Logs
+    // pane (stdout would draw over the screen), and to dmq-spy as
+    // "log/<level>/<tag>", next to this node's DataBus traffic
     if (auto* reporter = SpyBridge::GetReporter())
-        dmq::databus::SpyLogSink::Attach(*reporter, &dmq::log::StdioSink);
+        dmq::databus::SpyLogSink::Attach(*reporter, &gui::UI::LogSink);
+    else
+        dmq::SetLogHandler(&gui::UI::LogSink);
     NodeBridge::StartMulticast("GUI", "239.1.1.1", 9998);
     NodeBridge::Watch(m_network);   // link health in dmq-monitor's Health column
 
@@ -172,7 +199,6 @@ void System::StartTimerThread() {
 
 void System::TimerTick() {
     Timer::ProcessTimers();
-    Tick(static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(TIMER_TICK_PERIOD).count()));
     if (m_timerRunning) {
         Thread::Sleep(TIMER_TICK_PERIOD);
         (void)dmq::MakeDelegate(this, &System::TimerTick, m_backgroundTimer).AsyncInvoke();

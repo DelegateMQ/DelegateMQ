@@ -41,12 +41,12 @@ private:
 
     void SetAlarm(const std::string& message, bool active);
 
-    void OnTimerExpired();
+    bool InWarmup() const;
     void OnHeartbeatSuccess(const HeartbeatMsg&) {}
     void OnSafetyWatchdogTimeout();
     void OnControllerWatchdogTimeout();
-    void OnFault(FaultMsg msg);
-    void OnRunStatus(RunStatusMsg msg);
+    void OnFault(const FaultMsg& msg);
+    void OnRunStatus(const RunStatusMsg& msg);
     bool OnRunStatusFilter(const RunStatusMsg& msg);
     bool CanOverrideActiveAlarm(uint32_t code);
 
@@ -59,8 +59,6 @@ private:
 
     dmq::ScopedConnection m_faultConn;
     dmq::ScopedConnection m_runStatusConn;
-    std::unique_ptr<dmq::util::Timer> m_alarmGraceTimer;
-    dmq::ScopedConnection m_alarmGraceConn;
     std::unique_ptr<dmq::databus::DeadlineSubscription<HeartbeatMsg>> m_safetyWatchdog;
     std::unique_ptr<dmq::databus::DeadlineSubscription<HeartbeatMsg>> m_controllerWatchdog;
 
@@ -68,7 +66,10 @@ private:
 
     std::string m_currentMessage = "No Alarm";
     bool m_alarmActive = false;
-    uint32_t m_ticksWaited = 0;
+    bool m_initialized = false;
+    // Heartbeat-loss alarms are held for HEARTBEAT_WARMUP after this, so the
+    // other nodes have time to boot. Set before the thread is created.
+    dmq::TimePoint m_startTime{};
 };
 
 } // namespace util

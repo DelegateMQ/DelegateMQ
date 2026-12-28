@@ -7,7 +7,6 @@ namespace cellutron {
 dmq::serialization::Serializer<void(StartProcessMsg)>    serStart;
 dmq::serialization::Serializer<void(StopProcessMsg)>     serStop;
 dmq::serialization::Serializer<void(CentrifugeSpeedMsg)> serSpeed;
-dmq::serialization::Serializer<void(CentrifugeStatusMsg)> serStatus;
 dmq::serialization::Serializer<void(RunStatusMsg)>       serRun;
 dmq::serialization::Serializer<void(FaultMsg)>           serFault;
 dmq::serialization::Serializer<void(ActuatorStatusMsg)>  serActuator;
@@ -18,7 +17,6 @@ void RegisterSerializers() {
     dmq::databus::DataBus::RegisterSerializer<StartProcessMsg>(cellutron::topics::CMD_RUN, serStart);
     dmq::databus::DataBus::RegisterSerializer<StopProcessMsg>(cellutron::topics::CMD_ABORT, serStop);
     dmq::databus::DataBus::RegisterSerializer<CentrifugeSpeedMsg>(cellutron::topics::CMD_CENTRIFUGE_SPEED, serSpeed);
-    dmq::databus::DataBus::RegisterSerializer<CentrifugeStatusMsg>(cellutron::topics::STATUS_CENTRIFUGE, serStatus);
     dmq::databus::DataBus::RegisterSerializer<RunStatusMsg>(cellutron::topics::STATUS_RUN, serRun);
     dmq::databus::DataBus::RegisterSerializer<FaultMsg>(cellutron::topics::FAULT, serFault);
     dmq::databus::DataBus::RegisterSerializer<ActuatorStatusMsg>(cellutron::topics::STATUS_ACTUATOR, serActuator);
@@ -40,10 +38,6 @@ static dmq::xstring StringifyStart(const StartProcessMsg&) { return "START"; }
 static dmq::xstring StringifyStop(const StopProcessMsg&) { return "ABORT"; }
 
 static dmq::xstring StringifyCentrifugeSpeed(const CentrifugeSpeedMsg& msg) {
-    return Format("%u RPM", (unsigned)msg.rpm);
-}
-
-static dmq::xstring StringifyCentrifugeStatus(const CentrifugeStatusMsg& msg) {
     return Format("%u RPM", (unsigned)msg.rpm);
 }
 
@@ -97,7 +91,6 @@ void RegisterStringifiers() {
     dmq::databus::DataBus::RegisterStringifier<StartProcessMsg>(cellutron::topics::CMD_RUN, dmq::MakeDelegate(&StringifyStart));
     dmq::databus::DataBus::RegisterStringifier<StopProcessMsg>(cellutron::topics::CMD_ABORT, dmq::MakeDelegate(&StringifyStop));
     dmq::databus::DataBus::RegisterStringifier<CentrifugeSpeedMsg>(cellutron::topics::CMD_CENTRIFUGE_SPEED, dmq::MakeDelegate(&StringifyCentrifugeSpeed));
-    dmq::databus::DataBus::RegisterStringifier<CentrifugeStatusMsg>(cellutron::topics::STATUS_CENTRIFUGE, dmq::MakeDelegate(&StringifyCentrifugeStatus));
     dmq::databus::DataBus::RegisterStringifier<RunStatusMsg>(cellutron::topics::STATUS_RUN, dmq::MakeDelegate(&StringifyRunStatus));
     dmq::databus::DataBus::RegisterStringifier<FaultMsg>(cellutron::topics::FAULT, dmq::MakeDelegate(&StringifyFault));
     dmq::databus::DataBus::RegisterStringifier<ActuatorStatusMsg>(cellutron::topics::STATUS_ACTUATOR, dmq::MakeDelegate(&StringifyActuatorStatus));

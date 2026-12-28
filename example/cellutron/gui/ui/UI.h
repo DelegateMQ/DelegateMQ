@@ -7,13 +7,13 @@
 #include "messages/HeartbeatMsg.h"
 #include "Constants.h"
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 #include <chrono>
 
 namespace cellutron {
 
-struct CentrifugeStatusMsg;
 struct CentrifugeSpeedMsg;
 struct FaultMsg;
 
@@ -27,11 +27,19 @@ public:
         return instance;
     }
 
-    /// Start the UI event loop (blocking).
-    void Start();
+    /// Start the UI thread and its DataBus subscriptions. Call before the
+    /// network starts, so nothing that arrives finds no subscriber.
+    void Initialize();
 
-    /// Shutdown the UI.
+    /// Run the UI event loop (blocks until the operator quits).
+    void Run();
+
+    /// Shutdown the UI: disconnect, exit the thread, then destroy what it used.
     void Shutdown();
+
+    /// dmq::LogHandler: DMQ_LOG_* lines go to the System Logs pane while the
+    /// screen runs (stdout would draw over it), and to the console otherwise.
+    static void LogSink(dmq::LogLevel level, const char* tag, const char* msg);
 
 private:
     UI() = default;
@@ -41,14 +49,15 @@ private:
     UI& operator=(const UI&) = delete;
 
     void AddLog(const std::string& msg);
+    static void Refresh();
 
-    void OnCentrifugeStatus(CentrifugeStatusMsg msg);
-    void OnRpm(CentrifugeSpeedMsg msg);
-    void OnRunStatus(RunStatusMsg msg);
-    void OnActuatorStatus(ActuatorStatusMsg msg);
-    void OnFault(FaultMsg msg);
+    void OnRpm(const CentrifugeSpeedMsg& msg);
+    void OnRunStatus(const RunStatusMsg& msg);
+    void OnActuatorStatus(const ActuatorStatusMsg& msg);
+    void OnFault(const FaultMsg& msg);
     void OnHeartbeat(const HeartbeatMsg& msg);
     void OnControllerTimeout();
+    void OnAlarmChanged(std::string message, bool active);
 
     // Called when the UI update queue is full under FullPolicy::DROP and a
     // message is discarded. See dmq::os::Thread::SetDroppedHandler().
@@ -59,13 +68,23 @@ private:
     std::atomic<int16_t> m_currentPumpSpeed{0};
     std::atomic<RunStatus> m_runStatus{RunStatus::IDLE};
     std::atomic<bool> m_isOffline{false};
+    std::atomic<bool> m_alarmActive{false};
+    std::atomic<bool> m_screenActive{false};
+    bool m_initialized = false;
 
     dmq::Mutex m_uiMutex;
     std::vector<std::string> m_logs;
+    std::string m_alarmText = "No Alarm";
     dmq::TimePoint m_lastClickTime = dmq::Clock::now();
 
     // Use standardized thread name for Active Object subsystem
     dmq::os::Thread m_thread{"UIThread", dmq::DEFAULT_QUEUE_SIZE, dmq::os::FullPolicy::DROP};
+
+    dmq::ScopedConnection m_rpmConn;
+    dmq::ScopedConnection m_runConn;
+    dmq::ScopedConnection m_pumpConn;
+    dmq::ScopedConnection m_faultConn;
+    dmq::ScopedConnection m_alarmConn;
 
     std::unique_ptr<dmq::databus::DeadlineSubscription<HeartbeatMsg>> m_controllerWatchdog;
 };

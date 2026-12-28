@@ -7,7 +7,7 @@
 // minimal thread count. Reduced limits to constrain RAM on embedded hardware.
 
 #define DMQ_DEFAULT_DISPATCH_TIMEOUT    2
-#define DMQ_MAX_TIMER_EXPIRED           4
+#define DMQ_MAX_TIMER_EXPIRED           8
 #define DMQ_SIGNAL_SBO_COUNT            8
 #define DMQ_DEFAULT_QUEUE_SIZE          20
 #define DMQ_MAX_MONITOR_THREADS         4

@@ -100,6 +100,11 @@ extern "C" void vApplicationGetTimerTaskMemory(StaticTask_t** p, StackType_t** s
 // ---------------------------------------------------------------------------
 
 static void OnUnhandledTopic(const dmq::xstring& topic) {
+    // The raw sensor readings (hw/sensor/...) have no subscriber by design:
+    // they are published for dmq-spy and PlotJuggler, which see them through
+    // this node's SpyReporter
+    if (topic.rfind("hw/sensor/", 0) == 0)
+        return;
     DMQ_LOG_WRN("Controller", "unhandled topic: %s", topic.c_str());
 }
 
@@ -122,9 +127,9 @@ static void vControllerTask(void* /*pvParams*/) {
     // Catch unhandled topics (sent but no subscribers)
     static auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(dmq::MakeDelegate(&OnUnhandledTopic));
 
+    // The system runs on its own threads from here; this task only idles.
     for (;;) {
-        cellutron::System::GetInstance().Tick(100);
-        Thread::Sleep(std::chrono::milliseconds(100));
+        Thread::Sleep(std::chrono::seconds(1));
     }
 }
 
@@ -175,10 +180,16 @@ int main(void) {
     printf("Cellutron Controller Processor starting (FreeRTOS Simulator)...\n");
 
     TimerHandle_t sysTimer = xTimerCreate("SysTimer", pdMS_TO_TICKS(10), pdTRUE, NULL, [](TimerHandle_t) { dmq::util::Timer::ProcessTimers(); });
-    xTimerStart(sysTimer, 0);
+    if (sysTimer == NULL || xTimerStart(sysTimer, 0) != pdPASS) {
+        printf("FreeRTOS: failed to start SysTimer\n");
+        DMQ_ASSERT();
+    }
 
-    xTaskCreate(vControllerTask, "Controller", 4096, NULL, 6, NULL);
-    xTaskCreate(vWatchdogTask, "Watchdog", 4096, NULL, configMAX_PRIORITIES - 1, NULL);
+    if (xTaskCreate(vControllerTask, "Controller", 4096, NULL, 6, NULL) != pdPASS ||
+        xTaskCreate(vWatchdogTask, "Watchdog", 4096, NULL, configMAX_PRIORITIES - 1, NULL) != pdPASS) {
+        printf("FreeRTOS: failed to create the Controller or Watchdog task\n");
+        DMQ_ASSERT();
+    }
 
     vTaskStartScheduler();
     for (;;);

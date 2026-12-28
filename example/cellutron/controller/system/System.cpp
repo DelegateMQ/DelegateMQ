@@ -74,12 +74,13 @@ void System::Initialize() {
 }
 
 void System::Shutdown() {
-    m_thread.ExitThread();
+    // Stop the sources first: the network, then this thread's emitters
     m_network.Stop();
-}
-
-void System::Tick(uint32_t ms) {
-    m_heartbeat.Tick(ms);
+    m_heartbeat.Stop();
+    m_startConn.Disconnect();
+    m_stopConn.Disconnect();
+    m_faultConn.Disconnect();
+    m_thread.ExitThread();
 }
 
 void System::SetupLocalSubscriptions() {
@@ -88,24 +89,26 @@ void System::SetupLocalSubscriptions() {
     m_faultConn = dmq::databus::DataBus::Subscribe<FaultMsg>(topics::FAULT, dmq::MakeDelegate(this, &System::OnFault), &m_thread);
 }
 
-void System::OnStart(StartProcessMsg msg) {
-    if (m_startGuard.IsNewer(msg.seq)) {
+void System::OnStart(const StartProcessMsg& msg) {
+    if (m_startGuard.IsNewer(msg)) {
         DMQ_LOG_INF("Controller", ">>>> RECEIVED START COMMAND <<<<");
         process::Process::GetInstance().Start();
     }
 }
 
-void System::OnStop(StopProcessMsg msg) {
-    if (m_stopGuard.IsNewer(msg.seq)) {
+void System::OnStop(const StopProcessMsg& msg) {
+    if (m_stopGuard.IsNewer(msg)) {
         DMQ_LOG_INF("Controller", ">>>> RECEIVED ABORT COMMAND <<<<");
         process::Process::GetInstance().Abort();
     }
 }
 
-void System::OnFault(FaultMsg msg) {
+void System::OnFault(const FaultMsg& msg) {
     // NOTE: IsNewer() guard intentionally omitted for faults. Prioritize safety
     // over ordering; a "nuisance trip" from an old fault is safer than missing 
     // a trip due to a sequencing race.
+    // GetCurrentState() is an atomic read; the check only keeps a repeated
+    // fault out of the log (FaultEvent ignores it in ST_FAULT anyway).
     if (process::Process::GetInstance().GetCellProcess().GetCurrentState() != process::CellProcess::ST_FAULT) {
         DMQ_LOG_ERR("Controller", ">>>> CRITICAL FAULT RECEIVED (Code: %d) <<<<", msg.faultCode);
         process::Process::GetInstance().Fault();
@@ -195,11 +198,10 @@ void System::SetupNetwork() {
     m_network.Send<HeartbeatMsg>     (topics::CONTROLLER_HEARTBEAT, RID_CONTROLLER_HB,    serHeartbeat);
     m_network.Send<CentrifugeSpeedMsg>(topics::CMD_CENTRIFUGE_SPEED, RID_CENTRIFUGE_SPEED, serSpeed);
     m_network.Send<ActuatorStatusMsg>(topics::STATUS_ACTUATOR,      RID_ACTUATOR_STATUS,  serActuator);
+    // Sensor events (Sensors' pressure and air checks) go to the GUI's logs.
+    // The raw 50 ms readings (hw/sensor/{air,pressure}_{inlet,outlet}) stay
+    // local: dmq-spy and PlotJuggler see them through this node's SpyReporter.
     m_network.Send<SensorStatusMsg>  (topics::STATUS_SENSOR,        RID_SENSOR_STATUS,    serSensor);
-    m_network.Send<SensorStatusMsg>  (topics::AIR_INLET,            RID_SENSOR_STATUS,    serSensor);
-    m_network.Send<SensorStatusMsg>  (topics::AIR_OUTLET,           RID_SENSOR_STATUS,    serSensor);
-    m_network.Send<SensorStatusMsg>  (topics::PRESSURE_INLET,       RID_SENSOR_STATUS,    serSensor);
-    m_network.Send<SensorStatusMsg>  (topics::PRESSURE_OUTLET,      RID_SENSOR_STATUS,    serSensor);
     m_network.Send<CentrifugeSpeedMsg>(topics::RPM,                 RID_CENTRIFUGE_STATUS, serSpeed);
 }
 

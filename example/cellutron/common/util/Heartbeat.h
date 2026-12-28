@@ -8,7 +8,6 @@
 #include <array>
 #include <memory>
 #include <functional>
-#include <atomic>
 
 namespace cellutron {
 namespace util {
@@ -29,15 +28,16 @@ public:
     /// Start the heartbeat emitter.
     void Start();
 
+    /// Stop the heartbeat emitter. Call before exiting the thread given to the
+    /// constructor; the monitors stay until this object is destroyed, which
+    /// must be after that thread has exited.
+    void Stop();
+
     /// Add a remote node to monitor.
     /// @param remoteTopic The topic to monitor.
     /// @param faultCode The fault code to publish if this node is lost.
     /// @param nodeName The human-readable name of the monitored node.
     void MonitorNode(const char* remoteTopic, FaultCode faultCode, const std::string& nodeName);
-
-    /// Update the internal tick counter.
-    /// @param ms Milliseconds elapsed since last tick.
-    void Tick(uint32_t ms);
 
 private:
     void OnTimerExpired();
@@ -64,7 +64,9 @@ private:
     std::array<Monitor, MAX_HEARTBEAT_MONITORS> m_monitors{};
     size_t m_monitorCount = 0;
 
-    std::atomic<uint32_t> m_msElapsed{0};
+    // Monitor timeouts within HEARTBEAT_WARMUP of construction are ignored, so
+    // peers have time to boot. Set once here, before any thread reads it.
+    const dmq::TimePoint m_startTime = dmq::Clock::now();
     bool     m_faultTriggered = false;
 };
 
