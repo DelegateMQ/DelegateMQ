@@ -73,7 +73,7 @@ extern void vAssertCalled( unsigned long ulLine, const char * const pcFileName )
 /* STM32H755 Cortex-M4. SystemCoreClock is this core's clock once HAL_Init()
  * ran after the M7 set the clocks (main.c). 4 NVIC priority bits; interrupts
  * at 5 or below (numerically >= 5) may use the FromISR API. The HSEM interrupt
- * (common/HsemSignal.cpp) runs at 6. */
+ * (HSEM2_IRQHandler in amp_cm4.cpp, Stm32HsemSignal::Start()) runs at 6. */
 #include <stdint.h>
 extern uint32_t SystemCoreClock;
 #define configCPU_CLOCK_HZ						( SystemCoreClock )

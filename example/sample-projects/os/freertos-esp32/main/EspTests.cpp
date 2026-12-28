@@ -343,7 +343,7 @@ static void CoreAffinityTest()
     for (int core = 0; core < portNUM_PROCESSORS; core++) {
         Thread pinned("PinnedThread");
         pinned.SetCoreAffinity(1u << core);
-        pinned.CreateThread();
+        DMQ_ASSERT_TRUE(pinned.CreateThread());
         int wrongCore = 0;
         for (int i = 0; i < 200; i++) {
             if (MakeDelegate(&CoreOfCaller, pinned, WAIT_INFINITE)() != core)
@@ -359,7 +359,7 @@ static void CoreAffinityTest()
     // All cores (or 0) means no affinity
     Thread any("AnyCoreThread");
     any.SetCoreAffinity((1u << portNUM_PROCESSORS) - 1);
-    any.CreateThread();
+    DMQ_ASSERT_TRUE(any.CreateThread());
     DMQ_ASSERT_TRUE(MakeDelegate(&CoreOfCaller, any, WAIT_INFINITE)() >= 0);
     any.ExitThread();
 }
@@ -378,6 +378,9 @@ static std::atomic<bool> s_raceStop{false};
 static std::atomic<uint32_t> s_raceChecks{0};
 static std::atomic<uint32_t> s_raceCalls{0};
 static Thread* s_raceTarget = nullptr;
+// Given once by each of RaceFeeder and RaceChecker as it stops: the test
+// waits for both before it ends the target thread RaceFeeder posts to
+static SemaphoreHandle_t s_raceDone = nullptr;
 
 static void RaceWork() { s_raceCalls++; }
 
@@ -395,6 +398,7 @@ static void RaceFeeder(void*)
             call();
         vTaskDelay(1);
     }
+    xSemaphoreGive(s_raceDone);
     vTaskDelete(nullptr);
 }
 
@@ -407,6 +411,7 @@ static void RaceChecker(void*)
         }
         vTaskDelay(1);      // let the idle task run (ESP-IDF's task watchdog)
     }
+    xSemaphoreGive(s_raceDone);
     vTaskDelete(nullptr);
 }
 
@@ -417,13 +422,23 @@ static void WatchdogRaceTest()
     Thread target("RaceTarget", 0, FullPolicy::DROP);
     s_raceTarget = &target;
     target.SetCoreAffinity(1u << 1);
-    target.CreateThread(std::chrono::seconds(2));
+    DMQ_ASSERT_TRUE(target.CreateThread(std::chrono::seconds(2)));
 
-    xTaskCreatePinnedToCore(RaceFeeder, "RaceFeeder", 4096, nullptr, TEST_TASK_PRIORITY, nullptr, 1);
-    xTaskCreatePinnedToCore(RaceChecker, "RaceChecker", 4096, nullptr, TEST_TASK_PRIORITY, nullptr, 0);
+    s_raceDone = xSemaphoreCreateCounting(2, 0);
+    DMQ_ASSERT_TRUE(s_raceDone != nullptr);
+    DMQ_ASSERT_TRUE(xTaskCreatePinnedToCore(RaceFeeder, "RaceFeeder", 4096, nullptr,
+                                            TEST_TASK_PRIORITY, nullptr, 1) == pdPASS);
+    DMQ_ASSERT_TRUE(xTaskCreatePinnedToCore(RaceChecker, "RaceChecker", 4096, nullptr,
+                                            TEST_TASK_PRIORITY, nullptr, 0) == pdPASS);
     vTaskDelay(pdMS_TO_TICKS(3000));
     s_raceStop = true;
-    vTaskDelay(pdMS_TO_TICKS(50));      // both tasks see the flag and delete themselves
+
+    // Both tasks have stopped (RaceFeeder no longer posts to target) before
+    // target exits
+    for (int i = 0; i < 2; i++)
+        DMQ_ASSERT_TRUE(xSemaphoreTake(s_raceDone, pdMS_TO_TICKS(1000)) == pdTRUE);
+    vSemaphoreDelete(s_raceDone);
+    s_raceDone = nullptr;
 
     target.ExitThread();
     SetWatchdogHook(nullptr);

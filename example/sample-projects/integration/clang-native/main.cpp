@@ -62,6 +62,7 @@ public:
 // ---------------------------------------------------------------------------
 static int g_testNum = 0;
 static int g_passCount = 0;
+static int g_failCount = 0;
 
 static void PrintTest(const char* name)
 {
@@ -78,6 +79,7 @@ static void AssertPass(bool cond, const char* msg)
     else
     {
         cout << "  FAIL: " << msg << endl;
+        g_failCount++;
     }
 }
 
@@ -164,8 +166,8 @@ int main()
         AssertPass(result == 84, "DelegateAsyncWait: return value is correct (42 * 2 = 84)");
         AssertPass(g_callCount == 1, "DelegateAsyncWait: target function invoked exactly once");
 
-        // Demonstrate timeout on a delegate with no thread (no dispatch)
-        // By setting a very short timeout and no real thread to service it
+        // Same blocking call to a free function: it runs on workerThread and
+        // completes well within the 500 ms timeout.
         auto freeWaitD = MakeDelegate(FreeFunc, workerThread, chrono::milliseconds(500));
         freeWaitD(55);
         AssertPass(freeWaitD.IsSuccess(), "DelegateAsyncWait: free function dispatched and returned");
@@ -279,14 +281,14 @@ int main()
     // -----------------------------------------------------------------------
     // Summary
     // -----------------------------------------------------------------------
-    const int totalTests = g_testNum;
     cout << "\n=========================================\n";
-    cout << "  RESULTS: " << g_passCount << " assertions passed\n";
-    if (g_passCount >= 23)
+    cout << "  RESULTS: " << g_passCount << " assertions passed, " << g_failCount << " failed\n";
+    const bool allPassed = (g_failCount == 0);
+    if (allPassed)
         cout << "  ALL TESTS PASSED\n";
     else
         cout << "  SOME TESTS FAILED\n";
     cout << "=========================================\n";
 
-    return 0;
+    return allPassed ? 0 : 1;
 }

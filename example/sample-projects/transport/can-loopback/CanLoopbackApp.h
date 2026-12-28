@@ -9,7 +9,7 @@
 /// across all four targets:
 ///   1. Host (Linux SocketCAN `vcan0`/`can0` Classic + FD, or `--mock` self-echo)
 ///   2. ESP32-S3 DevKitC (`Esp32TwaiBus`, `TWAI_MODE_NO_ACK` + selfReception, Classic 8 B)
-///   3. STM32F4 Discovery (`Stm32BxcanBus`, `CAN_MODE_LOOPBACK`, Classic 8 B)
+///   3. STM32F4 Discovery (`Stm32BxcanBus`, `CAN_MODE_SILENT_LOOPBACK`, Classic 8 B)
 ///   4. NUCLEO-H755ZI-Q CM7 (`Stm32FdcanBus`, `FDCAN_MODE_INTERNAL_LOOPBACK`, Classic 8 B + FD 64 B)
 ///
 /// Uses `CanLoopbackDemux` to split one self-looping physical `ICanBus` into two
@@ -222,11 +222,13 @@ inline bool RunLinkNodeTest(dmq::transport::ICanBus& hwBus, bool useFd)
 
     struct State {
         dmq::transport::CanLoopbackDemux<32u> demux;
-        CanLink linkA;
-        CanLink linkB;
+        // Before the links that use them: members are destroyed in reverse
+        // order, so the links (and their topics and services) go first
         dmq::serialization::Serializer<void(TelemetryMsg)> telemSer;
         dmq::serialization::Serializer<void(CalibReq)>     reqSer;
         dmq::serialization::Serializer<void(CalibResp)>    respSer;
+        CanLink linkA;
+        CanLink linkB;
         dmq::Semaphore telemSem;
         TelemetryMsg   gotTelem;
 
@@ -292,8 +294,13 @@ inline bool RunLinkNodeTest(dmq::transport::ICanBus& hwBus, bool useFd)
 #else
     constexpr auto recvMode = CanLink::RecvMode::INTERNAL_THREAD;
 #endif
-    st->linkA.Start("canB", recvMode);
-    st->linkB.Start("canA", recvMode);
+    if (!st->linkA.Start("canB", recvMode) || !st->linkB.Start("canA", recvMode)) {
+        std::printf("  [FAIL] LinkNode (%s): Start() failed\n", useFd ? "CAN-FD" : "Classic");
+        st->linkA.Stop();
+        st->linkB.Stop();
+        DataBus::ResetForTesting();
+        return false;
+    }
 
     // 1. Multi-frame DataBus telemetry publish (note makes payload > 80 bytes -> multi-frame ISO-TP!)
     TelemetryMsg pubMsg;

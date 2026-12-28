@@ -36,12 +36,18 @@ public:
         m_recvDelegate.SetStream(&m_argStream);
         m_recvDelegate.SetSerializer(&m_serializer);
 
-        // Set the transport
-        CreateReceiverTransport(m_transport);
+        // Set the transport. A failure is reported here and through
+        // IsCreated(); the transport logs the detail.
+        m_createErr = CreateReceiverTransport(m_transport);
+        if (m_createErr != 0)
+            std::cout << "Receiver: transport Create() failed (" << m_createErr << ")" << std::endl;
 
         // Create the receiver thread
         m_thread.CreateThread();
     }
+
+    /// false if the transport failed to open: nothing would be received
+    bool IsCreated() const { return m_createErr == 0; }
 
     ~Receiver()
     {
@@ -94,6 +100,7 @@ private:
     }
 
     DelegateRemoteId m_id = INVALID_REMOTE_ID;
+    int m_createErr = 0;
     Thread m_thread;
     Timer m_recvTimer;
     dmq::ScopedConnection m_recvTimerConn;

@@ -18,14 +18,24 @@ using SampleTransport = dmq::transport::ZeroMqTransport;
 /// 1: create the Sender (PUB, binds) before the Receiver (SUB, connects).
 #define SAMPLE_SENDER_FIRST 1
 
+/// How long Receive() waits on either end. The Receiver polls every 50 ms, so
+/// a wait must be shorter than that (the default is 100 ms).
+const std::chrono::milliseconds SAMPLE_RECV_TIMEOUT(10);
+
 inline int CreateSenderTransport(SampleTransport& transport)
 {
-    return transport.Create(SampleTransport::Type::PUB, "tcp://*:5555");
+    const int err = transport.Create(SampleTransport::Type::PUB, "tcp://*:5555");
+    if (err == 0)
+        transport.SetRecvTimeout(SAMPLE_RECV_TIMEOUT);
+    return err;
 }
 
 inline int CreateReceiverTransport(SampleTransport& transport)
 {
-    return transport.Create(SampleTransport::Type::SUB, "tcp://localhost:5555");
+    const int err = transport.Create(SampleTransport::Type::SUB, "tcp://localhost:5555");
+    if (err == 0)
+        transport.SetRecvTimeout(SAMPLE_RECV_TIMEOUT);
+    return err;
 }
 
 #endif

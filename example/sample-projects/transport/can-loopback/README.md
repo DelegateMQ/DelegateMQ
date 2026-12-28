@@ -15,7 +15,7 @@ Every target wraps its single physical self-looping `ICanBus` in `CanLoopbackDem
 
 1. **Raw `IsoTpTransport<256>` Single Frame (`SF`)** — 6-byte Classic payload (and 36-byte CAN-FD padded to 48 B DLC on FD targets).
 2. **Raw `IsoTpTransport<256>` Multi-Frame (`FF` + `FC` + `CF`)** — 150-byte Classic payload (~22 frames, `BS = 4`, sequence rollover `15 -> 0`), plus 200-byte CAN-FD multi-frame on FD targets.
-3. **Full `LinkNode<IsoTpTransport<256>>` + `DataBus` + `ServiceLink`** — `Reliability::RELIABLE` multi-frame telemetry publish (`> 80 B`) + blocking `ServiceLink::Call()` RPC round-trip over CAN.
+3. **Full `LinkNode<IsoTpTransport<256>>` + `DataBus` + `ServiceLink`** — `Reliability::RELIABLE` multi-frame telemetry publish (`> 80 B`) + blocking `ServiceLink::Request()` RPC round-trip over CAN.
 
 ---
 

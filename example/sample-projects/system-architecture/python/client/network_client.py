@@ -4,6 +4,7 @@ import zmq
 import msgpack
 import struct
 import threading
+import time
 from typing import Callable, Dict
 
 # Import configuration
@@ -24,6 +25,11 @@ class NetworkClient:
         # Sequence number for outgoing messages
         self._seq_num = 0
         self._seq_lock = threading.Lock()
+
+        # ZeroMQ sockets are not thread-safe. The send socket is used by the
+        # caller's threads (send) and by the receive thread (_send_ack), so
+        # every send goes through this lock.
+        self._send_lock = threading.Lock()
 
         # Callbacks map: ID -> Function
         self._callbacks: Dict[int, Callable] = {}
@@ -67,7 +73,8 @@ class NetworkClient:
     def send(self, remote_id: int, msg_obj):
         """
         Serializes and sends a message to C++.
-        Format: [Marker(2)][ID(2)][Seq(2)][MsgPack Payload]
+        Format: 10-byte header [Marker(2)][NodeID(1)][Version(1)][ID(2)][Seq(2)][Length(2)]
+        followed by the MsgPack payload.
         """
         if not self._send_socket:
             print("Error: Socket not connected.")
@@ -90,7 +97,8 @@ class NetworkClient:
         full_packet = header + payload
         
         try:
-            self._send_socket.send(full_packet)
+            with self._send_lock:
+                self._send_socket.send(full_packet)
         except zmq.ZMQError as e:
             print(f"Send failed: {e}")
 
@@ -99,9 +107,10 @@ class NetworkClient:
         # Header with ID = 0 (ACK) and the RECEIVED sequence number
         header = struct.pack('!HBBHHH', DMQ_MARKER, DMQ_NODE_ID, DMQ_VERSION, RemoteId.ACK, seq_num, 0)
         try:
-            self._send_socket.send(header) # ACK has no payload
-        except zmq.ZMQError:
-            pass
+            with self._send_lock:
+                self._send_socket.send(header) # ACK has no payload
+        except zmq.ZMQError as e:
+            print(f"ACK send failed: {e}")
 
     def _recv_loop(self):
         """Background thread to handle incoming messages."""
@@ -149,9 +158,14 @@ class NetworkClient:
                         # 5. Send ACK back to C++
                         self._send_ack(seq_num)
 
+            except zmq.ContextTerminated:
+                break # Context closed: the client is shutting down
             except Exception as e:
+                if not self._running:
+                    break # Stopping: exit quietly
+                # Transient error: report it and keep the receive thread alive
                 print(f"Receive Error: {e}")
-                break
+                time.sleep(0.1) # Don't spin if the error repeats
 
     def _dispatch_message(self, remote_id, payload):
         """Deserializes payload based on ID and calls registered callback."""

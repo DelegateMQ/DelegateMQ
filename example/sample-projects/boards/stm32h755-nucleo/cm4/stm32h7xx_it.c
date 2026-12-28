@@ -1,7 +1,8 @@
 /// @file stm32h7xx_it.c
 /// NUCLEO-H755ZI-Q, Cortex-M4: SysTick and the fault handlers. SVC_Handler
 /// and PendSV_Handler are FreeRTOS's (FreeRTOSConfig.h); the HSEM interrupt
-/// is in common/HsemSignal.cpp. A fault is recorded in SRAM4 for the M7 to
+/// (HSEM2_IRQHandler) is in amp_cm4.cpp, forwarding to Stm32HsemSignal
+/// (port/transport/shm-ring/Stm32HsemSignal.h). A fault is recorded in SRAM4 for the M7 to
 /// print (M4RecordFault(), amp_cm4.cpp): this core has no console.
 
 #include "stm32h7xx_hal.h"

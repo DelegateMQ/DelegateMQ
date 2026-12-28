@@ -50,8 +50,11 @@ int main(void)
     HAL_HSEM_Release(HSEM_ID_BOOT, 0);
     timeout = 0xFFFF;
     while ((__HAL_RCC_GET_FLAG(RCC_FLAG_D2CKRDY) == RESET) && (timeout-- > 0)) {}
-    if (timeout < 0)
+    if (timeout < 0) {
+        // No M4: the link test would only time out. Stop here, red LED on.
         printf("Cortex-M4 did not start (D2 clock not ready)\n");
+        BoardFatal();
+    }
 
     printf("\n%s\n", BspName());
     main_delegate();    // starts the scheduler; doesn't return

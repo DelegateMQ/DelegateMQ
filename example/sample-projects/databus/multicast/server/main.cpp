@@ -28,6 +28,7 @@ struct ServerState {
     dmq::transport::MulticastTransport transport;
     std::shared_ptr<dmq::databus::Participant> group;
     dmq::serialization::Serializer<void(DataMsg)> serializer;
+    dmq::ScopedConnection errorConn;
 };
 
 // Create the multicast PUB transport.
@@ -45,6 +46,11 @@ static void SetupDataBus(ServerState& s) {
     s.group->AddRemoteTopic(SystemTopic::DataMsg, SystemTopic::DataMsgId);
     dmq::databus::DataBus::AddParticipant(s.group);
     dmq::databus::DataBus::RegisterSerializer<DataMsg>(SystemTopic::DataMsg, s.serializer);
+
+    // Bus errors (a failed send or serialize) arrive here instead of being lost.
+    s.errorConn = dmq::databus::DataBus::SubscribeError([](const dmq::xstring& topic, dmq::DelegateError err) {
+        std::cerr << "DataBus error on " << topic << " (error " << static_cast<int>(err) << ")" << std::endl;
+    });
 }
 
 int main(int argc, char* argv[]) {

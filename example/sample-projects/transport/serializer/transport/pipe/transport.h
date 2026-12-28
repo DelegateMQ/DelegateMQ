@@ -17,14 +17,24 @@ using SampleTransport = dmq::transport::Win32PipeTransport;
 /// 1: create the Sender before the Receiver.
 #define SAMPLE_SENDER_FIRST 0
 
+/// How long Receive() waits on either end. The Receiver polls every 50 ms, so
+/// a wait must be shorter than that (the pipe default is 100 ms).
+const std::chrono::milliseconds SAMPLE_RECV_TIMEOUT(10);
+
 inline int CreateSenderTransport(SampleTransport& transport)
 {
-    return transport.Create(SampleTransport::Type::PUB, TEXT("\\\\.\\pipe\\pipedelegate"));
+    const int err = transport.Create(SampleTransport::Type::PUB, TEXT("\\\\.\\pipe\\pipedelegate"));
+    if (err == 0)
+        transport.SetRecvTimeout(SAMPLE_RECV_TIMEOUT);
+    return err;
 }
 
 inline int CreateReceiverTransport(SampleTransport& transport)
 {
-    return transport.Create(SampleTransport::Type::SUB, TEXT("\\\\.\\pipe\\pipedelegate"));
+    const int err = transport.Create(SampleTransport::Type::SUB, TEXT("\\\\.\\pipe\\pipedelegate"));
+    if (err == 0)
+        transport.SetRecvTimeout(SAMPLE_RECV_TIMEOUT);
+    return err;
 }
 
 #endif

@@ -84,19 +84,21 @@ private:
         DmqHeader header;
         int error = m_transport.Receive(arg_data, header);
 
-        if (header.GetSeqNum() == m_lastSeqNum) {
-            // We already did this! The ACK must have been lost.
-            // The SerialTransport already sent a new ACK in Receive(), 
-            // so we just skip the duplicate invocation.
-            return;
-        }
-
-        // Incoming remote delegate data arrived?
+        // Incoming remote delegate data arrived? (On a failed or empty
+        // receive the header is a default one: don't compare its sequence.)
         if (!error && arg_data.size() > 0)
         {
-            // Invoke the receiver target function with the sender's argument data
-            m_lastSeqNum = header.GetSeqNum();
-            m_recvDelegate.Invoke(arg_data);
+            if (header.GetSeqNum() == m_lastSeqNum) {
+                // We already did this! The ACK must have been lost.
+                // The SerialTransport already sent a new ACK in Receive(),
+                // so we just skip the duplicate invocation.
+            }
+            else
+            {
+                // Invoke the receiver target function with the sender's argument data
+                m_lastSeqNum = header.GetSeqNum();
+                m_recvDelegate.Invoke(arg_data);
+            }
         }
 
         // Process monitor (Optional on receiver unless sending responses)
@@ -107,7 +109,7 @@ private:
     void DataUpdate(Data& data, DataAux& dataAux)
     {
         if (data.dataPoints.size() > 0) {
-            cout << data.msg << " " << data.dataPoints[0].y << " " << data.dataPoints[0].y << " " << dataAux.auxMsg << endl;
+            cout << data.msg << " " << data.dataPoints[0].x << " " << data.dataPoints[0].y << " " << dataAux.auxMsg << endl;
             m_received++;
         }
         else

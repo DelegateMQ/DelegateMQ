@@ -22,9 +22,10 @@
 #include "delegate-mq/port/transport/serial/SerialTransport.h"
 #endif
 
-/// @brief NetworkMgr sends and receives data using a DelegateMQ transport implemented
-/// with Windows UDP sockets and msg_serialize. Class is thread safe. All public APIs are
-/// asynchronous.
+/// @brief NetworkMgr sends and receives data over a serial link (the STM32's UART on
+/// the board, a COM port on the PC) with the built-in `serialize` serializer
+/// (DMQ_SERIALIZE_SERIALIZE) and ReliableTransport (ACK and retry). Class is thread
+/// safe. All public APIs are asynchronous.
 ///
 /// @details NetworkMgr holds a RemoteDispatcher as a member (composition, not
 /// inheritance -- matching extras/databus's Participant/NetworkNode shape),
@@ -44,18 +45,18 @@
 /// the raw transport) as the send transport, and calls AttachRetryMonitor() so
 /// retry-exhaustion reaches OnDeliveryFailed().
 ///
-/// The underlying UDP transport layer managed by RemoteDispatcher is accessed only by a
+/// The serial transport managed by RemoteDispatcher is accessed only by a
 /// single internal thread. Therefore, when invoking a remote delegate, the call is
 /// automatically dispatched to the internal RemoteDispatcher thread.
 ///
 /// **Key Responsibilities:**
 /// * **Asynchronous Communication:** Exposes a fully thread-safe, asynchronous public API for network operations,
 ///   utilizing an internal thread managed by `RemoteDispatcher` to handle all I/O.
-/// * **Transport Abstraction:** Implements specific UDP transport logic (using Windows or Linux sockets) while abstracting
-///   these details from the application logic. Two sockets are created: one for sending and one for receiving.
+/// * **Transport Abstraction:** Hides the serial transport (STM32 UART or a PC serial port, one full-duplex
+///   link for both directions) and its ReliableTransport layer from the application logic.
 /// * **Message Dispatching:** Automatically marshals all outgoing remote delegate invocations to the internal
-///   network thread, ensuring safe single-threaded access to the underlying UDP resources.
-/// * **Invocation Modes:** Support for three distinct remote invocation patterns:
+///   network thread, ensuring safe single-threaded access to the serial link.
+/// * **Invocation Modes:** Support for two distinct remote invocation patterns:
 ///     1. *Fire-and-Forget (Non-blocking):* Sends messages immediately without waiting for confirmation.
 ///     2. *Synchronous Wait (Blocking):* Blocks the calling thread until an acknowledgment (ACK) is received or a timeout occurs.
 /// * **Error & Status Reporting:** Provides registration points (`OnNetworkError`, `OnSendStatus`) for clients to subscribe

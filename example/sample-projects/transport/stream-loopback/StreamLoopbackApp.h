@@ -175,7 +175,11 @@ inline bool RunRs485Test(dmq::transport::IByteStream& loopStream,
     // 2. Echo-discard mode: send a frame and verify all echo bytes are drained cleanly
     cfg.discardLocalEcho = true;
     cfg.echoDrainTimeoutMs = 50u;
-    tr->Create(loopStream, cfg);
+    if (tr->Create(loopStream, cfg) != 0) {   // Create() closes the first link itself
+        std::printf("  [FAIL] RS-485 (%s): echo-discard Create() failed\n", label);
+        tr->Close();
+        return false;
+    }
     tr->SetSendTransport(nullptr);
     tr->SetRecvTimeout(std::chrono::milliseconds(50));
 
@@ -309,9 +313,11 @@ inline bool RunSpiLinkNodeTest()
         SharedSpi  bus;
         MasterLink mLink;
         SlaveLink  sLink;
+        // Before the nodes that use it: members are destroyed in reverse
+        // order, so the nodes (and their services) go first
+        dmq::serialization::Serializer<void(int)> serInt;
         SpiNode    nodeM;
         SpiNode    nodeS;
-        dmq::serialization::Serializer<void(int)> serInt;
 
         State()
             : mLink(bus)
@@ -355,8 +361,13 @@ inline bool RunSpiLinkNodeTest()
 #else
     constexpr auto recvMode = SpiNode::RecvMode::INTERNAL_THREAD;
 #endif
-    st->nodeM.Start("SpiS", recvMode);
-    st->nodeS.Start("SpiM", recvMode);
+    if (!st->nodeM.Start("SpiS", recvMode) || !st->nodeS.Start("SpiM", recvMode)) {
+        std::printf("  [FAIL] SpiTransport + LinkNode: Start() failed\n");
+        st->nodeM.Stop();
+        st->nodeS.Stop();
+        DataBus::ResetForTesting();
+        return false;
+    }
 
     auto rep = st->nodeM.Services().Request<int, int>(501u, 11, std::chrono::milliseconds(2000));
     const bool ok = static_cast<bool>(rep) && (*rep.value == 57);

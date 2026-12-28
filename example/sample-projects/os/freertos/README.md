@@ -2,7 +2,7 @@
 
 This sample project demonstrates how to integrate **DelegateMQ** into a **FreeRTOS** environment using FreeRTOS's own Linux/POSIX simulation port (`portable/ThirdParty/GCC/Posix`), where each FreeRTOS task is a real pthread. It runs and debugs FreeRTOS application code as an ordinary Linux process — no cross-compiler or target hardware required.
 
-Unlike `os/freertos-bare-metal` and `databus/freertos` (both Windows-only, using the FreeRTOS Win32 simulator), this build is Linux-native and self-contained: no `-A Win32`, no IDE-specific project files, just `cmake` + `make`/`ninja`.
+Unlike `os/freertos-bare-metal` and `databus/freertos` (which use the FreeRTOS Win32 simulator on Windows; `os/freertos-bare-metal` also has a Cortex-M3 QEMU target), this build is Linux-native and self-contained: no `-A Win32`, no IDE-specific project files, just `cmake` + `make`/`ninja`.
 
 ## Features Demonstrated
 

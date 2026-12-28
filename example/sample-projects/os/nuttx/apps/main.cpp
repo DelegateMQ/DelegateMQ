@@ -10,17 +10,14 @@
 /// Signal, ScopedConnection, Thread, and Timer usage -- to show that the
 /// application code is identical across RTOS ports; only DMQ_THREAD changes.
 ///
-/// Unlike Zephyr/CMSIS-RTOS2 (which drive Timer::ProcessTimers() from a
-/// genuine timer ISR), this sample drives it from a dedicated high-priority
-/// pthread -- NuttXThread.h's own doc comment names both as valid options
-/// ("a hardware timer ISR or the highest-priority task in the system"), and
-/// a plain pthread avoids pulling in NuttX's signal-based POSIX timer API
-/// for this first pass. dmq::os::NuttXCriticalSection (Timer::GetLock()'s
-/// ISR-safe lock) is still genuinely exercised by this thread the same way
-/// it would be by a real ISR -- Timer's own locking doesn't know or care
-/// which kind of caller it has.
+/// Zephyr/CMSIS-RTOS2 run Timer::ProcessTimers() on a high-priority thread
+/// that a kernel timer wakes (the timer callback runs in ISR context, so it
+/// only gives a semaphore). This sample needs no kernel timer: a dedicated
+/// high-priority pthread calls ProcessTimers() every 10 ms, which avoids
+/// pulling in NuttX's signal-based POSIX timer API.
 
 #include "delegate-mq/DelegateMQ.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -63,7 +60,8 @@ static void* SystemTimerThread(void*)
     return nullptr;
 }
 
-static pthread_t StartSystemTimerThread()
+// Returns false if the thread could not be created (nothing to join then)
+static bool StartSystemTimerThread(pthread_t* tid)
 {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -72,10 +70,13 @@ static pthread_t StartSystemTimerThread()
     sp.sched_priority = 200; // higher than the default 100 so it preempts reliably
     pthread_attr_setschedparam(&attr, &sp);
 
-    pthread_t tid;
-    pthread_create(&tid, &attr, SystemTimerThread, nullptr);
+    const int err = pthread_create(tid, &attr, SystemTimerThread, nullptr);
     pthread_attr_destroy(&attr);
-    return tid;
+    if (err != 0) {
+        printf("[Error] SystemTimerThread pthread_create failed: %d\n", err);
+        return false;
+    }
+    return true;
 }
 
 static const char* CurrentThreadName() {
@@ -200,7 +201,8 @@ void ExecuteAllTests() {
     // --- TEST 7: Async Delegate (Cross-Thread Dispatch) ---
     printf("\n[Test 7] Async Delegate (Cross-Thread Dispatch):\n");
 
-    // NOTE: C++ Destructor ~Thread() MUST run to close the queue properly!
+    // ExitThread() ends it when the test is done: don't rely on ~Thread()
+    // (docs/APP-GUIDE.md).
     Thread workerThread("WorkerThread");
     if (workerThread.CreateThread()) {
 
@@ -210,6 +212,9 @@ void ExecuteAllTests() {
         asyncDelegate(800);
 
         usleep(100000);
+
+        // Runs anything still queued (ExitPolicy::DRAIN), then joins the thread
+        workerThread.ExitThread();
     }
     else {
         printf("  [Error] Failed to create WorkerThread!\n");
@@ -316,15 +321,18 @@ extern "C" int dmq_test_main(int argc, char *argv[])
     (void)argc;
     (void)argv;
 
-    pthread_t timerThread = StartSystemTimerThread();
+    // Without the timer thread no Timer fires and the tests would hang: fail now
+    pthread_t timerThread;
+    if (!StartSystemTimerThread(&timerThread))
+        exit(1);
 
     ExecuteAllTests();
 
     g_timerThreadExit.store(true);
     pthread_join(timerThread, nullptr);
 
-    // Matches os/zephyr/os/cmsis-rtos2/os/freertos/os/threadx:
-    // exit() tears down every thread in the process in one step, avoiding
-    // any board-specific edge case in returning normally from the init task.
+    // exit() ends this task group (the init task and any thread still in it)
+    // in one step. Unlike os/zephyr/os/cmsis-rtos2, it doesn't end the host
+    // process: the NuttX sim keeps running, as a real target would.
     exit(0);
 }

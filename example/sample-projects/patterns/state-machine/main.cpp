@@ -193,6 +193,8 @@ int main()
         // -------------------------------------------------------------------
         printf("\nTest 2: An obstacle while closing reverses the door\n");
         door.Open();
+        // GetCurrentState() is safe from any thread: active-fsm keeps the
+        // current state in a std::atomic, written only on the door's thread
         Check(WaitFor([&] { return door.GetCurrentState() == Door::ST_OPEN; }), "door open");
         door.Close();
         door.Obstacle();     // queued behind Close(): handled in ST_CLOSING

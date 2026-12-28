@@ -7,7 +7,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 if(CMAKE_HOST_SYSTEM_NAME MATCHES "Windows")
-    if(NOT ${CMAKE_GENERATOR_PLATFORM} MATCHES "Win32")
+    if(NOT "${CMAKE_GENERATOR_PLATFORM}" MATCHES "Win32")
         message(FATAL_ERROR "FreeRTOS Windows simulator requires 32-bit build.\nUse: cmake -A Win32 -B build .")
     endif()
 endif()

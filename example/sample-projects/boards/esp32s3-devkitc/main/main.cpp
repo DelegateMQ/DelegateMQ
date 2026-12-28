@@ -257,7 +257,9 @@ void TestTask(void*)
 void RunTestsAndWait()
 {
     s_testsDone = xSemaphoreCreateBinary();
-    xTaskCreate(TestTask, "TestTask", 16384, nullptr, ESP_TESTS_TASK_PRIORITY, nullptr);
+    DMQ_ASSERT_TRUE(s_testsDone != nullptr);
+    DMQ_ASSERT_TRUE(xTaskCreate(TestTask, "TestTask", 16384, nullptr, ESP_TESTS_TASK_PRIORITY,
+                                nullptr) == pdPASS);
     xSemaphoreTake(s_testsDone, portMAX_DELAY);
     vSemaphoreDelete(s_testsDone);
 }
@@ -278,9 +280,11 @@ extern "C" void app_main(void)
     dmq::Init();
     PrintBoard();
 
+    // Drives Timer::ProcessTimers(): without it no dmq Timer ever fires
     TimerHandle_t timer = xTimerCreate("DmqTimers", pdMS_TO_TICKS(10), pdTRUE, nullptr,
                                        ProcessTimersCallback);
-    xTimerStart(timer, 0);
+    DMQ_ASSERT_TRUE(timer != nullptr);
+    DMQ_ASSERT_TRUE(xTimerStart(timer, 0) == pdPASS);
 
     // First the DelegateMQ test suite, the one the ESP32 runs under QEMU
     // (os/freertos-esp32's EspTests.cpp), now on this chip: it prints
@@ -290,7 +294,8 @@ extern "C" void app_main(void)
     // The demo's interrupt drain, after the tests (they install, then clear,
     // a post handler of their own)
     s_drainSem = xSemaphoreCreateBinary();
-    xTaskCreate(DrainTask, "IsrDrain", 4096, nullptr, 6, nullptr);
+    DMQ_ASSERT_TRUE(s_drainSem != nullptr);
+    DMQ_ASSERT_TRUE(xTaskCreate(DrainTask, "IsrDrain", 4096, nullptr, 6, nullptr) == pdPASS);
     IsrDelegates::SetPostHandler(&WakeDrainTask);
 
     printf("\n=========================================\n");

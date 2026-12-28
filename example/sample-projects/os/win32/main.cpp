@@ -113,7 +113,8 @@ static void ExecuteAllTests() {
     printf("\n[Test 7] Async Delegate (Cross-Thread Dispatch):\n");
 
     // Create a worker thread (Active Object) -- a native Win32 thread under DMQ_THREAD_WIN32.
-    // NOTE: C++ Destructor ~Thread() MUST run to close the queue properly!
+    // ExitThread() ends it when the test is done: don't rely on ~Thread()
+    // (docs/APP-GUIDE.md).
     Thread workerThread("WorkerThread");
     if (workerThread.CreateThread()) {
 
@@ -123,6 +124,9 @@ static void ExecuteAllTests() {
         asyncDelegate(800);
 
         dmq::ThisThread::sleep_for(std::chrono::milliseconds(100));
+
+        // Runs anything still queued (ExitPolicy::DRAIN), then joins the thread
+        workerThread.ExitThread();
     }
     else {
         printf("  [Error] Failed to create WorkerThread!\n");
@@ -137,7 +141,7 @@ static void ExecuteAllTests() {
     ScopedConnection timerConn = myTimer.OnExpired.Connect(MakeDelegate(&handler, &TestHandler::OnTimerExpired));
 
     printf("  -> Starting Timer (200ms delay)...\n");
-    myTimer.Start(std::chrono::milliseconds(200));
+    myTimer.Start(std::chrono::milliseconds(200), true); // true = one-shot, not periodic
 
     // Wait for timer
     dmq::ThisThread::sleep_for(std::chrono::milliseconds(300));

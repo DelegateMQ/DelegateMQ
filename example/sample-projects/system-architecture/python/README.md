@@ -1,6 +1,6 @@
 # Python Client for DelegateMQ System Architecture Example
 
-This project demonstrates cross-language interoperability between **Python** and a **C++** application using [DelegateMQ](https://github.com/delegate-mq).
+This project demonstrates cross-language interoperability between **Python** and a **C++** application using [DelegateMQ](https://github.com/DelegateMQ/DelegateMQ).
 
 While DelegateMQ is a native C++ library, this Python application implements a compatible network client. It uses **ZeroMQ** for transport and **MessagePack** for serialization to exchange commands, sensor data, and status updates seamlessly with the C++ server.
 
@@ -12,7 +12,7 @@ While DelegateMQ is a native C++ library, this Python application implements a c
 - **Protocol:**
   - **Transport:** TCP via ZeroMQ (`zmq.PAIR` sockets).
   - **Serialization:** MessagePack (Binary serialization).
-  - **Header:** 6-byte binary header (Marker + RemoteID + Sequence).
+  - **Header:** 10-byte big-endian binary header (Marker + NodeID + Version + RemoteID + Sequence + Length), see `docs/WIRE-PROTOCOL.md`.
 
 ## Prerequisites
 

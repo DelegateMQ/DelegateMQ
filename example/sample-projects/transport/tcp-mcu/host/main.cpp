@@ -484,8 +484,10 @@ void TestLinkNode()
     using Link = dmq::databus::LinkNode<HostTcp>;
     DataBus::ResetForTesting();
 
-    auto link = std::make_unique<Link>("Pc");
+    // Before the link that uses it: locals are destroyed in reverse order,
+    // so the link (and its topics and service) goes first
     dmq::serialization::Serializer<void(int)> serInt;
+    auto link = std::make_unique<Link>("Pc");
 
     if (!Connect(link->GetTransport(), LINK_PORT)) {
         Report(false, "7 LinkNode", "connect failed");

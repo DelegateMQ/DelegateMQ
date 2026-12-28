@@ -44,6 +44,7 @@ struct ServerState {
     dmq::serialization::Serializer<void(CommandMsg)> commandSerializer;
     dmq::ScopedConnection commandConn;
     dmq::ScopedConnection statusConn;
+    dmq::ScopedConnection errorConn;
 };
 
 // Create UDP transports: PUB for outgoing data, SUB for incoming commands.
@@ -56,6 +57,9 @@ static bool SetupTransports(ServerState& s) {
         std::cerr << "Failed to create Command transport" << std::endl;
         return false;
     }
+    // Short receive timeout: the net thread also runs monitor.Process(), and
+    // shutdown joins it, so a blocking Receive() must not hold it for long.
+    s.transportCmd.SetRecvTimeout(std::chrono::milliseconds(10));
     return true;
 }
 
@@ -94,6 +98,11 @@ static void RegisterSubscriptions(ServerState& s) {
             std::cerr << "!!! ALERT: Client not acknowledging data (RemoteID: " << id << " Seq: " << seq << ")" << std::endl;
         }
     }));
+
+    // Bus errors (a failed send or serialize) arrive here instead of being lost.
+    s.errorConn = dmq::databus::DataBus::SubscribeError([](const dmq::xstring& topic, dmq::DelegateError err) {
+        std::cerr << "DataBus error on " << topic << " (error " << static_cast<int>(err) << ")" << std::endl;
+    });
 }
 
 int main(int argc, char* argv[]) {

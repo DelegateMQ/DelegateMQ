@@ -76,7 +76,7 @@ NuttX's `pass2dep`/`depend` step for `libs/libxx` (which builds LLVM's libc++) i
 timeout 15 ./nuttx
 ```
 
-NuttX's `sim` behaves like a persistent OS, not a one-shot test binary — the init task (this sample's `dmq_test_main`) finishing doesn't power off the simulated system, the same way a real embedded target wouldn't reboot itself just because one application task returned. Run it under `timeout` (or Ctrl+C) and look for the `ALL TESTS PASSED` banner; the process not exiting on its own afterward is expected, not a hang.
+NuttX's `sim` behaves like a persistent OS, not a one-shot test binary — the init task (this sample's `dmq_test_main`) ends with `exit(0)`, which ends that task and its threads but doesn't power off the simulated system, the same way a real embedded target wouldn't reboot itself just because one application task returned. Run it under `timeout` (or Ctrl+C) and look for the `ALL TESTS PASSED` banner; the process not exiting on its own afterward is expected, not a hang.
 
 **Expected output** (abbreviated — full output includes all 11 tests):
 
@@ -119,6 +119,6 @@ TimerDelegateTests() complete!
 
 ## Project Structure
 
-* `apps/main.cpp`: entry point (`dmq_test_main`), Tests 1-8, and the dedicated periodic pthread that drives `Timer::ProcessTimers()` (NuttX's own doc comment for this port names "a hardware timer ISR or the highest-priority task in the system" as the two valid drivers for this — a thread is the simpler of the two for a first verification pass).
-* Tests 9-10: `PortableTests::DelegateThreadsTests()`/`TimerDelegateTests()` from `test/portable/`, shared by every OS port sample, copied into `apps/` at build time like the library sources (`apps/Makefile`). `TestOptions()` in `apps/main.cpp` sets their consumer threads' priority. They seed their random delays from `dmq::Clock`: `std::random_device` needs `/dev/urandom`, which this minimal `sim` config lacks.
+* `apps/main.cpp`: entry point (`dmq_test_main`), Tests 1-8 and 11 (application stack memory, `SetStackMem()`), and the dedicated periodic pthread that drives `Timer::ProcessTimers()` (NuttX's own doc comment for this port names "a hardware timer ISR or the highest-priority task in the system" as the two valid drivers for this — a thread is the simpler of the two for a first verification pass).
+* Tests 9-10: `PortableTests::DelegateThreadsTests()`/`TimerDelegateTests()` from `test/portable/`, shared by every OS port sample, copied into `apps/` at build time like the library sources (`apps/Makefile`). `TestOptions()` in `apps/main.cpp` tells them the sim's clock has tick resolution and that its scheduler runs the more urgent band first. They seed their random delays from `dmq::Clock`: `std::random_device` needs `/dev/urandom`, which this minimal `sim` config lacks.
 * `apps/Makefile` / `apps/Kconfig`: the hand-rolled NuttX apps replacement described above.

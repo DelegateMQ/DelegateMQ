@@ -107,11 +107,6 @@
 			<locationURI>PARENT-1-PROJECT_LOC/Src/stm32f4xx_it.c</locationURI>
 		</link>
 		<link>
-			<name>Application/User/stress_test.cpp</name>
-			<type>1</type>
-			<locationURI>PARENT-1-PROJECT_LOC/Src/stress_test.cpp</locationURI>
-		</link>
-		<link>
 			<name>Application/User/stress_tests.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-1-PROJECT_LOC/Src/stress_tests.cpp</locationURI>

@@ -60,7 +60,7 @@ void FillQueue(Thread& t)
 template <typename Invoke>
 void ExitWithBlockedProducer(Thread& t, int iteration, Invoke invoke)
 {
-    t.CreateThread();
+    DMQ_ASSERT_TRUE(t.CreateThread());
     DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
 
     FillQueue(t);
@@ -88,7 +88,7 @@ void ExitWithBlockedProducer(Thread& t, int iteration, Invoke invoke)
     DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
 
     // The re-created thread works normally
-    t.CreateThread();
+    DMQ_ASSERT_TRUE(t.CreateThread());
     DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
     auto add = MakeDelegate(&Add, t, WAIT_INFINITE);
     auto sum = add.AsyncInvoke(2, 3);
