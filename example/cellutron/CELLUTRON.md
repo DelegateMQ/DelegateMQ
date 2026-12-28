@@ -80,14 +80,16 @@ cmake -B build-threadx -DCELLUTRON_RTOS=THREADX . # ThreadX
 | Layer | FreeRTOS | ThreadX | Shared? |
 |:---|:---|:---|:---|
 | `DMQ_THREAD` build define | `DMQ_THREAD_FREERTOS` | `DMQ_THREAD_THREADX` | No — this is the entire switch |
-| Kernel-init / task-creation glue | `main.cpp` (`xTaskCreate`, `xTimerCreate`, `vTaskStartScheduler`) | `main_threadx.cpp` (`tx_thread_create`, `tx_timer_create`, `tx_kernel_enter`) | No — RTOS-specific by nature, isolated to exactly this one file per node |
-| Thread priority scale | `PRIORITY_*` in `Constants.h`, higher = more urgent | `PRIORITY_*` in `Constants.h`, lower = more urgent (`#ifdef DMQ_THREAD_THREADX`) | No — FreeRTOS and ThreadX use opposite priority conventions; each branch encodes the same *relative* ordering in its own scale |
+| Kernel-init / task-creation glue | `main.cpp` (`xTaskCreate`, `xTimerCreate`, `vTaskStartScheduler`) | `main_threadx.cpp` (`tx_thread_create`, `tx_timer_create`, `tx_semaphore_create`, `tx_kernel_enter`) | No — RTOS-specific by nature, isolated to exactly this one file per node |
+| Thread priorities | `PRIORITY_*` in `Constants.h`: portable `dmq::os::ThreadPriority` bands | the same bands | **Yes** — each port maps a band to its own scale (FreeRTOS: higher number = more urgent; ThreadX: lower number = more urgent) |
 | `Process`, `System`, `Actuators`, `Sensors`, state machines | identical | identical | **Yes — zero changes** |
 | DataBus, Signals, Delegates, `dmq::os::Thread`, Timer, Heartbeat, Network | identical | identical | **Yes — zero changes** |
 
 That last row is the point of the demo: every line of application logic — process sequencing, hardware I/O, fault handling, the DataBus wiring, all of it — is unaware of which RTOS it's running on. DelegateMQ's `dmq::os::Thread`/`dmq::Mutex`/`dmq::Clock`/`dmq::util::Timer` abstractions (see the library's own `DelegateOpt.h`) absorb the RTOS difference; only the handful of files above that talk directly to the kernel API even know which RTOS is in play.
 
-The one place this isolation isn't perfectly seamless is thread priority: FreeRTOS and ThreadX number their priority levels in opposite directions (FreeRTOS: higher number = more urgent; ThreadX: 0 = highest urgency). `Constants.h` handles this with a small `#ifdef DMQ_THREAD_THREADX` block so both builds preserve the same *relative* urgency ordering (Network/System threads most urgent, Hardware/Process next, Low least) — this is the one spot in the app where the underlying RTOS's convention leaks through, and it's deliberately localized to one file rather than threaded through the app.
+Thread priority is portable too, although FreeRTOS and ThreadX number their priority levels in opposite directions (FreeRTOS: higher number = more urgent; ThreadX: 0 = highest urgency). `Constants.h` names each thread's priority as a `dmq::os::ThreadPriority` band (`HIGHEST`, `ABOVE_NORMAL`, ...) and `Thread::SetPriority()` maps it to the port's own scale, so both builds keep the same *relative* urgency (System threads most urgent, Hardware/Process next). Only the raw tasks in `main.cpp`/`main_threadx.cpp` use a kernel priority number.
+
+On ThreadX, the `TX_TIMER` callback only signals a semaphore, and a `Timer` thread runs `Timer::ProcessTimers()`: a timer callback isn't thread context, and `ProcessTimers()` takes OS mutexes and posts to thread queues, which ThreadX refuses there.
 
 ### Known Limitation: ThreadX Build May Deadlock on the Linux Simulator
 
@@ -124,21 +126,20 @@ Every CPU uses a standardized thread architecture for network I/O and Active Obj
 #### GUI CPU
 | Thread | Role | Description |
 |:---|:---|:---|
-| **Main Thread** | UI Event Loop | Runs FTXUI `screen.Loop()` — handles keyboard/mouse input and terminal rendering. |
-| **TickThread** | System Tick | Calls `System::Tick()` every 50 ms from `main()` while the UI loop blocks. No watchdog. |
-| **Watchdog** | Watchdog Loop | Calls `Thread::WatchdogCheckAll()` every 100 ms to detect and report deadlocks. |
+| **Main Thread** | UI Event Loop | Runs FTXUI `screen.Loop()` — handles keyboard/mouse input and terminal rendering. While it runs, log lines go to the System Logs pane, not stdout. |
+| **Watchdog** | Watchdog Loop | Calls `Thread::WatchdogCheckAll()` every 100 ms to detect and report deadlocks, until shutdown clears its stop flag. |
 | **GUI_SystemThread** | Active Object SM | Runs system-level logic, coordinates heartbeat, and dispatches DataBus callbacks. |
-| **GUI_TimerThread** | Timer Dispatch | Drives `Timer::ProcessTimers()` and the 100 ms system tick. No watchdog. |
+| **GUI_TimerThread** | Timer Dispatch | Drives `Timer::ProcessTimers()` every 10 ms. No watchdog. |
 | **GUI_NetworkThread** | Network Poller | Polls the UDP `Network` socket, carrying both UNRELIABLE telemetry and RELIABLE (ACK + retry) command/fault topics; owned by the `Network` singleton. |
-| **UIThread** | DataBus Callbacks | Receives DataBus subscription callbacks and posts FTXUI screen refresh events. |
+| **UIThread** | DataBus Callbacks | Receives DataBus subscription callbacks and the active alarm (`Alarms::OnAlarmChanged`), and posts FTXUI screen refresh events. |
 | **AlarmsThread** | Alarm Monitor | Processes fault events and `DeadlineSubscription` watchdog callbacks. |
 | **LogsThread** | File I/O | Writes the `logs.txt` audit trail. Uses a 20-second watchdog timeout. |
 
 #### Controller CPU
 | Thread | Role | Description |
 |:---|:---|:---|
-| **Controller Task** | OS Orchestration | FreeRTOS task `vControllerTask` (`main.cpp`), or ThreadX thread `ControllerThreadEntry` (`main_threadx.cpp`); calls `System::Initialize()` then ticks at 100 ms. |
-| **SysTimer** | Timer Dispatch | FreeRTOS software timer, or ThreadX `TX_TIMER` (10 ms period either way); calls `Timer::ProcessTimers()`. |
+| **Controller Task** | OS Orchestration | FreeRTOS task `vControllerTask` (`main.cpp`), or ThreadX thread `ControllerThreadEntry` (`main_threadx.cpp`); calls `System::Initialize()`, then idles. |
+| **SysTimer** | Timer Dispatch | FreeRTOS software timer that calls `Timer::ProcessTimers()`, or a ThreadX `TX_TIMER` that wakes the `Timer` thread, which calls it (10 ms period either way). |
 | **Watchdog Task** | OS Watchdog | FreeRTOS task `vWatchdogTask`, or ThreadX thread `WatchdogThreadEntry`; calls `Thread::WatchdogCheckAll()` every 100 ms. |
 | **Controller_SystemThread** | Active Object SM | Runs system-level logic and dispatches DataBus callbacks (start/stop/fault). |
 | **Controller_NetworkThread** | Network Poller | Listens for RELIABLE (ACK + retry) commands and broadcasts UNRELIABLE telemetry, both over the same UDP socket; owned by `Network` singleton. |
@@ -149,11 +150,11 @@ Every CPU uses a standardized thread architecture for network I/O and Active Obj
 #### Safety CPU
 | Thread | Role | Description |
 |:---|:---|:---|
-| **Safety Task** | OS Orchestration | FreeRTOS task `vSafetyTask` (`main.cpp`), or ThreadX thread `SafetyThreadEntry` (`main_threadx.cpp`); calls `System::Initialize()` then ticks at 100 ms. |
-| **SysTimer** | Timer Dispatch | FreeRTOS software timer, or ThreadX `TX_TIMER` (10 ms period either way); calls `Timer::ProcessTimers()`. |
+| **Safety Task** | OS Orchestration | FreeRTOS task `vSafetyTask` (`main.cpp`), or ThreadX thread `SafetyThreadEntry` (`main_threadx.cpp`); calls `System::Initialize()`, then idles. |
+| **SysTimer** | Timer Dispatch | FreeRTOS software timer that calls `Timer::ProcessTimers()`, or a ThreadX `TX_TIMER` that wakes the `Timer` thread, which calls it (10 ms period either way). |
 | **Watchdog Task** | OS Watchdog | FreeRTOS task `vWatchdogTask`, or ThreadX thread `WatchdogThreadEntry`; calls `Thread::WatchdogCheckAll()` every 100 ms. |
-| **Safety_SystemThread** | Active Object SM | Monitors centrifuge speed and publishes fault events RELIABLE (ACK + retry) when limits are exceeded. |
-| **Safety_NetworkThread** | Network Poller | Listens for RPM telemetry (UNRELIABLE) and command updates (RELIABLE), both over the same UDP socket; owned by `Network` singleton. |
+| **Safety_SystemThread** | Active Object SM | Checks both the commanded and the measured centrifuge speed, and faults if the measured RPM stops arriving; publishes fault events RELIABLE (ACK + retry). |
+| **Safety_NetworkThread** | Network Poller | Receives speed setpoints and measured RPM (UNRELIABLE), faults (RELIABLE) and heartbeats, all over the same UDP socket; owned by `Network` singleton. |
 
 ### Pneumatics System
 ![Cellutron Pneumatics](pneumatics.svg)
@@ -173,13 +174,17 @@ Cellutron uses a "DDS-Lite" approach where data is exchanged via named **Topics*
 
 ### Topic Mapping
 
-| Topic | Publisher | Subscribers | Description |
-|:---|:---|:---|:---|
-| `Command` | GUI CPU | Controller CPU | Commands to start or abort the cell processing sequence. |
-| `Status` | Controller CPU | GUI CPU | High-level system state (Idle, Processing, Aborting, Fault). |
-| `Control` | Controller CPU | GUI CPU, Safety CPU | Real-time centrifuge RPM setpoints. |
-| `Hardware`| Controller CPU | GUI CPU (logs) | Feedback on valve toggles, pump speed, and sensor snapshots. |
-| `Fault` | Safety CPU | Controller CPU, GUI CPU | Critical safety violation event. |
+| Topic | Publisher | Subscribers | Reliability | Description |
+|:---|:---|:---|:---|:---|
+| `cell/cmd/run`, `cell/cmd/abort` | GUI CPU | Controller CPU | RELIABLE | Start or abort the cell processing sequence. |
+| `cell/status/run` | Controller CPU | GUI CPU | RELIABLE | High-level system state (Idle, Processing, Aborting, Fault). |
+| `cell/cmd/centrifuge_speed` | Controller CPU | GUI CPU, Safety CPU | UNRELIABLE | Centrifuge RPM setpoints. |
+| `hw/sensor/rpm` | Controller CPU | GUI CPU, Safety CPU | UNRELIABLE | Measured centrifuge RPM, every 50 ms. |
+| `hw/status/actuator`, `hw/status/sensor` | Controller CPU | GUI CPU (logs) | UNRELIABLE | Valve toggles, pump speed, and sensor snapshots. |
+| `cell/fault` | Any CPU | All CPUs | RELIABLE | A fault: overspeed, lost RPM signal, actuator timeout, or a lost node. |
+| `sys/heartbeat/gui`, `sys/heartbeat/controller`, `sys/heartbeat/safety` | Each CPU | The other CPUs | UNRELIABLE | Liveness, once a second; 10 s of silence is a lost node. |
+
+The Controller's raw sensor readings (`hw/sensor/{air,pressure}_{inlet,outlet}`) stay on the Controller; `dmq-spy` and PlotJuggler still see them through its `SpyReporter`.
 
 ---
 
@@ -203,7 +208,7 @@ The `PumpProcess` is a sub-state machine used by `CellProcess` to perform a stan
 
 ## Implementation Details
 
-- **Serialization**: Uses the `msg_serialize` port for compact binary transmission.
+- **Serialization**: Uses the `serialize` port (`DMQ_SERIALIZE_SERIALIZE`) for compact binary transmission. Every message starts with its sender's boot id and sequence number (`MessageBase`); `MessageGuard` drops stale ones and starts over when a sender restarts.
 - **Shared Constants**: Centralized in `common/util/Constants.h`.
 - **Async Marshalling**: Cross-thread and cross-processor logic is unified via DelegateMQ delegates.
 

@@ -1,5 +1,4 @@
 #include "Logs.h"
-#include "messages/CentrifugeStatusMsg.h"
 #include "messages/CentrifugeSpeedMsg.h"
 #include "messages/RunStatusMsg.h"
 #include "messages/StartProcessMsg.h"
@@ -12,7 +11,6 @@
 #include <iomanip>
 #include <sstream>
 #include <chrono>
-#include <cstdio>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -26,10 +24,14 @@ Logs::~Logs() {
 }
 
 void Logs::Initialize() {
+    if (m_initialized) return;
+    m_initialized = true;
+
     m_thread.SetDroppedHandler(dmq::MakeDelegate(this, &Logs::OnMessageDropped));
 
     // Enable DelegateMQ Watchdog (20 second timeout for logging)
-    m_thread.CreateThread(std::chrono::seconds(20));
+    if (!m_thread.CreateThread(std::chrono::seconds(20)))
+        DMQ_LOG_ERR("Logs", "failed to create LogsThread");
 
     // Open file and write initial log on the logging thread
     (void)dmq::MakeDelegate(this, &Logs::OnInit, m_thread).AsyncInvoke();
@@ -47,7 +49,7 @@ void Logs::Initialize() {
 
     // Start a 5-second internal heartbeat for the log thread itself
     m_heartbeatTimer = std::make_unique<Timer>();
-    m_heartbeatConn = m_heartbeatTimer->OnExpired.Connect(dmq::MakeDelegate(this, &Logs::LogHeartbeat, m_thread));
+    m_heartbeatConn = m_heartbeatTimer->OnExpired.Connect(dmq::util::MakeTimerDelegate(this, &Logs::LogHeartbeat, m_thread));
     m_heartbeatTimer->Start(std::chrono::seconds(5));
 }
 
@@ -57,25 +59,25 @@ void Logs::OnInit() {
     WriteToFile("--- Logging Thread Started ---");
 }
 
-void Logs::OnStart(StartProcessMsg msg) {
+void Logs::OnStart(const StartProcessMsg& msg) {
     std::ostringstream ss;
     ss << "[CMD] START Process Command (Seq: " << msg.seq << ")";
     WriteToFile(ss.str().c_str());
 }
 
-void Logs::OnStop(StopProcessMsg msg) {
+void Logs::OnStop(const StopProcessMsg& msg) {
     std::ostringstream ss;
     ss << "[CMD] ABORT Process Command (Seq: " << msg.seq << ")";
     WriteToFile(ss.str().c_str());
 }
 
-void Logs::OnSpeed(CentrifugeSpeedMsg msg) {
+void Logs::OnSpeed(const CentrifugeSpeedMsg& msg) {
     std::ostringstream ss;
     ss << "[STATUS] Centrifuge Speed: " << msg.rpm << " RPM (Seq: " << msg.seq << ")";
     WriteToFile(ss.str().c_str());
 }
 
-void Logs::OnRunStatus(RunStatusMsg msg) {
+void Logs::OnRunStatus(const RunStatusMsg& msg) {
     const char* status_text = "UNKNOWN";
     switch (msg.status) {
         case RunStatus::IDLE:       status_text = "IDLE";       break;
@@ -88,7 +90,7 @@ void Logs::OnRunStatus(RunStatusMsg msg) {
     WriteToFile(ss.str().c_str());
 }
 
-void Logs::OnFault(FaultMsg msg) {
+void Logs::OnFault(const FaultMsg& msg) {
     const char* reason = "UNKNOWN";
     std::ostringstream ss;
     switch (msg.faultCode) {
@@ -98,6 +100,8 @@ void Logs::OnFault(FaultMsg msg) {
         case FAULT_GUI_LOST:         reason = "GUI HEARTBEAT LOST";        break;
         case FAULT_AIR_INLET:        reason = "AIR INLET DETECTED";        break;
         case FAULT_BLOCKAGE:         reason = "PRESSURE BLOCKAGE";         break;
+        case FAULT_ACTUATOR_TIMEOUT: reason = "ACTUATOR STEP TIMEOUT";     break;
+        case FAULT_RPM_LOST:         reason = "CENTRIFUGE RPM SIGNAL LOST"; break;
         default:
             ss << "UNKNOWN (Code: " << msg.faultCode << ")";
             WriteToFile((dmq::xstring("[CRITICAL] FAULT DETECTED: ") + ss.str().c_str()).c_str());
@@ -106,7 +110,7 @@ void Logs::OnFault(FaultMsg msg) {
     WriteToFile((dmq::xstring("[CRITICAL] FAULT DETECTED: ") + reason).c_str());
 }
 
-void Logs::OnActuator(ActuatorStatusMsg msg) {
+void Logs::OnActuator(const ActuatorStatusMsg& msg) {
     std::ostringstream ss;
     if (msg.type == ActuatorType::VALVE) {
         ss << "[HW] Valve " << (int)msg.id << " changed to " << (msg.value ? "OPEN" : "CLOSED");
@@ -116,7 +120,7 @@ void Logs::OnActuator(ActuatorStatusMsg msg) {
     WriteToFile(ss.str().c_str());
 }
 
-void Logs::OnSensor(SensorStatusMsg msg) {
+void Logs::OnSensor(const SensorStatusMsg& msg) {
     std::ostringstream ss;
     if (msg.type == SensorType::PRESSURE) {
         ss << "[HW] Pressure Sensor: " << msg.value;
@@ -133,11 +137,25 @@ void Logs::LogHeartbeat() {
 void Logs::OnMessageDropped(size_t queueDepth) {
     // Called synchronously on the producer's (dropping) thread, not m_thread --
     // must not touch m_file here (only ever opened/written from m_thread).
-    // Print directly to the console instead.
-    printf("Logs: WARNING - message dropped, queue full (depth=%zu)\n", queueDepth);
+    // Log it instead.
+    DMQ_LOG_WRN("Logs", "message dropped, queue full (depth=%zu)", queueDepth);
 }
 
 void Logs::Shutdown() {
+    if (!m_initialized) return;
+    m_initialized = false;
+
+    // Stop the timer and disconnect, so nothing new is queued
+    if (m_heartbeatTimer) m_heartbeatTimer->Stop();
+    m_heartbeatConn.Disconnect();
+    m_startConn.Disconnect();
+    m_stopConn.Disconnect();
+    m_runConn.Disconnect();
+    m_speedConn.Disconnect();
+    m_faultConn.Disconnect();
+    m_actuatorConn.Disconnect();
+    m_sensorConn.Disconnect();
+
     // Write shutdown log and close file on the logging thread before exiting
     (void)dmq::MakeDelegate(this, &Logs::OnShutdown, m_thread).AsyncInvoke();
 

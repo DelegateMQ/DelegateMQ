@@ -29,10 +29,6 @@ public:
     /// Shutdown the entire controller system.
     void Shutdown();
 
-    /// Process periodic system maintenance.
-    /// @param ms Milliseconds since last tick.
-    void Tick(uint32_t ms);
-
     /// Get the system thread.
     dmq::os::Thread& GetThread() { return m_thread; }
 
@@ -47,9 +43,9 @@ private:
     void SetupNetwork();
     void SetupWatchdog();
 
-    void OnStart(StartProcessMsg msg);
-    void OnStop(StopProcessMsg msg);
-    void OnFault(FaultMsg msg);
+    void OnStart(const StartProcessMsg& msg);
+    void OnStop(const StopProcessMsg& msg);
+    void OnFault(const FaultMsg& msg);
 
     void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error);
     void OnDeliveryFailed(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum);

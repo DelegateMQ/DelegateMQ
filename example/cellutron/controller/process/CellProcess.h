@@ -107,11 +107,11 @@ private:
     dmq::ScopedConnection m_pumpConn;
     dmq::ScopedConnection m_timerConn;
     dmq::ScopedConnection m_pumpCompleteConn;
-    dmq::ScopedConnection m_transitionConn;
 
     dmq::util::Timer m_timer;
-    bool  m_newChange = false;
-    std::chrono::steady_clock::time_point m_processStartTime;
+    // When the current run started; written and read on the state machine thread
+    dmq::TimePoint m_processStartTime{};
+    bool m_processStarted = false;
 };
 
 } // namespace process

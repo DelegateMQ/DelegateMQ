@@ -3,7 +3,6 @@
 #include "messages/CentrifugeSpeedMsg.h"
 #include "util/Constants.h"
 #include <algorithm>
-#include <iostream>
 
 using namespace dmq;
 using namespace dmq::os;

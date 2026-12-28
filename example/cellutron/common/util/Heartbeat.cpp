@@ -2,7 +2,6 @@
 #include "Logger.h"
 #include "messages/FaultMsg.h"
 #include "delegate-mq/extras/util/Fault.h"
-#include <cstdio>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -28,6 +27,12 @@ void Heartbeat::Start()
     m_timer.Start(HEARTBEAT_PERIOD);
 }
 
+void Heartbeat::Stop()
+{
+    m_timer.Stop();
+    m_timerConn.Disconnect();
+}
+
 void Heartbeat::MonitorNode(const char* remoteTopic, FaultCode faultCode, const std::string& nodeName)
 {
     DMQ_ASSERT_TRUE(m_monitorCount < m_monitors.size());
@@ -49,11 +54,6 @@ void Heartbeat::MonitorNode(const char* remoteTopic, FaultCode faultCode, const 
     ));
 }
 
-void Heartbeat::Tick(uint32_t ms)
-{
-    m_msElapsed += ms;
-}
-
 void Heartbeat::OnTimerExpired()
 {
     dmq::databus::DataBus::Publish<HeartbeatMsg>(m_localTopic, { ++m_counter });
@@ -67,7 +67,9 @@ void Heartbeat::OnHeartbeatReceived(const HeartbeatMsg&)
 void Heartbeat::OnMonitorTimeout(const std::string& nodeName, FaultCode faultCode)
 {
     // Ignore timeouts during the warmup period to allow all nodes to boot
-    if (m_msElapsed.load() < HEARTBEAT_WARMUP.count()) {
+    // Compare durations, not .count(): dmq::Duration is the clock's own unit
+    // (nanoseconds on desktop, a tick on an RTOS).
+    if (dmq::Clock::now() - m_startTime < HEARTBEAT_WARMUP) {
         return;
     }
 
@@ -83,7 +85,7 @@ void Heartbeat::TriggerFault(const std::string& nodeName, FaultCode faultCode)
 
     m_faultTriggered = true;
 
-    printf("[%s] CRITICAL - %s heartbeat lost! TRIGGERING FAULT.\n", m_name.c_str(), nodeName.c_str());
+    DMQ_LOG_ERR(m_name.c_str(), "CRITICAL - %s heartbeat lost! TRIGGERING FAULT.", nodeName.c_str());
     
     // Publish fault to network
     dmq::databus::DataBus::Publish<FaultMsg>(topics::FAULT, { static_cast<uint8_t>(faultCode) });

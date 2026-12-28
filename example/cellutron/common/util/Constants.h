@@ -23,6 +23,14 @@ namespace cellutron {
     static constexpr dmq::Duration HEARTBEAT_TIMEOUT = 10s;
     static constexpr dmq::Duration HEARTBEAT_WARMUP = 10s;
 
+    // Process constants
+    // A valve or pump step that doesn't report the commanded state in time faults
+    static constexpr dmq::Duration ACTUATOR_STEP_TIMEOUT = 2s;
+
+    // Safety constants
+    // Measured centrifuge RPM (published every 50 ms): Safety faults if it stops
+    static constexpr dmq::Duration RPM_TIMEOUT = 2s;
+
     // Thread priorities as portable bands (dmq::os::Thread::SetPriority()). Each
     // port maps a band to its own scale, so one set serves FreeRTOS (higher
     // number = more urgent) and ThreadX (lower number = more urgent) alike.
@@ -45,7 +53,6 @@ namespace cellutron {
         static const char* const CMD_CENTRIFUGE_SPEED = "cell/cmd/centrifuge_speed";
 
         static const char* const STATUS_RUN           = "cell/status/run";
-        static const char* const STATUS_CENTRIFUGE     = "cell/status/centrifuge";
         static const char* const STATUS_ACTUATOR      = "hw/status/actuator";
         static const char* const STATUS_SENSOR        = "hw/status/sensor";
         
@@ -72,7 +79,9 @@ namespace cellutron {
         FAULT_BLOCKAGE = 4,
         FAULT_CONTROLLER_LOST = 5,
         FAULT_GUI_LOST = 6,
-        FAULT_HEARTBEAT_LOST = 7
+        FAULT_HEARTBEAT_LOST = 7,
+        FAULT_ACTUATOR_TIMEOUT = 8,
+        FAULT_RPM_LOST = 9
     };
 
 }

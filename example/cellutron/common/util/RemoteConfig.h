@@ -3,7 +3,6 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include "messages/CentrifugeSpeedMsg.h"
-#include "messages/CentrifugeStatusMsg.h"
 #include "messages/RunStatusMsg.h"
 #include "messages/StartProcessMsg.h"
 #include "messages/StopProcessMsg.h"
@@ -18,7 +17,7 @@ namespace cellutron {
 static constexpr dmq::DelegateRemoteId RID_START_PROCESS     = 100;
 static constexpr dmq::DelegateRemoteId RID_STOP_PROCESS      = 104;
 static constexpr dmq::DelegateRemoteId RID_CENTRIFUGE_SPEED   = 101;
-static constexpr dmq::DelegateRemoteId RID_CENTRIFUGE_STATUS  = 102;
+static constexpr dmq::DelegateRemoteId RID_CENTRIFUGE_STATUS  = 102;  // measured RPM (topics::RPM)
 static constexpr dmq::DelegateRemoteId RID_RUN_STATUS         = 103;
 static constexpr dmq::DelegateRemoteId RID_FAULT_EVENT        = 105;
 static constexpr dmq::DelegateRemoteId RID_ACTUATOR_STATUS    = 106;
@@ -31,7 +30,6 @@ static constexpr dmq::DelegateRemoteId RID_GUI_HB              = 110;
 extern dmq::serialization::Serializer<void(StartProcessMsg)>    serStart;
 extern dmq::serialization::Serializer<void(StopProcessMsg)>     serStop;
 extern dmq::serialization::Serializer<void(CentrifugeSpeedMsg)> serSpeed;
-extern dmq::serialization::Serializer<void(CentrifugeStatusMsg)> serStatus;
 extern dmq::serialization::Serializer<void(RunStatusMsg)>       serRun;
 extern dmq::serialization::Serializer<void(FaultMsg)>           serFault;
 extern dmq::serialization::Serializer<void(ActuatorStatusMsg)>  serActuator;

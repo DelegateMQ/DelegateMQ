@@ -5,6 +5,8 @@
 #include "util/Heartbeat.h"
 #include "util/MessageGuard.h"
 #include "util/NetworkTypes.h"
+#include "delegate-mq/extras/databus/DeadlineSubscription.h"
+#include <memory>
 
 namespace cellutron {
 
@@ -21,7 +23,6 @@ public:
 
     void Initialize();
     void Shutdown();
-    void Tick(uint32_t ms);
 
     dmq::os::Thread& GetThread() { return m_thread; }
 
@@ -36,8 +37,11 @@ private:
     void SetupNetwork();
     void SetupWatchdog();
 
-    void OnSpeed(CentrifugeSpeedMsg msg);
-    void OnFault(FaultMsg msg);
+    void OnSpeed(const CentrifugeSpeedMsg& msg);
+    void OnRpm(const CentrifugeSpeedMsg& msg);
+    void OnRpmLost();
+    void CheckSpeed(const char* what, uint16_t rpm);
+    void OnFault(const FaultMsg& msg);
 
     void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error);
     void OnDeliveryFailed(const dmq::xstring& peerName, dmq::DelegateRemoteId id, uint16_t seqNum);
@@ -65,6 +69,13 @@ private:
     dmq::ScopedConnection m_dupDroppedConn;
 
     MessageGuard m_speedGuard;
+
+    // The measured RPM (topics::RPM, every 50 ms): checked for overspeed like
+    // the setpoint, and a fault if it stops arriving
+    std::unique_ptr<dmq::databus::DeadlineSubscription<CentrifugeSpeedMsg>> m_rpmWatch;
+    // RPM loss is ignored for HEARTBEAT_WARMUP after construction, so the
+    // controller has time to boot
+    const dmq::TimePoint m_startTime = dmq::Clock::now();
 
     util::Heartbeat m_heartbeat;
     bool      m_faulted = false;

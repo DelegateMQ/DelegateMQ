@@ -2,7 +2,6 @@
 #include "Constants.h"
 #include "messages/RunStatusMsg.h"
 #include "delegate-mq/extras/util/ThreadMonitor.h"
-#include <iostream>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -12,17 +11,14 @@ namespace cellutron {
 namespace util {
 
 void Alarms::Initialize() {
+    if (m_initialized) return;
+    m_initialized = true;
+    m_startTime = dmq::Clock::now();
+
     dmq::util::ThreadMonitor::Register(&m_thread);
     m_thread.SetDroppedHandler(dmq::MakeDelegate(this, &Alarms::OnMessageDropped));
-    m_thread.CreateThread(WATCHDOG_TIMEOUT);
-    m_ticksWaited = 0;
-
-    // 1-second timer to track startup grace period
-    if (!m_alarmGraceTimer) {
-        m_alarmGraceTimer = std::make_unique<Timer>();
-    }
-    m_alarmGraceConn = m_alarmGraceTimer->OnExpired.Connect(dmq::util::MakeTimerDelegate(this, &Alarms::OnTimerExpired, m_thread));
-    m_alarmGraceTimer->Start(std::chrono::milliseconds(1000));
+    if (!m_thread.CreateThread(WATCHDOG_TIMEOUT))
+        DMQ_LOG_ERR("Alarms", "failed to create AlarmsThread");
 
     // 1. Subscribe to system faults
     m_faultConn = dmq::databus::DataBus::Subscribe<FaultMsg>(topics::FAULT, dmq::MakeDelegate(this, &Alarms::OnFault), &m_thread);
@@ -56,11 +52,12 @@ void Alarms::Initialize() {
     ));
 }
 
-void Alarms::OnTimerExpired() {
-    m_ticksWaited++;
+bool Alarms::InWarmup() const {
+    // Compare durations, not .count(): dmq::Duration is the clock's own unit.
+    return dmq::Clock::now() - m_startTime < HEARTBEAT_WARMUP;
 }
 
-void Alarms::OnFault(FaultMsg msg) {
+void Alarms::OnFault(const FaultMsg& msg) {
     // NOTE: IsNewer() guard intentionally omitted for faults. Prioritize safety
     // over ordering; a "nuisance trip" from an old fault is safer than missing 
     // a trip due to a timestamp race.
@@ -75,13 +72,15 @@ void Alarms::OnFault(FaultMsg msg) {
         case FAULT_AIR_INLET:       message = "ALARM: Air Detected in Inlet"; break;
         case FAULT_BLOCKAGE:        message = "ALARM: Outlet Blockage Detected"; break;
         case FAULT_CONTROLLER_LOST: message = "ALARM: Controller Node Lost"; break;
+        case FAULT_ACTUATOR_TIMEOUT: message = "ALARM: Valve or Pump Not Responding"; break;
+        case FAULT_RPM_LOST:        message = "ALARM: Centrifuge Speed Signal Lost"; break;
         default:                    message = "ALARM: Unknown System Fault (" + std::to_string(msg.faultCode) + ")"; break;
     }
     SetAlarm(message, true);
 }
 
-void Alarms::OnRunStatus(RunStatusMsg msg) {
-    if (m_statusGuard.IsNewer(msg.seq)) {
+void Alarms::OnRunStatus(const RunStatusMsg& msg) {
+    if (m_statusGuard.IsNewer(msg)) {
         SetAlarm("ALARM: System-wide Fault Detected", true);
     }
 }
@@ -93,18 +92,19 @@ bool Alarms::OnRunStatusFilter(const RunStatusMsg& msg) {
 bool Alarms::CanOverrideActiveAlarm(uint32_t code) {
     switch (code) {
         case FAULT_OVERSPEED: return true;   // hardware safety — always surfaced
+        case FAULT_RPM_LOST:  return true;   // hardware safety — always surfaced
         default:              return false;  // operational faults do not displace active alarm
     }
 }
 
 void Alarms::OnSafetyWatchdogTimeout() {
-    if (!m_alarmActive && m_ticksWaited >= HEARTBEAT_WARMUP.count()) {
+    if (!m_alarmActive && !InWarmup()) {
         SetAlarm("ALARM: Safety Node Heartbeat Lost", true);
     }
 }
 
 void Alarms::OnControllerWatchdogTimeout() {
-    if (!m_alarmActive && m_ticksWaited >= HEARTBEAT_WARMUP.count()) {
+    if (!m_alarmActive && !InWarmup()) {
         SetAlarm("ALARM: Controller Node Heartbeat Lost", true);
     }
 }
@@ -112,19 +112,21 @@ void Alarms::OnControllerWatchdogTimeout() {
 void Alarms::OnMessageDropped(size_t queueDepth) {
     // FullPolicy::DROP silently discards under load; log it so a flood of
     // alarm-relevant events isn't lost without any trace.
-    std::cout << "Alarms: WARNING - message dropped, queue full (depth=" << queueDepth << ")" << std::endl;
+    DMQ_LOG_WRN("Alarms", "message dropped, queue full (depth=%zu)", queueDepth);
 }
 
 void Alarms::Shutdown() {
-    // Disconnect before Stop() so any callback already queued on m_thread is dropped
-    // when the thread processes it rather than firing after shutdown begins.
-    m_alarmGraceConn.Disconnect();
-    if (m_alarmGraceTimer) m_alarmGraceTimer->Stop();
-    m_safetyWatchdog.reset();
-    m_controllerWatchdog.reset();
+    if (!m_initialized) return;
+    m_initialized = false;
+
+    // Disconnect so nothing new is queued, exit the thread (it drains what is
+    // queued), and only then destroy the DeadlineSubscriptions its queued
+    // callbacks point to.
     m_faultConn.Disconnect();
     m_runStatusConn.Disconnect();
     m_thread.ExitThread();
+    m_safetyWatchdog.reset();
+    m_controllerWatchdog.reset();
 }
 
 void Alarms::Reset() {
