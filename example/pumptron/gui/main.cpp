@@ -5,7 +5,7 @@
  * Usage:
  *   pumptron_gui --serial <port> [--baud <rate>]   Real STM32F4 Discovery over RS-232
  *   pumptron_gui --udp                             FreeRTOS simulator on localhost
- *   pumptron_gui --udp <address>                   ESP32-S3 controller over Wi-Fi
+ *   pumptron_gui --udp <address>                   ESP32-S3 (Wi-Fi) or NUCLEO-H755 (Ethernet)
  *   Add --selftest to run a headless end-to-end check instead of the UI.
  *   Add --monitor to report this node, its link health and its threads to
  *   dmq-monitor and dmq-thread (multicast 239.1.1.1:9998).
@@ -24,6 +24,8 @@
 #include "util/Constants.h"
 #include "SpyBridge.h"
 #include "delegate-mq/extras/databus/SpyLogSink.h"
+#include "delegate-mq/extras/util/LogSinks.h"
+#include "delegate-mq/extras/util/ThreadMonitor.h"
 #include "NodeBridge.h"
 #if defined(PUMPTRON_HAVE_MQTT)
 #include "system/MqttGateway.h"
@@ -32,6 +34,11 @@
 #if defined(PUMPTRON_HAVE_SERIAL)
 #include "libserialport.h"
 #endif
+#if defined(_WIN32)
+#include <windows.h>
+#include <timeapi.h>
+#endif
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -64,7 +71,7 @@ static void PrintUsage(const char* exe)
     printf("Usage:\n");
     printf("  %s --serial <port> [--baud <rate>]   STM32F4 Discovery over RS-232 (default %d baud)\n", exe, SERIAL_BAUD);
     printf("  %s --udp                             FreeRTOS simulator (pumptron_controller) on localhost\n", exe);
-    printf("  %s --udp <address>                   ESP32-S3 controller over Wi-Fi\n", exe);
+    printf("  %s --udp <address>                   ESP32-S3 (Wi-Fi) or NUCLEO-H755 (Ethernet) controller\n", exe);
     printf("  Add --selftest to run a headless end-to-end check of the controller instead of the UI.\n");
     printf("  Add --spy [--spy-address <host:port>] to mirror DataBus traffic to dmq-spy (default 127.0.0.1:%d).\n",
            SPY_DEFAULT_PORT);
@@ -144,10 +151,13 @@ static bool ParseArgs(int argc, char* argv[], System::Options& options, bool& se
     return haveLink;
 }
 
+/// Cleared at shutdown, so OnWatchdog() returns and its thread can exit
+static std::atomic<bool> s_watchdogRunning{true};
+
 static void OnWatchdog()
 {
-    // Runs until process exit; checks every watchdog-enabled dmq thread.
-    for (;;) {
+    // Checks every watchdog-enabled dmq thread until shutdown
+    while (s_watchdogRunning) {
         dmq::os::Thread::WatchdogCheckAll();
         dmq::os::Thread::Sleep(std::chrono::milliseconds(500));
     }
@@ -159,6 +169,13 @@ static void StopSpy()
 {
     dmq::databus::SpyLogSink::Detach();
     SpyBridge::Stop();
+}
+
+/// Stop dmq-monitor and dmq-thread reporting (--monitor)
+static void StopMonitor()
+{
+    dmq::util::ThreadMonitor::Disable();
+    NodeBridge::Stop();
 }
 
 int main(int argc, char* argv[])
@@ -181,6 +198,12 @@ int main(int argc, char* argv[])
 
     ::InstallCrashHandlers();
     static dmq::util::NetworkContext networkContext;
+#if defined(_WIN32)
+    // 1 ms sleeps: System's timer thread runs Timer::ProcessTimers() every
+    // 10 ms, which Windows' default ~15.6 ms granularity makes miss whole
+    // periods of the link's 10 ms timers (TIMER FELL_BEHIND)
+    timeBeginPeriod(1);
+#endif
 
     // Before the link starts, so the first messages are already labeled for
     // the Bus Monitor pane and dmq-spy.
@@ -190,12 +213,15 @@ int main(int argc, char* argv[])
     // including every message received from the controller, which the link
     // re-publishes locally. Started before the full-screen UI, since it logs
     // a line to stdout.
+    // DMQ_LOG_* lines (the link, the library): in the UI to its Events pane
+    // while the screen runs, as the full-screen UI owns the console; in the
+    // self-test to stdout. With --spy, to dmq-spy too, as "log/<level>/<tag>".
+    const dmq::LogHandler logSink = selfTest ? &dmq::log::StdioSink : &gui::UI::LogSink;
+    dmq::SetLogHandler(logSink);
     if (spy.enabled) {
         SpyBridge::Start(spy.host, static_cast<uint16_t>(spy.port), "GUI");
-        // DMQ_LOG_* lines (the link, the library) to dmq-spy as "log/<level>/<tag>";
-        // not to the console, which the full-screen UI owns
         if (auto* reporter = SpyBridge::GetReporter())
-            dmq::databus::SpyLogSink::Attach(*reporter);
+            dmq::databus::SpyLogSink::Attach(*reporter, logSink);
     }
 
     // Subscribe to controller topics before System::Initialize() opens the link,
@@ -253,8 +279,11 @@ int main(int argc, char* argv[])
         gatewayOptions.allowControl = mqtt.allowControl;
         if (!StartMqttGateway(gatewayOptions)) {
             fprintf(stderr, "Pumptron GUI: could not start the MQTT gateway for %s\n", mqtt.brokerUri.c_str());
+            mqttEventConn.Disconnect();
             if (spy.enabled)
                 StopSpy();
+            if (monitor)
+                StopMonitor();
             System::GetInstance().Shutdown();
             cleanupSubscribers();
             return 1;
@@ -263,9 +292,11 @@ int main(int argc, char* argv[])
     }
 #endif
 
-    static dmq::os::Thread watchdogThread{ "GUI_Watchdog" };
-    watchdogThread.CreateThread();
-    (void)dmq::MakeDelegate(&OnWatchdog, watchdogThread).AsyncInvoke();
+    dmq::os::Thread watchdogThread{ "GUI_Watchdog" };
+    if (watchdogThread.CreateThread())
+        dmq::MakeDelegate(&OnWatchdog, watchdogThread).AsyncInvoke();
+    else
+        fprintf(stderr, "Pumptron GUI: could not create the watchdog thread, threads unwatched\n");
 
     int result = 0;
     if (selfTest) {
@@ -275,6 +306,10 @@ int main(int argc, char* argv[])
         gui::UI::GetInstance().Run(System::GetInstance().GetLinkDescription());
     }
 
+    // The watchdog first, so it doesn't check threads as they stop
+    s_watchdogRunning = false;
+    watchdogThread.ExitThread();
+
 #if defined(PUMPTRON_HAVE_MQTT)
     if (mqttStarted)
         StopMqttGateway();      // publishes <prefix>/online = false
@@ -282,14 +317,13 @@ int main(int argc, char* argv[])
 #endif
     if (spy.enabled)
         StopSpy();
-    if (monitor) {
-        dmq::util::ThreadMonitor::Disable();
-        NodeBridge::Stop();
-    }
+    if (monitor)
+        StopMonitor();
     System::GetInstance().Shutdown();
     cleanupSubscribers();
-
-    // The watchdog thread never returns from OnWatchdog(); skip static
-    // destructors that would try to join it.
-    std::_Exit(result);
+    dmq::SetLogHandler(&dmq::log::StdioSink);
+#if defined(_WIN32)
+    timeEndPeriod(1);
+#endif
+    return result;
 }

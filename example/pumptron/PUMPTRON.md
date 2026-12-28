@@ -121,7 +121,9 @@ The same link also carries one request/reply service (DataBus `ServiceLink`, see
 |:---|:---|:---|
 | `GetStatus` (`RID_GET_STATUS`) | `StatusRequestMsg` (GUI) → `PumpStatusMsg` (controller) | The controller's status, answered on its own thread. The GUI self-test calls it and checks the reply against `pump/status` |
 
-Each controller's `main` calls `PumpController::Serve(link.Services())`; `ConfigureServices()` in `Topology.h` registers the service on both sides, and `LinkNode::Services()` mirrors `NetworkNode::Services()`. The GUI keeps `QUERY` for its resync on reconnect, which also republishes the active alarms. The self-test passes on the simulator (UDP), the STM32F4 (RS-232) and the ESP32-S3 (Wi-Fi), each reply in 15-17 ms.
+Each controller's `main` calls `PumpController::Serve(link.Services())`; `ConfigureServices()` in `Topology.h` registers the service on both sides, and `LinkNode::Services()` mirrors `NetworkNode::Services()`. The GUI keeps `QUERY` for its resync on reconnect, which also republishes the active alarms. It resyncs the same way when the controller restarts, which it sees by the controller's heartbeat counter starting over, even when the restart is quicker than the heartbeat timeout: it clears the alarms it shows first, since a restart clears them without a message.
+
+Every message carries its sender's sequence number (`MessageBase`). A RELIABLE retry can arrive after a newer message, so the GUI drops a status older than the last one it applied, and an alarm older than the last raise or clear of the same alarm (`dmq::util::MonotonicGuard`). Each controller starts its pump (`PumpController::Start()`, which returns once it has subscribed) before its link, so no command from a GUI that is already running arrives with nobody to handle it. The self-test passes on the simulator (UDP), the STM32F4 (RS-232) and the ESP32-S3 (Wi-Fi), each reply in 15-17 ms.
 
 ---
 
@@ -239,11 +241,11 @@ The board's hardware (`Esp32Board.h`):
 ```
 Task             Prio  Core Stack free
 main                6     0       5704
-ThreadMonitor      23     0       4872
+ThreadMonitor       3     0       4872
 Pump                4     1       5380
 SpyReporter         2     0       5656
 NodeReporter        2     0       6524
-Controller_Netw    23     0       6448
+Controller_Netw     5     0       6448
 wifi               23     0       3472
 tiT                18   any       2004
 ...
@@ -251,12 +253,16 @@ tiT                18   any       2004
 
 | Thread | Core | Does |
 |:---|:---|:---|
-| `Pump` (`PumpController`) | 1 | The state machine and the pump model, every 50 ms; publishes telemetry (10 Hz), status, alarms, heartbeats |
-| `Controller_NetworkThread` (`NetworkNode`) | 0 | Receives commands and heartbeats from the GUI, sends to it, ACKs and retries RELIABLE messages |
+| `Pump` (`PumpController`) | 1 | Priority 4: the state machine and the pump model, every 50 ms; publishes telemetry (10 Hz), status, alarms, heartbeats |
+| `Controller_NetworkThread` (`NetworkNode`) | 0 | Priority 5: receives commands and heartbeats from the GUI, sends to it, ACKs and retries RELIABLE messages |
 | `SpyReporter` | 0 | Priority 2, below the application: sends every DataBus message to `dmq-spy` (`CONFIG_APP_SPY`) |
 | `NodeReporter` | 0 | Priority 2: heartbeat and link health to `dmq-monitor`, thread statistics to `dmq-thread` (`CONFIG_APP_MONITOR`) |
-| `ThreadMonitor` | 0 | Every 2 s: publishes the queue depth and dispatch latency of `Pump`, the link and both reporters (`CONFIG_APP_MONITOR`) |
-| `main` (`app_main`) | 0 | The platform loop: `Timer::ProcessTimers()` every 10 ms (the pump's timers, the link's receive poll), the thread watchdog, and the ESP-IDF task watchdog |
+| `ThreadMonitor` | 0 | Priority 3: every 2 s, publishes the queue depth and dispatch latency of `Pump`, the link and both reporters (`CONFIG_APP_MONITOR`) |
+| `main` (`app_main`) | 0 | Priority 6: the platform loop, `Timer::ProcessTimers()` every 10 ms (the pump's timers, the link's receive poll), the thread watchdog, and the ESP-IDF task watchdog |
+
+Every application thread is below ESP-IDF's Wi-Fi (23) and TCP/IP (`tiT`, 18) tasks, which it sends through, and below `main`, which drives the timers and the watchdogs. A thread the application gives no priority, `ThreadMonitor`'s, takes `DMQ_FREERTOS_THREAD_PRIORITY` (3, set in `main/CMakeLists.txt`); the library's default, `configMAX_PRIORITIES - 2`, is 23 on ESP-IDF. The link's thread is raised to 5 once it starts.
+
+If the board can't join the network within 30 s (the access point is down or out of range, or the password is wrong), it restarts 10 s later and tries again, so it comes up by itself once the network is back. With no SSID set it stops and says how to set one.
 
 The task watchdog (TWDT) watches the `main` loop, as the F4's IWDG does, and resets the board if it stops. The F4's crash dumps (`CoreDump.cpp`) are F4-only; ESP-IDF prints its own panic backtrace on the console.
 
@@ -273,6 +279,8 @@ GUI (PC) <--UDP/Ethernet--> M7 gateway <--shared memory (SRAM4)--> M4 controller
 - **M4** (`controller/platform/h755/cm4/`): `PumpController` and `H755Board`, linked to the M7 by `dmq::databus::LinkNode` over `ShmRingTransport` instead of RS-232: `ConfigureControllerLink()`, as on the F4.
 - **M7** (`cm7/`): Ethernet and lwIP 2.2 (an address from DHCP), and two links, each wired with `Delivery::RELAY` so a topic from one goes out the other: to the M4 as the GUI wires its link (`ConfigureGuiLink()`), to the GUI as the controller wires its link (`ConfigureControllerLink()`, a UDP `NetworkNode`). The GUI's `GetStatus` request is served on the M7 by asking the M4 (`ServiceLink::Request()`), so the answer is the controller's.
 - **Shared memory** (`common/Shared.h`): the link's rings in SRAM4 (the D3 domain both cores reach; the M7's MPU makes it non-cacheable), and each core wakes the other with a hardware semaphore interrupt (`dmq::transport::Stm32HsemSignal`), so neither polls. The M4 has no console of its own: its `printf()` output goes into a ring there, and the M7 prints it, each line marked `[M4]`. A fault on the M4 is recorded there too and printed by the M7. The link is the one `boards/stm32h755-nucleo` checks on its own (a 77 µs round trip).
+- **Supervision**: the shared-memory link runs heartbeats of its own, as every other link does (`SetHeartbeat()` on both ends). ACKs are per hop: a GUI command is ACKed by the M7, so only the M7 sees it fail on the way to the M4. While the link to the M4 is down, or for 10 s after it fails a delivery, drops a frame or backs up, the M7 raises its own alarm to the GUI, `CONTROLLER_LINK_DEGRADED` (shown as `GATEWAY-CONTROLLER LINK DEGRADED`), and sends it again when the GUI asks for the active alarms.
+- **Hardware watchdogs**: each core's platform loop refreshes its own independent watchdog (IWDG1 on the M7, IWDG2 on the M4, 2 s) after `Thread::WatchdogCheckAll()`, as the F4's does. A hung loop, or a core halted by a fault, resets the chip. The M7 then reports which watchdog fired, and the fault the M4 recorded before the reset. Both watchdogs stop while a debugger halts the core.
 - **Tools**, as on the ESP32-S3: the M7 reports every DataBus message it relays (both ways) to `dmq-spy`, as sender `Gateway`, and its node, both links' health and its threads to `dmq-monitor` and `dmq-thread`. The M4's threads (`Pump`, `LinkTx`) show in `dmq-thread` too, as node `Controller`: its `ThreadMonitor` sends their statistics to the M7 over the shared-memory link (topic `m4/ThreadStats`), and the M7 names them and passes them on, as the M4 has no network.
 
 ```bash
@@ -386,6 +394,8 @@ Run `python run_pumptron.py`, or start `pumptron_controller` and `pumptron_gui -
 
 The on-screen buttons can also be used with Tab/arrow keys and Enter, or with the mouse.
 
+While the screen runs, the GUI's log lines (`DMQ_LOG_*`: the link, the library) go to the Events pane, warnings and errors only, as the full-screen UI owns the console. The self-test prints them to stdout.
+
 ### Self-Test
 
 `--selftest` replaces the UI with a scripted operator. It drives start, speed changes, stop, E-STOP and reset, and simulates a lost GUI heartbeat, then verifies every status, telemetry and alarm reply. It exits 0 on success.
@@ -455,6 +465,7 @@ Commands from MQTT go to the controller exactly like the GUI's own buttons: over
 
 Things to know:
 - **`--mqtt-control` is a remote control path into the pump.** Without it the gateway is read-only. Enable it only on a broker you trust. The gateway uses plain TCP with no authentication or TLS.
+- **The pump's queue faults when full** (`dmq::os::FullPolicy::FAULT` on the `Pump` thread), on purpose: a pump that can't keep up with its own control loop is a fault, and the watchdogs turn it into a reset. Commands from MQTT pass through the GUI and the link, whose queue and ACKs pace them, so commands at an operator's rate don't fill it. A client that floods `<prefix>/pump/cmd/set` could: another reason to enable `--mqtt-control` only on a broker you trust.
 - **The GUI must be running** for the gateway to work. It's an interactive app; an unattended gateway would need a headless mode (not built yet).
 - **A status is always available.** It's retained at the broker, and re-published when the broker connection is restored, so a dashboard that connects late still shows the current state.
 - **Broker:** any MQTT 3.1.1 broker. [Mosquitto](https://mosquitto.org/) is the usual choice for a local one.

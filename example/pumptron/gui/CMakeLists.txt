@@ -117,6 +117,8 @@ set_target_properties(pumptron_gui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_
 target_compile_definitions(pumptron_gui PRIVATE ${DMQ_COMPILE_DEFINITIONS} DMQ_USER_CONFIG="DelegateMQConfig.h")
 if(WIN32)
     target_compile_definitions(pumptron_gui PRIVATE _WIN32_WINNT=0x0601)
+    # timeBeginPeriod() (main.cpp)
+    target_link_libraries(pumptron_gui PRIVATE winmm)
 endif()
 
 target_include_directories(pumptron_gui PRIVATE

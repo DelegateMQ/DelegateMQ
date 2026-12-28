@@ -5,6 +5,7 @@
 #include "messages/TelemetryMsg.h"
 #include "messages/AlarmMsg.h"
 #include "messages/HeartbeatMsg.h"
+#include "messages/CoreDumpMsg.h"
 
 #include <cstdio>
 
@@ -62,6 +63,17 @@ xstring StringifyHeartbeat(const HeartbeatMsg& m)
     return buf;
 }
 
+xstring StringifyCoreDump(const CoreDumpMsg& m)
+{
+    char buf[128];
+    // %.*s: on the controller the strings come from a record that survived a reset
+    snprintf(buf, sizeof(buf), "crash #%lu %s at %.*s:%lu, task %.*s",
+             static_cast<unsigned long>(m.crashSeq), ToString(m.source),
+             static_cast<int>(sizeof(m.where)), m.where, static_cast<unsigned long>(m.line),
+             static_cast<int>(sizeof(m.task)), m.task);
+    return buf;
+}
+
 } // namespace
 
 void RegisterStringifiers()
@@ -72,6 +84,7 @@ void RegisterStringifiers()
     DataBus::RegisterStringifier<AlarmMsg>(topics::ALARM, MakeDelegate(&StringifyAlarm));
     DataBus::RegisterStringifier<HeartbeatMsg>(topics::HB_CONTROLLER, MakeDelegate(&StringifyHeartbeat));
     DataBus::RegisterStringifier<HeartbeatMsg>(topics::HB_GUI, MakeDelegate(&StringifyHeartbeat));
+    DataBus::RegisterStringifier<CoreDumpMsg>(topics::CORE_DUMP, MakeDelegate(&StringifyCoreDump));
 }
 
 } // namespace pumptron

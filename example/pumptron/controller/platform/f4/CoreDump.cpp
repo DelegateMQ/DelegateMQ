@@ -419,7 +419,9 @@ bool CoreDump_ToMsg(CoreDumpMsg& msg)
     memcpy(msg.task, r.task, sizeof(msg.task));
     memcpy(msg.regs, r.regs, sizeof(msg.regs));
     memcpy(msg.faultRegs, r.faultRegs, sizeof(msg.faultRegs));
-    msg.callStackCount = static_cast<uint8_t>(r.callStackCount);
+    // The record survived a reset in RAM: never trust its count
+    msg.callStackCount = static_cast<uint8_t>(
+        r.callStackCount < CoreDumpMsg::CALL_STACK_LEN ? r.callStackCount : CoreDumpMsg::CALL_STACK_LEN);
     memcpy(msg.callStack, r.callStack, sizeof(msg.callStack));
     return true;
 }

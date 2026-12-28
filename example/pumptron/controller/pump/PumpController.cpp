@@ -1,7 +1,6 @@
 #include "PumpController.h"
 #include "util/Constants.h"
 #include "messages/TelemetryMsg.h"
-#include <cstdio>
 
 using namespace dmq;
 using namespace dmq::databus;
@@ -29,20 +28,32 @@ bool PumpController::Start(std::optional<dmq::Duration> watchdog)
         return false;
     }
 
-    // Board init touches peripherals; do it on the pump thread that will own them.
-    (void)MakeDelegate(this, &PumpController::Init, m_thread).AsyncInvoke();
+    // Board init touches peripherals; do it on the pump thread that will own
+    // them, and wait for it: once Start() returns, the commands topic has its
+    // subscriber, so the platform can start the link
+    auto init = MakeDelegate(this, &PumpController::Init, m_thread, dmq::WAIT_INFINITE);
+    init();
+    if (!init.IsSuccess() || !m_ready) {
+        DMQ_LOG_ERR("Pump", "Init() did not run on the pump thread");
+        return false;
+    }
     return true;
 }
 
 void PumpController::Stop()
 {
+    // The sources first (the timers, the DataBus), then the thread they post
+    // to; the deadline watch only after the thread that runs its callbacks
+    m_ready = false;
     m_controlTimer.Stop();
     m_heartbeatTimer.Stop();
-    m_thread.ExitThread();
     m_controlConn.Disconnect();
     m_heartbeatConn.Disconnect();
     m_commandConn.Disconnect();
+    m_thread.ExitThread();
     m_guiWatch.reset();
+    m_linkErrorPending = false;
+    m_resyncPending = false;
 }
 
 void PumpController::Init()
@@ -240,7 +251,10 @@ void PumpController::EnterState(PumpState state, AlarmCode fault)
     m_board.SetIndicator(Indicator::FAULT, state == PumpState::FAULT);
 
     DMQ_LOG_INF("Pump", "-> %s", ToString(state));
-    PublishStatus();
+    // Not Init()'s first IDLE: the link starts after Start(), so it would have
+    // no subscriber; a GUI gets the status when it connects (OnGuiHeartbeat())
+    if (m_ready)
+        PublishStatus();
 }
 
 void PumpController::Trip(AlarmCode code)
@@ -305,8 +319,9 @@ void PumpController::ReportLinkError(const char* what)
     DMQ_LOG_WRN("Pump", "link error: %s", what);
     if (!m_ready)
         return;     // before Init(): nothing to raise yet, log only
+    // A full queue faults (FullPolicy::FAULT), so a post that returns was queued
     if (!m_linkErrorPending.exchange(true))
-        (void)MakeDelegate(this, &PumpController::HandleLinkError, m_thread).AsyncInvoke();
+        MakeDelegate(this, &PumpController::HandleLinkError, m_thread).AsyncInvoke();
 }
 
 void PumpController::RequestResync()
@@ -314,7 +329,7 @@ void PumpController::RequestResync()
     if (!m_ready)
         return;
     if (!m_resyncPending.exchange(true))
-        (void)MakeDelegate(this, &PumpController::HandleResync, m_thread).AsyncInvoke();
+        MakeDelegate(this, &PumpController::HandleResync, m_thread).AsyncInvoke();
 }
 
 void PumpController::HandleLinkError()
