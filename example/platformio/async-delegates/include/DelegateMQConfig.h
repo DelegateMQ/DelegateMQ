@@ -12,8 +12,14 @@
 //
 // See src/delegate-mq/delegate/DelegateMQConfig_Template.h for every option.
 
-// Smaller thread queues and stacks than the desktop defaults.
+// Messages per thread queue: half the library default (20), to save RAM. A
+// full queue faults unless the thread's FullPolicy says otherwise.
 #define DMQ_DEFAULT_QUEUE_SIZE      10
+
+// Each worker's stack, in FreeRTOS's StackType_t units: bytes on ESP32
+// (ESP-IDF), 4-byte words on STM32 (so 16 KB there). 4096 is the library
+// default, written out here because a thread that logs or uses printf needs
+// it: lower it only with headroom measured (uxTaskGetStackHighWaterMark).
 #define DMQ_FREERTOS_STACK_WORDS    4096
 
 #endif

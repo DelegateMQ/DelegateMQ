@@ -10,7 +10,7 @@ The example sketch, [`example/platformio/async-delegates`](async-delegates/src/m
 | :--- | :--- | :--- | :--- | :--- |
 | ESP32 DevKit | `esp32dev` | FreeRTOS (Arduino-ESP32) | Yes | CI build |
 | ESP32-C3 DevKitM-1 | `esp32-c3` | FreeRTOS (Arduino-ESP32) | Yes | CI build |
-| ESP32-S3 DevKitC-1 | `esp32-s3` | FreeRTOS (Arduino-ESP32) | Yes | CI build |
+| ESP32-S3 DevKitC-1 | `esp32-s3` | FreeRTOS (Arduino-ESP32) | Yes | CI build; run on the board |
 | STM32F4 Discovery | `disco_f407vg` | FreeRTOS (STM32duino FreeRTOS) | Yes | CI build; run on the board |
 | STM32 Nucleo-F401RE | `nucleo_f401re` | None (bare metal) | No | CI build |
 | Raspberry Pi Pico (RP2040) | `pico` | None (bare metal) | No | CI build |
@@ -97,13 +97,40 @@ Options and capacities go in a `DelegateMQConfig.h` (copy `src/delegate-mq/deleg
 #ifndef _DELEGATEMQ_CONFIG_H
 #define _DELEGATEMQ_CONFIG_H
 
-#define DMQ_DEFAULT_QUEUE_SIZE      10      // messages per thread queue
-#define DMQ_FREERTOS_STACK_WORDS    4096    // worker task stack
+#define DMQ_DEFAULT_QUEUE_SIZE      10      // messages per thread queue (default 20)
+#define DMQ_FREERTOS_STACK_WORDS    4096    // worker stack: bytes on ESP32, 4-byte words on STM32
 
 #endif
 ```
 
 The thread port (`DMQ_THREAD_*`) can go here or in `build_flags` on most boards, **except** `arm-none-eabi-g++` RTOS builds (e.g. STM32 + FreeRTOS), where `DMQ_THREAD_*` **must** be in `build_flags` so `pio_atomic_shared_ptr.py` detects it and enables atomic `std::shared_ptr` refcounting (`-D__GTHREADS=1` + `<sys/single_threaded.h>`). Putting `DMQ_THREAD_*` in `build_flags` is the recommended pattern so one `DelegateMQConfig.h` serves every board.
+
+### Errors and Log Output
+
+The library reports its recoverable errors (a full queue, a post to a stopped thread, a failed send) through `dmq::SetErrorHandler()`, and writes its log lines through `dmq::SetLogHandler()`. Without handlers, both go to `printf()`, which isn't `Serial` on every core: on the STM32F4 Discovery, `Serial` is USART6. Install both at the start of `setup()`, before any thread is created, and send them where your own output goes:
+
+```cpp
+static void OnDmqError(const dmq::ErrorEvent& e)
+{
+    Serial.printf("[ERROR] %s code=%d aux=%d id=%u\n", dmq::ErrorSourceName(e.source),
+                  e.code, e.aux, static_cast<unsigned>(e.id));
+}
+
+static void OnDmqLog(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    Serial.printf("[%s] %s: %s\n", dmq::LogLevelName(level), tag, msg);
+}
+
+void setup()
+{
+    Serial.begin(115200);
+    dmq::SetErrorHandler(&OnDmqError);
+    dmq::SetLogHandler(&OnDmqLog);
+    // ...
+}
+```
+
+The error handler runs on the thread that hit the error, outside the library's locks; keep it short. `Serial.printf` is in the ESP32 and STM32 cores; on others, format into a buffer and `Serial.println()` it, as the example does.
 
 ## Thread Ports
 
@@ -179,7 +206,8 @@ void loop()
 [`example/platformio/async-delegates/src/main.cpp`](async-delegates/src/main.cpp) is one sketch for every board:
 
 - **All boards:** a synchronous delegate, a multicast-style `Signal` with a `ScopedConnection` that disconnects when it goes out of scope.
-- **Boards with threads:** a worker `dmq::os::Thread` held by a `StartGate`, three `NORMAL` messages and one `URGENT`, then a blocking call (`dmq::WAIT_INFINITE`) that returns a value from the worker.
+- **Boards with threads:** a worker `dmq::os::Thread` held by a `StartGate`, three `NORMAL` messages and one `URGENT`, then a blocking call with a 1 s timeout whose `AsyncInvoke()` returns the worker's result, or an empty `std::optional` if the call didn't run.
+- **All boards:** the library's errors and log lines go to `Serial` with the sketch's own output (see [Errors and Log Output](#errors-and-log-output)).
 
 Its `platformio.ini` is the board matrix: `pio run` builds them all, `pio run -e <env>` builds one.
 
