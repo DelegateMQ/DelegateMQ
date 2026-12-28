@@ -4,6 +4,8 @@
 // Boards with threads (ESP32, STM32F4 Discovery, desktop): asynchronous delegates on a worker
 // thread, an URGENT message that runs ahead of queued NORMAL ones, and a
 // blocking async-wait call that returns a value from the worker thread.
+// Every board: the library's errors and log lines go to the same output as
+// the sketch's (Serial), through dmq::SetErrorHandler() and dmq::SetLogHandler().
 
 #include "delegate-mq/DelegateMQ.h"
 #include <cstdarg>
@@ -36,6 +38,33 @@ static void Log(const char* fmt, ...)
 #else
     puts(buf);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Library errors and log lines. Without these hooks they go to printf(),
+// which isn't Serial on every core (on the STM32F4 Discovery, Serial is
+// USART6). Install them first, before any thread is created.
+// ---------------------------------------------------------------------------
+
+// Every recoverable error the library reports: a full queue, a post to a
+// stopped thread, a failed send... Runs on the thread that hit the error,
+// outside the library's locks.
+static void OnDmqError(const dmq::ErrorEvent& e)
+{
+    Log("[ERROR] %s code=%d aux=%d id=%u name=%s", dmq::ErrorSourceName(e.source),
+        e.code, e.aux, static_cast<unsigned>(e.id), e.name ? e.name : "");
+}
+
+// Every DMQ_LOG_* line from the library
+static void OnDmqLog(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    Log("[%s] %s: %s", dmq::LogLevelName(level), tag, msg);
+}
+
+static void InstallDmqHooks()
+{
+    dmq::SetErrorHandler(&OnDmqError);
+    dmq::SetLogHandler(&OnDmqLog);
 }
 
 // ---------------------------------------------------------------------------
@@ -137,10 +166,16 @@ static void RunAsyncDemo()
     // Expected order: Task 99, Task 1, Task 2, Task 3
     gate.Open();
 
-    // Async-wait: runs Add() on the worker and blocks until it returns.
-    auto add = dmq::MakeDelegate(&Add, worker, dmq::WAIT_INFINITE);
-    int sum = add(2, 3);
-    Log("  Add(2, 3) on Worker returned %d", sum);
+    // Async-wait: runs Add() on the worker and blocks until it returns, or
+    // until the timeout if the worker is stuck. AsyncInvoke() returns an
+    // empty std::optional when the call didn't run (timed out, thread not
+    // running, queue full), so a failure can't pass for a result.
+    auto add = dmq::MakeDelegate(&Add, worker, std::chrono::seconds(1));
+    auto sum = add.AsyncInvoke(2, 3);
+    if (sum)
+        Log("  Add(2, 3) on Worker returned %d", *sum);
+    else
+        Log("  Add(2, 3) on Worker did not run");
 }
 #endif
 
@@ -173,6 +208,7 @@ void setup()
 {
     Serial.begin(115200);
     delay(2000);    // time to open the serial monitor
+    InstallDmqHooks();
     UpdateTicks();
 #if defined(DEMO_STARTS_SCHEDULER)
     // Below the worker's priority (configMAX_PRIORITIES - 2), as on ESP32
@@ -191,6 +227,7 @@ void loop()
 #else
 int main()
 {
+    InstallDmqHooks();
     RunDemo();
 #if defined(DMQ_HAS_THREADING)
     worker.ExitThread();

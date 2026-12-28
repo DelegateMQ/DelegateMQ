@@ -137,6 +137,11 @@ Versions correspond to git tags. Changes are from the perspective of library use
 - **RPMsg transports send ACKs by default.** `OpenAmpRpmsgTransport` and `LinuxRpmsgTransport` start with themselves as the send transport, like the other transports, so a `RELIABLE` message over RPMsg is acknowledged without a `SetSendTransport()` call; before, every such message timed out unless the application set it. A link with no `TransportMonitor` on the other end keeps `SetSendTransport(nullptr)`, as the H755 AMP sample does. `LinuxRpmsgTransport` opens the endpoint non-blocking and waits with `poll()` in slices, so `Close()` ends a `Send()` or `Receive()` promptly.
 
 ### Fixed
+- **PlatformIO example: library errors and log lines go to `Serial`** ([#95](https://github.com/DelegateMQ/DelegateMQ/issues/95)).
+  - The sketch installs `dmq::SetErrorHandler()` and `dmq::SetLogHandler()`. Before, they went to `printf()`, which isn't `Serial` on every core; on the STM32F4 Discovery, `Serial` is USART6. `PLATFORMIO.md` gains an "Errors and Log Output" section.
+  - The blocking call has a 1 s timeout and checks `AsyncInvoke()`'s result, so a call that didn't run isn't printed as `returned 0`.
+  - The config header's comments give the stack size's unit per board: bytes on ESP32, words on STM32.
+  - Run on an ESP32-S3 DevKitC-1: the output matches the expected output, and a forced error and a log line reach `Serial`.
 - **Interop review fixes** ([#93](https://github.com/DelegateMQ/DelegateMQ/issues/93)).
   - **DLL:**
     - `DmqInterop_Stop()` called from a callback waited for its own thread and let an exception escape the C API. It is now ignored and reported as `DMQ_ERR_EXCEPTION`.
