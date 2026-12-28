@@ -19,6 +19,7 @@
 #include <iostream>
 #include <future>
 #include <chrono>
+#include <thread>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -52,7 +53,7 @@ namespace Example
     // using futures.  Total wall time should be ~150ms regardless of the
     // 50+100+150 = 300ms sum of individual task durations.
     // -------------------------------------------------------------------------
-    void ScatterGatherExample()
+    bool ScatterGatherExample()
     {
         Thread thread_a("ThreadA");
         Thread thread_b("ThreadB");
@@ -105,8 +106,15 @@ namespace Example
         cout << "[Scatter-gather] a=" << sg_a << " b=" << sg_b << " c=" << sg_c
              << "  elapsed=" << sg_ms << "ms\n";
 
+        // Check the results, not the timing: wall time varies with the machine's load
+        const bool ok = seq_a == 20 && seq_b == 60 && seq_c == 120 &&
+                        sg_a == 20 && sg_b == 60 && sg_c == 120;
+        if (!ok)
+            cout << "[Scatter-gather] ERROR: unexpected results\n";
+
         thread_a.ExitThread();
         thread_b.ExitThread();
         thread_c.ExitThread();
+        return ok;
     }
 }

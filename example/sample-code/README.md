@@ -5,8 +5,8 @@ Short, single-file examples of common patterns built with DelegateMQ. They aren'
 | File | Shows |
 | :--- | :--- |
 | [ActiveObject.cpp](ActiveObject.cpp) | An active object: a class whose methods run on its own thread |
-| [AllTargets.cpp](AllTargets.cpp) | Every kind of target (free, member, static, lambda, `std::function`) in one delegate container |
-| [AsyncAPI.cpp](AsyncAPI.cpp) | An asynchronous API built with a template helper function |
+| [AllTargets.cpp](AllTargets.cpp) | Every kind of target (free, member, const member, static, lambda, `shared_ptr` member) as sync, async and async-wait delegates |
+| [AsyncAPI.cpp](AsyncAPI.cpp) | An asynchronous API built with a template helper function; finite-wait timeouts, and `AsyncInvoke` returning `std::optional` (empty on timeout or a stopped thread) |
 | [AsyncCallback.cpp](AsyncCallback.cpp) | Receiving asynchronous callbacks on a chosen thread |
 | [AsyncFuture.cpp](AsyncFuture.cpp) | `std::async` and `std::future` with delegates, so the caller continues while the target thread works |
 | [AsyncMethodInvocation.cpp](AsyncMethodInvocation.cpp) | The asynchronous method invocation (AMI) pattern |
@@ -18,8 +18,12 @@ Short, single-file examples of common patterns built with DelegateMQ. They aren'
 | [CountdownLatch.cpp](CountdownLatch.cpp) | A countdown latch with C++20 `std::latch` and delegates |
 | [DataBus.cpp](DataBus.cpp) | A DataBus subscriber component on its own thread, the error signal and the last-value cache |
 | [Debounce.cpp](Debounce.cpp) | `OneShotTimer` for debounce and for a reply timeout, one member each |
+| [ErrorHandling.cpp](ErrorHandling.cpp) | The app-wide `dmq::SetErrorHandler()` and `SetLogHandler()` hooks, with two real reports: a full `FullPolicy::DROP` queue and a post to a stopped thread |
+| [IsrToThread.cpp](IsrToThread.cpp) | An "interrupt" (a stand-in thread) posting events with `IsrDelegate` and sample blocks into an `SpscRing`, drained by a task woken by a `dmq::Semaphore`, every drop counted |
+| [LatestValue.cpp](LatestValue.cpp) | A fast producer and a slow consumer that only needs the newest value: `MakeLatestDelegate` and `DataBus::SubscribeLatest`, with `GetOverwrittenCount()` |
 | [MessagePriority.cpp](MessagePriority.cpp) | `dmq::Priority::URGENT` messages overtaking queued normal work |
 | [Observer.cpp](Observer.cpp) | The observer pattern |
+| [PeriodicTask.cpp](PeriodicTask.cpp) | A periodic control loop: drift-free `ThisThread::sleep_until(next += period)` against a `sleep_for` loop that drifts, timed with `dmq::HighResClock` |
 | [Proactor.cpp](Proactor.cpp) | The proactor pattern |
 | [ProducerConsumer.cpp](ProducerConsumer.cpp) | Producer/consumer with asynchronous delegates |
 | [Reactor.cpp](Reactor.cpp) | The reactor pattern, with a delegate storing and invoking the event handlers |

@@ -37,8 +37,10 @@ namespace Example
             // Store target function within the delegate container
             command = MakeDelegate(light, &Light::turnOn);
 
-            // Alternatively, use an async delegate to invoke command
-            //command = MakeDelegate(light, &Light::turnOn, workerThread);
+            // Alternatively, an async delegate runs the command on a thread
+            // (a running dmq::os::Thread). The raw light pointer must then
+            // outlive every queued call.
+            //command = MakeDelegate(light, &Light::turnOn, thread);
         }
         void execute() override { command(); }
     };

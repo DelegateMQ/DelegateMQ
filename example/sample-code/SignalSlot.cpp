@@ -130,11 +130,11 @@ namespace Example {
                 NewsSubscriber bob("Bob", cnn);
                 cnn.Broadcast("Breaking: Aliens found!"); // Alice and Bob hear it
             }
-            // Bob goes out of scope — ScopedConnection destructor disconnects him.
+            // Bob goes out of scope — his destructor disconnects, then exits his thread.
 
             cnn.Broadcast("Market is down!"); // Only Alice hears it
         }
-        // Alice goes out of scope — auto-disconnected.
+        // Alice goes out of scope — her destructor disconnects, then exits her thread.
 
         cnn.Broadcast("Hello? Is this thing on?"); // No one hears it. Safe.
     }
