@@ -140,13 +140,17 @@ public:
 
     /// @brief Optionally wire a RetryMonitor's delivery-failure signal to
     /// this engine's own OnDeliveryFailed signal.
-    /// @details Call once, after Attach(), only if the owning class layered
+    /// @details Call once, after Attach(), when the owning class layered
     /// RetryMonitor/ReliableTransport on top of its transport for ACK/retry
-    /// reliability. Skip this call for a self-reliable transport (e.g.
-    /// ZeroMQ) that has no RetryMonitor.
+    /// reliability; the RetryMonitor must be built on GetTransportMonitor().
+    /// Required in that case, not optional: without it RemoteInvokeWait()
+    /// registers its send with the TransportMonitor itself, and the
+    /// RetryMonitor's own registration of the same message then fails as a
+    /// sequence-number collision. A transport with no RetryMonitor (e.g.
+    /// ZeroMQ) skips this call: RemoteInvokeWait() still works, ending at
+    /// the peer's ACK or the first TIMEOUT.
     /// Once attached, RemoteInvokeWait() treats a TIMEOUT as a retry in
-    /// progress and waits for the final ACK or delivery failure, so the
-    /// RetryMonitor must be built on GetTransportMonitor().
+    /// progress and waits for the final ACK or delivery failure.
     /// @param retryMonitor  The independently-owned RetryMonitor whose
     ///                      OnDeliveryFailed signal should forward here.
     void AttachRetryMonitor(RetryMonitor& retryMonitor);
@@ -180,10 +184,16 @@ public:
     /// `transport.SetTransportMonitor(&GetTransportMonitor())`.
     TransportMonitor& GetTransportMonitor() { return m_transportMonitor; }
 
-    /// @brief Returns the transport passed as `sendTransport` to Attach(), for
-    /// use by RemoteChannel instances.
+    /// @brief Returns the send transport for RemoteChannel instances: the
+    /// `sendTransport` passed to Attach(), behind a thin wrapper that forwards
+    /// every send to it.
     /// @details Pass this to RemoteChannel constructors so each channel owns
-    /// its own Dispatcher while sharing the same physical transport.
+    /// its own Dispatcher while sharing the same physical transport. With no
+    /// RetryMonitor attached, the wrapper registers a RemoteInvokeWait() send
+    /// with GetTransportMonitor() just before it goes out, so its ACK can't
+    /// arrive first; other sends pass straight through. A channel built on
+    /// the raw transport instead gets no such registration, and its
+    /// RemoteInvokeWait() then ends only at its time limit.
     /// Hard-faults if called before Attach().
     dmq::transport::ITransport& GetSendTransport();
 
@@ -286,7 +296,9 @@ public:
     /// 2. It is abandoned: returns `false`. With a RetryMonitor attached
     ///    (AttachRetryMonitor()) that means its retries ran out
     ///    (`OnDeliveryFailed`); intermediate TIMEOUTs are retries in progress
-    ///    and don't end the wait. Without one, the first TIMEOUT is final.
+    ///    and don't end the wait. Without one, the first TIMEOUT is final:
+    ///    the dispatcher registers the send with its TransportMonitor itself
+    ///    (the target must send through GetSendTransport()).
     /// 3. The send itself fails (serializer, buffer, transport): returns `false`
     ///    at once. The result is this call's own, also when other threads send
     ///    on the same endpoint or channel. The error is also reported (the
@@ -485,9 +497,16 @@ private:
     template <class Target, class... Args>
     struct InvokeWaitCall : InvokeWaitState {
         Target* target = nullptr;   ///< The caller's sender; outlives the call (WAIT_INFINITE dispatch)
+        RemoteDispatcher* owner = nullptr;  ///< Outlives the call: Stop() waits for the network thread
 
         bool Send(Args... args) {
+            // Without a RetryMonitor, GetSendTransport() registers this send
+            // with the TransportMonitor (see SendTracker)
+            owner->m_trackNextSend = (owner->m_retryMonitor == nullptr);
             const auto result = SendOne(*target, std::forward<Args>(args)...);
+            // Cleared if the send didn't go through GetSendTransport(); the
+            // wait then ends at its limit, as before
+            owner->m_trackNextSend = false;
             if (result.error != dmq::DelegateError::SUCCESS)
                 return false;   // nothing was sent: no seq to wait for
             SetSeq(result.seqNum);
@@ -513,6 +532,7 @@ private:
         call->remoteId = target.GetRemoteId();
         call->retrying = (m_retryMonitor != nullptr);
         call->target = &target;
+        call->owner = this;
         std::shared_ptr<InvokeWaitState> state = call;
 
         // 2. [Caller Thread] Register the handlers that report the final outcome.
@@ -591,6 +611,26 @@ private:
     /// Set by AttachRetryMonitor(); not owned. Decides whether a TIMEOUT is
     /// final for RemoteInvokeWait() and sizes GetInvokeWaitLimit().
     RetryMonitor* m_retryMonitor = nullptr;
+
+    /// @brief The transport GetSendTransport() returns: forwards every send to
+    /// the attached send transport. A RemoteInvokeWait() send with no
+    /// RetryMonitor attached (m_trackNextSend, on the network thread) is
+    /// first registered with m_transportMonitor, as a RetryMonitor would do,
+    /// so the peer's ACK completes the wait. Registering before the send, not
+    /// after, means an ACK can't arrive for a message not yet registered.
+    class SendTracker : public dmq::transport::ITransport {
+    public:
+        explicit SendTracker(RemoteDispatcher& owner) : m_owner(owner) {}
+        int Send(const dmq::ByteWriter& os, const dmq::transport::DmqHeader& header) override;
+        int Receive(dmq::ByteReader& is, dmq::transport::DmqHeader& header) override;
+    private:
+        RemoteDispatcher& m_owner;
+    };
+
+    /// Set and cleared by InvokeWaitCall::Send() around its one send; read and
+    /// written only on the network thread (SendTracker checks that first).
+    bool m_trackNextSend = false;
+    SendTracker m_sendTracker{ *this };
 };
 
 } // namespace dmq::rpc
