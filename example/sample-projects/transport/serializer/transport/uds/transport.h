@@ -27,14 +27,24 @@ using SampleTransport = dmq::transport::LinuxUdsTransport;
 #define SAMPLE_UDS_SENDER   "/tmp/dmq-transport-sender.sock"
 #define SAMPLE_UDS_RECEIVER "/tmp/dmq-transport-receiver.sock"
 
+/// How long Receive() waits on either end. The Receiver polls every 50 ms, so
+/// a wait must be shorter than that (the default is 100 ms).
+const std::chrono::milliseconds SAMPLE_RECV_TIMEOUT(10);
+
 inline int CreateSenderTransport(SampleTransport& transport)
 {
-    return transport.Create(SampleTransport::Type::PUB, SAMPLE_UDS_SENDER, SAMPLE_UDS_RECEIVER);
+    const int err = transport.Create(SampleTransport::Type::PUB, SAMPLE_UDS_SENDER, SAMPLE_UDS_RECEIVER);
+    if (err == 0)
+        transport.SetRecvTimeout(SAMPLE_RECV_TIMEOUT);
+    return err;
 }
 
 inline int CreateReceiverTransport(SampleTransport& transport)
 {
-    return transport.Create(SampleTransport::Type::SUB, SAMPLE_UDS_RECEIVER, SAMPLE_UDS_SENDER);
+    const int err = transport.Create(SampleTransport::Type::SUB, SAMPLE_UDS_RECEIVER, SAMPLE_UDS_SENDER);
+    if (err == 0)
+        transport.SetRecvTimeout(SAMPLE_RECV_TIMEOUT);
+    return err;
 }
 
 #endif

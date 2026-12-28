@@ -30,6 +30,7 @@ struct ClientState {
     std::shared_ptr<dmq::databus::Participant> group;
     dmq::serialization::Serializer<void(DataMsg)> serializer;
     dmq::ScopedConnection dataConn;
+    dmq::ScopedConnection errorConn;
 };
 
 // Create the multicast SUB transport.
@@ -49,9 +50,14 @@ static void SetupDataBus(ClientState& s) {
 
 // Connect local DataBus subscribers.
 static void RegisterSubscriptions(ClientState& s) {
-    s.dataConn = dmq::databus::DataBus::Subscribe<DataMsg>(SystemTopic::DataMsg, [](DataMsg msg) {
+    s.dataConn = dmq::databus::DataBus::Subscribe<DataMsg>(SystemTopic::DataMsg, [](const DataMsg& msg) {
         std::cout << "Received Multicast Data: " << msg.actuators.size() << " actuators, "
                   << msg.sensors.size() << " sensors" << std::endl;
+    });
+
+    // Bus errors (a failed deserialize or a type mismatch) arrive here instead of being lost.
+    s.errorConn = dmq::databus::DataBus::SubscribeError([](const dmq::xstring& topic, dmq::DelegateError err) {
+        std::cerr << "DataBus error on " << topic << " (error " << static_cast<int>(err) << ")" << std::endl;
     });
 }
 

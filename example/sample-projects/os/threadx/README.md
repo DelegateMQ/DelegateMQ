@@ -2,7 +2,7 @@
 
 This sample project demonstrates how to integrate **DelegateMQ** into a **ThreadX** environment. It uses ThreadX's official Linux/GNU simulation port (`ports/linux/gnu`), which implements ThreadX scheduling on top of POSIX threads and signals, to run and debug ThreadX application code as an ordinary Linux process — no cross-compiler or target hardware required.
 
-Unlike the FreeRTOS Windows-only samples (`os/freertos-bare-metal`, `databus/freertos`), this build is Linux-native and self-contained: no `-A Win32`, no IDE-specific project files, just `cmake` + `make`/`ninja`.
+Unlike the FreeRTOS Win32-simulator samples (`os/freertos-bare-metal`, which also has a Cortex-M3 QEMU target, and `databus/freertos`), this build is Linux-native and self-contained: no `-A Win32`, no IDE-specific project files, just `cmake` + `make`/`ninja`.
 
 ## Features Demonstrated
 
@@ -15,7 +15,7 @@ Identical test suite to `os/freertos-bare-metal`, on a different RTOS port — s
 5.  **RAII Connections**: Using `ScopedConnection` to automatically manage the lifetime of signal-slot connections.
 6.  **RTOS Timers**: Integrating DelegateMQ's `Timer` with a ThreadX software timer.
 7.  **FullPolicy Stress Tests**: `DelegateThreadsTests()` (Test 9) exercises `dmq::FullPolicy` (DROP/TIMEOUT/FAULT/default/unlimited-queue) behavior — see Known Limitation below for what's currently disabled here.
-8.  **PacedDispatch & TimerDelegate**: `TimerDelegateTests()` (Test 10) covers `dmq::util::PacedDispatch`'s at-most-one-in-flight gating logic and `dmq::util::TimerDelegate` dispatching to a real `dmq::os::Thread`, including a `dmq::util::Timer` wired straight to a `TimerDelegate` and driven by this sample's own periodic system timer. Unaffected by the Known Limitation below — it only ever has one worker thread alive.
+8.  **PacedDispatch & TimerDelegate**: `TimerDelegateTests()` (Test 10) covers `dmq::util::PacedDispatch`'s at-most-one-in-flight gating logic and `dmq::util::TimerDelegate` dispatching to a real `dmq::os::Thread`, including a `dmq::util::Timer` wired straight to a `TimerDelegate` and driven by this sample's own periodic system timer. Its `TimerDelegate_Equal_DifferentThread()` sub-test needs two worker threads alive at once and is skipped here (see Known Limitation below); the rest has one worker thread alive at a time.
 9.  **Application stack and queue memory**: Test 11 runs a thread on a static stack and queue (`Thread::SetStackMem()`, `SetQueueMem()`): create/exit cycles on the same memory, self-exits finished before it is reused, and destroyed threads' memory reused by new ones. One worker thread at a time.
 
 ## Prerequisites

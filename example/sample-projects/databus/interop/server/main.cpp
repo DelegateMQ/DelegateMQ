@@ -72,6 +72,9 @@ int main(int argc, char* argv[])
         std::cerr << "Failed to create Command transport (port 8001)" << std::endl;
         return -1;
     }
+    // Short receive timeout so shutdown's netThread.join() doesn't wait out a
+    // long blocking Receive().
+    transportCmd.SetRecvTimeout(std::chrono::milliseconds(10));
 
     // 2. DataBus participant for outgoing DataMsg. Best-effort: the interop
     // clients receive DataMsg without ACKing it, so there's nothing to retry on.
@@ -93,6 +96,12 @@ int main(int argc, char* argv[])
         SystemTopic::CommandMsg, [](const CommandMsg& msg) {
             std::cout << "Received CommandMsg: pollingRateMs=" << msg.pollingRateMs << std::endl;
             g_pollingRateMs = msg.pollingRateMs;
+        });
+
+    // Bus errors (a failed send, serialize or deserialize) arrive here instead of being lost.
+    auto errorConn = dmq::databus::DataBus::SubscribeError(
+        [](const dmq::xstring& topic, dmq::DelegateError err) {
+            std::cerr << "DataBus error on " << topic << " (error " << static_cast<int>(err) << ")" << std::endl;
         });
 
     // 7. Background network thread — receives CommandMsg (and ACKs it)

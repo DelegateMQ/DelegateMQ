@@ -275,7 +275,8 @@ void ExecuteAllTests() {
     printf("\n[Test 7] Async Delegate (Cross-Thread Dispatch):\n");
 
     // Create a worker thread (Active Object)
-    // NOTE: C++ Destructor ~Thread() MUST run to close the queue properly!
+    // ExitThread() ends it when the test is done: don't rely on ~Thread()
+    // (docs/APP-GUIDE.md).
     Thread workerThread("WorkerThread");
     if (workerThread.CreateThread()) {
 
@@ -285,6 +286,9 @@ void ExecuteAllTests() {
         asyncDelegate(800);
 
         osDelay(100);
+
+        // Runs anything still queued (ExitPolicy::DRAIN), then joins the thread
+        workerThread.ExitThread();
     }
     else {
         printf("  [Error] Failed to create WorkerThread!\n");
@@ -299,7 +303,7 @@ void ExecuteAllTests() {
     ScopedConnection timerConn = myTimer.OnExpired.Connect(MakeDelegate(&handler, &TestHandler::OnTimerExpired));
 
     printf("  -> Starting Timer (200ms delay)...\n");
-    myTimer.Start(std::chrono::milliseconds(200));
+    myTimer.Start(std::chrono::milliseconds(200), true); // true = one-shot, not periodic
 
     // Wait for timer
     osDelay(300);
@@ -322,7 +326,7 @@ void ExecuteAllTests() {
 
         // A CMSIS-RTOS2 thread has a current-thread key
         Thread busy("IsrBusy");
-        busy.CreateThread();
+        DMQ_ASSERT_TRUE(busy.CreateThread());
         DMQ_ASSERT_TRUE(MakeDelegate(&CurrentThreadKeySet, busy, WAIT_INFINITE)());
         printf("  -> thread context: current-thread key set\n");
 

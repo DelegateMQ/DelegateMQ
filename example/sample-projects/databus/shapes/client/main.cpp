@@ -21,6 +21,8 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include <string>
 #include <map>
 #include <atomic>
 
@@ -38,6 +40,7 @@ struct GlobalState {
     std::mutex mutex;
     std::map<std::string, ShapeMsg> shapes;
     std::atomic<bool> serverOnline{false};
+    std::atomic<int> busErrors{0};
     ScreenInteractive* screen = nullptr;
 } g_state;
 
@@ -54,6 +57,9 @@ static bool SetupTransport(ClientState& s, const std::string& localIP) {
         std::cerr << "Failed to create Multicast transport" << std::endl;
         return false;
     }
+    // Short receive timeout: the net thread also runs Timer::ProcessTimers() for
+    // the deadline, so a long blocking Receive() would report "Server Offline" late.
+    s.transport.SetRecvTimeout(std::chrono::milliseconds(5));
     return true;
 }
 
@@ -117,6 +123,14 @@ int main(int argc, char* argv[]) {
     auto connTriangle = dmq::databus::DataBus::Subscribe<ShapeMsg>(SystemTopic::Triangle,
         [onShape](const ShapeMsg& m) { onShape(SystemTopic::Triangle, m); }, &shapeThread);
 
+    // Bus errors (a failed deserialize or a type mismatch) are counted and shown
+    // in the status line; printing would scribble over the full-screen UI.
+    auto connError = dmq::databus::DataBus::SubscribeError([](const dmq::xstring&, dmq::DelegateError) {
+        g_state.busErrors++;
+        if (g_state.screen)
+            g_state.screen->PostEvent(Event::Custom);
+    });
+
     // Deadline monitoring: if Square stops arriving for more than 1 second,
     // mark the server offline and force a UI redraw. Recovers automatically
     // when deliveries resume — no extra wiring needed.
@@ -166,10 +180,15 @@ int main(int argc, char* argv[]) {
             ? text("  \u25cf  Server Online  ") | color(Color::Green) | bold
             : text("  \u25cf  Server Offline \u2014 no data for >1s  ") | color(Color::Red) | bold;
 
+        const int busErrors = g_state.busErrors.load();
+        auto errorText = busErrors > 0
+            ? text("  Bus errors: " + std::to_string(busErrors) + "  ") | color(Color::Red)
+            : text("");
+
         return vbox({
             text("DelegateMQ DataBus - Multicast Shapes Demo") | bold | color(Color::Green) | center,
             text("Interface: " + localIP + " | Group: 239.1.1.1:8000") | dim | center,
-            hbox({ filler(), statusText, filler() }),
+            hbox({ filler(), statusText, errorText, filler() }),
             separator(),
             canvas(std::move(c)) | flex | border,
             hbox({
@@ -188,14 +207,31 @@ int main(int argc, char* argv[]) {
         return false;
     });
 
+    // Optional run time: a joinable timer thread that ends the UI loop. If the
+    // user quits first, the stop flag wakes it and it is joined before `screen`
+    // goes out of scope, so it never calls Exit() on a destroyed screen.
+    std::mutex durationMutex;
+    std::condition_variable durationCv;
+    bool durationStop = false;
+    std::thread durationThread;
     if (duration > 0) {
-        std::thread([&screen, duration]() {
-            std::this_thread::sleep_for(std::chrono::seconds(duration));
-            screen.Exit();
-        }).detach();
+        durationThread = std::thread([&]() {
+            std::unique_lock<std::mutex> lock(durationMutex);
+            if (!durationCv.wait_for(lock, std::chrono::seconds(duration), [&] { return durationStop; }))
+                screen.Exit();
+        });
     }
 
     screen.Loop(component);
+
+    if (durationThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(durationMutex);
+            durationStop = true;
+        }
+        durationCv.notify_one();
+        durationThread.join();
+    }
 
     running = false;
     netThread.join();

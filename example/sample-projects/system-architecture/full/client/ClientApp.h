@@ -55,7 +55,10 @@ public:
     {
         CommandMsg command;
         command.action = CommandMsg::Action::STOP;
-        NetworkMgr::Instance().SendCommandMsg(command); // Fire and forget is fine here
+        // Blocking send: NetworkMgr::Stop() runs right after this returns, so a
+        // fire-and-forget STOP could be dropped before it reaches the server.
+        if (!NetworkMgr::Instance().SendCommandMsgWait(command))
+            std::cout << "ClientApp: STOP command send failed" << std::endl;
 
         m_pollTimer.Stop();
         m_pollTimerConn.Disconnect();
@@ -111,10 +114,12 @@ private:
         msg.actuatorPosition = position;
 
         msg.actuatorId = 1;
-        NetworkMgr::Instance().SendActuatorMsgWait(msg);
+        if (!NetworkMgr::Instance().SendActuatorMsgWait(msg))
+            std::cout << "ClientApp: actuator 1 send failed" << std::endl;
 
         msg.actuatorId = 2;
-        NetworkMgr::Instance().SendActuatorMsgWait(msg);
+        if (!NetworkMgr::Instance().SendActuatorMsgWait(msg))
+            std::cout << "ClientApp: actuator 2 send failed" << std::endl;
 
         // Explicitly start timer for next time
         m_actuatorTimer.Start(std::chrono::milliseconds(1000), true);

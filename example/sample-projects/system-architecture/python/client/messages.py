@@ -1,5 +1,5 @@
 # Python MessagePack structures match C++ MessagePack structures in:
-#   DelegateMQ\example\sample-projects\system-architecture\full\server\common
+#   DelegateMQ\example\sample-projects\system-architecture\full\common
 #
 # ------------------------------------------------------------------------------
 # Data Structure Synchronization Options for Python and C++ MessagePack Structures

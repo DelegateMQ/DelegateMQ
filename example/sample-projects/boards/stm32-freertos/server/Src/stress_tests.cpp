@@ -154,17 +154,28 @@ void StartStressTests() {
 
         printf("Flagging Stop...\n");
         g_running = false;
-        vTaskDelay(pdMS_TO_TICKS(500)); 
+
+        // Drain: first the publisher's thread exits (blocks until WorkerLoop()
+        // returns, so no signal fires after this), then the subscriber's
+        // thread exits with ExitPolicy::DRAIN (the default), which runs every
+        // async call already queued before it returns.
+        pub->Stop();
+        sub->m_thread.ExitThread();
 
         printf("Destroying Objects...\n");
-    } 
+    }
+
+    const uint32_t fired = g_signalsFired;
+    const uint32_t sync = g_syncReceived;
+    const uint32_t async = g_asyncReceived;
 
     printf("=== TEST COMPLETE ===\n");
-    printf("Final Fired: %lu\n", (unsigned long)g_signalsFired);
-    printf("Final Sync:  %lu\n", (unsigned long)g_syncReceived);
-    printf("Final Async: %lu\n", (unsigned long)g_asyncReceived);
+    printf("Final Fired: %lu\n", (unsigned long)fired);
+    printf("Final Sync:  %lu\n", (unsigned long)sync);
+    printf("Final Async: %lu\n", (unsigned long)async);
 
-    if (g_syncReceived > 0 && g_asyncReceived > 0) {
+    // Every signal fired must reach both subscribers: none lost or doubled
+    if (fired > 0 && sync == fired && async == fired) {
         printf("[PASS]\n");
         BSP_LED_On(LED4); 
     } else {

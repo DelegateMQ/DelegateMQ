@@ -29,6 +29,7 @@ struct ServerState {
     dmq::transport::MulticastTransport transport;
     std::shared_ptr<dmq::databus::Participant> group;
     dmq::serialization::Serializer<void(ShapeMsg)> serializer;
+    dmq::ScopedConnection errorConn;
 };
 
 // Create the multicast PUB transport.
@@ -50,6 +51,11 @@ static void SetupDataBus(ServerState& s) {
     dmq::databus::DataBus::RegisterSerializer<ShapeMsg>(SystemTopic::Square,   s.serializer);
     dmq::databus::DataBus::RegisterSerializer<ShapeMsg>(SystemTopic::Circle,   s.serializer);
     dmq::databus::DataBus::RegisterSerializer<ShapeMsg>(SystemTopic::Triangle, s.serializer);
+
+    // Bus errors (a failed send or serialize) arrive here instead of being lost.
+    s.errorConn = dmq::databus::DataBus::SubscribeError([](const dmq::xstring& topic, dmq::DelegateError err) {
+        std::cerr << "DataBus error on " << topic << " (error " << static_cast<int>(err) << ")" << std::endl;
+    });
 }
 
 int main(int argc, char* argv[]) {

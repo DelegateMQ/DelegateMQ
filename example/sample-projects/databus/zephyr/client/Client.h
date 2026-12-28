@@ -72,6 +72,12 @@ public:
                           << "  " << (msg.active ? "ACTIVE" : "inactive") << "\n";
             });
 
+        // Bus errors (a failed send, serialize or deserialize) arrive here instead of being lost.
+        m_errorConn = dmq::databus::DataBus::SubscribeError(
+            [](const dmq::xstring& topic, dmq::DelegateError err) {
+                std::cerr << "[Client] DataBus error on " << topic << " (error " << static_cast<int>(err) << ")\n";
+            });
+
         m_running = true;
 
         // Start the polling thread (stdlib Thread — maps to std::thread on Linux/Windows)
@@ -122,6 +128,7 @@ private:
 
     dmq::ScopedConnection m_sensorConn;
     dmq::ScopedConnection m_alarmConn;
+    dmq::ScopedConnection m_errorConn;
 
     dmq::os::Thread m_pollThread;
 

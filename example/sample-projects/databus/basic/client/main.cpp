@@ -42,6 +42,7 @@ struct ClientState {
     dmq::serialization::Serializer<void(CommandMsg)> commandSerializer;
     dmq::ScopedConnection dataConn;
     dmq::ScopedConnection statusConn;
+    dmq::ScopedConnection errorConn;
 };
 
 // Create UDP transports: SUB for incoming data, PUB for outgoing commands.
@@ -50,6 +51,9 @@ static bool SetupTransports(ClientState& s) {
         std::cerr << "Failed to create Data transport" << std::endl;
         return false;
     }
+    // Short receive timeout: the receive thread also runs monitor.Process(), and
+    // shutdown joins it, so a blocking Receive() must not hold it for long.
+    s.transportData.SetRecvTimeout(std::chrono::milliseconds(10));
     if (s.transportCmd.Create(dmq::transport::UdpTransport::Type::PUB, "127.0.0.1", 8001) != 0) {
         std::cerr << "Failed to create Command transport" << std::endl;
         return false;
@@ -82,7 +86,7 @@ static void SetupDataBus(ClientState& s) {
 
 // Connect local DataBus subscribers and reliability status callbacks.
 static void RegisterSubscriptions(ClientState& s) {
-    s.dataConn = dmq::databus::DataBus::Subscribe<DataMsg>(SystemTopic::DataMsg, [](DataMsg msg) {
+    s.dataConn = dmq::databus::DataBus::Subscribe<DataMsg>(SystemTopic::DataMsg, [](const DataMsg& msg) {
         std::cout << "Client received DataMsg: " << msg.actuators.size() << " actuators, " << msg.sensors.size() << " sensors" << std::endl;
     });
 
@@ -93,6 +97,11 @@ static void RegisterSubscriptions(ClientState& s) {
             std::cout << "Command ACK received (Seq: " << seq << ")" << std::endl;
         }
     }));
+
+    // Bus errors (a failed send or serialize) arrive here instead of being lost.
+    s.errorConn = dmq::databus::DataBus::SubscribeError([](const dmq::xstring& topic, dmq::DelegateError err) {
+        std::cerr << "DataBus error on " << topic << " (error " << static_cast<int>(err) << ")" << std::endl;
+    });
 }
 
 int main(int argc, char* argv[]) {

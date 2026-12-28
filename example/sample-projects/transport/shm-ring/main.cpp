@@ -17,7 +17,8 @@
 ///   delegate_app a [seconds]     side A only (start side B in another terminal)
 ///   delegate_app b               side B only (start side A first)
 ///
-/// Exits with status 1 if side A got no telemetry, or a reply didn't match.
+/// Exits with status 1 if side A got no telemetry, a reply didn't match, or
+/// a side's transport dropped a malformed slot.
 
 #include "delegate-mq/DelegateMQ.h"
 
@@ -74,6 +75,14 @@ static void OnError(DelegateRemoteId id, DelegateError err, DelegateErrorAux)
         printf("Remote error: id %u, error %d\n", static_cast<unsigned>(id), static_cast<int>(err));
 }
 
+// A malformed slot the transport's Receive() dropped (SHM_ERR_BAD_SLOT)
+static std::atomic<uint32_t> s_recvErrors{ 0 };
+static void OnRecvError(ShmRingError err)
+{
+    s_recvErrors++;
+    printf("Receive error: %d (slot dropped)\n", static_cast<int>(err));
+}
+
 /// Receive and dispatch until `stop` is set. One message per Receive();
 /// each call sleeps up to the receive timeout when nothing is waiting.
 template <class Receiver>
@@ -102,6 +111,7 @@ static void SetSpeed(Command cmd)
 static int RunSideB()
 {
     ShmTransport transport;
+    transport.SetRecvErrorHandler(MakeDelegate(&OnRecvError));
     RemoteChannel<void(Telemetry)> telemetry(transport, s_telemetrySer, TELEMETRY_ID);
     telemetry.SetErrorHandler(MakeDelegate(&OnError));
     s_telemetry = &telemetry;
@@ -132,7 +142,7 @@ static int RunSideB()
     receiver.join();
     printf("Side B: side A closed; ran %u commands\n", static_cast<unsigned>(s_commandsRun.load()));
     transport.Close();
-    return 0;
+    return s_recvErrors == 0 ? 0 : 1;
 }
 
 // ---------------------------------------------------------------- side A
@@ -156,6 +166,7 @@ static int WaitSideB();
 static int RunSideA(int seconds, bool spawnB, const char* self)
 {
     ShmTransport transport;
+    transport.SetRecvErrorHandler(MakeDelegate(&OnRecvError));
     if (transport.Create(LINK_NAME, ShmTransport::Side::A) != 0) {
         printf("Side A: can't create the shared region\n");
         return 1;
@@ -201,7 +212,7 @@ static int RunSideA(int seconds, bool spawnB, const char* self)
     printf("Side A: sent %u commands, received %u telemetry, %u mismatched\n",
         static_cast<unsigned>(sent), static_cast<unsigned>(s_telemetryCount.load()),
         static_cast<unsigned>(s_badTelemetry.load()));
-    if (s_telemetryCount == 0 || s_badTelemetry != 0 || childStatus != 0)
+    if (s_telemetryCount == 0 || s_badTelemetry != 0 || s_recvErrors != 0 || childStatus != 0)
         return 1;
     return 0;
 }

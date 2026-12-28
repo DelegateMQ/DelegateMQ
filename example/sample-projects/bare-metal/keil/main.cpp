@@ -8,6 +8,7 @@
 /// See README.md for project setup instructions.
 
 #include "delegate-mq/DelegateMQ.h"
+#include <cstdio>
 
 // C linkage version (called from C files and by the C++ overload below)
 extern "C" DMQ_NORETURN void FaultHandler(const char* file, unsigned short line)
@@ -32,7 +33,9 @@ namespace dmq::util {
 		}
 }
 
-// Required by BareMetalClock (increment in SysTick_Handler or equivalent ISR)
+// BareMetalClock (dmq::Clock) reads this millisecond counter, so the application
+// defines it. This sample uses no clock or timer, so nothing increments it here;
+// an application that does increments it every 1 ms (SysTick_Handler or another ISR).
 extern "C" volatile uint64_t g_ticks = 0;
 
 // --- Test targets ---

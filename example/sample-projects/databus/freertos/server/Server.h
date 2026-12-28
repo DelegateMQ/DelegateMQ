@@ -70,6 +70,12 @@ public:
         m_cmdConn = dmq::databus::DataBus::Subscribe<CmdMsg>(topics::CmdRate,
             [this](const CmdMsg& cmd) { OnCmd(cmd); });
 
+        // Bus errors (a failed send, serialize or deserialize) arrive here instead of being lost.
+        m_errorConn = dmq::databus::DataBus::SubscribeError(
+            [](const dmq::xstring& topic, dmq::DelegateError err) {
+                printf("[Server] DataBus error on %s (error %d)\n", topic.c_str(), static_cast<int>(err));
+            });
+
         m_running = true;
 
         // Poll thread must be lower priority than vServerTask (priority 3) so that
@@ -172,6 +178,7 @@ private:
     AlarmSerializer  m_alarmSer;
 
     dmq::ScopedConnection m_cmdConn;
+    dmq::ScopedConnection m_errorConn;
 
     dmq::os::Thread m_pollThread;
 

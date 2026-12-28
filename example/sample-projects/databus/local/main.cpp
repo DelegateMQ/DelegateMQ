@@ -311,9 +311,7 @@ private:
 class Logger
 {
 public:
-    explicit Logger(dmq::IThread* expectedCmdPublisher)
-        : m_thread("LoggerThread")
-        , m_expectedCmdPublisher(expectedCmdPublisher)
+    Logger() : m_thread("LoggerThread")
     {
         m_thread.CreateThread();
 
@@ -360,6 +358,10 @@ public:
 
     dmq::os::Thread& GetThread() { return m_thread; }
 
+    /// The thread expected to publish ControlCmd (Controller's). Set before the
+    /// first publish; the sync subscriber checks it runs inline on that thread.
+    void SetExpectedCmdPublisher(dmq::IThread* thread) { m_expectedCmdPublisher.store(thread); }
+
 private:
     void OnThrottledTemp(const SensorReading& r)
     {
@@ -379,7 +381,7 @@ private:
 
     void OnControlCmdSync(const ControlCmd& cmd)
     {
-        if (dmq::ThisThread::GetCurrent() != m_expectedCmdPublisher)
+        if (dmq::ThisThread::GetCurrent() != m_expectedCmdPublisher.load())
             m_syncCmdOnPublisher.store(false);
         m_syncCmdCount.fetch_add(1);
         if (cmd.mode == HeaterMode::SafeShutdown)
@@ -392,7 +394,7 @@ private:
     }
 
     dmq::os::Thread m_thread;
-    dmq::IThread* m_expectedCmdPublisher;
+    std::atomic<dmq::IThread*> m_expectedCmdPublisher{ nullptr };
 
     std::atomic<uint32_t> m_throttledCount{ 0 };
     std::atomic<bool> m_throttledOnOwnThread{ true };
@@ -499,8 +501,12 @@ int main()
     {
         // Construct subscribers AFTER Setpoint was published so Controller
         // exercises Last-Value Cache delivery on subscribe.
+        // Logger is declared before Controller so it is destroyed after it:
+        // Logger's synchronous ControlCmd subscriber runs on ControlThread, so
+        // ~Controller must stop that thread before ~Logger frees the handler.
+        Logger logger;
         Controller controller;
-        Logger logger(&controller.GetThread());
+        logger.SetExpectedCmdPublisher(&controller.GetThread());
         Sensor sensor;
 
         FlushThread(controller.GetThread());

@@ -85,6 +85,7 @@ bool SetpointFromJson(const std::string& json, SetpointCmd& cmd) {
 class Thermostat {
 public:
     Thermostat() : m_thread("Thermostat") {}
+    ~Thermostat() { Stop(); }
 
     void Start() {
         m_thread.CreateThread();
@@ -100,16 +101,27 @@ public:
     }
 
     // Called once per second: simple heating/cooling model.
+    // Updates the model under the lock and publishes copies after releasing it:
+    // synchronous subscribers and bridges run inside Publish().
     void Tick() {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        bool heating = m_climate.celsius < m_status.setpoint - 0.2f;
-        m_climate.celsius += heating ? 0.3f : -0.1f;
-        m_climate.humidity = 45.0f - (m_climate.celsius - 18.0f);
-        DataBus::Publish<Climate>(topics::CLIMATE, m_climate);
-        if (heating != m_status.heating) {
-            m_status.heating = heating;
-            DataBus::Publish<ThermostatStatus>(topics::STATUS, m_status);
+        Climate climate;
+        ThermostatStatus status;
+        bool statusChanged = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            bool heating = m_climate.celsius < m_status.setpoint - 0.2f;
+            m_climate.celsius += heating ? 0.3f : -0.1f;
+            m_climate.humidity = 45.0f - (m_climate.celsius - 18.0f);
+            climate = m_climate;
+            if (heating != m_status.heating) {
+                m_status.heating = heating;
+                statusChanged = true;
+            }
+            status = m_status;
         }
+        DataBus::Publish<Climate>(topics::CLIMATE, climate);
+        if (statusChanged)
+            DataBus::Publish<ThermostatStatus>(topics::STATUS, status);
     }
 
 private:

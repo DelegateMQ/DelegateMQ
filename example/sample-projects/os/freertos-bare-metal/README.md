@@ -1,6 +1,6 @@
 # DelegateMQ FreeRTOS Bare Metal Example
 
-This sample project demonstrates how to integrate **DelegateMQ** into a **FreeRTOS** environment. It uses the FreeRTOS Windows Simulator (Win32) to provide a "bare metal" feel on a desktop development environment, showcasing the library's ability to handle asynchronous dispatching, thread-safe signals, and timers within an RTOS.
+This sample project demonstrates how to integrate **DelegateMQ** into a **FreeRTOS** environment. It uses the FreeRTOS Windows Simulator (Win32) to provide a "bare metal" feel on a desktop development environment, and also builds for a Cortex-M3 run on QEMU (see "On a Real Cortex-M" below), showcasing the library's ability to handle asynchronous dispatching, thread-safe signals, and timers within an RTOS.
 
 ## Features Demonstrated
 
@@ -11,6 +11,9 @@ This sample project demonstrates how to integrate **DelegateMQ** into a **FreeRT
 5.  **RAII Connections**: Using `ScopedConnection` to automatically manage the lifetime of signal-slot connections.
 6.  **RTOS Timers**: Integrating DelegateMQ's timer system with the FreeRTOS tick/timer daemon.
 7.  **Event-Driven Timers** (Test 13): a task runs `Timer::ProcessTimers()` only when a timer is due, waiting for `Timer::GetNextExpiry()` or a notification from `Timer::SetScheduleChangedHandler()`, instead of every 10 ms. Checks `GetNextExpiry()` (no timer, the earliest of two, overdue), that one-shots fire on time (also one started while the driver waits for a later deadline), and that a 100 ms periodic timer wakes the driver about 11 times in a second, where a 10 ms poll wakes it 105 times. With `configUSE_TICKLESS_IDLE`, that's what lets the kernel sleep the CPU between deadlines.
+8.  **Start Gate** (Test 9): two threads held at one `StartGate` run nothing, at any priority, until it opens; a held thread with a full queue exits without blocking; a thread created before the scheduler started is held, then runs; then the portable gate tests.
+9.  **Idle Handler Self-Delete** (Test 10): a thread's idle handler exits and deletes its own `Thread` (allowed on FreeRTOS), and the loop returns without touching it.
+10. **Cortex-M only** (`-DBM_TARGET=arm-m3`, see below): `Timer` from a hardware ISR (Test 11), `IsrDelegate` from a hardware ISR (Test 12), no heap once running (Test 14), the stack high-water mark (Test 15), `HighResClock` and `ThisThread::sleep_until()` (Test 15b), thread priority bands (Test 15c), `dmq::CountingSemaphore` (Test 15d) and the watchdog hook (Test 16, last because it ends the run).
 
 ## Prerequisites
 

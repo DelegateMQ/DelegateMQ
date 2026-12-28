@@ -108,8 +108,12 @@ static void MainThreadEntry(ULONG)
     // completes a connection inside Receive() (nx_tcp_server_socket_accept()
     // sends the SYN-ACK), so the sender's connect needs it polling already
     std::unique_ptr<Receiver> receiver = std::make_unique<Receiver>(id);
+    if (!receiver->IsCreated())
+        std::exit(1);   // Receiver printed the transport error
     receiver->Start();
     std::unique_ptr<Sender> sender = std::make_unique<Sender>(id);
+    if (!sender->IsCreated())
+        std::exit(1);   // Sender printed the transport error
     sender->Start();
 
     tx_thread_sleep(TX_MS_TO_TICKS(RUN_SECONDS * 1000UL));

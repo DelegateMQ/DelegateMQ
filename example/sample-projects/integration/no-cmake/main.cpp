@@ -83,10 +83,8 @@ int main()
 
     // 5. One-shot timer, callback dispatched to the worker thread.
     g_count = 0;
-    dmq::util::Timer timer;
-    auto timerConn = timer.OnExpired.Connect(
-        dmq::MakeDelegate([]() { Increment(1); }, worker));
-    timer.Start(std::chrono::milliseconds(50), true);
+    dmq::util::OneShotTimer timer{ &worker };
+    timer.Start(std::chrono::milliseconds(50), dmq::MakeDelegate([]() { Increment(1); }));
     Check(WaitFor([] { dmq::util::Timer::ProcessTimers(); return g_count == 1; }),
           "one-shot timer");
     timer.Stop();

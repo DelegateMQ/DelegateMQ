@@ -2,6 +2,8 @@
 # target selected with -DBM_TARGET=<name> (a folder in targets/):
 #
 #   arm-m4       Cortex-M4, arm-none-eabi-gcc + newlib, QEMU mps2-an386 (default)
+#   arm-m0       Cortex-M0 (nRF51822), arm-none-eabi-gcc + newlib, QEMU microbit
+#   arm-m33      Cortex-M33, arm-none-eabi-gcc + newlib, QEMU mps2-an505
 #   arm-m3-atfe  Cortex-M3, Arm Toolchain for Embedded (clang, picolibc, libc++),
 #                QEMU mps2-an385
 #   riscv32      RV32IMC, xPack RISC-V Embedded GCC + newlib, QEMU virt
