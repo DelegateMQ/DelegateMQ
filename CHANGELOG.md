@@ -10,6 +10,14 @@ Versions correspond to git tags. Changes are from the perspective of library use
 ## [Unreleased]
 
 ### Added
+- **Interop: every library error and log line reaches Python and C#** ([#93](https://github.com/DelegateMQ/DelegateMQ/issues/93)).
+  - **New error codes:**
+    - `DMQ_ERR_LIBRARY` (8) forwards the C++ library's recoverable errors (`dmq::SetErrorHandler`), which the DLL only counted before. An example is a sequence-number collision that made `DmqInterop_Send()` fail. The message is `<SOURCE> code=<n> aux=<n> seq=<n> name=<name>`.
+    - `DMQ_ERR_RECEIVE` (9) reports a rejected incoming frame or a failed receive, at most once a second per channel. Before, they were dropped silently.
+  - **New log callback:** `DmqInterop_RegisterLogCallback()` carries the library's `DMQ_LOG_*` lines, which went to stdout.
+  - **Wrappers:** Python has `register_log_callback`, `ErrorCode.LIBRARY`/`RECEIVE` and `LogLevel`; C# has `RegisterLogCallback`, `DmqErrorCode.Library`/`Receive` and `DmqLogLevel`.
+  - **Samples:** `example/sample-interop` and the DataBus interop clients print the errors and log lines.
+  - **Verified:** a Windows end-to-end run of the server with both clients, and Python tests against the DLL (a burst of malformed frames gives one `RECEIVE`, stop-from-callback, restart).
 - **`example/sample-code`: four new samples and a review** ([#91](https://github.com/DelegateMQ/DelegateMQ/issues/91)).
   - **New samples:**
     - `ErrorHandling.cpp`: the app-wide `dmq::SetErrorHandler()` and `SetLogHandler()` hooks, with a full `FullPolicy::DROP` queue and a post to a stopped thread.
@@ -51,6 +59,7 @@ Versions correspond to git tags. Changes are from the perspective of library use
 - **`MqttTransport`: `MQTT_ERR_CONN_LOST`, `IsConnected()` and `GetSendErrorCount()`.** A lost broker connection is reported (`TRANSPORT/MQTT_ERR_CONN_LOST`) and the next `Receive()` returns -1; it was only logged, and `Receive()` kept timing out as if the link were idle. The transport doesn't reconnect by itself: call `Create()` again.
 
 ### Changed
+- **Interop: `DmqInterop_Stop()` ends each unacknowledged message as `DMQ_STATUS_DELIVERY_FAILED`** ([#93](https://github.com/DelegateMQ/DelegateMQ/issues/93)). Before, those messages were dropped with no final status. With reliability on, every `DmqInterop_Send()` that returns 0 now ends in exactly one `ACKED` or `DELIVERY_FAILED`.
 - **Desktop thread ports (stdlib, Win32, POSIX): exit, priority and create fixes** ([#78](https://github.com/DelegateMQ/DelegateMQ/issues/78)). From the Claude + agy review of `port/os`. What an existing application sees:
   - `ExitThread()` from a handler while another thread's `ExitThread()` drains the queue (`ExitPolicy::DRAIN`) ends the loop after that handler, and the other call discards and reports what is still queued. Both calls joined (or one detached while the other joined) the same thread, which hung or crashed. Two `ExitThread()` calls from other threads at once: the second returns once the thread has ended.
   - `SetPriority()` stores a band only once the OS accepts it; a refused band left the next `CreateThread()` using it. A `SetPriority()` racing `ExitThread()` can no longer reach the exited thread's OS id, which the OS may reuse.
@@ -128,6 +137,23 @@ Versions correspond to git tags. Changes are from the perspective of library use
 - **RPMsg transports send ACKs by default.** `OpenAmpRpmsgTransport` and `LinuxRpmsgTransport` start with themselves as the send transport, like the other transports, so a `RELIABLE` message over RPMsg is acknowledged without a `SetSendTransport()` call; before, every such message timed out unless the application set it. A link with no `TransportMonitor` on the other end keeps `SetSendTransport(nullptr)`, as the H755 AMP sample does. `LinuxRpmsgTransport` opens the endpoint non-blocking and waits with `poll()` in slices, so `Close()` ends a `Send()` or `Receive()` promptly.
 
 ### Fixed
+- **Interop review fixes** ([#93](https://github.com/DelegateMQ/DelegateMQ/issues/93)).
+  - **DLL:**
+    - `DmqInterop_Stop()` called from a callback waited for its own thread and let an exception escape the C API. It is now ignored and reported as `DMQ_ERR_EXCEPTION`.
+    - `DmqInterop.h` can be included from C.
+  - **Python wrapper:**
+    - Replacing a message callback freed a ctypes thunk the receive thread might still call. It now uses one permanent thunk.
+    - An error code it didn't know raised inside the callback.
+  - **C# wrapper:** `Start`, `Stop`, `Start`, `Stop` skipped the second stop.
+  - **Both wrappers:** callbacks are registered with the DLL only from `Start` to `Stop`, so it never calls into a collected object.
+  - **`example/sample-interop` server:**
+    - Its two receiving participants weren't forwarded to `SubscribeError`, so a command that failed to deserialize was never reported.
+    - It now also prints library errors and duplicate drops.
+    - It stops on Ctrl+C.
+    - It clamps `pollingRateMs`; 0 made it spin.
+    - It shuts down in order (`StopSending`, `RemoveParticipant`).
+  - **`example/sample-interop` Python client:** it exited 0 when the DLL was missing or `start` failed.
+  - **Docs:** `INTEROP.md` and the DLL's CMake no longer offer an NNG transport the DLL doesn't build.
 - **`RemoteDispatcher`: `RemoteInvokeWait()` works without a `RetryMonitor`** ([#86](https://github.com/DelegateMQ/DelegateMQ/issues/86)). With no `RetryMonitor` attached (a self-reliable transport such as ZeroMQ, as the docs advised), nothing registered the send with the `TransportMonitor`, so the peer's ACK cleared nothing and every call returned `false` after its time limit (about 3 s), although the message was delivered and ACKed. The dispatcher now registers each `RemoteInvokeWait()` send itself, just before it goes out, so the ACK can't arrive first; fire-and-forget sends are not tracked, as before. What an application sees differently: `GetSendTransport()` returns a thin wrapper that forwards to the attached send transport, not that object itself, and channels must be built on it for this to work. A `ReliableTransport` stack must now be attached with `AttachRetryMonitor()`: without it, the two registrations of one message collide and the send fails. Verified by two new `RemoteDispatcherTests` cases (ACKed with no `RetryMonitor`; fire-and-forget sends untracked) and by `system-architecture/full` (ZeroMQ, no `RetryMonitor`), whose blocking sends all failed before.
 - **`RemoteDispatcher` / `RemoteChannel`: `RemoteInvokeWait()` returns the call's own result; `Stop()` can't hang or half-stop** ([#75](https://github.com/DelegateMQ/DelegateMQ/issues/75)). Found in the Claude + agy review of `extras/dispatcher` and `extras/rpc`:
   - `RemoteInvokeWait()` on a channel with no error handler set ended the program when the send failed (desktop builds with exceptions: the error was thrown on the network thread); it now returns `false`, and the error is still recorded and reported. Fire-and-forget calls still throw with no handler.

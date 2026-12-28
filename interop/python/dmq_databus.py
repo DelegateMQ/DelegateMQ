@@ -22,6 +22,7 @@ Architecture Details: docs/INTEROP.md
 import ctypes
 import os
 import sys
+import threading
 import traceback
 from enum import IntEnum
 
@@ -44,6 +45,25 @@ class ErrorCode(IntEnum):
     WATCHDOG = 5          # Thread watchdog expired; the process aborts after the callback.
     CALLBACK = 6          # An exception in a user callback (raised by this wrapper).
     TRANSPORT = 7         # A transport couldn't be created (bind/join failed).
+    LIBRARY = 8           # A recoverable error the C++ library reported; the message is
+                          # "<SOURCE> code=<n> aux=<n> seq=<n> name=<name>" (extras/util/Error.h).
+    RECEIVE = 9           # An incoming frame was rejected or the receive failed (rate-limited).
+
+
+class LogLevel(IntEnum):
+    """Severity of a library log line (mirrors DmqLogLevel in DmqInterop.h)."""
+    ERR = 1
+    WRN = 2
+    INF = 3
+    DBG = 4
+
+
+def _to_enum(enum_type, value):
+    """The enum member, or the plain int for a value a newer DLL added."""
+    try:
+        return enum_type(value)
+    except ValueError:
+        return value
 
 
 if sys.platform == "win32":
@@ -56,15 +76,19 @@ else:
 _MESSAGE_CB = _FUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
 _STATUS_CB = _FUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_int)
 _ERROR_CB = _FUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint16, ctypes.c_char_p)
+_LOG_CB = _FUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p)
 
 
 class DmqDataBus:
     """
     Python wrapper for the native DmqInterop DLL.
 
-    Callbacks run on native threads. An exception raised in a message or status
-    callback is reported to the error callback as ErrorCode.CALLBACK instead of
-    being lost. Without an error callback, errors are printed to stderr.
+    Callbacks run on native threads. An exception raised in a message, status or
+    log callback is reported to the error callback as ErrorCode.CALLBACK instead
+    of being lost. Without an error callback, errors are printed to stderr.
+
+    The native core is one per process: use one DmqDataBus at a time. Callbacks
+    are registered with it from start() to stop().
 
     Usable as a context manager: ``with DmqDataBus(path) as bus: ...`` stops the
     native threads on exit.
@@ -93,6 +117,8 @@ class DmqDataBus:
         self._dll.DmqInterop_RegisterStatusCallback.restype = None
         self._dll.DmqInterop_RegisterErrorCallback.argtypes = [_ERROR_CB, ctypes.c_void_p]
         self._dll.DmqInterop_RegisterErrorCallback.restype = None
+        self._dll.DmqInterop_RegisterLogCallback.argtypes = [_LOG_CB, ctypes.c_void_p]
+        self._dll.DmqInterop_RegisterLogCallback.restype = None
         self._dll.DmqInterop_Send.argtypes = [ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint8),
                                               ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint16)]
         self._dll.DmqInterop_Send.restype = ctypes.c_int
@@ -101,15 +127,19 @@ class DmqDataBus:
 
         self._on_error = None
         self._on_status = None
-        # Native callback objects must stay referenced or ctypes frees them.
-        self._native_callbacks = {}
+        self._on_log = None
+        self._callbacks = {}            # remote ID -> callback(data: bytes)
+        self._lock = threading.Lock()
+        self._registered = False        # with the DLL, from start() to stop()
+        self._in_callback = threading.local()   # .depth > 0 inside a trampoline
+
+        # One native thunk per callback kind, alive as long as this object: the
+        # DLL may still be calling a thunk when its callback is replaced, so a
+        # thunk is never freed while registered.
+        self._native_msg_cb = _MESSAGE_CB(self._message_trampoline)
         self._native_status_cb = _STATUS_CB(self._status_trampoline)
         self._native_error_cb = _ERROR_CB(self._error_trampoline)
-
-        # Always registered, so native errors are reported (to stderr by default)
-        # even before the application registers its own handlers.
-        self._dll.DmqInterop_RegisterErrorCallback(self._native_error_cb, None)
-        self._dll.DmqInterop_RegisterStatusCallback(self._native_status_cb, None)
+        self._native_log_cb = _LOG_CB(self._log_trampoline)
 
     # ---- Lifecycle -------------------------------------------------------
 
@@ -145,14 +175,24 @@ class DmqDataBus:
         multicast_group: multicast group address to join for the incoming channel,
         so multiple clients can receive the same stream concurrently.
         """
+        self._register_all()
         res = self._dll.DmqInterop_Start(remote_host.encode('utf-8'), recv_port, send_port,
                                          multicast_group.encode('utf-8'))
         if res != 0:
-            raise RuntimeError(f"DmqInterop_Start failed with error {res}")
+            self._unregister_all()
+            raise RuntimeError(f"DmqInterop_Start failed with error {res} (the error callback has the cause)")
 
     def stop(self):
-        """Stop the native threads and close the sockets. Blocks until they exit."""
+        """
+        Stop the native threads and close the sockets. Blocks until they exit.
+        Each message still awaiting an ACK is reported as SendStatus.DELIVERY_FAILED
+        before this returns. Don't call it from a callback (it is ignored there).
+        """
         self._dll.DmqInterop_Stop()
+        # From a callback the DLL refuses (and reports) the stop: it keeps running,
+        # so its callbacks stay registered
+        if getattr(self._in_callback, "depth", 0) == 0:
+            self._unregister_all()
 
     def __enter__(self):
         return self
@@ -165,21 +205,17 @@ class DmqDataBus:
 
     def register_callback(self, remote_id, callback):
         """Call callback(data: bytes) for each message received on remote_id."""
-        def wrapper(_context, rid, data_ptr, length):
-            try:
-                callback(ctypes.string_at(data_ptr, length))
-            except Exception:
-                self._report_error(ErrorCode.CALLBACK, rid,
-                                   f"Exception in callback for remote ID {rid}:\n{traceback.format_exc()}")
-
-        native_cb = _MESSAGE_CB(wrapper)
-        self._native_callbacks[remote_id] = native_cb
-        self._dll.DmqInterop_RegisterCallback(remote_id, native_cb, None)
+        with self._lock:
+            self._callbacks[remote_id] = callback
+            if self._registered:
+                self._dll.DmqInterop_RegisterCallback(remote_id, self._native_msg_cb, None)
 
     def unregister_callback(self, remote_id):
         """Stop delivering messages for remote_id."""
-        self._dll.DmqInterop_RegisterCallback(remote_id, _MESSAGE_CB(), None)
-        self._native_callbacks.pop(remote_id, None)
+        with self._lock:
+            self._callbacks.pop(remote_id, None)
+            if self._registered:
+                self._dll.DmqInterop_RegisterCallback(remote_id, _MESSAGE_CB(), None)
 
     def register_status_callback(self, callback):
         """
@@ -190,8 +226,25 @@ class DmqDataBus:
         self._on_status = callback
 
     def register_error_callback(self, callback):
-        """Call callback(code: ErrorCode, remote_id: int, message: str) on errors."""
+        """
+        Call callback(code: ErrorCode, remote_id: int, message: str) on errors: the
+        native core's, the C++ library's (ErrorCode.LIBRARY), rejected incoming
+        frames (ErrorCode.RECEIVE) and exceptions in this object's callbacks
+        (ErrorCode.CALLBACK).
+        """
         self._on_error = callback
+
+    def register_log_callback(self, callback):
+        """
+        Call callback(level: LogLevel, tag: str, message: str) for each line the C++
+        library logs (DMQ_LOG_*). Without one, the lines go to stdout. None goes
+        back to stdout.
+        """
+        with self._lock:
+            self._on_log = callback
+            if self._registered:
+                self._dll.DmqInterop_RegisterLogCallback(
+                    self._native_log_cb if callback is not None else _LOG_CB(), None)
 
     # ---- Sending ---------------------------------------------------------
 
@@ -216,18 +269,84 @@ class DmqDataBus:
 
     # ---- Internals -------------------------------------------------------
 
-    def _status_trampoline(self, _context, remote_id, seq, status):
+    def _register_all(self):
+        """Hand this object's thunks to the DLL (start())."""
+        with self._lock:
+            self._registered = True
+            self._dll.DmqInterop_RegisterErrorCallback(self._native_error_cb, None)
+            self._dll.DmqInterop_RegisterStatusCallback(self._native_status_cb, None)
+            if self._on_log is not None:
+                self._dll.DmqInterop_RegisterLogCallback(self._native_log_cb, None)
+            for remote_id in self._callbacks:
+                self._dll.DmqInterop_RegisterCallback(remote_id, self._native_msg_cb, None)
+
+    def _unregister_all(self):
+        """Take them back (stop()), so the DLL never calls into a collected object."""
+        with self._lock:
+            if not self._registered:
+                return
+            self._registered = False
+            for remote_id in self._callbacks:
+                self._dll.DmqInterop_RegisterCallback(remote_id, _MESSAGE_CB(), None)
+            self._dll.DmqInterop_RegisterLogCallback(_LOG_CB(), None)
+            self._dll.DmqInterop_RegisterStatusCallback(_STATUS_CB(), None)
+            self._dll.DmqInterop_RegisterErrorCallback(_ERROR_CB(), None)
+
+    def _tracked(self, fn, *args):
+        """Runs a trampoline, marking this thread as inside a callback."""
+        depth = getattr(self._in_callback, "depth", 0)
+        self._in_callback.depth = depth + 1
+        try:
+            fn(*args)
+        finally:
+            self._in_callback.depth = depth
+
+    def _message_trampoline(self, *args):
+        self._tracked(self._message_trampoline_impl, *args)
+
+    def _status_trampoline(self, *args):
+        self._tracked(self._status_trampoline_impl, *args)
+
+    def _error_trampoline(self, *args):
+        self._tracked(self._error_trampoline_impl, *args)
+
+    def _log_trampoline(self, *args):
+        self._tracked(self._log_trampoline_impl, *args)
+
+    def _message_trampoline_impl(self, _context, remote_id, data_ptr, length):
+        cb = self._callbacks.get(remote_id)
+        if cb is None:
+            return
+        try:
+            cb(ctypes.string_at(data_ptr, length))
+        except Exception:
+            self._report_error(ErrorCode.CALLBACK, remote_id,
+                               f"Exception in callback for remote ID {remote_id}:\n{traceback.format_exc()}")
+
+    def _log_trampoline_impl(self, _context, level, tag, msg):
+        cb = self._on_log
+        if cb is None:
+            return
+        try:
+            cb(_to_enum(LogLevel, level),
+               tag.decode('utf-8', errors='replace') if tag else "",
+               msg.decode('utf-8', errors='replace') if msg else "")
+        except Exception:
+            self._report_error(ErrorCode.CALLBACK, 0, f"Exception in log callback:\n{traceback.format_exc()}")
+
+    def _status_trampoline_impl(self, _context, remote_id, seq, status):
         cb = self._on_status
         if cb is None:
             return
         try:
-            cb(remote_id, seq, SendStatus(status))
+            cb(remote_id, seq, _to_enum(SendStatus, status))
         except Exception:
             self._report_error(ErrorCode.CALLBACK, remote_id,
                                f"Exception in status callback:\n{traceback.format_exc()}")
 
-    def _error_trampoline(self, _context, code, remote_id, msg):
-        self._report_error(ErrorCode(code), remote_id, msg.decode('utf-8', errors='replace') if msg else "")
+    def _error_trampoline_impl(self, _context, code, remote_id, msg):
+        self._report_error(_to_enum(ErrorCode, code), remote_id,
+                           msg.decode('utf-8', errors='replace') if msg else "")
 
     def _report_error(self, code, remote_id, message):
         cb = self._on_error
@@ -237,4 +356,5 @@ class DmqDataBus:
                 return
             except Exception:
                 message += f"\n(error callback raised:\n{traceback.format_exc()})"
-        print(f"DmqDataBus error {code.name} (remote ID {remote_id}): {message}", file=sys.stderr)
+        name = code.name if isinstance(code, ErrorCode) else str(code)
+        print(f"DmqDataBus error {name} (remote ID {remote_id}): {message}", file=sys.stderr)
