@@ -693,8 +693,16 @@ static void TestFullDuplexConcurrent()
         a.SetSendTransport(nullptr);
         b.SetSendTransport(nullptr);
 
-        DMQ_ASSERT_TRUE(a.Create(net.busA, MakeCfg(0x110u, 0x111u, useFd, 4u)) == 0);
-        DMQ_ASSERT_TRUE(b.Create(net.busB, MakeCfg(0x111u, 0x110u, useFd, 4u)) == 0);
+        // Long protocol timeouts: this test is about concurrent traffic, not
+        // timeouts. With MakeCfg()'s 300 ms N_Cr, a sender thread stalled that
+        // long on a loaded machine ended a message with CAN_ERR_CF_TIMEOUT, and
+        // the count came up short (#77).
+        IsoTpConfig cfgA = MakeCfg(0x110u, 0x111u, useFd, 4u);
+        IsoTpConfig cfgB = MakeCfg(0x111u, 0x110u, useFd, 4u);
+        cfgA.fcTimeoutMs = cfgB.fcTimeoutMs = 5000u;
+        cfgA.cfTimeoutMs = cfgB.cfTimeoutMs = 5000u;
+        DMQ_ASSERT_TRUE(a.Create(net.busA, cfgA) == 0);
+        DMQ_ASSERT_TRUE(b.Create(net.busB, cfgB) == 0);
         a.SetRecvTimeout(50ms);
         b.SetRecvTimeout(50ms);
 
