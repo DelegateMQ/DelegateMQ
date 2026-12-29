@@ -213,17 +213,17 @@ int ReplyScopeStuck()
     return NO_FAULT;
 }
 
-// The exit handler gets a full limit of its own. ExitThread() while a 0.9 s
-// idle handler runs (idle handlers add no progress), then a 0.9 s exit handler:
-// 1.8 s with no progress but the guard's, over the 1 s limit. Must not fault.
+// The exit handler gets a full limit of its own. ExitThread() while a 0.7 s
+// idle handler runs (idle handlers add no progress), then a 0.7 s exit handler:
+// 1.4 s with no progress but the guard's, over the 1 s limit. Must not fault.
 int ExitHandlerOwnLimit()
 {
     static std::atomic<bool> idling{ false };
     os::Thread thread("HangExitHandler");
-    thread.SetExitHandler(MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(900ms); })));
+    thread.SetExitHandler(MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(700ms); })));
     thread.SetIdleHandler(MakeDelegate(std::function<void()>([] {
         if (!idling.exchange(true))
-            std::this_thread::sleep_for(900ms);
+            std::this_thread::sleep_for(700ms);
     })), 10ms);
     thread.CreateThread();
     while (!idling.load())

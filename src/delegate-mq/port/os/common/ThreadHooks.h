@@ -56,8 +56,8 @@ inline void NotifyThreadDestroyed(const void* thread)
 /// Declare it at the top of the loop function, before any return.
 /// @details With a progress counter it advances that counter just before the
 /// handler runs, so the handler gets a full DMQ_HANG_TIMEOUT_MS of its own in
-/// ExitThread()'s bounded waits (HangGuard.h). Not on a self-exit when selfExit
-/// is given and set: there the Thread object may already be freed (a port that
+/// ExitThread()'s bounded waits (HangGuard.h). Not when mayBeFreed is given
+/// and set: there the Thread object may already be freed (a port that
 /// allows deleting the Thread from its own callback passes it).
 class ThreadExitGuard
 {
@@ -65,14 +65,14 @@ public:
     /// @param[in] handler - the exit handler, copied
     /// @param[in] progress - the Thread's message counter (single writer: this
     ///   thread), or null
-    /// @param[in] selfExit - a flag on the loop's stack, set when the Thread may
+    /// @param[in] mayBeFreed - a flag on the loop's stack, set when the Thread may
     ///   have been freed (it detached from its owner); null when it can't be.
     ///   Not a flag also set by a self-exit that another ExitThread() still
     ///   waits for (desktop ports: a handler run by an ExitPolicy::DRAIN exit)
     explicit ThreadExitGuard(const dmq::UnicastDelegate<void()>& handler,
                              std::atomic<uint32_t>* progress = nullptr,
-                             const bool* selfExit = nullptr)
-        : m_handler(handler), m_progress(progress), m_selfExit(selfExit) {}
+                             const bool* mayBeFreed = nullptr)
+        : m_handler(handler), m_progress(progress), m_mayBeFreed(mayBeFreed) {}
     ~ThreadExitGuard() { Fire(); }
 
     /// @brief Run the exit handler now rather than at scope exit, e.g. before the
@@ -86,7 +86,7 @@ public:
         m_fired = true;
         // A plain store, no read-modify-write (Cortex-M0); this thread is the
         // counter's only writer
-        if (m_progress != nullptr && !(m_selfExit != nullptr && *m_selfExit))
+        if (m_progress != nullptr && !(m_mayBeFreed != nullptr && *m_mayBeFreed))
             m_progress->store(m_progress->load() + 1u);
         if (m_handler)
             m_handler();
@@ -98,7 +98,7 @@ private:
 
     dmq::UnicastDelegate<void()> m_handler;
     std::atomic<uint32_t>* m_progress;
-    const bool* m_selfExit;
+    const bool* m_mayBeFreed;
     bool m_fired = false;
 };
 
