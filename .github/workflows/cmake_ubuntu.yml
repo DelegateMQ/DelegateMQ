@@ -42,8 +42,23 @@ jobs:
         # which lcov 2.x treats as an error; it doesn't affect the totals.
         lcov --capture --directory . --output-file coverage.info --ignore-errors inconsistent
 
-        # Optionally, filter out system headers and unneeded files
-        lcov --remove coverage.info '/usr/*' '*/DmqSerializer.h' '*/msg_serialize.h' --output-file coverage_filtered.info --ignore-errors inconsistent
+        # Library code only (#29): the tests, samples and third-party headers
+        # would otherwise count, and a test-only change would drag patch
+        # coverage down. Keep src/delegate-mq, then drop the two serializer
+        # headers, as before.
+        lcov --extract coverage.info '*/src/delegate-mq/*' --output-file coverage_lib.info --ignore-errors inconsistent
+        lcov --remove coverage_lib.info '*/DmqSerializer.h' '*/msg_serialize.h' --output-file coverage_filtered.info --ignore-errors inconsistent
+
+        # Both totals in the log, and fail if the filter matched nothing (a
+        # changed path would otherwise upload an empty report)
+        echo "--- All code:"
+        lcov --summary coverage.info --ignore-errors inconsistent
+        echo "--- Library only (uploaded):"
+        lcov --summary coverage_filtered.info --ignore-errors inconsistent
+        if ! grep -q '^SF:.*/src/delegate-mq/' coverage_filtered.info || grep -q '^SF:.*/test/' coverage_filtered.info; then
+          echo "::error::coverage_filtered.info has no library files, or still has test files"
+          exit 1
+        fi
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7  # Upload coverage report to Codecov
