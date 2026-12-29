@@ -357,6 +357,14 @@ namespace dmq
     inline constexpr std::chrono::milliseconds STOP_FLUSH_TIMEOUT{DMQ_STOP_FLUSH_TIMEOUT};
     static_assert(DMQ_STOP_FLUSH_TIMEOUT >= 0, "DMQ_STOP_FLUSH_TIMEOUT must not be negative");
 
+    /// @brief How long a wait the library can't abandon (a thread's start and exit,
+    /// a queue drain, a Stop() waiting for calls on other threads) may go without
+    /// progress before it reports ThreadError::WAIT_HUNG and faults; zero waits
+    /// forever. See port/os/common/HangGuard.h.
+    /// Override via DMQ_HANG_TIMEOUT_MS in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds HANG_TIMEOUT{DMQ_HANG_TIMEOUT_MS};
+    static_assert(DMQ_HANG_TIMEOUT_MS >= 0, "DMQ_HANG_TIMEOUT_MS must not be negative");
+
     /// @brief RemoteDispatcher's network thread queue capacity (FullPolicy::FAULT).
     /// Override via DMQ_REMOTE_DISPATCHER_QUEUE_SIZE in DelegateMQConfig.h.
     inline constexpr size_t REMOTE_DISPATCHER_QUEUE_SIZE = DMQ_REMOTE_DISPATCHER_QUEUE_SIZE;

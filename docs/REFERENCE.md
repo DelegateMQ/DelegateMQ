@@ -88,7 +88,7 @@ Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build opt
 
 | Component | Header / Binary | What it does |
 | :--- | :--- | :--- |
-| `SetErrorHandler()` / `ReportError()` / `ErrorEvent` | `extras/util/Error.h` (via `DelegateOpt.h`) | Global recoverable error hook with no subsystem dependencies (`ErrorSource`, `ErrorSourceName()`, `GetErrorHandler()`, `GetErrorSkippedCount()`, `ReliabilityError`, `ThreadError`, `TimerError`, `ReporterError`); fires unlatched outside locks alongside local signals |
+| `SetErrorHandler()` / `ReportError()` / `ErrorEvent` | `extras/util/Error.h` (via `DelegateOpt.h`) | Global recoverable error hook with no subsystem dependencies (`ErrorSource`, `ErrorSourceName()`, `GetErrorHandler()`, `GetErrorSkippedCount()`, `ReliabilityError`, `ThreadError`, `TimerError`, `ReporterError`, `HangWait`/`HangWaitName()` for `ThreadError::WAIT_HUNG`); fires unlatched outside locks alongside local signals |
 | `DMQ_LOG_ERR/WRN/INF/DBG` + `SetLogHandler()` | `extras/util/Log.h` (via `DelegateOpt.h`) | Portable zero-iostream logging compiled out above `DMQ_LOG_LEVEL` |
 | `StdioSink`, `EspLogSink`, `ZephyrSink`, `NuttXSink` | **Explicit:** `extras/util/LogSinks.h` | Ready-made log sinks for stdio, ESP-IDF, Zephyr, and NuttX |
 | `SpyReporter` + `SpyLogSink` | **Explicit:** `extras/databus/SpyReporter.h`, `SpyLogSink.h` | Streams DataBus topics and `DMQ_LOG_*` lines to `dmq-spy` (works on MCUs too) |
@@ -136,4 +136,5 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_THREAD_MONITOR_PERIOD_MS` / `DMQ_THREAD_MONITOR_QUEUE_SIZE` | `2000` / `10` | `ThreadMonitor` publish period and its thread's queue size |
 | `DMQ_TRANSPORT_MONITOR_BATCH_SIZE` | `16` | Expired messages `TransportMonitor::Process()` handles per pass |
 | `DMQ_REPLY_SCOPE_MAX_THREADS` | `8` | Max distinct threads simultaneously active on one `ReplyScope` |
+| `DMQ_HANG_TIMEOUT_MS` | `30000` | How long a library wait that can't give up (`CreateThread()`'s start, `ExitThread()`, a component's `Stop()`) goes without progress before it faults with `THREAD/WAIT_HUNG` (0 = wait forever) |
 | `DMQ_NODE_ID` | `0` | Node ID (1–255) stamped into `DmqHeader` for multi-node duplicate filtering & `ServiceLink` routing |

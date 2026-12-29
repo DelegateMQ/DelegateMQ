@@ -284,6 +284,10 @@ private:
     // Atomic: IsCurrentThread() reads it on any thread while CreateThread()
     // and ExitThread() set and clear it (#61). 0 while no thread runs.
     std::atomic<DWORD> m_threadId{0};
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself.
+    std::atomic<uint32_t> m_progress{ 0 };
     // m_hThread != NULL, for DispatchDelegate(), which reads it on other
     // threads without m_cs (m_hThread itself is written by Create/ExitThread)
     std::atomic<bool> m_created{false};

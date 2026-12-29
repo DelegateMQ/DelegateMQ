@@ -12,6 +12,7 @@
 #include "delegate-mq/port/os/common/CoreAffinity.h"
 #include "delegate-mq/port/os/common/DesktopPriority.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <new>
 
 #ifdef _WIN32
@@ -78,6 +79,8 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     {
         m_threadStartPromise.emplace();
         m_threadStartFuture.emplace(m_threadStartPromise->get_future());
+        m_loopDonePromise.emplace();
+        m_loopDoneFuture.emplace(m_loopDonePromise->get_future());
         m_exit = false;
         // Held from creation, so the watchdog never sees a gated thread as hung
         // before it reaches the gate (e.g. created before the scheduler runs)
@@ -147,8 +150,16 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         }
         undo.done = true;
 
-        // Wait for the thread to run the start handler and enter its loop
-        m_threadStartFuture->get();
+        // Wait for the thread to run the start handler and enter its loop.
+        // Bounded: a start handler that never returns faults, naming the thread.
+        {
+            dmq::detail::HangDeadline deadline;
+            while (m_threadStartFuture->wait_for(dmq::detail::HangStep()) != std::future_status::ready) {
+                if (deadline.Expired())
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::START);
+            }
+            m_threadStartFuture->get();
+        }
 
         // Caller wants a watchdog timer?
         if (watchdogMs != 0)
@@ -281,8 +292,17 @@ void StdlibThread::ExitThread(ExitPolicy policy)
                 if (t_self_exit) *t_self_exit = true;
                 return;
             }
-            // From another thread: return once that exit is finished
-            m_cvExitDone.wait(lock, [this]() { return !m_exitClaimed; });
+            // From another thread: return once that exit is finished. Bounded:
+            // the other call is waiting for this thread to end.
+            dmq::detail::HangDeadline deadline(m_progress.load());
+            while (!m_cvExitDone.wait_for(lock, dmq::detail::HangStep(), [this]() { return !m_exitClaimed; })) {
+                if (deadline.Expired(m_progress.load())) {
+                    dmq::ErrorName hung;
+                    hung.Set(THREAD_NAME.c_str());
+                    lock.unlock();   // the error and log handlers may lock
+                    DMQ_HUNG_WAIT(hung.Get(), dmq::HangWait::EXIT_OTHER);
+                }
+            }
             return;
         }
         // May throw (bad_alloc): before the claim, so the Thread is unchanged
@@ -327,6 +347,15 @@ void StdlibThread::ExitThread(ExitPolicy policy)
     {
         if (std::this_thread::get_id() != m_thread->get_id())
         {
+            // Wait for the loop to end before join(), bounded: a handler that
+            // never returns, or one deadlocked with this caller, faults naming
+            // the thread instead of hanging here. A finished message restarts
+            // the limit, so an ExitPolicy::DRAIN of slow handlers never faults.
+            dmq::detail::HangDeadline deadline(m_progress.load());
+            while (m_loopDoneFuture->wait_for(dmq::detail::HangStep()) != std::future_status::ready) {
+                if (deadline.Expired(m_progress.load()))
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL);
+            }
             m_thread->join();
             // At once, so no thread created from here on can reuse the id
             m_threadId.store(std::thread::id());
@@ -541,6 +570,16 @@ void StdlibThread::Process()
     bool selfExit = false;
     t_self_exit = &selfExit;
 
+    // Signals the joining ExitThread() as Process() returns, on every path.
+    // Declared first, so it runs last (after the exit handler), and holds the
+    // promise itself: setting it never touches 'this', which a self-exit may
+    // have freed.
+    struct LoopDone
+    {
+        std::promise<void> promise;
+        ~LoopDone() { promise.set_value(); }
+    } loopDone{ std::move(*m_loopDonePromise) };
+
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
     ThreadExitGuard exitGuard(m_exitHandler);
@@ -709,6 +748,8 @@ void StdlibThread::Process()
                             t_self_exit = nullptr;
                             return;
                         }
+                        // Progress for ExitThread()'s bounded wait (single writer)
+                        m_progress.store(m_progress.load() + 1u);
 #if defined(DMQ_DATABUS_TOOLS)
                         const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                         {

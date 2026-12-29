@@ -79,6 +79,7 @@
 #include "delegate-mq/extras/dispatcher/Dispatcher.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -1022,14 +1023,22 @@ private:
     /// the serializers, which may go right after) and, with blockedToo, for
     /// blocked callers to leave. On the receive thread itself, that message is
     /// the caller: ProcessIncoming() is never concurrent, so no other is.
+    /// Bounded: faults after dmq::HANG_TIMEOUT with no caller leaving and the
+    /// message not finished (HangWait::IDLE_WAIT, see HangGuard.h).
     void WaitIdle(bool onReceiveThread, bool blockedToo)
     {
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::Mutex> lock(m_lock);
                 if ((!blockedToo || m_blocked == 0) && (onReceiveThread || m_inMessage == 0))
                     break;
+                progress = static_cast<uint32_t>(m_blocked + m_inMessage);
             }
+            // Outside m_lock: the error and log handlers may send through this link
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("ServiceLink", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
     }

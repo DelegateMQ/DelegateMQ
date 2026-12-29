@@ -32,3 +32,19 @@ jobs:
 
     - name: Run delegate_app
       run: .\build\delegate_app\Release\delegate_app.exe
+
+    # Bounded waits (DMQ_HANG_TIMEOUT_MS): each hang faults in about 1 s, naming
+    # the wait; with the limit off (0) the cases that end must not fault
+    - name: Hang tests (stdlib)
+      run: |
+        .\build\delegate_app\hang-tests\Release\hang_tests.exe
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        .\build\delegate_app\hang-tests\Release\hang_tests_off.exe
+
+    - name: Hang tests (Win32)
+      run: |
+        cmake -S . -B build-win32 -DDMQ_THREAD=DMQ_THREAD_WIN32
+        cmake --build build-win32 --config Release --target hang_tests hang_tests_off
+        .\build-win32\delegate_app\hang-tests\Release\hang_tests.exe
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        .\build-win32\delegate_app\hang-tests\Release\hang_tests_off.exe

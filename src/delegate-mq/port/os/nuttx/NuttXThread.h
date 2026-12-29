@@ -339,6 +339,11 @@ private:
     // pthread_join() cleanup instead.
     std::atomic<bool> m_selfExited = false;
 
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself
+    // (a plain store, no read-modify-write).
+    std::atomic<uint32_t> m_progress{ 0 };
+
     // Stack size in bytes, applied via pthread_attr_setstacksize() before
     // pthread_create(); NuttX allocates and frees the stack itself, unlike
     // the Zephyr/CMSIS-RTOS2 ports which must k_aligned_alloc()/k_free() it

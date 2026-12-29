@@ -73,6 +73,7 @@
 
 // The OS thread implementation selected by the build configuration
 #include "delegate-mq/port/os/OsThread.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 
 namespace dmq::databus {
 
@@ -715,17 +716,23 @@ public:
         // drain of m_thread returns at once now that the thread has exited.
         // A RemovePeer() on m_thread finished before ExitThread() returned.
         // One on this thread is the caller (Stop() from a completion or error
-        // handler it ran): it finishes after this returns.
+        // handler it ran): it finishes after this returns. Bounded: faults
+        // after dmq::HANG_TIMEOUT with no removal finishing (HangWait::IDLE_WAIT,
+        // see HangGuard.h); with the thread gone, what is left of one is short.
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t removals = 0;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-                bool otherRemoval = false;
                 for (const auto& node : m_peers)
                     if (node.removalOwner != 0 && node.removalOwner != self)
-                        otherRemoval = true;
-                if (!otherRemoval)
+                        removals++;
+                if (removals == 0)
                     break;
             }
+            // Outside m_mutex: the error and log handlers may publish
+            if (deadline.Expired(removals))
+                DMQ_HUNG_WAIT("NetworkNode", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
 

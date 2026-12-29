@@ -32,6 +32,14 @@ jobs:
     - name: Run delegate_app
       run: ./build/delegate_app/delegate_app  # Run the built executable
 
+    # Bounded waits (DMQ_HANG_TIMEOUT_MS) on the POSIX thread port
+    - name: Hang tests (POSIX)
+      run: |
+        cmake -S . -B build-posix -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DDMQ_THREAD=DMQ_THREAD_POSIX
+        cmake --build build-posix --target hang_tests hang_tests_off
+        ./build-posix/delegate_app/hang-tests/hang_tests
+        ./build-posix/delegate_app/hang-tests/hang_tests_off
+
     - name: Strict warning check (src/delegate-mq)
       run: |
         cat << 'EOF' > /tmp/dmq_strict_check.cpp

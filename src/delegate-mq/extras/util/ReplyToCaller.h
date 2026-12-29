@@ -93,6 +93,7 @@
 
 #include "delegate-mq/delegate/DelegateAsync.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -845,13 +846,21 @@ private:
     void WaitIdle()
     {
         const uintptr_t currentKey = dmq::ThisThread::CurrentKey();
+        // Bounded: faults after dmq::HANG_TIMEOUT with no reply finishing
+        // (HangWait::IDLE_WAIT, see HangGuard.h)
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::Mutex> lock(m_state->mutex);
                 // Done once every in-flight entry belongs to the calling thread itself.
                 if (m_state->totalInFlight <= m_state->CountForLocked(currentKey))
                     break;
+                progress = static_cast<uint32_t>(m_state->totalInFlight);
             }
+            // Outside the mutex: the error and log handlers may reply
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("ReplyToCaller", dmq::HangWait::IDLE_WAIT);
             // A 1 ms poll, not a condition variable: this runs only at
             // CancelAll() or teardown, while a reply already running finishes,
             // and it keeps ReplyScopeState to a mutex and counters.

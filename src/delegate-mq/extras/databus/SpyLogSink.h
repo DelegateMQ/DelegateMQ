@@ -36,6 +36,7 @@
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/databus/SpyReporter.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 
 #include <atomic>
 #include <chrono>
@@ -78,9 +79,15 @@ public:
         Spy().store(nullptr);
         // Sleep, not yield(): on an RTOS, yield() runs only tasks of the same
         // priority, so a lower-priority task inside Handler() would never
-        // finish and this would spin forever
-        while (InFlight().load() != 0)
+        // finish and this would spin forever. Bounded: faults after
+        // dmq::HANG_TIMEOUT with no log call leaving (HangWait::IDLE_WAIT); the
+        // log handler is already restored, so the report doesn't come back here.
+        dmq::detail::HangDeadline deadline;
+        while (InFlight().load() != 0) {
+            if (deadline.Expired(static_cast<uint32_t>(InFlight().load())))
+                DMQ_HUNG_WAIT("SpyLogSink", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     /// @brief Lines not sent to dmq-spy because the sink was busy with

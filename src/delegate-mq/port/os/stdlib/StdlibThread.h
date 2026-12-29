@@ -333,6 +333,16 @@ private:
     std::optional<std::promise<void>> m_threadStartPromise;
     std::optional<std::future<void>> m_threadStartFuture;
 
+    // Set when Process() returns, on every path (self-exits included): the
+    // joining ExitThread() waits on it, bounded (HangGuard.h), before join().
+    // Process() moves the promise to a local, so setting it never touches 'this'.
+    std::optional<std::promise<void>> m_loopDonePromise;
+    std::optional<std::future<void>> m_loopDoneFuture;
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself.
+    std::atomic<uint32_t> m_progress{ 0 };
+
     // Timeout and heartbeat (port/os/common/ThreadWatchdog.h)
     detail::ThreadWatchdog m_watchdog;
     StdlibThread* m_watchdogNext = nullptr;

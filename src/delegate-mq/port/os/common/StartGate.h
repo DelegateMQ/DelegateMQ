@@ -47,6 +47,7 @@
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/Semaphore.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -63,21 +64,30 @@ public:
     StartGate() = default;
 
     /// Waits for every released thread to leave the gate. Faults if a thread
-    /// is still held: it would wait forever.
+    /// is still held: it would wait forever. Bounded: released threads that
+    /// never leave fault after dmq::HANG_TIMEOUT with none leaving
+    /// (HangWait::START_GATE_IDLE, see HangGuard.h).
     ~StartGate()
     {
+        dmq::detail::HangDeadline deadline;
         for (;;)
         {
+            uint32_t users;
             {
                 dmq::LockGuard<dmq::Mutex> lock(m_mutex);
                 DMQ_ASSERT_TRUE(m_held == 0);   // a thread still held would never leave
                 if (m_users == 0)
                     return;
                 m_destroying = true;
+                users = m_users;
             }
+            // Outside the lock: the error and log handlers may lock
+            if (deadline.Expired(users))
+                DMQ_HUNG_WAIT("StartGate", dmq::HangWait::START_GATE_IDLE);
             // Signaled under m_mutex by the last thread to leave; relocking
-            // above means that signal has completed before members go away
-            m_idle.Wait(dmq::Duration::max());
+            // above means that signal has completed before members go away.
+            // A timeout only rechecks.
+            (void)m_idle.Wait(std::chrono::duration_cast<dmq::Duration>(dmq::detail::HangStep()));
         }
     }
 

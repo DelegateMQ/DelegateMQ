@@ -390,6 +390,11 @@ private:
     // the cleanup is then deferred to a later ExitThread() from another thread.
     std::atomic<bool> m_selfExited{false};
 
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself
+    // (a plain store, no read-modify-write).
+    std::atomic<uint32_t> m_progress{ 0 };
+
     // Stack memory required by ThreadX (Managed by RAII)
     // Using ULONG[] ensures correct alignment for the ThreadX stack
     std::unique_ptr<ULONG[]> m_stackMemory;

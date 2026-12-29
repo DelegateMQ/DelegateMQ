@@ -25,6 +25,10 @@
     #define DMQ_STOP_FLUSH_TIMEOUT          2000    // milliseconds. See RemoteDispatcher::Stop()
 #endif
 
+#ifndef DMQ_HANG_TIMEOUT_MS
+    #define DMQ_HANG_TIMEOUT_MS             30000   // milliseconds without progress; 0 = wait forever. See HangGuard.h
+#endif
+
 // RemoteDispatcher (extras/rpc): network thread queue capacity (FullPolicy::FAULT)
 #ifndef DMQ_REMOTE_DISPATCHER_QUEUE_SIZE
     #define DMQ_REMOTE_DISPATCHER_QUEUE_SIZE        25

@@ -375,6 +375,10 @@ private:
     // Released on the worker thread once the start handler has run
     QSemaphore m_startSem;
 
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the worker thread.
+    std::atomic<uint32_t> m_progress{ 0 };
+
     // Set by ExitThread(): DispatchDelegate() rejects new messages, which would
     // otherwise queue behind the event loop's quit and never run
     std::atomic<bool> m_exiting{ false };

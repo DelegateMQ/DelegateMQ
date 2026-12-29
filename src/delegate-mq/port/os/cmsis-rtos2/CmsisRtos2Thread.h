@@ -341,6 +341,11 @@ private:
     // CreateThread() or the destructor) terminates it from another thread.
     bool m_userStack = false;
     std::atomic<bool> m_threadParked{false};    // it has left Run() for good
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself
+    // (a plain store, no read-modify-write).
+    std::atomic<uint32_t> m_progress{ 0 };
     osThreadId_t m_parkedThread = NULL;         // exited itself, not yet terminated
 
     detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()

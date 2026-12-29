@@ -331,6 +331,10 @@ private:
     // Another thread's Stop() is waiting for the thread to exit: return once
     // it has, so the caller (a destructor) may free what the thread uses. Not
     // on the reporter's own thread, which that Stop() is waiting for.
+    // Not bounded here: that Stop()'s ExitThread() is (DMQ_HANG_TIMEOUT_MS,
+    // restarting while the thread finishes messages), so this ends once that
+    // does. A second limit, with no view of the thread's progress, could fault
+    // during an ExitPolicy::DRAIN that is still moving.
     void WaitForOtherStop()
     {
         if (m_thread.IsCurrentThread())
