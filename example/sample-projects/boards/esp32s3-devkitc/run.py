@@ -23,12 +23,19 @@ passes if the console shows ALL TESTS PASSED, then each demo step (the
 synchronous call, the async call to AppThread, the async-wait result, the
 signal reaching LogThread), and no panic.
 
+While the tests run, the firmware prints a heartbeat line ("[HB] ...") every
+5 s from its highest-priority task. They're left out of the checks. If the
+output stops, the heartbeat tells why: heartbeats after the tests' last line
+mean the board hung (the last one gives the test task's state); no heartbeat
+either means the console capture, or the whole board, stopped.
+
 Exit status: 0 pass, 1 fail (--check: 0 connected, 2 not).
 Needs PlatformIO (pio) and pyserial.
 """
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +62,26 @@ UNORDERED = {"(async subscriber): 1 blue"}    # runs on LogThread, concurrently
 # A failed check aborts (DMQ_ASSERT_TRUE -> FaultHandler -> abort()), and the
 # panic handler halts (CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT)
 FAILURES = ["Guru Meditation", "abort() was called", "Backtrace:", "assert failed"]
+# A heartbeat line starts with its own newline (main/main.cpp), so removing
+# the whole match rejoins a test line it interrupted
+HEARTBEAT = re.compile(r"\n\[HB\][^\n]*\n")
+
+
+def diagnose_stop(text, silent_for):
+    """Why the output stopped before the expected lines: from the heartbeats
+    after the last test line."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    trailing = []
+    while lines and lines[-1].startswith("[HB]"):
+        trailing.append(lines.pop())
+    last = lines[-1] if lines else "(nothing)"
+    if len(trailing) >= 2:
+        return (f"Board hung: {len(trailing)} heartbeats after the tests' last line "
+                f"({last!r}); last heartbeat: {trailing[0]!r}")
+    if not any(l.startswith("[HB]") for l in text.splitlines()):
+        return f"No heartbeat at all; output stopped after {last!r}"
+    return (f"Console went silent {silent_for:.0f} s before the end, heartbeat included, "
+            f"after {last!r}: the console capture (or the whole board) stopped")
 
 
 def find_pio():
@@ -173,14 +200,18 @@ def main():
 
     # Until the demo's last startup line (plus a moment for the async
     # subscriber), a failure, or the timeout
+    raw = ""
     text = ""
     done_at = None
+    last_rx = time.time()
     end = time.time() + READ_TIMEOUT
     while time.time() < end:
         chunk = console.read(512).decode("ascii", "replace")
         if chunk:
             print(chunk, end="", flush=True)
-            text += chunk
+            raw += chunk
+            text = HEARTBEAT.sub("", raw)
+            last_rx = time.time()
         if done_at is None and (EXPECTED[-1] in text or any(f in text for f in FAILURES)):
             done_at = time.time() + 2
         if done_at is not None and time.time() > done_at:
@@ -196,6 +227,8 @@ def main():
     order_ok = not missing and all(text.index(a) < text.index(b) for a, b in zip(ordered, ordered[1:]))
     if missing:
         print("Missing from the console:", missing)
+        if not found_failures:
+            print(diagnose_stop(raw, time.time() - last_rx))
     if found_failures:
         print("Failure on the console:", found_failures)
     if not missing and not order_ok:

@@ -246,21 +246,73 @@ int Add(int a, int b) { return a + b; }
 // The test suite runs on its own task, at the priority and stack size it
 // expects (EspTests.h); app_main waits for it
 SemaphoreHandle_t s_testsDone = nullptr;
+TaskHandle_t s_testTask = nullptr;
 
 void TestTask(void*)
 {
     RunEspTests();
     xSemaphoreGive(s_testsDone);
+    // RunTestsAndWait() deletes this task once the heartbeat has stopped
+    // reading its state
+    vTaskSuspend(nullptr);
+}
+
+// Heartbeat while the tests run (#10): a line every HEARTBEAT_MS from the
+// highest-priority task, with the test task's state. If the tests stop
+// printing and the heartbeat goes on, the board is hung and the last
+// heartbeat says how the test task is waiting; if the heartbeat stops too,
+// the console capture (or the whole board) stopped. run.py tells them apart.
+// Each line starts with a newline, so it never joins a test's line, and
+// run.py removes heartbeat lines before checking the output.
+constexpr uint32_t HEARTBEAT_MS = 5000;
+SemaphoreHandle_t s_heartbeatStop = nullptr;    // given to stop it
+SemaphoreHandle_t s_heartbeatDone = nullptr;    // given when it has stopped
+
+const char* TaskStateName(eTaskState state)
+{
+    switch (state) {
+    case eRunning:   return "running";
+    case eReady:     return "ready";
+    case eBlocked:   return "blocked";
+    case eSuspended: return "suspended";
+    case eDeleted:   return "deleted";
+    default:         return "invalid";
+    }
+}
+
+void HeartbeatTask(void*)
+{
+    const TickType_t start = xTaskGetTickCount();
+    while (xSemaphoreTake(s_heartbeatStop, pdMS_TO_TICKS(HEARTBEAT_MS)) == pdFALSE) {
+        const unsigned secs = static_cast<unsigned>((xTaskGetTickCount() - start) / configTICK_RATE_HZ);
+        printf("\n[HB] %us TestTask %s, priority %u, stack free %u\n", secs,
+               TaskStateName(eTaskGetState(s_testTask)),
+               static_cast<unsigned>(uxTaskPriorityGet(s_testTask)),
+               static_cast<unsigned>(uxTaskGetStackHighWaterMark(s_testTask)));
+    }
+    xSemaphoreGive(s_heartbeatDone);
     vTaskDelete(nullptr);
 }
 
 void RunTestsAndWait()
 {
     s_testsDone = xSemaphoreCreateBinary();
-    DMQ_ASSERT_TRUE(s_testsDone != nullptr);
+    s_heartbeatStop = xSemaphoreCreateBinary();
+    s_heartbeatDone = xSemaphoreCreateBinary();
+    DMQ_ASSERT_TRUE(s_testsDone != nullptr && s_heartbeatStop != nullptr && s_heartbeatDone != nullptr);
     DMQ_ASSERT_TRUE(xTaskCreate(TestTask, "TestTask", 16384, nullptr, ESP_TESTS_TASK_PRIORITY,
+                                &s_testTask) == pdPASS);
+    DMQ_ASSERT_TRUE(xTaskCreate(HeartbeatTask, "Heartbeat", 4096, nullptr, configMAX_PRIORITIES - 1,
                                 nullptr) == pdPASS);
     xSemaphoreTake(s_testsDone, portMAX_DELAY);
+
+    // Stop the heartbeat, then delete the suspended test task
+    xSemaphoreGive(s_heartbeatStop);
+    xSemaphoreTake(s_heartbeatDone, portMAX_DELAY);
+    vTaskDelete(s_testTask);
+    s_testTask = nullptr;
+    vSemaphoreDelete(s_heartbeatDone);
+    vSemaphoreDelete(s_heartbeatStop);
     vSemaphoreDelete(s_testsDone);
 }
 
