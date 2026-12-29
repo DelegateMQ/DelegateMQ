@@ -168,7 +168,9 @@ enum class HangWait : int
     START_GATE_IDLE = 11,   ///< ~StartGate(): released threads never left the gate
     IDLE_WAIT       = 12,   ///< A component's Stop()/Detach() waiting for calls in progress
                             ///< on other threads (name = the component)
-    INIT            = 13    ///< Another thread's one-time initialization never finished
+    INIT            = 13    ///< Another thread's one-time initialization never finished.
+                            ///< Printed and faulted only, never reported: Immortal.h
+                            ///< is set up before the error and log handlers
 };
 
 /// @brief The name of a HangWait, for logs.

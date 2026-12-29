@@ -50,28 +50,6 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
     }
 }
 
-#if defined(DMQ_DATABUS_TOOLS)
-// Priority inheritance, as dmq::Mutex: senders of every priority and the
-// monitor's SnapshotStats() share the stats lock
-static const osMutexAttr_t s_statMutexAttr = { "StatMutex", osMutexPrioInherit, NULL, 0U };
-
-// The stats lock, taken only once the kernel runs: RTX5 refuses
-// osMutexAcquire() before osKernelStart() (a post from main() between
-// CreateThread() and osKernelStart() updates the stats), and no other thread
-// runs yet then. Skipped too while the mutex doesn't exist (before the first
-// CreateThread(), when nothing runs on this thread). A wait-forever acquire
-// fails only on misuse (an ISR).
-// @return whether it was taken, for StatUnlock()
-static bool StatLock(osMutexId_t mutex)
-{
-    if (mutex == NULL || !KernelRunning())
-        return false;
-    const osStatus_t st = osMutexAcquire(mutex, osWaitForever);
-    DMQ_ASSERT_TRUE(st == osOK);
-    (void)st;
-    return true;
-}
-
 // One step of a bounded wait (HangGuard.h), in ticks: at most HANG_WAIT_STEP,
 // below osWaitForever
 static uint32_t HangStepTicks()
@@ -95,6 +73,28 @@ static void AcquireBounded(osSemaphoreId_t sem, const char* name, dmq::HangWait 
         if (deadline.Expired(now()))
             DMQ_HUNG_WAIT(name, what);
     }
+}
+
+#if defined(DMQ_DATABUS_TOOLS)
+// Priority inheritance, as dmq::Mutex: senders of every priority and the
+// monitor's SnapshotStats() share the stats lock
+static const osMutexAttr_t s_statMutexAttr = { "StatMutex", osMutexPrioInherit, NULL, 0U };
+
+// The stats lock, taken only once the kernel runs: RTX5 refuses
+// osMutexAcquire() before osKernelStart() (a post from main() between
+// CreateThread() and osKernelStart() updates the stats), and no other thread
+// runs yet then. Skipped too while the mutex doesn't exist (before the first
+// CreateThread(), when nothing runs on this thread). A wait-forever acquire
+// fails only on misuse (an ISR).
+// @return whether it was taken, for StatUnlock()
+static bool StatLock(osMutexId_t mutex)
+{
+    if (mutex == NULL || !KernelRunning())
+        return false;
+    const osStatus_t st = osMutexAcquire(mutex, osWaitForever);
+    DMQ_ASSERT_TRUE(st == osOK);
+    (void)st;
+    return true;
 }
 
 static void StatUnlock(osMutexId_t mutex, bool locked)
@@ -216,11 +216,12 @@ void CmsisRtos2Thread::ReapUserStackThread(osThreadId_t thread)
     // Process() sets m_threadParked as the thread's last access to this
     // object, then waits for good. Not terminated before: it may still be
     // running its exit handler, or on its way out of Run().
-    // Bounded (HangWait::EXIT_REAP): it has signaled its exit, so only its
-    // last few lines are left
-    dmq::detail::HangDeadline deadline;
+    // Bounded (HangWait::EXIT_REAP). After a self-exit the thread may still be
+    // in its exit handler, which advanced m_progress as it started: the handler
+    // gets a full limit of its own, the rest of the thread's exit is short.
+    dmq::detail::HangDeadline deadline(m_progress.load());
     while (!m_threadParked.load()) {
-        if (deadline.Expired())
+        if (deadline.Expired(m_progress.load()))
             DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
         osDelay(1);
     }
@@ -755,7 +756,11 @@ void CmsisRtos2Thread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. On a self-exit with
+    // a kernel stack the Thread may already be freed: no progress then
+    // (nothing waits for that thread). An application stack parks and is
+    // reaped, so it may.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, m_userStack ? nullptr : &selfExit);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // osThreadNew() returns m_thread only after this thread may already be

@@ -185,11 +185,12 @@ void FreeRTOSThread::ReapStaticTask(TaskHandle_t task)
     // Process() sets m_taskParked as the task's last access to this object,
     // then blocks for good. Not deleted before: the task may still be running
     // its exit handler, or on its way out of Run().
-    // Bounded (HangWait::EXIT_REAP): it has signaled its exit, so only its
-    // last few lines are left
-    dmq::detail::HangDeadline deadline;
+    // Bounded (HangWait::EXIT_REAP). After a self-exit the task may still be
+    // in its exit handler, which advanced m_progress as it started: the handler
+    // gets a full limit of its own, the rest of the task's exit is short.
+    dmq::detail::HangDeadline deadline(m_progress.load());
     while (!m_taskParked.load()) {
-        if (deadline.Expired())
+        if (deadline.Expired(m_progress.load()))
             DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
         vTaskDelay(1);
     }
@@ -198,7 +199,7 @@ void FreeRTOSThread::ReapStaticTask(TaskHandle_t task)
     // vTaskDelete() of a task running on another core would leave its control
     // block (m_tcb) on the kernel's termination list until the idle task runs.
     while (eTaskGetState(task) != eBlocked && eTaskGetState(task) != eSuspended) {
-        if (deadline.Expired())
+        if (deadline.Expired(m_progress.load()))
             DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
         vTaskDelay(1);
     }
@@ -745,7 +746,10 @@ void FreeRTOSThread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. On a self-exit with
+    // a heap stack the Thread may already be freed: no progress then (nothing
+    // waits for that task). A static task parks and is reaped, so it may.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, m_staticTask ? nullptr : &selfExit);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // xTaskCreateStatic() stores m_thread only after this task may already be

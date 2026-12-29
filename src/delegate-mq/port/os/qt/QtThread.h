@@ -79,6 +79,10 @@ public:
     /// Refresh the watchdog heartbeat now, if the QtThread still exists. On the
     /// worker's thread.
     void Heartbeat();
+    /// Progress for ExitThread()'s bounded waits (HangGuard.h): a message, or
+    /// the exit handler about to run. No-op after a self-exit (the QtThread
+    /// may be gone).
+    void NoteProgress();
 
     /// Register `thread` for dmq::ThisThread::GetCurrent() until EndCurrentScope().
     /// Both must be called on the worker's thread.

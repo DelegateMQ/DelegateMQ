@@ -107,10 +107,8 @@ void Worker::OnDispatch() {
     bool success = invoker->Invoke(msg);
     DMQ_ASSERT_TRUE(success);
 #endif
-    // Progress for ExitThread()'s bounded wait (single writer). Null after a
-    // self-exit from this message: the QtThread may be gone.
-    if (m_thread)
-        m_thread->m_progress.store(m_thread->m_progress.load() + 1u);
+    // Progress for ExitThread()'s bounded wait
+    NoteProgress();
 #if defined(DMQ_DATABUS_TOOLS)
     // Null after a self-exit from this message: the QtThread may be gone
     if (m_thread) {
@@ -177,6 +175,17 @@ void Worker::StartHeartbeat(dmq::Duration interval)
     // Fires only while the event loop runs, so a stuck handler stops the heartbeat
     connect(m_heartbeatTimer, &QTimer::timeout, this, &Worker::Heartbeat);
     m_heartbeatTimer->start();
+}
+
+//----------------------------------------------------------------------------
+// Worker::NoteProgress
+//----------------------------------------------------------------------------
+void Worker::NoteProgress()
+{
+    // Single writer (this thread): a plain store. Null after a self-exit: the
+    // QtThread may be gone, and nothing waits for it.
+    if (m_thread)
+        m_thread->m_progress.store(m_thread->m_progress.load() + 1u);
 }
 
 //----------------------------------------------------------------------------
@@ -322,6 +331,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             [worker, exitHandler = m_exitHandler]() {
                 worker->EndCurrentScope();
                 worker->Heartbeat();   // the exit handler gets the full watchdog timeout
+                worker->NoteProgress(); // and a full hang limit of its own
                 if (exitHandler)
                     exitHandler();
             }, Qt::DirectConnection);

@@ -384,15 +384,16 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         {
             // Fails only on misuse (a join from the thread itself, ruled out
             // above): the stack is freed below. Bounded (HangWait::EXIT_JOIN):
-            // the thread has signaled its exit, or self-exited, so only its
-            // teardown (and on a self-exit its exit handler) is left.
-            dmq::detail::HangDeadline deadline;
+            // the thread has signaled its exit, or self-exited and may still be
+            // in its exit handler, which advanced m_progress as it started (a
+            // full limit of its own); its teardown after that is short.
+            dmq::detail::HangDeadline deadline(m_progress.load());
             for (;;) {
                 const int joined = k_thread_join(&m_thread, HangStepTimeout());
                 if (joined == 0)
                     break;
                 DMQ_ASSERT_TRUE(joined == -EAGAIN || joined == -EBUSY);   // a timeout
-                if (deadline.Expired())
+                if (deadline.Expired(m_progress.load()))
                     DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_JOIN);
             }
         }
@@ -726,7 +727,9 @@ void ZephyrThread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. Always: deleting
+    // the Thread from its own callback faults on this port, so it is alive.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset

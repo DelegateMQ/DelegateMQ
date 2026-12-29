@@ -339,6 +339,9 @@ void NuttXThread::ExitThread(ExitPolicy policy)
                 // this caller) faults naming the thread (HangWait::EXIT_SEND),
                 // rather than waiting again at the semaphore below. A finished
                 // message restarts the limit.
+                // One step can run long if the wall clock is set back meanwhile:
+                // the queue's finite send is mq_timedsend(), on CLOCK_REALTIME.
+                // The limit itself is monotonic, checked between steps.
                 const dmq::Duration step = std::chrono::duration_cast<dmq::Duration>(dmq::detail::HangStep());
                 dmq::detail::HangDeadline deadline(m_progress.load());
                 while (!m_queue.Send(msg, /*highPriority=*/false, step)) {
@@ -351,6 +354,14 @@ void NuttXThread::ExitThread(ExitPolicy policy)
             // handler that never returns faults naming the thread; a finished
             // message (ExitPolicy::DRAIN) restarts the limit.
             WaitBounded(&m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL, &m_progress);
+        }
+        else
+        {
+            // A self-exit: Run() signals as it returns, after the exit handler,
+            // which advanced m_progress as it started (a full limit of its
+            // own). Waited for here, bounded, so pthread_join() below (which
+            // has no timeout) returns at once.
+            WaitBounded(&m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_JOIN, &m_progress);
         }
 
         // pthread_join() waits for the thread to leave Run() -- sem_wait()
@@ -676,9 +687,22 @@ void NuttXThread::Run()
     bool selfExit = false;
     m_selfExitPtr = &selfExit;
 
+    // Signals ExitThread() as Run() returns, on every path (a self-exit
+    // included), after the exit handler: declared before exitGuard, so it runs
+    // after it. 'this' is still alive on a self-exit (deleting the Thread from
+    // its own callback faults on this port), and ExitThread() waits for it
+    // before pthread_join(), bounded.
+    struct ExitSignal
+    {
+        sem_t* sem;
+        ~ExitSignal() { sem_post(sem); }
+    } exitSignal{ &m_exitSem };
+
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. Always: deleting
+    // the Thread from its own callback faults on this port, so it is alive.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // Wait for CreateThread() to store m_thread (see CreateThread()). Bounded
@@ -861,10 +885,9 @@ void NuttXThread::Run()
     m_watchdog.Beat();   // the exit handler gets the full timeout
     exitGuard.Fire();
 
-    // Clear before signalling: once ExitThread() returns, 'this' may be destroyed
+    // Clear before signalling: once ExitThread() returns, 'this' may be destroyed.
+    // exitSignal signals ExitThread() as this returns.
     m_selfExitPtr = nullptr;
-    // Signal that we are about to exit
-    sem_post(&m_exitSem);
 }
 
 #if defined(DMQ_DATABUS_TOOLS)

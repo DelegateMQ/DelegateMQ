@@ -589,7 +589,9 @@ void PosixThread::Process()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own (not on a self-exit:
+    // the Thread may be gone, and nothing waits for it)
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &selfExit);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // Wait for CreateThread() to finish storing m_thread

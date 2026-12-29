@@ -30,8 +30,10 @@
 /// - **Before the scheduler runs** dmq::Clock doesn't advance on some RTOS
 ///   ports, so a deadline never expires there: no false fault.
 ///
-/// No heap and no stored callables: the poll helper calls its arguments on the
-/// spot. Ports and extras/ include this header directly.
+/// No heap and no stored callables. Each wait loops in steps of HangStep()
+/// against a HangDeadline and calls DMQ_HUNG_WAIT() once it expires; a helper
+/// in a shared header takes a DMQ_HANG_SITE() from its caller, so the fault
+/// names the caller's file. Ports and extras/ include this header directly.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/util/Fault.h"
@@ -41,6 +43,11 @@
 namespace dmq::detail {
 
 /// @brief A hang limit that restarts on progress. Not thread-safe: one waiter.
+/// @details Progress is any change of the value passed to Expired(). A running
+/// total of finished work is exact. A level (an in-flight count) is used where
+/// no new work can start during the wait (a Stop() or Detach() after new calls
+/// are refused): one leaving always changes it. Where work can still start, a
+/// level could hide a stuck call behind new arrivals: count what finished.
 class HangDeadline
 {
 public:
@@ -106,24 +113,6 @@ DMQ_NORETURN inline void ReportHungWait(const char* name, dmq::HangWait what,
     dmq::util::FaultHandler(file, line);
 }
 
-/// @brief Wait until done() is true, calling sleep() between checks. Faults
-/// (ReportHungWait()) after dmq::HANG_TIMEOUT without progress.
-/// @param[in] done - the condition to wait for
-/// @param[in] sleep - one short pause (a tick, a millisecond)
-/// @param[in] progress - returns a counter the other side advances; a change
-///   restarts the limit
-template <class Done, class Sleep, class Progress>
-void PollUntil(Done done, Sleep sleep, Progress progress, const char* name, dmq::HangWait what,
-               const char* file, unsigned short line)
-{
-    HangDeadline deadline(progress());
-    while (!done()) {
-        if (deadline.Expired(progress()))
-            ReportHungWait(name, what, file, line);
-        sleep();
-    }
-}
-
 /// @brief Where a bounded wait is, for its report: the thread's or component's
 /// name and the caller's file and line. Built by DMQ_HANG_SITE(name).
 struct HangSite
@@ -132,9 +121,6 @@ struct HangSite
     const char* file;
     unsigned short line;
 };
-
-/// @brief No progress counter: PollUntil() with a constant one.
-inline uint32_t NoProgress() noexcept { return 0u; }
 
 } // namespace dmq::detail
 
@@ -145,10 +131,5 @@ inline uint32_t NoProgress() noexcept { return 0u; }
 /// Report a hung wait here (this file and line), then fault.
 #define DMQ_HUNG_WAIT(name, what) \
     ::dmq::detail::ReportHungWait((name), (what), __FILE__, static_cast<unsigned short>(__LINE__))
-
-/// dmq::detail::PollUntil() with this file and line.
-#define DMQ_POLL_UNTIL(done, sleep, progress, name, what) \
-    ::dmq::detail::PollUntil((done), (sleep), (progress), (name), (what), \
-                             __FILE__, static_cast<unsigned short>(__LINE__))
 
 #endif // DMQ_HANG_GUARD_H

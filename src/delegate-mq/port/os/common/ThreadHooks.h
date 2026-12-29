@@ -26,6 +26,7 @@
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
 #include <atomic>
+#include <cstdint>
 
 namespace dmq::os {
 
@@ -53,10 +54,23 @@ inline void NotifyThreadDestroyed(const void* thread)
 
 /// @brief Runs a thread's exit handler when the worker loop's stack frame unwinds.
 /// Declare it at the top of the loop function, before any return.
+/// @details With a progress counter it advances that counter just before the
+/// handler runs, so the handler gets a full DMQ_HANG_TIMEOUT_MS of its own in
+/// ExitThread()'s bounded waits (HangGuard.h). Not on a self-exit when selfExit
+/// is given: there the Thread object may already be freed (a port that allows
+/// deleting the Thread from its own callback passes it).
 class ThreadExitGuard
 {
 public:
-    explicit ThreadExitGuard(const dmq::UnicastDelegate<void()>& handler) : m_handler(handler) {}
+    /// @param[in] handler - the exit handler, copied
+    /// @param[in] progress - the Thread's message counter (single writer: this
+    ///   thread), or null
+    /// @param[in] selfExit - the loop's self-exit flag, on its stack, when a
+    ///   self-exit may have freed the Thread; null when it can't have
+    explicit ThreadExitGuard(const dmq::UnicastDelegate<void()>& handler,
+                             std::atomic<uint32_t>* progress = nullptr,
+                             const bool* selfExit = nullptr)
+        : m_handler(handler), m_progress(progress), m_selfExit(selfExit) {}
     ~ThreadExitGuard() { Fire(); }
 
     /// @brief Run the exit handler now rather than at scope exit, e.g. before the
@@ -68,6 +82,10 @@ public:
         if (m_fired)
             return;
         m_fired = true;
+        // A plain store, no read-modify-write (Cortex-M0); this thread is the
+        // counter's only writer
+        if (m_progress != nullptr && !(m_selfExit != nullptr && *m_selfExit))
+            m_progress->store(m_progress->load() + 1u);
         if (m_handler)
             m_handler();
     }
@@ -77,6 +95,8 @@ private:
     ThreadExitGuard& operator=(const ThreadExitGuard&) = delete;
 
     dmq::UnicastDelegate<void()> m_handler;
+    std::atomic<uint32_t>* m_progress;
+    const bool* m_selfExit;
     bool m_fired = false;
 };
 

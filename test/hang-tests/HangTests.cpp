@@ -155,6 +155,36 @@ int DrainGateKeepsMoving()
     return PASSED;
 }
 
+// DispatchGate::DrainIdle() with a backlog of blocked posts: each pass drains
+// a message, which lets one post in and out (discarded +1, in-flight -1, the
+// case a sum of the two missed). 30 passes, 3 s: must not fault.
+struct BacklogQueue
+{
+    os::detail::DispatchGate* gate = nullptr;
+    int posts = 0;
+    size_t DrainAndDelete()
+    {
+        if (posts == 0)
+            return 0u;
+        posts--;
+        gate->Leave();      // the post its slot was waiting for finished
+        return 1u;
+    }
+};
+int DrainGateBacklog()
+{
+    static os::detail::DispatchGate gate;
+    static BacklogQueue queue;
+    queue.gate = &gate;
+    gate.Open();
+    for (int i = 0; i < 30; i++)
+        DMQ_ASSERT_TRUE(gate.Enter());
+    queue.posts = 30;
+    gate.Close();
+    (void)gate.DrainIdle(queue, [] { std::this_thread::sleep_for(100ms); }, DMQ_HANG_SITE("GateBacklog"));
+    return PASSED;
+}
+
 // StackWatermark::Finish(): a stack query (ThreadMonitor's) that never returns
 int StackQueryStuck()
 {
@@ -181,6 +211,19 @@ int ReplyScopeStuck()
     std::this_thread::sleep_for(200ms);     // the callback is running
     scope.CancelAll();
     return NO_FAULT;
+}
+
+// The exit handler gets a full limit of its own: a 0.7 s message, then a
+// 0.7 s exit handler, 1.4 s in all with no other progress. Must not fault.
+int ExitHandlerOwnLimit()
+{
+    os::Thread thread("HangExitHandler");
+    thread.SetExitHandler(MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(700ms); })));
+    thread.CreateThread();
+    MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(700ms); }), thread)();
+    std::this_thread::sleep_for(50ms);      // the message is running
+    thread.ExitThread();
+    return PASSED;
 }
 
 // ExitPolicy::DRAIN over slow handlers that keep finishing: longer than the
@@ -212,6 +255,8 @@ const Case s_cases[] = {
     { "ExitSlowHandler",      &ExitSlowHandler,      EXPECTED_FAULT },
     { "DrainKeepsMoving",     &DrainKeepsMoving,     PASSED },
     { "DrainGateKeepsMoving", &DrainGateKeepsMoving, PASSED },
+    { "DrainGateBacklog",     &DrainGateBacklog,     PASSED },
+    { "ExitHandlerOwnLimit",  &ExitHandlerOwnLimit,  PASSED },
 };
 
 // Ends with the limit off too (no case blocks forever): run in hang_tests_off
@@ -232,11 +277,13 @@ int RunCase(const char* name)
 
 int RunChild(const char* self, const char* name)
 {
-    const std::string cmd = std::string("\"\"") + self + "\" " + name + "\"";
 #if defined(_WIN32)
+    // cmd.exe strips the outer quotes: ""<self>" <case>"
+    const std::string cmd = std::string("\"\"") + self + "\" " + name + "\"";
     return std::system(cmd.c_str());
 #else
-    const int status = std::system((std::string("\"") + self + "\" " + name).c_str());
+    const std::string cmd = std::string("\"") + self + "\" " + name;
+    const int status = std::system(cmd.c_str());
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
 }

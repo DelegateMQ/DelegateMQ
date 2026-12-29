@@ -46,16 +46,18 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
 // because this port never terminates a thread before this wait, only an
 // application calling tx_thread_terminate() on it could.
 //
-// Bounded (HangWait::EXIT_REAP, naming the thread): it has left its loop, so
-// only its exit handler and last few lines are left.
-static void WaitUntilFinished(TX_THREAD* thread, const char* name)
+// Bounded (HangWait::EXIT_REAP, naming the thread). It has left its loop, but
+// after a self-exit it may still be in its exit handler, which advanced
+// progress as it started: the handler gets a full limit of its own.
+static void WaitUntilFinished(TX_THREAD* thread, const char* name,
+                              const std::atomic<uint32_t>& progress)
 {
-    dmq::detail::HangDeadline deadline;
+    dmq::detail::HangDeadline deadline(progress.load());
     UINT state = TX_READY;
     while (tx_thread_info_get(thread, nullptr, &state, nullptr, nullptr, nullptr,
                               nullptr, nullptr, nullptr) == TX_SUCCESS
            && state != TX_COMPLETED && state != TX_TERMINATED) {
-        if (deadline.Expired())
+        if (deadline.Expired(progress.load()))
             DMQ_HUNG_WAIT(name, dmq::HangWait::EXIT_REAP);
         tx_thread_sleep(1);
     }
@@ -480,7 +482,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // from Run() on its own, possibly still running its exit handler.
             // Wait until ThreadX marks it finished before terminating/deleting
             // it below
-            WaitUntilFinished(&m_thread, THREAD_NAME.c_str());
+            WaitUntilFinished(&m_thread, THREAD_NAME.c_str(), m_progress);
         } else {
             // Send exit message
             ThreadMsg* msg = new (std::nothrow) ThreadMsg(ThreadMsg::EXIT_THREAD);
@@ -513,7 +515,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // and returns before that core switches away, so the control block
             // and stack would be freed under it. Let it finish first. On a single
             // core it isn't running while this thread is: terminating it is safe.
-            WaitUntilFinished(&m_thread, THREAD_NAME.c_str());
+            WaitUntilFinished(&m_thread, THREAD_NAME.c_str(), m_progress);
 #endif
         }
 
@@ -846,7 +848,9 @@ void ThreadXThread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. Always: deleting
+    // the Thread from its own callback faults on this port, so it is alive.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset

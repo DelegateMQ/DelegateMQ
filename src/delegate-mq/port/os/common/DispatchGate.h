@@ -103,8 +103,11 @@ public:
         // blocked on a full queue finishes now, even when more posts are
         // blocked than the queue has slots
         size_t discarded = queue.DrainAndDelete();
-        // Progress: a post leaving, or a message drained
-        auto progress = [&]() { return static_cast<uint32_t>(discarded) + m_inFlight.load(); };
+        // Progress: a message drained (discarded rises) or a post leaving
+        // (in-flight falls). The difference moves on either; a sum wouldn't
+        // when a drained slot lets a blocked post in and out (+1 and -1).
+        // Unsigned: wraps harmlessly, only a change matters.
+        auto progress = [&]() { return static_cast<uint32_t>(discarded) - m_inFlight.load(); };
         dmq::detail::HangDeadline deadline(progress());
         while (m_inFlight.load() != 0u) {
             if (deadline.Expired(progress()))
