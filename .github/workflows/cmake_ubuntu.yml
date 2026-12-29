@@ -47,7 +47,7 @@ jobs:
         # coverage down. Keep src/delegate-mq, then drop the two serializer
         # headers, as before.
         lcov --extract coverage.info '*/src/delegate-mq/*' --output-file coverage_lib.info --ignore-errors inconsistent
-        lcov --remove coverage_lib.info '*/DmqSerializer.h' '*/msg_serialize.h' --output-file coverage_filtered.info --ignore-errors inconsistent
+        lcov --remove coverage_lib.info '*/DmqSerializer.h' '*/msg_serialize.h' --output-file coverage_filtered.info --ignore-errors inconsistent,unused
 
         # Both totals in the log, and fail if the filter matched nothing (a
         # changed path would otherwise upload an empty report)
