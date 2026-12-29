@@ -204,7 +204,7 @@ auto unhandledConn = dmq::databus::DataBus::SubscribeUnhandled(
 
 ### Status — `NetworkNode` signals
 
-If you use `NetworkNode` (see [Multi-Process Quickstart](../src/delegate-mq/extras/databus/README.md#multi-process-quickstart--networknode) in the module README), it automatically forwards receive-participant errors into `DataBus::SubscribeError` and exposes five additional signals with no `DataBus::SubscribeError` equivalent:
+If you use `NetworkNode` (see [Multi-Process Quickstart](../src/delegate-mq/extras/databus/README.md#multi-process-quickstart--networknode) in the module README), it automatically forwards receive-participant errors into `DataBus::SubscribeError` and exposes six additional signals with no `DataBus::SubscribeError` equivalent:
 
 ```cpp
 auto failConn = g_net.OnDeliveryFailed.Connect(
@@ -226,6 +226,7 @@ auto capConn = g_net.OnPeerCapExceeded.Connect(
 - `OnPeerSendStatus(peerName, remoteId, seqNum, status)` — fires on every per-attempt outcome for a `RELIABLE` message: `SUCCESS` when an ACK arrives, or `TIMEOUT` on each retry attempt before the budget is exhausted. A message can report `TIMEOUT` several times while still being retried before either succeeding or finally firing `OnDeliveryFailed` once. `SUCCESS` fires on every acked message, so most apps only care about the `TIMEOUT` case.
 - `OnPeerCapExceeded(peerName, count)` / `OnPeerPendingExceeded(peerName, remaining)` — backpressure health: too many unacked messages queued for a peer, or the retry monitor falling behind draining expired entries. Not errors by themselves — a widening trend across repeated calls is the signal to watch for, not a single occurrence.
 - `OnDuplicateDropped(remoteId, seqNum, nodeId)` — a frame whose sequence number was already seen from the same sender (node ID) for that remote ID was filtered on receive (normal during retries; a steady stream can indicate a misconfigured duplicate `DMQ_NODE_ID`).
+- `OnPeerStateChanged(peerName, up)` — a peer started or stopped answering heartbeats. Needs `SetHeartbeat(interval, timeout)`; `IsPeerUp(name)` reads the same state on demand.
 
 Routine `ITransport::RECEIVE_NO_DATA` returns during `NetworkNode`'s short-timeout polling are **not** reported as errors — only genuine receive failures (`result < 0`) report `ERR_TRANSPORT_RECEIVE`.
 

@@ -347,11 +347,14 @@ A mask the platform can't honor (a core that doesn't exist, a subset ESP-IDF can
 
 ### Message Queueing
 
-`dmq::Priority::URGENT` messages run ahead of normal ones; each priority stays FIFO (Qt has no priority: one FIFO queue). Every other port uses two queues (urgent and normal), always appends, and drains the urgent queue first:
+`dmq::Priority::URGENT` messages run ahead of normal ones; each priority stays FIFO (Qt has no priority: one FIFO queue). NuttX uses one POSIX message queue, whose `mq_send()` priority does this natively. Every other port uses two queues (urgent and normal), always appends, and drains the urgent queue first:
 
 - stdlib/Win32: two `std::deque`s and one condition variable. Qt: one `std::deque` (no priority) and a queued signal per message to wake the worker.
-- Zephyr: two `k_msgq`s drained with `k_poll` (`ZephyrDelegateQueue.h`).
-- FreeRTOS, ThreadX, CMSIS-RTOS2: two native queues and one counting semaphore (`FreeRTOSDelegateQueue.h`).
+- Zephyr: two `k_msgq`s drained with `k_poll`, and a `k_sem` of free slots (`ZephyrDelegateQueue.h`).
+- FreeRTOS, ThreadX, CMSIS-RTOS2: two native queues, a counting semaphore that wakes the receiver, and a second one that counts the free slots (`FreeRTOSDelegateQueue.h`).
+- NuttX: one `mqd_t`, with the priority passed to `mq_send()` (`NuttXDelegateQueue.h`).
+
+The queue size is the total across both priorities on every port: each lane can hold every message, but the free-slot count keeps the combined depth at the limit.
 
 Don't push high-priority messages to the front of one queue (consecutive ones become LIFO), and don't rely on CMSIS-RTOS2's `msg_prio` (implementations, including Zephyr's, may ignore it).
 

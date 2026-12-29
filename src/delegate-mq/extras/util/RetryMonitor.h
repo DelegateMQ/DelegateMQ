@@ -34,9 +34,14 @@ namespace dmq::util {
 ///    `maxRetries` is exhausted.
 ///
 /// ### Sequence Number Integrity
-/// Retries use the **original** sequence number. This allows the Receiver to perform 
-/// idempotency checks (filtering out duplicate calls if an ACK was lost but the 
+/// Retries use the **original** sequence number. This allows the Receiver to perform
+/// idempotency checks (filtering out duplicate calls if an ACK was lost but the
 /// function was already executed).
+///
+/// @note Only a DataBus Participant (and NetworkNode/LinkNode) filters duplicates.
+/// A RemoteDispatcher/RemoteChannel endpoint, a plain remote delegate or the interop
+/// DLL delivers a retry whose ACK was lost a second time: make those handlers
+/// idempotent, or carry a sequence field in the payload (issue #101).
 ///
 /// ### Reentrancy Note
 /// This class calls `ITransport::Send()`. If the underlying transport (e.g., SerialTransport)

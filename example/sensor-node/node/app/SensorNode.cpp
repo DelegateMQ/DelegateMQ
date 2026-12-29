@@ -19,6 +19,16 @@ namespace {
     constexpr auto NET_PERIOD = std::chrono::milliseconds(10);
     constexpr auto WATCHDOG_TIMEOUT = std::chrono::seconds(2);
     constexpr size_t NET_QUEUE_SIZE = 64;
+    constexpr size_t CONTROL_QUEUE_SIZE = 32;
+    // Start()'s calls to the threads it just created: generous, but not forever
+    constexpr auto START_CALL_TIMEOUT = std::chrono::seconds(10);
+    constexpr uint32_t ERROR_PRINT_LIMIT = 5;    // per kind of network error
+
+    // Count an event; print only the first few of each kind
+    bool CountAndPrint(std::atomic<uint32_t>& counter)
+    {
+        return ++counter <= ERROR_PRINT_LIMIT;
+    }
 
     bool ValidRate(uint32_t hz)
     {
@@ -34,7 +44,8 @@ namespace {
 SensorNode::SensorNode(Platform& platform) :
     m_platform(platform),
     m_sampleThread("SampleThread"),
-    m_controlThread("ControlThread"),
+    // Fed by network commands anyone on the LAN can send: drop when full, don't fault
+    m_controlThread("ControlThread", CONTROL_QUEUE_SIZE, FullPolicy::DROP),
     m_netThread("NetThread", NET_QUEUE_SIZE, FullPolicy::DROP),
     m_touchSink(MakeDelegate(this, &SensorNode::OnTouch, m_controlThread))
 {
@@ -56,22 +67,34 @@ void SensorNode::Start(const NodeConfig& config)
     m_ticksPerWindow = DEFAULT_INTERVAL_MS / TICK_MS;
     m_requestedIntervalMs = DEFAULT_INTERVAL_MS;
 
-    // A slow network must not hold up sampling: count what NetThread drops
+    // A slow network must not hold up sampling, nor a command flood the node:
+    // count what NetThread and ControlThread drop
     m_netThread.SetDroppedHandler(MakeDelegate(this, &SensorNode::OnNetDropped));
+    m_controlThread.SetDroppedHandler(MakeDelegate(this, &SensorNode::OnControlDropped));
 
     // Sampling and control on one core, the network on the other
     m_sampleThread.SetCoreAffinity(config.appCoreMask);
     m_controlThread.SetCoreAffinity(config.appCoreMask);
     m_netThread.SetCoreAffinity(config.netCoreMask);
-    m_sampleThread.CreateThread(WATCHDOG_TIMEOUT);
-    m_controlThread.CreateThread(WATCHDOG_TIMEOUT);
-    m_netThread.CreateThread(WATCHDOG_TIMEOUT);
+    // The node can't run without its threads: stop, but say which first
+    for (dmq::os::Thread* thread : GetThreads()) {
+        if (!thread->CreateThread(WATCHDOG_TIMEOUT)) {
+            printf("SensorNode: can't create %s (out of memory or tasks?)\n", thread->GetThreadName().c_str());
+            DMQ_ASSERT();
+        }
+    }
 
     // How long a DelegateMQ call takes to another core and back, and within one
-    MakeDelegate(this, &SensorNode::MeasureLatencies, m_controlThread, WAIT_INFINITE)();
+    if (!MakeDelegate(this, &SensorNode::MeasureLatencies, m_controlThread, START_CALL_TIMEOUT).AsyncInvoke().has_value()) {
+        printf("SensorNode: ControlThread didn't run the latency measurement\n");
+        DMQ_ASSERT();
+    }
 
     // The network objects are created on, and only used by, NetThread
-    MakeDelegate(this, &SensorNode::NetInit, m_netThread, WAIT_INFINITE)(config.pcAddress);
+    if (!MakeDelegate(this, &SensorNode::NetInit, m_netThread, START_CALL_TIMEOUT).AsyncInvoke(config.pcAddress).has_value()) {
+        printf("SensorNode: NetThread didn't open the network\n");
+        DMQ_ASSERT();
+    }
 
     // PC commands: the DataBus delivers them to ControlThread
     m_setRateConn = DataBus::Subscribe<SetRate>(SensorTopic::SetRate,
@@ -127,11 +150,16 @@ void SensorNode::Stop()
     m_setLedConn.Disconnect();
     m_startConn.Disconnect();
 
-    MakeDelegate(this, &SensorNode::NetShutdown, m_netThread, WAIT_INFINITE)();
-
-    m_sampleThread.ExitThread();
+    // Producers first, each before the threads it posts to: ControlThread
+    // posts to SampleThread (rate, window) and NetThread; SampleThread to
+    // NetThread. What each still has queued runs now, while its targets run.
     m_controlThread.ExitThread();
+    m_sampleThread.ExitThread();
+    // NetThread publishes those, then ends: nothing uses the network after this
     m_netThread.ExitThread();
+
+    // So the network is closed here, on the caller's thread
+    NetShutdown();
 }
 
 NodeCounters SensorNode::GetCounters() const
@@ -142,6 +170,10 @@ NodeCounters SensorNode::GetCounters() const
     c.touchesPublished = m_touchesPublished;
     c.commands = m_commands;
     c.netDropped = m_netDropped;
+    c.controlDropped = m_controlDropped;
+    c.netErrors = m_netErrors;
+    c.deliveryFailed = m_deliveryFailed;
+    c.duplicates = m_duplicates;
     return c;
 }
 
@@ -367,31 +399,58 @@ void SensorNode::NetInit(std::string pcAddress)
     m_transportCmd.SetTransportMonitor(&m_monitor);
     m_transportCmd.SetSendTransport(&m_transportData);
 
+    // Network errors: DelegateMQ reports them through signals. Counted, and the
+    // first few of each kind printed; none stops the node.
+    m_databusErrorConn = DataBus::SubscribeError(MakeDelegate(this, &SensorNode::OnDataBusError));
+    m_capConn = m_monitor.OnCapExceeded.Connect(MakeDelegate(this, &SensorNode::OnMonitorOverflow));
+    m_pendingConn = m_monitor.OnPendingExceeded.Connect(MakeDelegate(this, &SensorNode::OnMonitorOverflow));
+    m_deliveryConn = m_retry->OnDeliveryFailed.Connect(MakeDelegate(this, &SensorNode::OnDeliveryFailed));
+
     m_dataParticipant = std::make_shared<Participant>(*m_reliable);
     m_dataParticipant->AddRemoteTopic(SensorTopic::SignalStats, SensorTopic::SignalStatsId);
     m_dataParticipant->AddRemoteTopic(SensorTopic::Temperature, SensorTopic::TemperatureId);
     m_dataParticipant->AddRemoteTopic(SensorTopic::Touch, SensorTopic::TouchId);
     m_dataParticipant->AddRemoteTopic(SensorTopic::Status, SensorTopic::StatusId);
     DataBus::AddParticipant(m_dataParticipant);
-    DataBus::RegisterSerializer<SignalStats>(SensorTopic::SignalStats, m_statsSerializer);
-    DataBus::RegisterSerializer<Temperature>(SensorTopic::Temperature, m_tempSerializer);
-    DataBus::RegisterSerializer<Touch>(SensorTopic::Touch, m_touchSerializer);
-    DataBus::RegisterSerializer<NodeStatus>(SensorTopic::Status, m_statusSerializer);
+    DataBus::RegisterSerializer<SignalStats>(SensorTopic::SignalStats,
+        std::make_shared<dmq::serialization::Serializer<void(SignalStats)>>());
+    DataBus::RegisterSerializer<Temperature>(SensorTopic::Temperature,
+        std::make_shared<dmq::serialization::Serializer<void(Temperature)>>());
+    DataBus::RegisterSerializer<Touch>(SensorTopic::Touch,
+        std::make_shared<dmq::serialization::Serializer<void(Touch)>>());
+    DataBus::RegisterSerializer<NodeStatus>(SensorTopic::Status,
+        std::make_shared<dmq::serialization::Serializer<void(NodeStatus)>>());
 
     m_cmdParticipant = std::make_shared<Participant>(m_transportCmd);
     // A transport sequence number repeated within the client's retry window
     // is a retransmission; after it, a restarted client reusing the number
     m_cmdParticipant->SetSeqHistoryExpiry(SensorNet::CMD_RETRY_WINDOW);
+    m_duplicateConn = m_cmdParticipant->OnDuplicateDropped.Connect(MakeDelegate(this, &SensorNode::OnDuplicateDropped));
     DataBus::AddIncomingTopic<SetRate>(SensorTopic::SetRate, SensorTopic::SetRateId, *m_cmdParticipant, m_setRateSerializer);
     DataBus::AddIncomingTopic<SetLed>(SensorTopic::SetLed, SensorTopic::SetLedId, *m_cmdParticipant, m_setLedSerializer);
     DataBus::AddIncomingTopic<StartPublishing>(SensorTopic::Start, SensorTopic::StartId, *m_cmdParticipant, m_startSerializer);
     printf("SensorNode: waiting for a PC client (it sends a start every second)\n");
 }
 
+// From Stop(), after NetThread has ended: nothing else uses the network now
 void SensorNode::NetShutdown()
 {
+    if (!m_dataParticipant)
+        return;     // NetInit() never ran
+    // Nothing more goes out, and the closing sockets aren't reported as errors
+    m_dataParticipant->StopSending();
+    m_dataParticipant->SetStopping(true);
+    m_cmdParticipant->SetStopping(true);
+    // The DataBus outlives the node: it must not keep the participant, which
+    // refers to this node's transports
+    DataBus::RemoveParticipant(m_dataParticipant);
     m_transportData.Close();
     m_transportCmd.Close();
+    m_databusErrorConn.Disconnect();
+    m_capConn.Disconnect();
+    m_pendingConn.Disconnect();
+    m_deliveryConn.Disconnect();
+    m_duplicateConn.Disconnect();
 }
 
 void SensorNode::OnNetTick()
@@ -468,9 +527,44 @@ void SensorNode::PublishStatus(const NodeStatus& msg)
 // Any thread
 //----------------------------------------------------------------------------
 
-void SensorNode::OnNetDropped(size_t count)
+// A thread's dropped handler gets the queue depth: each call is one message
+void SensorNode::OnNetDropped(size_t /*queueDepth*/)
 {
-    m_netDropped += static_cast<uint32_t>(count);
+    m_netDropped++;
+}
+
+void SensorNode::OnControlDropped(size_t /*queueDepth*/)
+{
+    m_controlDropped++;
+}
+
+void SensorNode::OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error)
+{
+    if (CountAndPrint(m_netErrors))
+        printf("SensorNode: [error] DataBus, topic %s: error %d\n", topic.c_str(), static_cast<int>(error));
+}
+
+void SensorNode::OnMonitorOverflow(size_t count)
+{
+    if (CountAndPrint(m_netErrors))
+        printf("SensorNode: [error] transport monitor: %u messages awaiting an ACK, over its limit\n",
+               static_cast<unsigned>(count));
+}
+
+// The data isn't retried: a window the PC didn't ACK is lost, the next one
+// replaces it. Expected for a few seconds after the PC client exits.
+void SensorNode::OnDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq)
+{
+    if (CountAndPrint(m_deliveryFailed))
+        printf("SensorNode: [error] remote id %u (transport seq %u): not ACKed by the PC\n",
+               static_cast<unsigned>(id), static_cast<unsigned>(seq));
+}
+
+void SensorNode::OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId)
+{
+    if (CountAndPrint(m_duplicates))
+        printf("SensorNode: command remote id %u (transport seq %u, node %u) repeated: dropped\n",
+               static_cast<unsigned>(id), static_cast<unsigned>(seq), static_cast<unsigned>(nodeId));
 }
 
 } // namespace sensornode
