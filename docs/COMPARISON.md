@@ -447,7 +447,7 @@ A blocking call with a reply is a DataBus `ServiceLink` request (`node.Services(
 | Handler runs on | The eRPC server thread | The thread the handler names |
 | In-process thread dispatch | No | Yes (same API) |
 | Publish/subscribe | No | Yes (DataBus) |
-| Acks, retries, duplicate filtering | No (transport's job) | Yes (`ReliableTransport`, `NetworkNode`, `LinkNode`) |
+| Acks, retries, duplicate filtering | No (transport's job) | Acks and retries: yes (`ReliableTransport`, `NetworkNode`, `LinkNode`). Duplicate filtering: DataBus only (`NetworkNode`, `LinkNode`) |
 | Link up/down supervision | No | Yes (heartbeats, `OnLinkStateChanged`) |
 | License | BSD-3-Clause | MIT |
 

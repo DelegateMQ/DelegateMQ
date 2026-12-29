@@ -20,11 +20,11 @@ Write a function call once, then choose where it runs: on the calling thread, on
 - **Works with coding agents.** Agents write code by the library's rules, and debug by watching the live system.
 - **AI peer-reviewed.** Rule checks on every edit, and two AI agents (e.g. Claude and Gemini) review each other's changes. See [Quality](docs/QUALITY.md).
 
-C++17, unit-tested, MIT license. Delegates and signals can be sync, async, blocking or fire-and-forget; publish/subscribe is the **DataBus**.
+C++17, unit-tested, MIT license. Delegates and signals can be synchronous, asynchronous (fire-and-forget) or blocking; publish/subscribe is the **DataBus**.
 
 ## A Quick Tour
 
-The whole API in one example. A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and called later:
+The whole API in one sketch: it shows each feature's calls, not a complete program (the transport setup, the `Timer::ProcessTimers()` loop and waiting for the worker are left out). The [sample code](example/sample-code/README.md) has complete, runnable versions. A delegate is a type-safe wrapper around any callable (free function, member function or lambda) that can be stored and called later:
 
 ```cpp
 #include "delegate-mq/DelegateMQ.h"
@@ -96,9 +96,9 @@ What DelegateMQ adds over a callback, signal/slot, or messaging library:
 | Advantage | Description |
 | --- | --- |
 | Targeted thread dispatch | Each handler names its thread; the library queues the call, so code always runs in the right thread context. |
-| Safe with object lifetimes | Bound through `std::shared_ptr`, an async call to an object destroyed in the meantime is skipped, never run through a dangling pointer. |
+| Safe with object lifetimes | When the target object is bound through a `std::shared_ptr`, an async call to an object destroyed in the meantime is skipped, never run through a dangling pointer. |
 | Application owns every thread | The core library creates no hidden threads, so scheduling, stacks and watchdogs stay under your control. |
-| Reliable delivery built in | Acknowledgments, retries, duplicate filtering and delivery-failure signals: the hardest parts of a link to get right by hand. See [Hand-Coded Infrastructure](docs/COMPARISON.md#hand-coded-infrastructure). |
+| Reliable delivery built in | Acknowledgments, retries, delivery-failure signals and, in the DataBus, duplicate filtering: the hardest parts of a link to get right by hand. See [Hand-Coded Infrastructure](docs/COMPARISON.md#hand-coded-infrastructure). |
 
 Typical uses:
 
