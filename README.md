@@ -162,13 +162,13 @@ pio run -e esp32dev -t upload -t monitor
 | :--- | :--- | :--- | :--- |
 | CMake | `FetchContent` or `add_subdirectory()`, link `DelegateMQ::DelegateMQ` | CMake variables | [With CMake](docs/BUILD.md#with-cmake) |
 | Keil, IAR, STM32CubeIDE, Makefiles | `src` on the include path, compile `src/DelegateMQ.cpp` | `DelegateMQConfig.h` | [Without CMake](docs/BUILD.md#without-cmake) |
-| PlatformIO | `lib_deps = endurodave/DelegateMQ@^4.0.0`, C++17 | `include/DelegateMQConfig.h` | [PlatformIO](example/platformio/PLATFORMIO.md) |
+| PlatformIO | `lib_deps = endurodave/DelegateMQ@^5.0.0`, C++17 | `include/DelegateMQConfig.h` | [PlatformIO](example/platformio/PLATFORMIO.md) |
 
 ## Coding Agents
 
 - **Writing apps:** one skill, [`SKILL.md`](plugins/delegatemq/skills/delegatemq/SKILL.md), holds the [Application Guide](docs/APP-GUIDE.md) rules. Claude Code: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`. agy: copy the skill folder to `.agents/skills/`. Others (Codex, Cursor, Copilot, ...): point your `AGENTS.md` at it.
 - **Chat:** attach [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (all docs in one file).
-- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client, on PyPI as [`dmq-mcp`](https://pypi.org/project/dmq-mcp/): `claude mcp add delegatemq -- uvx dmq-mcp`.
+- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client. From the clone: `pip install -r tools/mcp/requirements.txt`, then `claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py` (the PyPI package `dmq-mcp` is not published yet).
 - **Changing the library:** [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md) and their skills load automatically in a clone ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
 
 # Overview

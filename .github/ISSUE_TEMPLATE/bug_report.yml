@@ -18,7 +18,7 @@ body:
     id: version
     attributes:
       label: DelegateMQ version or commit
-      placeholder: "4.0.0, or a commit id"
+      placeholder: "5.0.0, or a commit id"
     validations:
       required: true
   - type: dropdown
