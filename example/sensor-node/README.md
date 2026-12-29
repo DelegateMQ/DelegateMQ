@@ -13,7 +13,7 @@ Data flows one way through the threads: `SampleThread` and `ControlThread` produ
 | Thread | Core (ESP32-S3) | Work |
 | :--- | :--- | :--- |
 | `SampleThread` | 1 | Every 10 ms reads a block of the fast signal (like an ADC filling a DMA buffer); at the end of each window (100 ms unless the PC asks otherwise) sends min/max/mean to `NetThread` |
-| `ControlThread` | 1 | Once a second: temperature and node status. Owns the LED, the sample rate and the stats window; applies the PC's commands; receives the touch interrupt's events |
+| `ControlThread` | 1 | Once a second: temperature and node status. Owns the LED, the sample rate and the stats window; applies the PC's commands; receives the touch interrupt's events. `FullPolicy::DROP` (counted): anyone on the LAN can send it commands, and a flood must not stop the node |
 | `NetThread` | 0 | DataBus over UDP: publishes to the PC while it's listening, receives commands. `FullPolicy::DROP`, so a slow network can't hold up the others |
 
 - **Between threads (between cores, on the board):** plain DelegateMQ async calls, e.g. `MakeDelegate(this, &SensorNode::PublishStats, m_netThread)(stats)`. On the ESP32-S3 both cores share memory under one FreeRTOS kernel, so this needs no transport.
@@ -92,7 +92,7 @@ cmake --build build --config Release
 ./build/sensor_pc                    # the PC client: self-test, then the node's data
 ```
 
-Arguments: `sensor_node [seconds] [pc-address] [--tools]` and `sensor_pc [seconds] [node-address] [--tools]`. `seconds` = 0 (the default) runs until Ctrl+C. The addresses default to `127.0.0.1`; on two machines, give each the other's address. `--tools` feeds DelegateMQ's diagnostic tools (below).
+Arguments: `sensor_node [seconds] [pc-address] [--tools]` and `sensor_pc [seconds] [node-address] [--tools]`. For `sensor_node`, `seconds` = 0 (the default) runs until Ctrl+C, and any other value stops it after that many seconds. For `sensor_pc`, the self-test always runs first; then `seconds` = 0 (the default) keeps showing the node's data until Ctrl+C, and any other value exits with the test result. The addresses default to `127.0.0.1`; on two machines, give each the other's address. `--tools` feeds DelegateMQ's diagnostic tools (below).
 
 ### Run Everything, With the Diagnostic Tools
 
@@ -157,7 +157,7 @@ cmake --build build-zephyr
 
 Throughout, the client reports what DelegateMQ's signals say about the real link: ACK timeouts (`TransportMonitor::OnSendStatus`; a retry may still deliver the command, so they're only counted), commands not delivered (`RetryMonitor::OnDeliveryFailed`), DataBus errors (`DataBus::SubscribeError`: serialization, dispatch, ...), a full ACK table (`OnCapExceeded`, `OnPendingExceeded`) and messages its receive thread dropped (`Thread::SetDroppedHandler`). The test fails on any of these except ACK timeouts.
 
-It prints `ALL TESTS PASSED` and returns 0. The node prints `NODE CHECKS PASSED` when it published stats and temperatures and dropped nothing. `build_all.py` builds both and runs them together for 10 seconds over loopback UDP, on Windows and Linux; on Linux it also runs the client against the ThreadX and Zephyr nodes.
+It prints `ALL TESTS PASSED` and returns 0. The node prints `NODE CHECKS PASSED` when it dropped nothing and saw no network errors, and, on a timed run, published stats and temperatures (a node stopped with Ctrl+C may never have had a client). Like the client, the node counts what DelegateMQ's signals report (`DataBus::SubscribeError`, `OnCapExceeded`/`OnPendingExceeded`, `RetryMonitor::OnDeliveryFailed`, `Participant::OnDuplicateDropped`, both threads' dropped handlers), prints the first few of each and shows the counts in its summary. Data the PC didn't ACK is counted but not a failure: it's expected for a few seconds after the client exits. `build_all.py` builds both and runs them together for 10 seconds over loopback UDP, on Windows and Linux; on Linux it also runs the client against the ThreadX and Zephyr nodes.
 
 On a desktop OS the round trips (typically a few µs to a few tens of µs) depend on the scheduler and vary from run to run. On the board, at 160 MHz, they are about 165 µs to the other core and 185 µs within one, against about 23 µs for a raw FreeRTOS queue round trip: ESP-IDF's heap (about 9.5 µs per allocate-and-free) and kernel mutexes (about 6 µs per lock) dominate. See [node/platform/esp32s3](node/platform/esp32s3/README.md#measured-on-the-board).
 

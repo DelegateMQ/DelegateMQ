@@ -79,6 +79,17 @@ def launch(name, exe, args, cwd):
     return subprocess.Popen([exe] + args, cwd=cwd)
 
 
+def kill_leftovers():
+    """Linux: end the programs this script starts (also those a terminal window
+    runs, which terminate() doesn't reach). Exact process names: `pkill -f
+    sensor_node` would match this script's own command line, run_sensor_node.py."""
+    for name in ("sensor_node", "sensor_pc", "dmq-monitor", "dmq-thread", "dmq-spy"):
+        subprocess.run(["pkill", "-x", name], stderr=subprocess.DEVNULL)
+    # The Zephyr node is zephyr.exe, a name other simulators share: only ours
+    # runs with -testargs, which this script's command line never contains
+    subprocess.run(["pkill", "-f", "zephyr.exe -testargs"], stderr=subprocess.DEVNULL)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Start the sensor node, its PC client and DelegateMQ's tools.")
     parser.add_argument("--config", choices=["Debug", "Release"], default="Release",
@@ -101,8 +112,7 @@ def main():
         sys.exit("--board replaces the local node; leave out --threadx/--zephyr")
 
     if not IS_WINDOWS:     # leftovers from an earlier run would hold the ports
-        for pattern in ("sensor_node", "sensor_pc", "zephyr.exe -testargs", "dmq-"):
-            subprocess.run(["pkill", "-f", pattern], stderr=subprocess.DEVNULL)
+        kill_leftovers()
         time.sleep(1)
 
     # The PC client, and the node unless --board
@@ -119,7 +129,7 @@ def main():
         node_args = ["-testargs", "0"]
     elif not opts.board:
         node = newest(candidates([os.path.join(HERE, "build"), os.path.join(OUT, "default")], f"sensor_node{EXE}", opts.config))
-        node_args = ["0", "127.0.0.1", "--tools"]
+        node_args = ["0", "127.0.0.1"] + ([] if opts.no_tools else ["--tools"])
     if not opts.board and not node:
         sys.exit("The node isn't built: see README.md (Build and Run)")
 
@@ -154,7 +164,7 @@ def main():
         procs.append(launch("node", node, node_args, os.path.dirname(node)))
         time.sleep(1.5)
     target = opts.board or "127.0.0.1"
-    procs.append(launch("PC client", pc, ["0", target, "--tools"], os.path.dirname(pc)))
+    procs.append(launch("PC client", pc, ["0", target] + ([] if opts.no_tools else ["--tools"]), os.path.dirname(pc)))
     if opts.board:
         print(f"  The board at {opts.board} must be running the sensor node (node/platform/esp32s3).")
 
@@ -167,8 +177,7 @@ def main():
         for p in procs:
             p.terminate()
         if not IS_WINDOWS:
-            for pattern in ("sensor_node", "sensor_pc", "zephyr.exe -testargs", "dmq-"):
-                subprocess.run(["pkill", "-f", pattern], stderr=subprocess.DEVNULL)
+            kill_leftovers()
 
 
 if __name__ == "__main__":

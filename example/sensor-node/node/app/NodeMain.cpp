@@ -16,10 +16,13 @@ namespace {
 
     void PrintCounters(const char* prefix, const NodeCounters& c)
     {
-        printf("%s%u stats windows, %u temperatures, %u touches published; %u commands; %u dropped by NetThread\n",
+        printf("%s%u stats windows, %u temperatures, %u touches published; %u commands (%u repeats dropped); "
+               "dropped by NetThread %u, by ControlThread %u; network errors %u; not ACKed %u\n",
                prefix, static_cast<unsigned>(c.statsPublished), static_cast<unsigned>(c.temperaturesPublished),
                static_cast<unsigned>(c.touchesPublished), static_cast<unsigned>(c.commands),
-               static_cast<unsigned>(c.netDropped));
+               static_cast<unsigned>(c.duplicates), static_cast<unsigned>(c.netDropped),
+               static_cast<unsigned>(c.controlDropped), static_cast<unsigned>(c.netErrors),
+               static_cast<unsigned>(c.deliveryFailed));
     }
 }
 
@@ -59,10 +62,15 @@ bool RunNode(Platform& platform, const NodeConfig& config, Duration runFor, cons
         config.onStopping(*node);
     node->Stop();
 
-    // The node's own checks; the PC client checks the data and the commands
+    // The node's own checks; the PC client checks the data and the commands.
+    // A timed run (the test scripts) has a PC client, so it must have published;
+    // a node stopped by Ctrl+C may never have had one. Data not ACKed is not a
+    // failure: the PC client stops ACKing before the node stops publishing.
     const NodeCounters c = node->GetCounters();
     PrintCounters("Sensor node stopped: ", c);
-    const bool ok = c.statsPublished > 0 && c.temperaturesPublished > 0 && c.netDropped == 0;
+    const bool published = c.statsPublished > 0 && c.temperaturesPublished > 0;
+    const bool ok = (runFor == Duration::zero() || published)
+        && c.netDropped == 0 && c.controlDropped == 0 && c.netErrors == 0;
     printf("%s\n", ok ? "NODE CHECKS PASSED" : "NODE CHECKS FAILED");
     return ok;
 }

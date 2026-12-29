@@ -111,7 +111,7 @@ bool WaitFor(Receiver& receiver, dmq::os::Thread& thread, const std::function<bo
              std::chrono::milliseconds timeout)
 {
     const auto end = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < end) {
+    while (s_running && std::chrono::steady_clock::now() < end) {     // Ctrl+C ends a wait
         if (pred(MakeDelegate(&receiver, &Receiver::Snapshot, thread, WAIT_INFINITE)()))
             return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -166,9 +166,10 @@ public:
         if (++monitorOverflow <= PRINT_LIMIT)
             printf("  [error] transport monitor: %u messages awaiting an ACK, over its limit\n", static_cast<unsigned>(count));
     }
-    void OnReceiveDropped(size_t count) {
-        receiveDropped += static_cast<uint32_t>(count);
-        printf("  [error] receive thread dropped %u messages\n", static_cast<unsigned>(count));
+    // A thread's dropped handler runs once per dropped message, with the queue depth
+    void OnReceiveDropped(size_t queueDepth) {
+        if (++receiveDropped <= PRINT_LIMIT)
+            printf("  [error] receive thread queue full (%u queued): a message dropped\n", static_cast<unsigned>(queueDepth));
     }
 };
 
@@ -250,8 +251,9 @@ int main(int argc, char* argv[])
     DataBus::AddIncomingTopic<Touch>(SensorTopic::Touch, SensorTopic::TouchId, *dataParticipant, touchSerializer);
     DataBus::AddIncomingTopic<NodeStatus>(SensorTopic::Status, SensorTopic::StatusId, *dataParticipant, statusSerializer);
 
-    // Each topic is delivered to the receive thread, which owns the NodeView
-    dmq::os::Thread receiveThread("PcReceive");
+    // Each topic is delivered to the receive thread, which owns the NodeView. A
+    // full queue drops (counted) rather than faulting the client.
+    dmq::os::Thread receiveThread("PcReceive", 256, dmq::os::FullPolicy::DROP);
     receiveThread.SetDroppedHandler(MakeDelegate(&errors, &ErrorReport::OnReceiveDropped));
     receiveThread.CreateThread();
 
@@ -460,6 +462,13 @@ int main(int argc, char* argv[])
     statusConn.Disconnect();
     pumping = false;
     pump.join();
+    // The pump is gone: nothing publishes or receives now. The DataBus outlives
+    // main()'s locals, so it must not keep the command participant (it refers
+    // to the transports and serializers declared above).
+    cmdParticipant->StopSending();
+    cmdParticipant->SetStopping(true);
+    dataParticipant->SetStopping(true);
+    DataBus::RemoveParticipant(cmdParticipant);
     receiveThread.ExitThread();
     transportData.Close();
     transportCmd.Close();
