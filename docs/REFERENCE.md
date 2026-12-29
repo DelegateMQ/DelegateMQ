@@ -111,7 +111,7 @@ Full selection matrices live in [CHOOSING.md](CHOOSING.md) and implementation de
 
 ## 7. Frequently Tuned `DMQ_*` Config Macros
 
-Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc comment is in [`DelegateMQConfig_Template.h`](../src/delegate-mq/delegate/DelegateMQConfig_Template.h).
+Override via `DelegateMQConfig.h` or `-D` flags. The table is a selection: every macro, with its default and full doc comment, is in [`DelegateMQConfig_Template.h`](../src/delegate-mq/delegate/DelegateMQConfig_Template.h) (watchdogs, remote dispatcher, thread priorities, stop and fault-exit waits, reporters and more).
 
 | Macro | Default | Controls |
 | :--- | :--- | :--- |
@@ -137,4 +137,7 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_TRANSPORT_MONITOR_BATCH_SIZE` | `16` | Expired messages `TransportMonitor::Process()` handles per pass |
 | `DMQ_REPLY_SCOPE_MAX_THREADS` | `8` | Max distinct threads simultaneously active on one `ReplyScope` |
 | `DMQ_HANG_TIMEOUT_MS` | `30000` | How long a library wait that can't give up (`CreateThread()`'s start, `ExitThread()`, a component's `Stop()`) goes without progress before it faults with `THREAD/WAIT_HUNG` (0 = wait forever) |
+| `DMQ_SEQ_HISTORY_MAX_KEYS` | `64` | Senders x remote IDs a participant's duplicate filter remembers; when full the oldest is evicted and `ERR_CAPACITY_EXCEEDED` reported |
+| `DMQ_SERIAL_MAX_PAYLOAD` | `4096` | Max frame payload of the PC `SerialTransport` (both ends must agree) |
+| `DMQ_THREAD_DESKTOP_QUEUE_SIZE` | `1000` | Default queue limit of desktop `Thread` ports: a safety net, not a throughput limit |
 | `DMQ_NODE_ID` | `0` | Node ID (1–255) stamped into `DmqHeader` for multi-node duplicate filtering & `ServiceLink` routing |
