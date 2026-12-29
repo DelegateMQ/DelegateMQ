@@ -478,7 +478,7 @@ dmq_add_mqtt_bridge(my_app)
 | **Expose / Accept** | `Expose<T>(topic, toJson, options)` and `Accept<T>(topic, fromJson)`, before or after bridges start. |
 | **Convert once** | Each message is converted to JSON once, on the JsonTopics thread (`FullPolicy::DROP`, so publishers never block), and handed to every running bridge. |
 | **Hints** | `latched` (state: keep the last value for late joiners) and `reliable` (prefer confirmed delivery). Each bridge maps them to its protocol. |
-| **Inbound** | Bridges hand incoming payloads to `JsonTopics::Inbound()`, which validates them with `fromJson` and publishes valid ones on the DataBus. **Every `Accept()` is a remote control path into the application**: validate everything in the converter. |
+| **Inbound** | Bridges hand incoming payloads to `JsonTopics::Inbound()`, which validates them with `fromJson` and publishes valid ones on the DataBus. **Every `Accept()` is a remote control path into the application**: validate everything in the converter. A payload over `JsonTopics::MAX_COMMAND_BYTES` (16 KB) is rejected before `fromJson` sees it, a converter that throws counts as a rejection, and a command on a topic that isn't accepted is reported. Rejections echo the payload shortened, with control characters escaped. |
 | **Events** | `JsonTopics::OnEvent()` reports events from the layer and every bridge, prefixed by bridge (e.g. `MQTT: connected ...`): connects, disconnects, rejected commands, dropped messages. Without a subscriber they go to stderr. |
 | **JSON numbers** | `BridgeJson.h` writes and parses numbers in the classic "C" locale, so output stays valid JSON even if the application calls `setlocale()` (e.g. a German locale would otherwise produce `1,23`). |
 
@@ -486,10 +486,10 @@ dmq_add_mqtt_bridge(my_app)
 
 | Feature | Details |
 |---------|---------|
-| **Topics** | Exposed topic `t` → MQTT `<prefix>/t`. Accepted topic `t` ← MQTT `<prefix>/t/set` (the usual MQTT command-topic convention, which also avoids echoing an exposed topic back into itself). |
+| **Topics** | Exposed topic `t` → MQTT `<prefix>/t`. Accepted topic `t` ← MQTT `<prefix>/t/set` (the usual MQTT command-topic convention, which also avoids echoing an exposed topic back into itself). A command published with the retain flag is ignored and reported: the broker would deliver it again on every reconnect. |
 | **Hints** | `latched` → retained message, re-published on every (re)connect so a dashboard that connects late sees the current state. `reliable` → QoS 1, otherwise QoS 0. |
 | **Threading** | Sends run on the bridge's own thread (`FullPolicy::DROP`), so a slow broker can't hold up the layer or other bridges; drops are reported at most every 5 s. Inbound commands are handled on Paho's receive thread, so a command is never dropped behind an outbound backlog; give command subscribers a thread of their own. |
-| **Reconnect** | The broker connection is retried in the background (every 2 s by default). An unreachable broker is reported once, not on every retry. Messages published while disconnected are dropped; latched state is re-published on connect. |
+| **Reconnect** | The broker connection is retried in the background (every 2 s by default, at least 1 s), one attempt at a time. An unreachable broker is reported once, not on every retry. Messages published while disconnected are dropped; latched state is re-published on connect. A publish the client refuses (for example, too many QoS 1 messages in flight) is reported, at most every 5 s, and `Stop()` reports drops and failures the rate limit held back. |
 | **Liveness** | `<prefix>/online` is `true` (retained) while connected, and `false` on `Stop()` or, if the application dies, via the broker's Last Will. |
 
 Enable inbound commands only on a broker you trust. The bridge uses plain TCP with no TLS or authentication.

@@ -12,29 +12,43 @@ namespace {
     constexpr size_t DESKTOP_QUEUE_SIZE = 200;
 }
 
-void SpyBridge::Start(const std::string& address, uint16_t port, const std::string& nodeId) {
-    Init(address, port, TransportType::UNICAST, nodeId);
-    std::cout << "[SpyBridge] Starting Unicast bridge to " << address << ":" << port << " (Node: " << nodeId << ")" << std::endl;
+bool SpyBridge::Start(const std::string& address, uint16_t port, const std::string& nodeId) {
+    if (!Init(address, port, TransportType::UNICAST, nodeId))
+        return false;
+    std::cout << "[SpyBridge] Started Unicast bridge to " << address << ":" << port << " (Node: " << nodeId << ")" << std::endl;
+    return true;
 }
 
-void SpyBridge::StartMulticast(const std::string& groupAddr, uint16_t port, const std::string& nodeId, const std::string& localInterface) {
-    Init(groupAddr, port, TransportType::MULTICAST, nodeId, localInterface);
-    std::cout << "[SpyBridge] Starting Multicast bridge to " << groupAddr << ":" << port << " using interface " << localInterface << " (Node: " << nodeId << ")" << std::endl;
+bool SpyBridge::StartMulticast(const std::string& groupAddr, uint16_t port, const std::string& nodeId, const std::string& localInterface) {
+    if (!Init(groupAddr, port, TransportType::MULTICAST, nodeId, localInterface))
+        return false;
+    std::cout << "[SpyBridge] Started Multicast bridge to " << groupAddr << ":" << port << " using interface " << localInterface << " (Node: " << nodeId << ")" << std::endl;
+    return true;
 }
 
-void SpyBridge::Init(const std::string& address, uint16_t port, TransportType type, const std::string& nodeId, const std::string& localInterface) {
+bool SpyBridge::Init(const std::string& address, uint16_t port, TransportType type, const std::string& nodeId, const std::string& localInterface) {
     auto& instance = GetInstance();
-    if (instance.bridge) return;
+    if (instance.bridge) return true;
 
-    if (!instance.transport.Open(address, port, type == TransportType::MULTICAST, localInterface))
+    // Without a socket every message would fail to send: don't start
+    if (!instance.transport.Open(address, port, type == TransportType::MULTICAST, localInterface)) {
         std::cerr << "[SpyBridge] ERROR - could not open UDP to " << address << ":" << port << std::endl;
+        instance.transport.Close();
+        return false;
+    }
 
     // The library bridge: DataBus::Monitor() on its own DROP-policy thread,
     // one framed SpyPacket per message through the socket above
-    instance.bridge = std::make_unique<dmq::databus::SpyReporter>(DESKTOP_QUEUE_SIZE);
-    dmq::util::ThreadMonitor::Register(&instance.bridge->GetThread());
-    if (!instance.bridge->Start(instance.transport, nodeId.c_str()))
+    auto bridge = std::make_unique<dmq::databus::SpyReporter>(DESKTOP_QUEUE_SIZE);
+    if (!bridge->Start(instance.transport, nodeId.c_str())) {
         std::cerr << "[SpyBridge] ERROR - failed to start the bridge thread" << std::endl;
+        bridge->Stop();
+        instance.transport.Close();
+        return false;
+    }
+    dmq::util::ThreadMonitor::Register(&bridge->GetThread());
+    instance.bridge = std::move(bridge);
+    return true;
 }
 
 void SpyBridge::Stop() {

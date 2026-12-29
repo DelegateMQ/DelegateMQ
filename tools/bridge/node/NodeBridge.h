@@ -15,7 +15,9 @@
 // receives a unicast packet.
 //
 // Once started, the reporter sends a NodeInfoPacket heartbeat and a
-// NodeHealthPacket every second (DMQ_NODE_REPORTER_HEARTBEAT_MS), and forwards
+// NodeHealthPacket every second (DMQ_NODE_REPORTER_HEARTBEAT_MS), driven by a
+// dmq::util::Timer: the application must call Timer::ProcessTimers(), or the
+// node never appears in dmq-monitor. It also forwards
 // the ThreadStatsPacket that dmq::util::ThreadMonitor publishes for each
 // registered thread.
 //
@@ -37,6 +39,7 @@
 #include "delegate-mq/extras/databus/NodeReporter.h"
 #include "../../net/UdpSocketTransport.h"
 #include <memory>
+#include <mutex>
 #include <string>
 
 /// @brief Static wrapper around the library's dmq::databus::NodeReporter for
@@ -49,14 +52,17 @@ public:
     /// @param nodeId    User-defined name for this node (e.g. "SensorNode-1").
     /// @param address   IP address of the console.
     /// @param port      UDP port the console listens on (default: 9998).
-    static void Start(const std::string& nodeId, const std::string& address, uint16_t port);
+    /// @return false if the socket or the reporter thread couldn't be created
+    /// (printed to stderr); Start() can then be called again.
+    static bool Start(const std::string& nodeId, const std::string& address, uint16_t port);
 
     /// @brief Start multicast reporting to the consoles.
     /// @param nodeId         User-defined name for this node.
     /// @param groupAddr      Multicast group address (e.g. "239.1.1.1").
     /// @param port           UDP port the consoles listen on (default: 9998).
     /// @param localInterface Local interface IP to send from (default: auto-detect).
-    static void StartMulticast(const std::string& nodeId, const std::string& groupAddr,
+    /// @return false if the socket or the reporter thread couldn't be created.
+    static bool StartMulticast(const std::string& nodeId, const std::string& groupAddr,
                                uint16_t port, const std::string& localInterface = "0.0.0.0");
 
     /// @brief Stop reporting and clean up resources. Also drops all Watch() connections.
@@ -79,16 +85,20 @@ private:
     NodeBridge() = default;
     ~NodeBridge() = default;
 
-    static void Init(const std::string& nodeId, const std::string& address, uint16_t port,
+    static bool Init(const std::string& nodeId, const std::string& address, uint16_t port,
                      bool isMulticast, const std::string& localInterface);
 
-    /// The reporter, created on first use (Watch() may come before Start())
+    /// The reporter, created on first use (Watch() may come before Start(),
+    /// from any thread)
     static dmq::databus::NodeReporter& Reporter();
 
+    // Destroyed in reverse order: the reporter, which sends through the
+    // transport, goes first if the process exits without Stop()
     struct Instance {
-        std::unique_ptr<dmq::databus::NodeReporter> reporter;
+        std::mutex mutex;           ///< Guards creating the reporter
         UdpSocketTransport transport;
         bool started = false;
+        std::unique_ptr<dmq::databus::NodeReporter> reporter;
     };
 
     static Instance& GetInstance() {

@@ -21,19 +21,24 @@ class UdpSocketTransport : public dmq::transport::ITransport {
 public:
     /// Open the socket and aim it at address:port. For a multicast group,
     /// localInterface picks the sending interface ("" or "0.0.0.0": the default).
+    /// @return false if any step fails, including an invalid localInterface
+    /// (which would otherwise send on the default interface without a word).
     bool Open(const std::string& address, uint16_t port, bool multicast, const std::string& localInterface = "") {
         if (!m_socket.Create())
             return false;
         if (multicast) {
             if (!localInterface.empty() && localInterface != "0.0.0.0") {
                 in_addr ifAddr{};
-                inet_pton(AF_INET, localInterface.c_str(), &ifAddr);
-                setsockopt(m_socket.GetSocket(), IPPROTO_IP, IP_MULTICAST_IF, (const char*)&ifAddr, sizeof(ifAddr));
+                if (inet_pton(AF_INET, localInterface.c_str(), &ifAddr) != 1)
+                    return false;
+                if (setsockopt(m_socket.GetSocket(), IPPROTO_IP, IP_MULTICAST_IF, (const char*)&ifAddr, sizeof(ifAddr)) != 0)
+                    return false;
             }
             int loop = 1;   // the consoles may run on this machine
-            setsockopt(m_socket.GetSocket(), IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop));
             int ttl = 3;
-            setsockopt(m_socket.GetSocket(), IPPROTO_IP, IP_MULTICAST_TTL, (const char*)&ttl, sizeof(ttl));
+            if (setsockopt(m_socket.GetSocket(), IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop)) != 0
+                || setsockopt(m_socket.GetSocket(), IPPROTO_IP, IP_MULTICAST_TTL, (const char*)&ttl, sizeof(ttl)) != 0)
+                return false;
         }
         return m_socket.Connect(address, port);
     }

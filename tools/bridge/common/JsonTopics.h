@@ -26,7 +26,10 @@
 // Inbound: Accept<T>() registers a command topic; bridges deliver incoming
 // payloads through Inbound(), which parses them with fromJson and publishes
 // valid ones on the DataBus. Every Accept() is a remote control path into the
-// application: validate everything in fromJson.
+// application: validate everything in fromJson. Inbound() rejects a payload
+// over MAX_COMMAND_BYTES before fromJson sees it, and reports a fromJson that
+// throws as a rejection (it runs on a bridge's receive thread, which may be a
+// C library's callback: an exception must not escape there).
 //
 // Threading: DataBus deliveries are converted on the JsonTopics thread
 // (FullPolicy::DROP, so publishers never block). Inbound() runs on the calling
@@ -39,8 +42,8 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include <atomic>
+#include <condition_variable>
 #include <functional>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -70,25 +73,37 @@ public:
         virtual void OnTopicAccepted(const std::string& /*topic*/) {}
     };
 
-    /// @brief Expose a DataBus topic as JSON to every bridge.
-    /// @param toJson Converts each message to its JSON text.
+    /// Largest inbound command payload Inbound() passes to fromJson.
+    static constexpr size_t MAX_COMMAND_BYTES = 16 * 1024;
+
+    /// @brief Expose a DataBus topic as JSON to every bridge. Exposing a topic
+    /// again replaces its converter and options.
+    /// @param toJson Converts each message to its JSON text. Must not be empty.
     template <typename T>
     static void Expose(const std::string& topic, std::function<std::string(const T&)> toJson, Options options)
     {
+        if (!toJson) {
+            RaiseEvent("Expose(\"" + topic + "\"): empty converter, topic not exposed");
+            return;
+        }
         auto& inst = GetInstance();
-        EnsureThread();
+        dmq::os::Thread* thread = EnsureThread();
         auto conn = dmq::databus::DataBus::Subscribe<T>(topic.c_str(),
             [toJson, topic, options](const T& msg) { Deliver(topic, toJson(msg), options); },
-            inst.thread.get());
+            thread);
         std::vector<ISink*> sinks;
+        dmq::ScopedConnection replaced;
         {
             std::lock_guard<std::mutex> lock(inst.mutex);
-            inst.connections.push_back(std::move(conn));
+            // One subscription per topic: a second Expose() would deliver twice
+            replaced = std::move(inst.connections[topic]);
+            inst.connections[topic] = std::move(conn);
             inst.exposed[topic] = options;
             sinks = inst.sinks;
+            inst.inFlight++;
         }
-        for (auto* sink : sinks)
-            sink->OnTopicExposed(topic, options);
+        replaced.Disconnect();
+        CallSinks(sinks, [&](ISink* sink) { sink->OnTopicExposed(topic, options); });
     }
 
     /// @brief Expose with default Options. An overload rather than a default
@@ -118,14 +133,20 @@ public:
             std::lock_guard<std::mutex> lock(inst.mutex);
             inst.accepted[topic] = std::move(handler);
             sinks = inst.sinks;
+            inst.inFlight++;
         }
-        for (auto* sink : sinks)
-            sink->OnTopicAccepted(topic);
+        CallSinks(sinks, [&](ISink* sink) { sink->OnTopicAccepted(topic); });
     }
 
     // ---- For bridges -------------------------------------------------------
 
     static void AddSink(ISink* sink);
+    /// @brief Remove a sink and wait until no callback to it is still running
+    /// on another thread, so the sink can be destroyed when this returns.
+    /// Callable from inside one of the sink's own callbacks (that call isn't
+    /// waited for). Waits for callbacks to every sink, not only this one. Two
+    /// threads that each call it from inside a callback wait for each other:
+    /// stop bridges from outside their callbacks.
     static void RemoveSink(ISink* sink);
 
     /// Exposed topics and their options, for a bridge that starts after them.
@@ -137,8 +158,9 @@ public:
 
     /// @brief Deliver an incoming command payload for an accepted topic.
     /// @param source Bridge name for the rejection report, e.g. "MQTT".
-    /// @return false if the topic isn't accepted or fromJson rejected the payload
-    /// (reported via OnEvent()).
+    /// @return false if the topic isn't accepted, the payload is over
+    /// MAX_COMMAND_BYTES, or fromJson rejected it or threw (each reported via
+    /// OnEvent(), with the payload shortened and control characters escaped).
     static bool Inbound(const std::string& topic, const std::string& payload, const char* source);
 
     // ---- For applications and bridges --------------------------------------
@@ -149,8 +171,12 @@ public:
     static void RaiseEvent(const std::string& text);
 
     /// @brief Unsubscribe from the DataBus, stop the thread, clear all
-    /// registrations. Stop every bridge first.
+    /// registrations. Stop every bridge first. Reports drops not yet reported.
     static void Shutdown();
+
+    /// @brief For a bridge's rate-limited drop reports: the text to put in an
+    /// event, shortened and with control characters escaped.
+    static std::string Printable(const std::string& text, size_t maxChars = 120);
 
 private:
     JsonTopics() = default;
@@ -158,9 +184,10 @@ private:
     using InboundHandler = std::function<bool(const std::string& payload)>;
 
     struct Instance {
-        std::unique_ptr<dmq::os::Thread> thread;
         std::mutex mutex;                                   ///< Guards everything below
-        std::list<dmq::ScopedConnection> connections;
+        std::condition_variable idle;                       ///< inFlight dropped
+        int inFlight = 0;                                   ///< Sink callbacks running (all threads)
+        std::map<std::string, dmq::ScopedConnection> connections;   ///< One per exposed topic
         std::map<std::string, Options> exposed;
         std::map<std::string, InboundHandler> accepted;
         std::map<std::string, std::string> latched;         ///< Last JSON per latched topic
@@ -168,6 +195,9 @@ private:
         dmq::Signal<void(const std::string&)> onEvent;
         std::atomic<uint32_t> queueDrops{0};                ///< Dropped deliveries, not yet reported
         std::atomic<int64_t> lastDropReportMs{0};
+        /// Last, so destroyed first if the process exits without Shutdown():
+        /// its queued deliveries still find the state above
+        std::unique_ptr<dmq::os::Thread> thread;
     };
 
     static Instance& GetInstance() {
@@ -175,9 +205,36 @@ private:
         return instance;
     }
 
-    static void EnsureThread();
+    static dmq::os::Thread* EnsureThread();
     static void Deliver(const std::string& topic, const std::string& json, const Options& options);
     static void OnQueueFull(size_t depth);
+    static void ReportDrops(size_t depth);
+
+    /// Sink callbacks this thread is running (RemoveSink() from inside one)
+    static int& CallDepth() {
+        thread_local int depth = 0;
+        return depth;
+    }
+
+    /// Run f on each sink; the caller already counted this call in inFlight.
+    template <typename F>
+    static void CallSinks(const std::vector<ISink*>& sinks, F&& f) {
+        // Undone on every exit, a throwing sink included: a count left high
+        // would make every later RemoveSink() wait forever
+        struct Done {
+            ~Done() {
+                auto& inst = GetInstance();
+                CallDepth()--;
+                std::lock_guard<std::mutex> lock(inst.mutex);
+                --inst.inFlight;
+                inst.idle.notify_all();     // RemoveSink() waits for a count, not always 0
+            }
+        };
+        CallDepth()++;
+        Done done;
+        for (auto* sink : sinks)
+            f(sink);
+    }
 };
 
 #endif // JSON_TOPICS_H
