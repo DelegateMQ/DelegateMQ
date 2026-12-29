@@ -263,7 +263,10 @@ void TestTask(void*)
 // heartbeat says how the test task is waiting; if the heartbeat stops too,
 // the console capture (or the whole board) stopped. run.py tells them apart.
 // Each line starts with a newline, so it never joins a test's line, and
-// run.py removes heartbeat lines before checking the output.
+// run.py removes heartbeat lines before checking the output. "[HB] done"
+// marks the end: a stop after it is in the demo, which has no heartbeat.
+// Limit: the heartbeat prints through stdout like the tests, so a test hung
+// while holding the stdout lock stops it too and looks like a silent console.
 constexpr uint32_t HEARTBEAT_MS = 5000;
 SemaphoreHandle_t s_heartbeatStop = nullptr;    // given to stop it
 SemaphoreHandle_t s_heartbeatDone = nullptr;    // given when it has stopped
@@ -290,6 +293,7 @@ void HeartbeatTask(void*)
                static_cast<unsigned>(uxTaskPriorityGet(s_testTask)),
                static_cast<unsigned>(uxTaskGetStackHighWaterMark(s_testTask)));
     }
+    printf("\n[HB] done\n");
     xSemaphoreGive(s_heartbeatDone);
     vTaskDelete(nullptr);
 }

@@ -27,7 +27,10 @@ While the tests run, the firmware prints a heartbeat line ("[HB] ...") every
 5 s from its highest-priority task. They're left out of the checks. If the
 output stops, the heartbeat tells why: heartbeats after the tests' last line
 mean the board hung (the last one gives the test task's state); no heartbeat
-either means the console capture, or the whole board, stopped.
+either means the console capture, or the whole board, stopped. The heartbeat
+ends with the suite ("[HB] done"), so a stop in the demo is reported as such.
+A test hung while holding the stdout lock also stops the heartbeat, and then
+looks like a stopped console.
 
 Exit status: 0 pass, 1 fail (--check: 0 connected, 2 not).
 Needs PlatformIO (pio) and pyserial.
@@ -64,13 +67,18 @@ UNORDERED = {"(async subscriber): 1 blue"}    # runs on LogThread, concurrently
 FAILURES = ["Guru Meditation", "abort() was called", "Backtrace:", "assert failed"]
 # A heartbeat line starts with its own newline (main/main.cpp), so removing
 # the whole match rejoins a test line it interrupted
-HEARTBEAT = re.compile(r"\n\[HB\][^\n]*\n")
+HEARTBEAT = re.compile(r"\r?\n\[HB\][^\n]*\n")
 
 
 def diagnose_stop(text, silent_for):
     """Why the output stopped before the expected lines: from the heartbeats
     after the last test line."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if "[HB] done" in lines:
+        after = lines[lines.index("[HB] done") + 1:]
+        last = after[-1] if after else "[HB] done"
+        return (f"Stopped after the test suite, in the demo (no heartbeat there), "
+                f"after {last!r}")
     trailing = []
     while lines and lines[-1].startswith("[HB]"):
         trailing.append(lines.pop())
