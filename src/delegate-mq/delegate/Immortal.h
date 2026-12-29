@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <new>
 #include <type_traits>
 
@@ -133,6 +134,10 @@ private:
         // The calling thread: 0 where the port can't tell (in an ISR, or before
         // an RTOS scheduler runs), and then re-entry isn't detected
         const uintptr_t self = dmq::ThisThread::CurrentKey();
+        // Bounded wait for another thread's construction (dmq::HANG_TIMEOUT):
+        // started on the first pass that finds it in progress
+        bool waiting = false;
+        dmq::TimePoint waitStart{};
 #endif
         for (;;)
         {
@@ -191,6 +196,26 @@ private:
             }
 
 #if defined(DMQ_HAS_THREADING)
+            // Another thread is constructing T. Bounded: a constructor that
+            // never returns faults (HangWait::INIT). Included before Error.h
+            // and Log.h, so no report through them: a last line, then the fault.
+            if (dmq::HANG_TIMEOUT.count() != 0)
+            {
+                const dmq::TimePoint now = dmq::Clock::now();
+                if (!waiting)
+                {
+                    waiting = true;
+                    waitStart = now;
+                }
+                else if (now - waitStart >= dmq::HANG_TIMEOUT)
+                {
+                    printf("DelegateMQ: INIT wait hung: a library singleton's construction on another thread "
+                           "made no progress for %u ms (DMQ_HANG_TIMEOUT_MS)\n",
+                           static_cast<unsigned>(dmq::HANG_TIMEOUT.count()));
+                    fflush(stdout);
+                    DMQ_ASSERT_TRUE(false);
+                }
+            }
             // Sleep 1 ms (at least 1 tick) so a higher-priority waiter yields
             // the CPU to a lower-priority initializer.
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));

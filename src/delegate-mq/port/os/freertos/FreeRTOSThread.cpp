@@ -9,6 +9,7 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -29,14 +30,25 @@ using namespace dmq::util;
 #error "DelegateMQ FreeRTOS port: set INCLUDE_vTaskDelete to 1 in FreeRTOSConfig.h (a Thread's task is deleted when it exits)"
 #endif
 
-// Takes a semaphore with no timeout (FreeRTOSWaitForever(): portMAX_DELAY is
-// finite without INCLUDE_vTaskSuspend). A failure is misuse (an ISR, a bad
-// handle) and faults.
-static void TakeForever(SemaphoreHandle_t sem)
+// One step of a bounded wait (HangGuard.h), in ticks: at most HANG_WAIT_STEP,
+// below portMAX_DELAY, so a 16-bit tick holds it
+static TickType_t HangStepTicks()
 {
-    const BaseType_t taken = FreeRTOSWaitForever([sem](TickType_t t) { return xSemaphoreTake(sem, t); });
-    DMQ_ASSERT_TRUE(taken == pdTRUE);
-    (void)taken;
+    return FreeRTOSToTicks(dmq::detail::HangStep());
+}
+
+// Takes a semaphore, bounded: faults (what, naming the thread) after
+// dmq::HANG_TIMEOUT without the semaphore or, with progress, without the
+// thread finishing a message
+static void TakeBounded(SemaphoreHandle_t sem, const char* name, dmq::HangWait what,
+                        const std::atomic<uint32_t>* progress)
+{
+    auto now = [progress]() { return progress ? progress->load() : 0u; };
+    dmq::detail::HangDeadline deadline(now());
+    while (xSemaphoreTake(sem, HangStepTicks()) != pdTRUE) {
+        if (deadline.Expired(now()))
+            DMQ_HUNG_WAIT(name, what);
+    }
 }
 
 //----------------------------------------------------------------------------
@@ -173,14 +185,24 @@ void FreeRTOSThread::ReapStaticTask(TaskHandle_t task)
     // Process() sets m_taskParked as the task's last access to this object,
     // then blocks for good. Not deleted before: the task may still be running
     // its exit handler, or on its way out of Run().
-    while (!m_taskParked.load())
+    // Bounded (HangWait::EXIT_REAP). After a self-exit the task may still be
+    // in its exit handler, which advanced m_progress as it started: the handler
+    // gets a full limit of its own, the rest of the task's exit is short.
+    dmq::detail::HangDeadline deadline(m_progress.load());
+    while (!m_taskParked.load()) {
+        if (deadline.Expired(m_progress.load()))
+            DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
         vTaskDelay(1);
+    }
 #if (defined(ESP_PLATFORM) || (defined(configNUMBER_OF_CORES) && (configNUMBER_OF_CORES > 1))) && (INCLUDE_eTaskGetState == 1)
     // Another core may still be running it between the flag and its block.
     // vTaskDelete() of a task running on another core would leave its control
     // block (m_tcb) on the kernel's termination list until the idle task runs.
-    while (eTaskGetState(task) != eBlocked && eTaskGetState(task) != eSuspended)
+    while (eTaskGetState(task) != eBlocked && eTaskGetState(task) != eSuspended) {
+        if (deadline.Expired(m_progress.load()))
+            DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
         vTaskDelay(1);
+    }
 #endif
     // Not running: deleted at once. A static task's control block and stack
     // are the application's, so the kernel frees nothing.
@@ -419,7 +441,8 @@ bool FreeRTOSThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // m_thread is now stored: let Run() proceed to the start handler (see Run()),
         // then wait for it to complete.
         xTaskNotifyGive(m_thread);
-        TakeForever(m_startSem);
+        // Bounded: a start handler that never returns faults, naming the thread
+        TakeBounded(m_startSem, THREAD_NAME.c_str(), dmq::HangWait::START, nullptr);
     }
     return true;
 }
@@ -451,7 +474,7 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // No more priority changes to the task, and none still in progress
         // once the task can end (SetThreadPriority() never blocks, so this is short)
         m_priorityGate.Close();
-        m_priorityGate.WaitIdle([] { vTaskDelay(1); });
+        m_priorityGate.WaitIdle([] { vTaskDelay(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -484,19 +507,24 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
                 BAD_ALLOC();   // never skip the exit message: ExitThread() would wait forever
 
             if (msg) {
-                // Block until message is sent. This ensures the thread WILL receive it.
-                // If the thread is deadlocked, we hang here, which is better than
-                // hanging at the semaphore after dropping the message. Repeated:
-                // portMAX_DELAY is finite without INCLUDE_vTaskSuspend.
-                const BaseType_t sent = FreeRTOSWaitForever([this, msg](TickType_t t) {
-                    return m_queue.Send(msg, /*highPriority=*/false, t) ? pdTRUE : pdFALSE; });
-                DMQ_ASSERT_TRUE(sent == pdTRUE);   // only on misuse: the exit wait below would hang
-                (void)sent;
+                // Wait until the message is sent, so the thread WILL receive it:
+                // never dropped. Bounded: a full queue that the thread stops
+                // draining (a handler that never returns, or one deadlocked with
+                // this caller) faults naming the thread (HangWait::EXIT_SEND),
+                // rather than waiting again at the semaphore below. A finished
+                // message restarts the limit.
+                dmq::detail::HangDeadline deadline(m_progress.load());
+                while (!m_queue.Send(msg, /*highPriority=*/false, HangStepTicks())) {
+                    if (deadline.Expired(m_progress.load()))
+                        DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SEND);
+                }
             }
 
             if (m_exitSem) {
-                // Returning early would delete a task still running
-                TakeForever(m_exitSem);
+                // Returning early would delete a task still running. Bounded: a
+                // handler that never returns faults naming the thread; a
+                // finished message (ExitPolicy::DRAIN) restarts the limit.
+                TakeBounded(m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL, &m_progress);
             }
 
             // A static task doesn't delete itself (it runs on m_tcb): delete
@@ -513,7 +541,7 @@ void FreeRTOSThread::ExitThread(ExitPolicy policy)
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the queue once it's deleted
         // (see DispatchGate::DrainIdle())
-        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { vTaskDelay(1); }),
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { vTaskDelay(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
             THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
@@ -718,14 +746,24 @@ void FreeRTOSThread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. On a self-exit with
+    // a heap stack the Thread may already be freed: no progress then (nothing
+    // waits for that task). A static task parks and is reaped, so it may.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, m_staticTask ? nullptr : &selfExit);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // xTaskCreateStatic() stores m_thread only after this task may already be
     // running; wait for CreateThread() so the start handler can use it.
     const bool startSync = m_startSync;
-    if (startSync)
-        (void)FreeRTOSWaitForever([](TickType_t t) { return ulTaskNotifyTake(pdTRUE, t) != 0 ? pdTRUE : pdFALSE; });
+    // Bounded (HangWait::START_HANDSHAKE): CreateThread() notifies right after
+    // storing m_thread
+    if (startSync) {
+        dmq::detail::HangDeadline deadline;
+        while (ulTaskNotifyTake(pdTRUE, HangStepTicks()) == 0) {
+            if (deadline.Expired())
+                DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::START_HANDSHAKE);
+        }
+    }
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
     // before the exit handler runs (and destroyed before exitGuard on a
@@ -864,6 +902,8 @@ void FreeRTOSThread::Run()
                     delete msg;
                     return;
                 }
+                // Progress for ExitThread()'s bounded waits (single writer)
+                m_progress.store(m_progress.load() + 1u);
 
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
@@ -931,7 +971,7 @@ uint32_t FreeRTOSThread::MeasureStackFree(TaskHandle_t task)
 void FreeRTOSThread::FinishStackWatermark()
 {
     if (m_stackWatermark.IsLive())
-        m_stackWatermark.Finish(MeasureStackFree(nullptr), [] { vTaskDelay(1); });
+        m_stackWatermark.Finish(MeasureStackFree(nullptr), [] { vTaskDelay(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 }
 
 uint32_t FreeRTOSThread::GetStackFreeMin()

@@ -56,6 +56,7 @@
 #include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include <pthread.h>
 #include <deque>
+#include <future>
 #include <atomic>
 #include <optional>
 #include <string>
@@ -296,6 +297,17 @@ private:
     // CreateThread() writes m_thread itself (pthread_create()) (#61)
     std::atomic<pthread_t> m_currentId{};
     std::atomic<bool> m_hasCurrentId{false};
+
+    // Set when Process() returns, on every path (self-exits included): the
+    // joining ExitThread() waits on it, bounded (HangGuard.h), before
+    // pthread_join(). Process() moves the promise to a local, so setting it
+    // never touches 'this'.
+    std::optional<std::promise<void>> m_loopDonePromise;
+    std::optional<std::future<void>> m_loopDoneFuture;
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself.
+    std::atomic<uint32_t> m_progress{ 0 };
     // Atomic: DispatchDelegate() reads it on other threads, without m_mutex
     std::atomic<bool> m_threadCreated{false};
 

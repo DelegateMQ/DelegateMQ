@@ -141,11 +141,58 @@ enum class ThreadError : int
     WOULD_DEADLOCK = 6,     ///< A blocking async-wait delegate called on its own target thread:
                             ///< the call isn't made (it would wait for itself until the timeout),
                             ///< and the delegate reports failure. aux 0
-    PRIORITY_REFUSED = 7    ///< Desktop ports: the OS refused the priority band set before
+    PRIORITY_REFUSED = 7,   ///< Desktop ports: the OS refused the priority band set before
                             ///< CreateThread() as the thread started (Linux: raising it needs
                             ///< CAP_SYS_NICE). The thread runs at its default priority.
                             ///< aux = the band (dmq::os::ThreadPriority)
+    WAIT_HUNG = 8           ///< A wait the library can't abandon went DMQ_HANG_TIMEOUT_MS
+                            ///< without progress. Reported, logged, then FaultHandler():
+                            ///< never returns. aux = which wait (dmq::HangWait), name = the
+                            ///< thread or component
 };
+
+/// @brief The wait that hung, in a `ThreadError::WAIT_HUNG` report's `aux`.
+enum class HangWait : int
+{
+    START           = 1,    ///< CreateThread(): the new thread never signalled it started
+    START_HANDSHAKE = 2,    ///< The new thread: CreateThread() never released it
+    EXIT_SEND       = 3,    ///< ExitThread(): the exit message couldn't be queued
+    EXIT_SIGNAL     = 4,    ///< ExitThread(): the thread never left its loop (a handler
+                            ///< blocked, or a deadlock with the caller)
+    EXIT_JOIN       = 5,    ///< ExitThread(): the OS thread never finished after its loop
+    EXIT_REAP       = 6,    ///< ExitThread(): the OS never parked or reaped the task
+    EXIT_OTHER      = 7,    ///< ExitThread(): another thread's ExitThread() never finished
+    PRIORITY_GATE   = 8,    ///< A SetThreadPriority() in progress never finished
+    DRAIN           = 9,    ///< ExitThread(): posts in progress to the queue never finished
+    STACK_QUERY     = 10,   ///< ExitThread(): a stack-watermark query never finished
+    START_GATE_IDLE = 11,   ///< ~StartGate(): released threads never left the gate
+    IDLE_WAIT       = 12,   ///< A component's Stop()/Detach() waiting for calls in progress
+                            ///< on other threads (name = the component)
+    INIT            = 13    ///< Another thread's one-time initialization never finished.
+                            ///< Printed and faulted only, never reported: Immortal.h
+                            ///< is set up before the error and log handlers
+};
+
+/// @brief The name of a HangWait, for logs.
+inline const char* HangWaitName(HangWait wait)
+{
+    switch (wait) {
+    case HangWait::START:           return "START";
+    case HangWait::START_HANDSHAKE: return "START_HANDSHAKE";
+    case HangWait::EXIT_SEND:       return "EXIT_SEND";
+    case HangWait::EXIT_SIGNAL:     return "EXIT_SIGNAL";
+    case HangWait::EXIT_JOIN:       return "EXIT_JOIN";
+    case HangWait::EXIT_REAP:       return "EXIT_REAP";
+    case HangWait::EXIT_OTHER:      return "EXIT_OTHER";
+    case HangWait::PRIORITY_GATE:   return "PRIORITY_GATE";
+    case HangWait::DRAIN:           return "DRAIN";
+    case HangWait::STACK_QUERY:     return "STACK_QUERY";
+    case HangWait::START_GATE_IDLE: return "START_GATE_IDLE";
+    case HangWait::IDLE_WAIT:       return "IDLE_WAIT";
+    case HangWait::INIT:            return "INIT";
+    }
+    return "?";
+}
 
 /// @brief Error codes for `ErrorSource::TIMER`.
 enum class TimerError : int

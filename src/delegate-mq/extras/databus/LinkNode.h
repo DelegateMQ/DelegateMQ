@@ -84,6 +84,7 @@
 ///                    Defaults to `dmq::NETWORK_NODE_MAX_TOPICS`.
 
 #include "NetworkNode.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -591,12 +592,20 @@ public:
         // Receive()) finishes before this returns: it uses this node and its
         // transport, and the application may destroy them next. Not when
         // Stop() runs inside that Poll() (a handler on the polling task).
+        // Bounded: faults after dmq::HANG_TIMEOUT with no Poll() leaving
+        // (HangWait::IDLE_WAIT, see HangGuard.h)
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                 if (m_pollsInFlight == 0 || (m_pollsInFlight == 1 && m_pollOwner == self))
                     break;
+                progress = static_cast<uint32_t>(m_pollsInFlight);
             }
+            // Outside m_mutex: the error and log handlers may publish
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("LinkNode", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
 

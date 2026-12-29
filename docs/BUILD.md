@@ -231,6 +231,9 @@ For fine-tuning numeric constants without editing library files (and, without CM
 1. Copy `src/delegate-mq/delegate/DelegateMQConfig_Template.h` to your project and rename it `DelegateMQConfig.h`.
 2. Put its directory on the include path and it's used automatically. With the `DelegateMQ::DelegateMQ` target, `DMQ_USER_CONFIG_DIR` adds that directory for you. To name the file explicitly instead, set the CMake variable `DMQ_USER_CONFIG` (`-DDMQ_USER_CONFIG="DelegateMQConfig.h"`).
 3. Modify the constants as needed (e.g., `DMQ_MAX_TIMER_EXPIRED`, `DMQ_DEFAULT_QUEUE_SIZE`).
+   `DMQ_HANG_TIMEOUT_MS` (30000) bounds the waits the library can't give up on, such as
+   `ExitThread()` waiting for its thread: after that long without progress they fault with
+   `THREAD/WAIT_HUNG` instead of hanging. `0` waits forever.
    Switches go there too: `DMQ_CRC16_NO_TABLE` computes the framed-stream CRC-16 with a loop
    instead of a 512-byte table, for a small flash budget.
 

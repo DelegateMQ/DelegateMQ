@@ -51,6 +51,7 @@
 #include "delegate-mq/port/os/OsThread.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 
 #include <atomic>
 #include <cstdint>
@@ -142,12 +143,20 @@ public:
         }
         // A Report() past its check dispatches with m_mutex released: let it
         // finish before the thread exits
+        // Bounded: faults after dmq::HANG_TIMEOUT with no Report() leaving
+        // (HangWait::IDLE_WAIT, see HangGuard.h)
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                 if (m_reportsInFlight == 0)
                     break;
+                progress = static_cast<uint32_t>(m_reportsInFlight);
             }
+            // Outside m_mutex: the error and log handlers may report here
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("SpyReporter", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
         // Outside m_mutex: the thread may be in a drop's error handler
@@ -213,6 +222,10 @@ private:
     // Another thread's Stop() is waiting for the thread to exit: return once
     // it has, so the caller (a destructor) may free what the thread uses. Not
     // on the reporter's own thread, which that Stop() is waiting for.
+    // Not bounded here: that Stop()'s ExitThread() is (DMQ_HANG_TIMEOUT_MS,
+    // restarting while the thread finishes messages), so this ends once that
+    // does. A second limit, with no view of the thread's progress, could fault
+    // during an ExitPolicy::DRAIN that is still moving.
     void WaitForOtherStop()
     {
         if (OnOwnThread())

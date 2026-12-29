@@ -48,6 +48,16 @@
 /// delivery failure.
 #define DMQ_STOP_FLUSH_TIMEOUT          2000
 
+/// How long (milliseconds) a wait the library can't safely abandon may go
+/// without progress before it faults: a thread's start and exit, a drain of
+/// its queue, a Stop() waiting for calls in progress on other threads. Past
+/// it, the wait reports ThreadError::WAIT_HUNG (aux = dmq::HangWait, name =
+/// the thread or component), logs, then calls FaultHandler(), instead of
+/// hanging silently. Progress (the other thread finishing a message) restarts
+/// it, so a long drain that keeps moving never faults. 0 waits forever, for
+/// example while stepping through a shutdown in a debugger.
+#define DMQ_HANG_TIMEOUT_MS             30000
+
 /// RemoteDispatcher's network thread message queue capacity. A full queue
 /// faults (FullPolicy::FAULT): size it for the calls the application marshals
 /// to GetThread() at once, plus one per thread blocked in RemoteInvokeWait().

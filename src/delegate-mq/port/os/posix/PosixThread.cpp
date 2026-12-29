@@ -11,6 +11,7 @@
 #include "delegate-mq/port/os/common/CoreAffinity.h"
 #include "delegate-mq/port/os/common/DesktopPriority.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <new>
 #include <cerrno>
 
@@ -19,6 +20,11 @@
 // when the thread destroys its own owning object so Process() can exit without
 // touching freed members.
 static thread_local bool* t_self_exit = nullptr;
+// Set with it only when the thread detached from its owner (which may then be
+// freed at once), not when another ExitThread() still owns and waits for it
+// (a handler run by an ExitPolicy::DRAIN exit): ThreadExitGuard then still
+// advances m_progress, giving the exit handler a full hang limit of its own.
+static thread_local bool* t_detached = nullptr;
 
 namespace dmq::os {
 
@@ -91,10 +97,9 @@ PosixThread::PosixThread(const char* threadName, size_t maxQueueSize, FullPolicy
     , m_exit(false)
 {
     DMQ_ASSERT_TRUE(pthread_mutex_init(&m_startMutex, nullptr) == 0);
-    DMQ_ASSERT_TRUE(pthread_cond_init(&m_startCv, nullptr) == 0);
     DMQ_ASSERT_TRUE(pthread_mutex_init(&m_mutex, nullptr) == 0);
 
-    // Both condition variables use CLOCK_MONOTONIC (not the default CLOCK_REALTIME)
+    // Every condition variable uses CLOCK_MONOTONIC (not the default CLOCK_REALTIME)
     // so pthread_cond_timedwait() deadlines are immune to wall-clock jumps (NTP
     // steps, manual clock changes) -- consistent with dmq::Clock (std::chrono::
     // steady_clock) being what dmq::Duration/dmq::TimePoint are measured against.
@@ -104,6 +109,9 @@ PosixThread::PosixThread(const char* threadName, size_t maxQueueSize, FullPolicy
     DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvNotEmpty, &attr) == 0);
     DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvNotFull, &attr) == 0);
     DMQ_ASSERT_TRUE(pthread_cond_init(&m_cvExitDone, &attr) == 0);
+    // The start wait is timed too (HangGuard.h): a CLOCK_REALTIME condition
+    // with MakeAbsTimeout()'s monotonic deadline would time out at once
+    DMQ_ASSERT_TRUE(pthread_cond_init(&m_startCv, &attr) == 0);
     pthread_condattr_destroy(&attr);
 }
 
@@ -160,6 +168,8 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             m_watchdog.Arm(watchdogMs);
         }
         m_started = false;
+        m_loopDonePromise.emplace();
+        m_loopDoneFuture.emplace(m_loopDonePromise->get_future());
 
 #if defined(__linux__)
         // Built before the lock: copying a string may throw
@@ -190,10 +200,22 @@ bool PosixThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 #endif
         pthread_mutex_unlock(&m_mutex);
 
-        // Wait for the thread to enter the Process method
+        // Wait for the thread to enter the Process method, bounded: a start
+        // handler that never returns faults, naming the thread
         LockMutex(&m_startMutex);
-        while (!m_started)
-            WaitCond(&m_startCv, &m_startMutex);
+        {
+            dmq::detail::HangDeadline deadline;
+            while (!m_started) {
+                struct timespec ts;
+                MakeAbsTimeout(std::chrono::duration_cast<dmq::Duration>(dmq::detail::HangStep()), ts);
+                const int err = pthread_cond_timedwait(&m_startCv, &m_startMutex, &ts);
+                DMQ_ASSERT_TRUE(err == 0 || err == ETIMEDOUT);
+                if (!m_started && deadline.Expired()) {
+                    pthread_mutex_unlock(&m_startMutex);   // the error and log handlers may lock
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::START);
+                }
+            }
+        }
         pthread_mutex_unlock(&m_startMutex);
 
         // Caller wants a watchdog timer?
@@ -321,9 +343,21 @@ void PosixThread::ExitThread(ExitPolicy policy)
             if (t_self_exit) *t_self_exit = true;
             return;
         }
-        // From another thread: return once that exit is finished
-        while (m_exitClaimed)
-            WaitCond(&m_cvExitDone, &m_mutex);
+        // From another thread: return once that exit is finished. Bounded:
+        // the other call is waiting for this thread to end.
+        dmq::detail::HangDeadline deadline(m_progress.load());
+        while (m_exitClaimed) {
+            struct timespec ts;
+            MakeAbsTimeout(std::chrono::duration_cast<dmq::Duration>(dmq::detail::HangStep()), ts);
+            const int err = pthread_cond_timedwait(&m_cvExitDone, &m_mutex, &ts);
+            DMQ_ASSERT_TRUE(err == 0 || err == ETIMEDOUT);
+            if (m_exitClaimed && deadline.Expired(m_progress.load())) {
+                dmq::ErrorName hung;
+                hung.Set(THREAD_NAME.c_str());
+                lock.Unlock();   // the error and log handlers may lock
+                DMQ_HUNG_WAIT(hung.Get(), dmq::HangWait::EXIT_OTHER);
+            }
+        }
         lock.Unlock();
         return;
     }
@@ -369,6 +403,15 @@ void PosixThread::ExitThread(ExitPolicy policy)
     // Prevent deadlock if ExitThread is called from within the thread itself
     if (!pthread_equal(pthread_self(), m_thread))
     {
+        // Wait for the loop to end before pthread_join(), bounded: a handler
+        // that never returns, or one deadlocked with this caller, faults naming
+        // the thread. A finished message restarts the limit, so an
+        // ExitPolicy::DRAIN of slow handlers never faults.
+        dmq::detail::HangDeadline deadline(m_progress.load());
+        while (m_loopDoneFuture->wait_for(dmq::detail::HangStep()) != std::future_status::ready) {
+            if (deadline.Expired(m_progress.load()))
+                DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL);
+        }
         // Fails only on misuse (a thread already joined or detached), which
         // the claim above rules out
         const int joined = pthread_join(m_thread, nullptr);
@@ -385,6 +428,7 @@ void PosixThread::ExitThread(ExitPolicy policy)
         // Signal Process() (running on this thread) to exit without touching
         // 'this' again — the owning object is about to be freed.
         if (t_self_exit) *t_self_exit = true;
+        if (t_detached) *t_detached = true;
         m_startGate.Leave();     // exited from its start handler: never reaches the gate
     }
 
@@ -538,10 +582,24 @@ void PosixThread::Process()
     // It lives on this stack frame so it remains valid even after 'this' is freed.
     bool selfExit = false;
     t_self_exit = &selfExit;
+    bool detached = false;
+    t_detached = &detached;
+
+    // Signals the joining ExitThread() as Process() returns, on every path.
+    // Declared first, so it runs last (after the exit handler), and holds the
+    // promise itself: setting it never touches 'this', which a self-exit may
+    // have freed.
+    struct LoopDone
+    {
+        std::promise<void> promise;
+        ~LoopDone() { promise.set_value(); }
+    } loopDone{ std::move(*m_loopDonePromise) };
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own (not after a detach:
+    // the Thread may be gone, and nothing waits for it)
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &detached);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // Wait for CreateThread() to finish storing m_thread
@@ -573,7 +631,7 @@ void PosixThread::Process()
     m_started = true;
     pthread_cond_signal(&m_startCv);
     pthread_mutex_unlock(&m_startMutex);
-    if (exitedInStart) { t_self_exit = nullptr; return; }
+    if (exitedInStart) { t_self_exit = nullptr; t_detached = nullptr; return; }
 
     // Optional start gate: wait here, ready but processing nothing, until it opens
     if (m_startGate.Enabled())
@@ -584,7 +642,7 @@ void PosixThread::Process()
         {
             // ExitThread() while held: leave without running any message.
             // ExitThread() cancels what is still queued once this thread ends.
-            t_self_exit = nullptr;
+            t_self_exit = nullptr; t_detached = nullptr;
             return;
         }
     }
@@ -635,7 +693,7 @@ void PosixThread::Process()
         {
             bool doExit = m_exit.load();
             pthread_mutex_unlock(&m_mutex);
-            if (doExit) { t_self_exit = nullptr; return; }
+            if (doExit) { t_self_exit = nullptr; t_detached = nullptr; return; }
             if (idle.IsDue())
                 idle.Run();
             continue;
@@ -712,9 +770,11 @@ void PosixThread::Process()
                 if (!selfExit) DMQ_ASSERT_TRUE(success);
 #endif
                 if (selfExit) {
-                    t_self_exit = nullptr;
+                    t_self_exit = nullptr; t_detached = nullptr;
                     return;
                 }
+                // Progress for ExitThread()'s bounded wait (single writer)
+                m_progress.store(m_progress.load() + 1u);
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
@@ -750,7 +810,7 @@ void PosixThread::Process()
         // msg goes out of scope here — may trigger self-destruction of 'this'.
         // After this point do not access any member; check selfExit in while().
     }
-    t_self_exit = nullptr;
+    t_self_exit = nullptr; t_detached = nullptr;
 }
 
 //----------------------------------------------------------------------------

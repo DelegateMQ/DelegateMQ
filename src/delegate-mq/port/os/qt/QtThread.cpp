@@ -12,6 +12,7 @@
 #include "delegate-mq/port/os/common/DesktopPriority.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <new>
 #include <cstdio>
 #include <limits>
@@ -106,6 +107,8 @@ void Worker::OnDispatch() {
     bool success = invoker->Invoke(msg);
     DMQ_ASSERT_TRUE(success);
 #endif
+    // Progress for ExitThread()'s bounded wait
+    NoteProgress();
 #if defined(DMQ_DATABUS_TOOLS)
     // Null after a self-exit from this message: the QtThread may be gone
     if (m_thread) {
@@ -172,6 +175,17 @@ void Worker::StartHeartbeat(dmq::Duration interval)
     // Fires only while the event loop runs, so a stuck handler stops the heartbeat
     connect(m_heartbeatTimer, &QTimer::timeout, this, &Worker::Heartbeat);
     m_heartbeatTimer->start();
+}
+
+//----------------------------------------------------------------------------
+// Worker::NoteProgress
+//----------------------------------------------------------------------------
+void Worker::NoteProgress()
+{
+    // Single writer (this thread): a plain store. Null after a self-exit: the
+    // QtThread may be gone, and nothing waits for it.
+    if (m_thread)
+        m_thread->m_progress.store(m_thread->m_progress.load() + 1u);
 }
 
 //----------------------------------------------------------------------------
@@ -317,6 +331,7 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             [worker, exitHandler = m_exitHandler]() {
                 worker->EndCurrentScope();
                 worker->Heartbeat();   // the exit handler gets the full watchdog timeout
+                worker->NoteProgress(); // and a full hang limit of its own
                 if (exitHandler)
                     exitHandler();
             }, Qt::DirectConnection);
@@ -355,8 +370,16 @@ bool QtThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             return false;
         }
 
-        // Wait for the start handler to complete
-        m_startSem.acquire();
+        // Wait for the start handler to complete, bounded: a start handler
+        // that never returns faults, naming the thread
+        {
+            dmq::detail::HangDeadline deadline;
+            const int step = static_cast<int>(dmq::detail::HangStep().count());
+            while (!m_startSem.tryAcquire(1, step)) {
+                if (deadline.Expired())
+                    DMQ_HUNG_WAIT(m_threadName.c_str(), dmq::HangWait::START);
+            }
+        }
 
         if (watchdogMs != 0)
         {
@@ -480,9 +503,19 @@ void QtThread::ExitThread(ExitPolicy policy)
             worker->SetDiscard(true);
             return;
         }
-        // From another thread: return once that exit is finished
-        while (m_exitClaimed)
-            m_cvExitDone.wait(&m_mutex);
+        // From another thread: return once that exit is finished. Bounded:
+        // the other call is waiting for this thread to end.
+        dmq::detail::HangDeadline deadline(m_progress.load());
+        const unsigned long step = static_cast<unsigned long>(dmq::detail::HangStep().count());
+        while (m_exitClaimed) {
+            (void)m_cvExitDone.wait(&m_mutex, step);   // timeout or wake: the loop rechecks
+            if (m_exitClaimed && deadline.Expired(m_progress.load())) {
+                dmq::ErrorName hung;
+                hung.Set(m_threadName.c_str());
+                lock.unlock();   // the error and log handlers may lock
+                DMQ_HUNG_WAIT(hung.Get(), dmq::HangWait::EXIT_OTHER);
+            }
+        }
         return;
     }
     // May throw (bad_alloc): before the claim, so the Thread is unchanged
@@ -563,7 +596,18 @@ void QtThread::ExitThread(ExitPolicy policy)
         // which may be destroyed once the thread is released.
         m_startGate.Wake();
 
-        thread->wait();
+        // Wait for the thread to end, bounded: a handler that never returns,
+        // or one deadlocked with this caller, faults naming the thread. A
+        // finished message restarts the limit, so an ExitPolicy::DRAIN of slow
+        // handlers never faults.
+        {
+            dmq::detail::HangDeadline deadline(m_progress.load());
+            const unsigned long step = static_cast<unsigned long>(dmq::detail::HangStep().count());
+            while (!thread->wait(step)) {
+                if (deadline.Expired(m_progress.load()))
+                    DMQ_HUNG_WAIT(m_threadName.c_str(), dmq::HangWait::EXIT_SIGNAL);
+            }
+        }
 
         // The thread has finished: stop watchdog checks. Not earlier, so a
         // thread that hangs while ExitThread() waits for it is still reported.

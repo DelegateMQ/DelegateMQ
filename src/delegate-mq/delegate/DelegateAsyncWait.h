@@ -337,6 +337,11 @@ class DelegateFreeAsyncWait; // Not defined
 /// @brief `DelegateFreeAsyncWait<>` class asynchronously block invokes a free target function.
 /// @tparam RetType The return type of the bound delegate function.
 /// @tparam Args The argument types of the bound delegate function.
+/// @note The default timeout is dmq::WAIT_INFINITE (1000 hours): a call to a
+/// thread that is stuck, has exited or is waiting on the caller blocks the caller
+/// with no error. DMQ_HANG_TIMEOUT_MS doesn't cover it (it bounds the library's
+/// own waits, not an application's call). Pass a timeout sized to the work and
+/// check IsSuccess(), or AsyncInvoke()'s std::optional.
 template <class RetType, class... Args>
 class DelegateFreeAsyncWait<RetType(Args...)> : public DelegateFree<RetType(Args...)>, public IThreadInvoker {
 public:
@@ -726,6 +731,11 @@ class DelegateMemberAsyncWait; // Not defined
 /// @tparam TClass The class type that contains the member function.
 /// @tparam RetType The return type of the bound delegate function.
 /// @tparam Args The argument types of the bound delegate function.
+/// @note The default timeout is dmq::WAIT_INFINITE (1000 hours): a call to a
+/// thread that is stuck, has exited or is waiting on the caller blocks the caller
+/// with no error. DMQ_HANG_TIMEOUT_MS doesn't cover it (it bounds the library's
+/// own waits, not an application's call). Pass a timeout sized to the work and
+/// check IsSuccess(), or AsyncInvoke()'s std::optional.
 template <class TClass, class RetType, class... Args>
 class DelegateMemberAsyncWait<TClass, RetType(Args...)> : public DelegateMember<TClass, RetType(Args...)>, public IThreadInvoker {
 public:
@@ -1187,6 +1197,11 @@ class DelegateMemberAsyncWaitSp; // Not defined
 /// @tparam TClass The class type that contains the member function.
 /// @tparam RetType The return type of the bound delegate function.
 /// @tparam Args The argument types of the bound delegate function.
+/// @note The default timeout is dmq::WAIT_INFINITE (1000 hours): a call to a
+/// thread that is stuck, has exited or is waiting on the caller blocks the caller
+/// with no error. DMQ_HANG_TIMEOUT_MS doesn't cover it (it bounds the library's
+/// own waits, not an application's call). Pass a timeout sized to the work and
+/// check IsSuccess(), or AsyncInvoke()'s std::optional.
 template <class TClass, class RetType, class... Args>
 class DelegateMemberAsyncWaitSp<TClass, RetType(Args...)> : public DelegateMemberSp<TClass, RetType(Args...)>, public IThreadInvoker {
 public:
@@ -1565,6 +1580,11 @@ class DelegateFunctionAsyncWait; // Not defined
 /// 
 /// @tparam RetType The return type of the bound delegate function.
 /// @tparam Args The argument types of the bound delegate function.
+/// @note The default timeout is dmq::WAIT_INFINITE (1000 hours): a call to a
+/// thread that is stuck, has exited or is waiting on the caller blocks the caller
+/// with no error. DMQ_HANG_TIMEOUT_MS doesn't cover it (it bounds the library's
+/// own waits, not an application's call). Pass a timeout sized to the work and
+/// check IsSuccess(), or AsyncInvoke()'s std::optional.
 template <class RetType, class... Args>
 class DelegateFunctionAsyncWait<RetType(Args...)> : public DelegateFunction<RetType(Args...)>, public IThreadInvoker {
 public:

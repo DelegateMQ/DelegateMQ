@@ -9,6 +9,7 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <cstdio>
 #include <stdexcept>
 #include <cstring> // for memset
@@ -44,13 +45,46 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
 // another core returns before the thread's core switches away); it's accepted
 // because this port never terminates a thread before this wait, only an
 // application calling tx_thread_terminate() on it could.
-static void WaitUntilFinished(TX_THREAD* thread)
+//
+// Bounded (HangWait::EXIT_REAP, naming the thread). It has left its loop, but
+// after a self-exit it may still be in its exit handler, which advanced
+// progress as it started: the handler gets a full limit of its own.
+static void WaitUntilFinished(TX_THREAD* thread, const char* name,
+                              const std::atomic<uint32_t>& progress)
 {
+    dmq::detail::HangDeadline deadline(progress.load());
     UINT state = TX_READY;
     while (tx_thread_info_get(thread, nullptr, &state, nullptr, nullptr, nullptr,
                               nullptr, nullptr, nullptr) == TX_SUCCESS
            && state != TX_COMPLETED && state != TX_TERMINATED) {
+        if (deadline.Expired(progress.load()))
+            DMQ_HUNG_WAIT(name, dmq::HangWait::EXIT_REAP);
         tx_thread_sleep(1);
+    }
+}
+
+// One step of a bounded wait (HangGuard.h), in ticks: at most HANG_WAIT_STEP,
+// below TX_WAIT_FOREVER
+static ULONG HangStepTicks()
+{
+    return ThreadXToTicks(dmq::detail::HangStep());
+}
+
+// Gets a semaphore, bounded: faults (what, naming the thread) after
+// dmq::HANG_TIMEOUT without the semaphore or, with progress, without the
+// thread finishing a message. Any result but a timeout is misuse and faults.
+static void GetBounded(TX_SEMAPHORE* sem, const char* name, dmq::HangWait what,
+                       const std::atomic<uint32_t>* progress)
+{
+    auto now = [progress]() { return progress ? progress->load() : 0u; };
+    dmq::detail::HangDeadline deadline(now());
+    for (;;) {
+        const UINT st = tx_semaphore_get(sem, HangStepTicks());
+        if (st == TX_SUCCESS)
+            return;
+        DMQ_ASSERT_TRUE(st == TX_NO_INSTANCE);   // a timeout
+        if (deadline.Expired(now()))
+            DMQ_HUNG_WAIT(name, what);
     }
 }
 
@@ -292,11 +326,9 @@ bool ThreadXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         tx_thread_resume(&m_thread);
 
         // Wait for the start handler to complete
-        if (m_startSync) {
-            const UINT st = tx_semaphore_get(&m_startSem, TX_WAIT_FOREVER);
-            DMQ_ASSERT_TRUE(st == TX_SUCCESS);
-            (void)st;
-        }
+        // Bounded: a start handler that never returns faults, naming the thread
+        if (m_startSync)
+            GetBounded(&m_startSem, THREAD_NAME.c_str(), dmq::HangWait::START, nullptr);
 
         if (watchdogMs != 0)
         {
@@ -398,7 +430,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         // No more priority changes, and none in progress once the control
         // block can be deleted (SetThreadPriority() never blocks, so this is short)
         m_priorityGate.Close();
-        m_priorityGate.WaitIdle([] { tx_thread_sleep(1); });
+        m_priorityGate.WaitIdle([] { tx_thread_sleep(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -439,7 +471,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // The messages already queued will never run: cancel them now, so
             // a sender waiting on one (async-wait) isn't left waiting until the
             // deferred cleanup, which may never come. The queue itself stays.
-            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { tx_thread_sleep(1); }),
+            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { tx_thread_sleep(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
                 THREAD_NAME.c_str());
             m_discardedAtExit = 0;
             return;
@@ -450,7 +482,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // from Run() on its own, possibly still running its exit handler.
             // Wait until ThreadX marks it finished before terminating/deleting
             // it below
-            WaitUntilFinished(&m_thread);
+            WaitUntilFinished(&m_thread, THREAD_NAME.c_str(), m_progress);
         } else {
             // Send exit message
             ThreadMsg* msg = new (std::nothrow) ThreadMsg(ThreadMsg::EXIT_THREAD);
@@ -458,17 +490,23 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
                 BAD_ALLOC();   // never skip the exit message: ExitThread() would wait forever
             if (msg)
             {
-                // Wait forever to ensure message is sent
-                if (!m_queue.Send(msg, /*highPriority=*/false, TX_WAIT_FOREVER))
-                {
-                    delete msg; // Failed to send, prevent leak
+                // Wait until the message is sent, so the thread WILL receive it:
+                // never dropped. Bounded: a full queue that the thread stops
+                // draining (a handler that never returns, or one deadlocked with
+                // this caller) faults naming the thread (HangWait::EXIT_SEND),
+                // rather than waiting again at the semaphore below. A finished
+                // message restarts the limit.
+                dmq::detail::HangDeadline deadline(m_progress.load());
+                while (!m_queue.Send(msg, /*highPriority=*/false, HangStepTicks())) {
+                    if (deadline.Expired(m_progress.load()))
+                        DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SEND);
                 }
             }
 
-            // Wait for Run() to signal completion
-            const UINT st = tx_semaphore_get(&m_exitSem, TX_WAIT_FOREVER);
-            DMQ_ASSERT_TRUE(st == TX_SUCCESS);
-            (void)st;
+            // Wait for Run() to signal completion. Bounded: a handler that never
+            // returns faults naming the thread; a finished message
+            // (ExitPolicy::DRAIN) restarts the limit.
+            GetBounded(&m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL, &m_progress);
 #if defined(TX_THREAD_SMP_MAX_CORES)
             // SMP: Run() has posted the semaphore but may still be running on
             // another core, returning to ThreadX. tx_thread_terminate() there
@@ -477,7 +515,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
             // and returns before that core switches away, so the control block
             // and stack would be freed under it. Let it finish first. On a single
             // core it isn't running while this thread is: terminating it is safe.
-            WaitUntilFinished(&m_thread);
+            WaitUntilFinished(&m_thread, THREAD_NAME.c_str(), m_progress);
 #endif
         }
 
@@ -490,7 +528,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
 
         // The thread is done: its last stack reading, before the control block
         // is cleared below (its stack pointers go with it)
-        m_stackWatermark.Finish(MeasureStackFree(), [] { tx_thread_sleep(1); });
+        m_stackWatermark.Finish(MeasureStackFree(), [] { tx_thread_sleep(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         tx_thread_terminate(&m_thread);
         tx_thread_delete(&m_thread);
@@ -498,7 +536,7 @@ void ThreadXThread::ExitThread(ExitPolicy policy)
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the
         // queue once it's deleted (see DispatchGate::DrainIdle())
-        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { tx_thread_sleep(1); }),
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { tx_thread_sleep(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
             THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
@@ -810,7 +848,9 @@ void ThreadXThread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. Always: deleting
+    // the Thread from its own callback faults on this port, so it is alive.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
@@ -948,6 +988,8 @@ void ThreadXThread::Run()
                 delete msg;
                 return;
             }
+            // Progress for ExitThread()'s bounded waits (single writer)
+            m_progress.store(m_progress.load() + 1u);
 
 #if defined(DMQ_DATABUS_TOOLS)
             const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;

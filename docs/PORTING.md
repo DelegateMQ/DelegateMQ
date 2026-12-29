@@ -418,6 +418,8 @@ worker.CreateThread();
 
 Set handlers only while the thread isn't running (setting one on a running thread faults). They run again on each `CreateThread()`.
 
+**Hang limit:** `CreateThread()` waiting for the start handler and `ExitThread()` waiting for the thread fault after `DMQ_HANG_TIMEOUT_MS` (30 s) without progress, with `THREAD/WAIT_HUNG` naming the thread and the wait (`dmq::HangWait`). A finished message restarts the limit. A port bounds them with `port/os/common/HangGuard.h`: each native wait is timed (`HangStep()`, at most 1 s, which a 16-bit tick holds), loops against a `HangDeadline` fed the thread's message counter (a 32-bit plain store, no read-modify-write), and calls `DMQ_HUNG_WAIT(name, what)` once it expires, after releasing any lock it holds (the error and log handlers may lock). A bounded exit send that can't get in faults as `EXIT_SEND` rather than falling through to a second wait at the exit signal. `ThreadExitGuard` takes the counter too and advances it just before the exit handler, so the handler gets a full limit of its own (not on a self-exit that may have freed the `Thread`). Reference: `port/os/freertos/FreeRTOSThread.cpp`.
+
 **Porting:** use `port/os/common/ThreadHooks.h`. `ThreadExitGuard` runs the exit handler on every return path (`Fire()` runs it early, e.g. before signalling `ExitThread()`); `ThreadIdleTimer` bounds each queue wait and tracks when idle is due. Reference: `port/os/stdlib/StdlibThread.cpp`.
 
 ### Start Gate (Synchronized Start)

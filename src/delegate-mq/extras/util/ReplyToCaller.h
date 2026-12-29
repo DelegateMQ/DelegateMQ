@@ -93,6 +93,7 @@
 
 #include "delegate-mq/delegate/DelegateAsync.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -130,6 +131,7 @@ struct ReplyScopeState {
     bool alive = true;
     uint32_t generation = 0;
     uint32_t totalInFlight = 0;
+    uint32_t totalLeft = 0;     // calls that finished (wraps): WaitIdle()'s progress
     uint32_t cancelled = 0;
     uint32_t abandoned = 0;
     std::array<ReplyThreadSlot, dmq::REPLY_SCOPE_MAX_THREADS> activeThreads{};
@@ -155,6 +157,7 @@ struct ReplyScopeState {
     void LeaveLocked(uintptr_t key)
     {
         --totalInFlight;
+        ++totalLeft;
         for (auto& s : activeThreads) {
             if (s.count > 0 && s.threadKey == key) {
                 --s.count;
@@ -845,13 +848,23 @@ private:
     void WaitIdle()
     {
         const uintptr_t currentKey = dmq::ThisThread::CurrentKey();
+        // Bounded: faults after dmq::HANG_TIMEOUT with no reply finishing
+        // (HangWait::IDLE_WAIT, see HangGuard.h)
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::Mutex> lock(m_state->mutex);
                 // Done once every in-flight entry belongs to the calling thread itself.
                 if (m_state->totalInFlight <= m_state->CountForLocked(currentKey))
                     break;
+                // Calls finished, not the in-flight level: new calls arriving
+                // while one is stuck must not count as progress
+                progress = m_state->totalLeft;
             }
+            // Outside the mutex: the error and log handlers may reply
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("ReplyToCaller", dmq::HangWait::IDLE_WAIT);
             // A 1 ms poll, not a condition variable: this runs only at
             // CancelAll() or teardown, while a reply already running finishes,
             // and it keeps ReplyScopeState to a mutex and counters.

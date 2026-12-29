@@ -12,6 +12,7 @@
 #include "delegate-mq/port/os/common/CoreAffinity.h"
 #include "delegate-mq/port/os/common/DesktopPriority.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <new>
 
 #ifdef _WIN32
@@ -26,6 +27,11 @@
 // when the thread destroys its own owning object so Process() can exit without
 // touching freed members.
 static thread_local bool* t_self_exit = nullptr;
+// Set with it only when the thread detached from its owner (which may then be
+// freed at once), not when another ExitThread() still owns and waits for it
+// (a handler run by an ExitPolicy::DRAIN exit): ThreadExitGuard then still
+// advances m_progress, giving the exit handler a full hang limit of its own.
+static thread_local bool* t_detached = nullptr;
 
 namespace dmq::os {
 
@@ -78,6 +84,8 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
     {
         m_threadStartPromise.emplace();
         m_threadStartFuture.emplace(m_threadStartPromise->get_future());
+        m_loopDonePromise.emplace();
+        m_loopDoneFuture.emplace(m_loopDonePromise->get_future());
         m_exit = false;
         // Held from creation, so the watchdog never sees a gated thread as hung
         // before it reaches the gate (e.g. created before the scheduler runs)
@@ -147,8 +155,16 @@ bool StdlibThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         }
         undo.done = true;
 
-        // Wait for the thread to run the start handler and enter its loop
-        m_threadStartFuture->get();
+        // Wait for the thread to run the start handler and enter its loop.
+        // Bounded: a start handler that never returns faults, naming the thread.
+        {
+            dmq::detail::HangDeadline deadline;
+            while (m_threadStartFuture->wait_for(dmq::detail::HangStep()) != std::future_status::ready) {
+                if (deadline.Expired())
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::START);
+            }
+            m_threadStartFuture->get();
+        }
 
         // Caller wants a watchdog timer?
         if (watchdogMs != 0)
@@ -281,8 +297,17 @@ void StdlibThread::ExitThread(ExitPolicy policy)
                 if (t_self_exit) *t_self_exit = true;
                 return;
             }
-            // From another thread: return once that exit is finished
-            m_cvExitDone.wait(lock, [this]() { return !m_exitClaimed; });
+            // From another thread: return once that exit is finished. Bounded:
+            // the other call is waiting for this thread to end.
+            dmq::detail::HangDeadline deadline(m_progress.load());
+            while (!m_cvExitDone.wait_for(lock, dmq::detail::HangStep(), [this]() { return !m_exitClaimed; })) {
+                if (deadline.Expired(m_progress.load())) {
+                    dmq::ErrorName hung;
+                    hung.Set(THREAD_NAME.c_str());
+                    lock.unlock();   // the error and log handlers may lock
+                    DMQ_HUNG_WAIT(hung.Get(), dmq::HangWait::EXIT_OTHER);
+                }
+            }
             return;
         }
         // May throw (bad_alloc): before the claim, so the Thread is unchanged
@@ -327,6 +352,15 @@ void StdlibThread::ExitThread(ExitPolicy policy)
     {
         if (std::this_thread::get_id() != m_thread->get_id())
         {
+            // Wait for the loop to end before join(), bounded: a handler that
+            // never returns, or one deadlocked with this caller, faults naming
+            // the thread instead of hanging here. A finished message restarts
+            // the limit, so an ExitPolicy::DRAIN of slow handlers never faults.
+            dmq::detail::HangDeadline deadline(m_progress.load());
+            while (m_loopDoneFuture->wait_for(dmq::detail::HangStep()) != std::future_status::ready) {
+                if (deadline.Expired(m_progress.load()))
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL);
+            }
             m_thread->join();
             // At once, so no thread created from here on can reuse the id
             m_threadId.store(std::thread::id());
@@ -339,6 +373,7 @@ void StdlibThread::ExitThread(ExitPolicy policy)
             // Signal Process() (running on this thread) to exit without touching
             // 'this' again — the owning object is about to be freed.
             if (t_self_exit) *t_self_exit = true;
+            if (t_detached) *t_detached = true;
             m_startGate.Leave();     // exited from its start handler: never reaches the gate
         }
     }
@@ -540,10 +575,24 @@ void StdlibThread::Process()
     // It lives on this stack frame so it remains valid even after 'this' is freed.
     bool selfExit = false;
     t_self_exit = &selfExit;
+    bool detached = false;
+    t_detached = &detached;
+
+    // Signals the joining ExitThread() as Process() returns, on every path.
+    // Declared first, so it runs last (after the exit handler), and holds the
+    // promise itself: setting it never touches 'this', which a self-exit may
+    // have freed.
+    struct LoopDone
+    {
+        std::promise<void> promise;
+        ~LoopDone() { promise.set_value(); }
+    } loopDone{ std::move(*m_loopDonePromise) };
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own (not after a detach:
+    // the Thread may be gone, and nothing waits for it)
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &detached);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // Wait for CreateThread() to finish constructing m_thread
@@ -573,7 +622,7 @@ void StdlibThread::Process()
     // From a local: the caller may destroy this object once it is signaled.
     std::promise<void> startPromise = std::move(*m_threadStartPromise);
     startPromise.set_value();
-    if (exitedInStart) { t_self_exit = nullptr; return; }
+    if (exitedInStart) { t_self_exit = nullptr; t_detached = nullptr; return; }
 
     // Optional start gate: wait here, ready but processing nothing, until it opens
     if (m_startGate.Enabled())
@@ -584,7 +633,7 @@ void StdlibThread::Process()
         {
             // ExitThread() while held: leave without running any message.
             // ExitThread() cancels what is still queued once this thread ends.
-            t_self_exit = nullptr;
+            t_self_exit = nullptr; t_detached = nullptr;
             return;
         }
     }
@@ -620,7 +669,7 @@ void StdlibThread::Process()
             // If empty and exit is true, we should exit.
             if ((m_highQueue.empty() && m_normalQueue.empty()))
             {
-                if (m_exit.load()) { t_self_exit = nullptr; return; }
+                if (m_exit.load()) { t_self_exit = nullptr; t_detached = nullptr; return; }
                 if (!idle.IsDue())
                     continue;
                 // Idle handler is due: fall through with no message
@@ -706,9 +755,11 @@ void StdlibThread::Process()
                         if (!selfExit) DMQ_ASSERT_TRUE(success);
 #endif
                         if (selfExit) {
-                            t_self_exit = nullptr;
+                            t_self_exit = nullptr; t_detached = nullptr;
                             return;
                         }
+                        // Progress for ExitThread()'s bounded wait (single writer)
+                        m_progress.store(m_progress.load() + 1u);
 #if defined(DMQ_DATABUS_TOOLS)
                         const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                         {
@@ -743,7 +794,7 @@ void StdlibThread::Process()
         // msg goes out of scope here — may trigger self-destruction of 'this'.
         // After this point do not access any member; check selfExit in while().
     }
-    t_self_exit = nullptr;
+    t_self_exit = nullptr; t_detached = nullptr;
 }
 
 #if defined(DMQ_DATABUS_TOOLS)

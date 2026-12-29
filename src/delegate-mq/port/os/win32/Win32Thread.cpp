@@ -14,6 +14,7 @@
 #include "delegate-mq/port/os/common/CoreAffinity.h"
 #include "delegate-mq/port/os/common/DesktopPriority.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <new>
 
 namespace dmq::os {
@@ -41,6 +42,11 @@ private:
 // when the thread destroys its own owning object so Process() can exit without
 // touching freed members.
 static thread_local bool* t_self_exit = nullptr;
+// Set with it only when the thread detached from its owner (which may then be
+// freed at once), not when another ExitThread() still owns and waits for it
+// (a handler run by an ExitPolicy::DRAIN exit): ThreadExitGuard then still
+// advances m_progress, giving the exit handler a full hang limit of its own.
+static thread_local bool* t_detached = nullptr;
 
 //----------------------------------------------------------------------------
 // Thread
@@ -153,11 +159,20 @@ bool Win32Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
             return false;
         }
 
-        // Wait for the thread to enter the Process method. Fails only on a bad
-        // handle: carrying on would destroy an event the thread still sets.
-        const DWORD started = WaitForSingleObject(m_hStartEvent, INFINITE);
-        DMQ_ASSERT_TRUE(started == WAIT_OBJECT_0);
-        (void)started;
+        // Wait for the thread to enter the Process method, bounded: a start
+        // handler that never returns faults, naming the thread. Any other
+        // result is a bad handle: carrying on would destroy an event the
+        // thread still sets.
+        {
+            dmq::detail::HangDeadline deadline;
+            const DWORD step = static_cast<DWORD>(dmq::detail::HangStep().count());
+            DWORD started;
+            while ((started = WaitForSingleObject(m_hStartEvent, step)) == WAIT_TIMEOUT) {
+                if (deadline.Expired())
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::START);
+            }
+            DMQ_ASSERT_TRUE(started == WAIT_OBJECT_0);
+        }
         CloseHandle(m_hStartEvent);
         m_hStartEvent = NULL;
 
@@ -320,10 +335,14 @@ void Win32Thread::Process()
     // It lives on this stack frame so it remains valid even after 'this' is freed.
     bool selfExit = false;
     t_self_exit = &selfExit;
+    bool detached = false;
+    t_detached = &detached;
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own (not after a detach:
+    // the Thread may be gone, and nothing waits for it)
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &detached);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Declared
@@ -351,7 +370,7 @@ void Win32Thread::Process()
     const BOOL signaled = SetEvent(m_hStartEvent);
     DMQ_ASSERT_TRUE(signaled != 0);
     (void)signaled;
-    if (exitedInStart) { t_self_exit = nullptr; return; }
+    if (exitedInStart) { t_self_exit = nullptr; t_detached = nullptr; return; }
 
     // Optional start gate: wait here, ready but processing nothing, until it opens
     if (m_startGate.Enabled())
@@ -362,7 +381,7 @@ void Win32Thread::Process()
         {
             // ExitThread() while held: leave without running any message.
             // ExitThread() cancels what is still queued once this thread ends.
-            t_self_exit = nullptr;
+            t_self_exit = nullptr; t_detached = nullptr;
             return;
         }
     }
@@ -507,9 +526,11 @@ void Win32Thread::Process()
                 if (!selfExit) DMQ_ASSERT_TRUE(success);
 #endif
                 if (selfExit) {
-                    t_self_exit = nullptr;
+                    t_self_exit = nullptr; t_detached = nullptr;
                     return;
                 }
+                // Progress for ExitThread()'s bounded wait (single writer)
+                m_progress.store(m_progress.load() + 1u);
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
                 {
@@ -540,7 +561,7 @@ void Win32Thread::Process()
         if (!m_exit.load())
             (void)idle.RunIfStarved();   // result: only for a self-exit, checked by while()
     }
-    t_self_exit = nullptr;
+    t_self_exit = nullptr; t_detached = nullptr;
 }
 
 //----------------------------------------------------------------------------
@@ -583,12 +604,21 @@ void Win32Thread::ExitThread(ExitPolicy policy)
             if (t_self_exit) *t_self_exit = true;
             return;
         }
-        // From another thread: return once that exit is finished
+        // From another thread: return once that exit is finished. Bounded:
+        // the other call is waiting for this thread to end.
+        dmq::detail::HangDeadline deadline(m_progress.load());
+        const DWORD step = static_cast<DWORD>(dmq::detail::HangStep().count());
         while (m_exitClaimed)
         {
-            const BOOL woke = SleepConditionVariableCS(&m_cvExitDone, &m_cs, INFINITE);
-            DMQ_ASSERT_TRUE(woke != 0);   // INFINITE: fails only on misuse
-            (void)woke;
+            const BOOL woke = SleepConditionVariableCS(&m_cvExitDone, &m_cs, step);
+            // A timeout is the only failure short of misuse
+            DMQ_ASSERT_TRUE(woke != 0 || GetLastError() == ERROR_TIMEOUT);
+            if (m_exitClaimed && deadline.Expired(m_progress.load())) {
+                dmq::ErrorName hung;
+                hung.Set(THREAD_NAME.c_str());
+                lock.Unlock();   // the error and log handlers may lock
+                DMQ_HUNG_WAIT(hung.Get(), dmq::HangWait::EXIT_OTHER);
+            }
         }
         lock.Unlock();
         return;
@@ -636,11 +666,19 @@ void Win32Thread::ExitThread(ExitPolicy policy)
     // Prevent deadlock if ExitThread is called from within the thread itself
     if (::GetCurrentThreadId() != m_threadId.load())
     {
-        // Fails only on a bad handle: closing it below would free a thread
-        // still running
-        const DWORD ended = WaitForSingleObject(m_hThread, INFINITE);
+        // Wait for the thread to end, bounded: a handler that never returns,
+        // or one deadlocked with this caller, faults naming the thread. A
+        // finished message restarts the limit, so an ExitPolicy::DRAIN of slow
+        // handlers never faults. Any other result is a bad handle: closing it
+        // below would free a thread still running.
+        dmq::detail::HangDeadline deadline(m_progress.load());
+        const DWORD step = static_cast<DWORD>(dmq::detail::HangStep().count());
+        DWORD ended;
+        while ((ended = WaitForSingleObject(m_hThread, step)) == WAIT_TIMEOUT) {
+            if (deadline.Expired(m_progress.load()))
+                DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL);
+        }
         DMQ_ASSERT_TRUE(ended == WAIT_OBJECT_0);
-        (void)ended;
         // At once, so no thread created from here on can reuse the id
         m_threadId.store(0);
     }
@@ -650,6 +688,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
         // desktop ports, and a reused id can never match
         m_threadId.store(0);
         if (t_self_exit) *t_self_exit = true;
+        if (t_detached) *t_detached = true;
         m_startGate.Leave();     // exited from its start handler: never reaches the gate
     }
 
