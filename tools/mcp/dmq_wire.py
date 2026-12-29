@@ -65,11 +65,15 @@ def unframe(data: bytes) -> tuple[Header, bytes]:
     if len(data) < HEADER_SIZE:
         raise DecodeError("shorter than a message header")
     marker, node_id, version, remote_id, seq, length = struct.unpack(">HBBHHH", data[:HEADER_SIZE])
-    if marker != MARKER or version != VERSION:
-        raise DecodeError(f"bad marker 0x{marker:04X} or version {version}")
-    if length > len(data) - HEADER_SIZE:
-        raise DecodeError("payload length past the datagram's end")
-    return Header(node_id, remote_id, seq, length), data[HEADER_SIZE:HEADER_SIZE + length]
+    if marker != MARKER:
+        raise DecodeError(f"bad marker 0x{marker:04X}")
+    if version != VERSION:
+        raise DecodeError(f"unsupported version {version}")
+    # One message per datagram, exactly (WIRE-PROTOCOL.md section 2): a node
+    # drops a datagram with bytes past the payload, so the tools do too
+    if length != len(data) - HEADER_SIZE:
+        raise DecodeError(f"payload length {length} where the datagram holds {len(data) - HEADER_SIZE}")
+    return Header(node_id, remote_id, seq, length), data[HEADER_SIZE:]
 
 
 class Reader:
@@ -78,13 +82,15 @@ class Reader:
     def __init__(self, data: bytes):
         self._data = data
         self._pos = 0
+        self._end = len(data)       # the open object's end, else the payload's
 
     def remaining(self) -> int:
-        return len(self._data) - self._pos
+        """Bytes left in the open object (or the payload, outside one)."""
+        return self._end - self._pos
 
     def _take(self, n: int) -> bytes:
-        if self._pos + n > len(self._data):
-            raise DecodeError("payload ended early")
+        if self._pos + n > self._end:
+            raise DecodeError("object ended early" if self._end < len(self._data) else "payload ended early")
         b = self._data[self._pos:self._pos + n]
         self._pos += n
         return b
@@ -113,11 +119,18 @@ class Reader:
         return self._literal("<f")
 
     def begin_object(self) -> None:
-        """Skip a serialize::I object's type and size (the size counts its own 2 bytes)."""
+        """Enter a serialize::I object: its type and size (the size counts its
+        own 2 bytes). Reads stop at the object's end, as in msg_serialize."""
         self._type(_T_USER_DEFINED)
         (size,) = struct.unpack("<H", self._take(2))
         if size < 2 or size - 2 > self.remaining():
             raise DecodeError("object size past the payload's end")
+        self._end = self._pos + size - 2
+
+    def end_object(self) -> None:
+        """Leave the object, skipping fields a newer sender added."""
+        self._pos = self._end
+        self._end = len(self._data)
 
 
 @dataclass
@@ -136,6 +149,7 @@ class NodeInfo:
     uptime_ms: int
     total_msg_count: int
     topics: list[str] = field(default_factory=list)
+    omitted: int = 0    # topics the node left out of a long list ("...+N")
 
 
 @dataclass
@@ -177,7 +191,17 @@ class ThreadStats:
 def decode_spy(payload: bytes) -> SpyPacket:
     r = Reader(payload)
     r.begin_object()
-    return SpyPacket(topic=r.string(), value=r.string(), timestamp_us=r.u64(), node=r.string())
+    p = SpyPacket(topic=r.string(), value=r.string(), timestamp_us=r.u64(), node=r.string())
+    r.end_object()
+    return p
+
+
+def _split_topics(text: str) -> tuple[list[str], int]:
+    """NodeReporter's "a;b;...+N" list: the topics, and N left out."""
+    topics = [t for t in text.split(";") if t]
+    if topics and topics[-1].startswith("...+") and topics[-1][4:].isdigit():
+        return topics[:-1], int(topics[-1][4:])
+    return topics, 0
 
 
 def decode_node_info(payload: bytes) -> NodeInfo:
@@ -185,8 +209,9 @@ def decode_node_info(payload: bytes) -> NodeInfo:
     r.begin_object()
     node, host, ip = r.string(), r.string(), r.string()
     uptime, total = r.u64(), r.u32()
-    topics = [t for t in r.string().split(";") if t]
-    return NodeInfo(node, host, ip, uptime, total, topics)
+    topics, omitted = _split_topics(r.string())
+    r.end_object()
+    return NodeInfo(node, host, ip, uptime, total, topics, omitted)
 
 
 def decode_node_health(payload: bytes) -> NodeHealth:
@@ -198,6 +223,7 @@ def decode_node_health(payload: bytes) -> NodeHealth:
     # A node built before the pool fields sends none (NodeHealthPacket::read())
     if r.remaining() > 0:
         h.pool_block_size, h.pool_peak, h.pool_capacity, h.pool_peak_bytes = r.u32(), r.u32(), r.u32(), r.u32()
+    r.end_object()
     return h
 
 

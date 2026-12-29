@@ -92,7 +92,7 @@ With unicast, only one program can listen on a port: close `dmq-spy`/`dmq-monito
 |---|---|
 | `get_status` | Ports, packets received, decode errors. Call it first: no data means the application isn't reporting to these ports |
 | `diagnose` | Likely problems: silent nodes, health errors (since boot and while watched), queues near their limit, slow dispatch or handlers, low stack, a nearly full allocator pool, error logs, topics that stopped |
-| `list_nodes` | Each node's host, IP, uptime, topics and health counters (DataBus errors, ACK timeouts, delivery failures, cap/pending exceeded, last problem, pool peak) |
+| `list_nodes` | Each node's host, IP, uptime, topics (`omitted`: how many a long list left out) and health counters (DataBus errors, ACK timeouts, delivery failures, cap/pending exceeded, last problem, pool peak) |
 | `list_topics` | Topics per sending node, with count, rate and latest value |
 | `read_topic` | A topic's latest values (up to 50), from every node or one |
 | `sample_traffic` | The messages that arrive in the next few seconds (up to 30), optionally for one topic prefix |

@@ -311,8 +311,8 @@ async def send_command(topic: str, payload: str, watch_seconds: float = 2.0) -> 
 
 @mcp.tool(annotations=READ_ONLY)
 def list_nodes() -> list[dict]:
-    """Nodes that sent NodeReporter packets: name, host, IP, uptime, topics,
-    and health counters (DataBus errors, ACK timeouts, delivery failures,
+    """Nodes that sent NodeReporter packets: name, host, IP, uptime, topics
+    (info.omitted: topics a long list left out), and health counters (DataBus errors, ACK timeouts, delivery failures,
     cap/pending exceeded, last problem, allocator pool peak)."""
     with STORE.lock:
         out = []
