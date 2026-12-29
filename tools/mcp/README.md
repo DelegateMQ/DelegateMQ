@@ -33,7 +33,11 @@ Verified on hardware against the Pumptron controllers (`example/pumptron`): an E
 
 ## Install and Register
 
-Python 3.10 or newer. The server is on PyPI as [`dmq-mcp`](https://pypi.org/project/dmq-mcp/). With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches it on first use. Register it with Claude Code:
+Python 3.10 or newer.
+
+> **Not published yet.** Until the first `dmq-mcp` release, the commands below that fetch it from PyPI don't work: run it [from a clone](#from-a-clone).
+
+The server's PyPI package is [`dmq-mcp`](https://pypi.org/project/dmq-mcp/). With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches it on first use. Register it with Claude Code:
 
 ```shell
 claude mcp add delegatemq -- uvx dmq-mcp
