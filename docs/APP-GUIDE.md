@@ -25,6 +25,7 @@ Most applications are a small step from an existing sample. Copy its structure, 
 | Bare metal, runnable in QEMU | `bare-metal/qemu` (Cortex-M4, Cortex-M0, Cortex-M3/ATfE and RISC-V targets) |
 | MCU firmware plus a PC GUI over serial | `example/pumptron` (STM32F4 + FTXUI; also runs on a FreeRTOS simulator) |
 | Several nodes (GUI, controller, safety) on one DataBus | `example/cellutron` |
+| A sampling node on an MCU (threads per core, timer-driven network thread, touch interrupt, watchdogs) and a PC client over UDP | `example/sensor-node` (ESP32-S3; also desktop, ThreadX and Zephyr builds) |
 | Python or C# peers | `example/sample-interop`, `example/sample-projects/databus/interop` |
 
 The RTOS and bare-metal samples run on a desktop (POSIX/Win32 simulators, `native_sim`, NuttX `sim`, QEMU), so you can build, run and fix code before it reaches a board.

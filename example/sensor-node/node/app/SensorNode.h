@@ -18,7 +18,8 @@
 /// PC's commands arrive on NetThread and the DataBus delivers them to
 /// ControlThread. Touch changes come from an interrupt through an IsrDelegate.
 /// NetThread drops (FullPolicy::DROP) rather than block the others when the
-/// network is slow.
+/// network is slow; ControlThread drops too, because commands from the network
+/// (anyone on the LAN can send them) feed it: a flood is counted, not a fault.
 ///
 /// The node publishes only while a PC client is listening: the client sends
 /// a Start every second, and the node stops publishing PC_TIMEOUT after the
@@ -70,7 +71,11 @@ struct NodeCounters {
     uint32_t temperaturesPublished = 0;
     uint32_t touchesPublished = 0;
     uint32_t commands = 0;
-    uint32_t netDropped = 0;
+    uint32_t netDropped = 0;        ///< messages NetThread's full queue dropped
+    uint32_t controlDropped = 0;    ///< messages ControlThread's full queue dropped
+    uint32_t netErrors = 0;         ///< DataBus errors and transport monitor overflows
+    uint32_t deliveryFailed = 0;    ///< data never ACKed (the PC client went away)
+    uint32_t duplicates = 0;        ///< repeated commands the participant dropped
 };
 
 class SensorNode
@@ -138,7 +143,12 @@ private:
     void PublishStatus(const NodeStatus& msg);
 
     // Any thread
-    void OnNetDropped(size_t count);
+    void OnNetDropped(size_t queueDepth);
+    void OnControlDropped(size_t queueDepth);
+    void OnDataBusError(const dmq::xstring& topic, dmq::DelegateError error);
+    void OnMonitorOverflow(size_t count);
+    void OnDeliveryFailed(dmq::DelegateRemoteId id, uint16_t seq);
+    void OnDuplicateDropped(dmq::DelegateRemoteId id, uint16_t seq, uint8_t nodeId);
 
     Platform& m_platform;
 
@@ -194,10 +204,15 @@ private:
     std::unique_ptr<dmq::util::ReliableTransport> m_reliable;
     std::shared_ptr<dmq::databus::Participant> m_dataParticipant;
     std::shared_ptr<dmq::databus::Participant> m_cmdParticipant;
-    dmq::serialization::Serializer<void(SignalStats)> m_statsSerializer;
-    dmq::serialization::Serializer<void(Temperature)> m_tempSerializer;
-    dmq::serialization::Serializer<void(Touch)> m_touchSerializer;
-    dmq::serialization::Serializer<void(NodeStatus)> m_statusSerializer;
+    // Network errors: counted (see NodeCounters), the first few printed
+    dmq::ScopedConnection m_databusErrorConn;
+    dmq::ScopedConnection m_capConn;
+    dmq::ScopedConnection m_pendingConn;
+    dmq::ScopedConnection m_deliveryConn;
+    dmq::ScopedConnection m_duplicateConn;
+    // The outgoing topics' serializers are owned by the DataBus (registered
+    // through a shared_ptr): it keeps them after this node is gone. The
+    // incoming ones are used only by m_cmdParticipant, which this node owns.
     dmq::serialization::Serializer<void(SetRate)> m_setRateSerializer;
     dmq::serialization::Serializer<void(SetLed)> m_setLedSerializer;
     dmq::serialization::Serializer<void(StartPublishing)> m_startSerializer;
@@ -208,6 +223,10 @@ private:
     std::atomic<uint32_t> m_touchesPublished{0};
     std::atomic<uint32_t> m_commands{0};
     std::atomic<uint32_t> m_netDropped{0};
+    std::atomic<uint32_t> m_controlDropped{0};
+    std::atomic<uint32_t> m_netErrors{0};
+    std::atomic<uint32_t> m_deliveryFailed{0};
+    std::atomic<uint32_t> m_duplicates{0};
 };
 
 } // namespace sensornode
