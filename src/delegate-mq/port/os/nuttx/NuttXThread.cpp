@@ -719,8 +719,9 @@ void NuttXThread::Run()
         m_startHandler();
 
     // A start handler that exited this thread (ExitThread() on itself) leaves
-    // right after the signal below: once CreateThread() returns, the Thread may
-    // be destroyed, so nothing after the signal may touch 'this'.
+    // right after the signal below. Only exitGuard (m_progress) and exitSignal
+    // (m_exitSem) touch 'this' after it: safe, as the Thread can only go away
+    // through ExitThread(), which waits for exitSignal first (m_selfExited).
     const bool exitedInStart = selfExit;
 
     sem_post(&m_startSem);

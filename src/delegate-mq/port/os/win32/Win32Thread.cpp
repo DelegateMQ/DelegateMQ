@@ -42,6 +42,11 @@ private:
 // when the thread destroys its own owning object so Process() can exit without
 // touching freed members.
 static thread_local bool* t_self_exit = nullptr;
+// Set with it only when the thread detached from its owner (which may then be
+// freed at once), not when another ExitThread() still owns and waits for it
+// (a handler run by an ExitPolicy::DRAIN exit): ThreadExitGuard then still
+// advances m_progress, giving the exit handler a full hang limit of its own.
+static thread_local bool* t_detached = nullptr;
 
 //----------------------------------------------------------------------------
 // Thread
@@ -330,12 +335,14 @@ void Win32Thread::Process()
     // It lives on this stack frame so it remains valid even after 'this' is freed.
     bool selfExit = false;
     t_self_exit = &selfExit;
+    bool detached = false;
+    t_detached = &detached;
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    // The exit handler gets a full hang limit of its own (not on a self-exit:
+    // The exit handler gets a full hang limit of its own (not after a detach:
     // the Thread may be gone, and nothing waits for it)
-    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &selfExit);
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &detached);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Declared
@@ -363,7 +370,7 @@ void Win32Thread::Process()
     const BOOL signaled = SetEvent(m_hStartEvent);
     DMQ_ASSERT_TRUE(signaled != 0);
     (void)signaled;
-    if (exitedInStart) { t_self_exit = nullptr; return; }
+    if (exitedInStart) { t_self_exit = nullptr; t_detached = nullptr; return; }
 
     // Optional start gate: wait here, ready but processing nothing, until it opens
     if (m_startGate.Enabled())
@@ -374,7 +381,7 @@ void Win32Thread::Process()
         {
             // ExitThread() while held: leave without running any message.
             // ExitThread() cancels what is still queued once this thread ends.
-            t_self_exit = nullptr;
+            t_self_exit = nullptr; t_detached = nullptr;
             return;
         }
     }
@@ -519,7 +526,7 @@ void Win32Thread::Process()
                 if (!selfExit) DMQ_ASSERT_TRUE(success);
 #endif
                 if (selfExit) {
-                    t_self_exit = nullptr;
+                    t_self_exit = nullptr; t_detached = nullptr;
                     return;
                 }
                 // Progress for ExitThread()'s bounded wait (single writer)
@@ -554,7 +561,7 @@ void Win32Thread::Process()
         if (!m_exit.load())
             (void)idle.RunIfStarved();   // result: only for a self-exit, checked by while()
     }
-    t_self_exit = nullptr;
+    t_self_exit = nullptr; t_detached = nullptr;
 }
 
 //----------------------------------------------------------------------------
@@ -681,6 +688,7 @@ void Win32Thread::ExitThread(ExitPolicy policy)
         // desktop ports, and a reused id can never match
         m_threadId.store(0);
         if (t_self_exit) *t_self_exit = true;
+        if (t_detached) *t_detached = true;
         m_startGate.Leave();     // exited from its start handler: never reaches the gate
     }
 

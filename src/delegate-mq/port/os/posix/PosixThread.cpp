@@ -20,6 +20,11 @@
 // when the thread destroys its own owning object so Process() can exit without
 // touching freed members.
 static thread_local bool* t_self_exit = nullptr;
+// Set with it only when the thread detached from its owner (which may then be
+// freed at once), not when another ExitThread() still owns and waits for it
+// (a handler run by an ExitPolicy::DRAIN exit): ThreadExitGuard then still
+// advances m_progress, giving the exit handler a full hang limit of its own.
+static thread_local bool* t_detached = nullptr;
 
 namespace dmq::os {
 
@@ -423,6 +428,7 @@ void PosixThread::ExitThread(ExitPolicy policy)
         // Signal Process() (running on this thread) to exit without touching
         // 'this' again — the owning object is about to be freed.
         if (t_self_exit) *t_self_exit = true;
+        if (t_detached) *t_detached = true;
         m_startGate.Leave();     // exited from its start handler: never reaches the gate
     }
 
@@ -576,6 +582,8 @@ void PosixThread::Process()
     // It lives on this stack frame so it remains valid even after 'this' is freed.
     bool selfExit = false;
     t_self_exit = &selfExit;
+    bool detached = false;
+    t_detached = &detached;
 
     // Signals the joining ExitThread() as Process() returns, on every path.
     // Declared first, so it runs last (after the exit handler), and holds the
@@ -589,9 +597,9 @@ void PosixThread::Process()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    // The exit handler gets a full hang limit of its own (not on a self-exit:
+    // The exit handler gets a full hang limit of its own (not after a detach:
     // the Thread may be gone, and nothing waits for it)
-    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &selfExit);
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, &detached);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // Wait for CreateThread() to finish storing m_thread
@@ -623,7 +631,7 @@ void PosixThread::Process()
     m_started = true;
     pthread_cond_signal(&m_startCv);
     pthread_mutex_unlock(&m_startMutex);
-    if (exitedInStart) { t_self_exit = nullptr; return; }
+    if (exitedInStart) { t_self_exit = nullptr; t_detached = nullptr; return; }
 
     // Optional start gate: wait here, ready but processing nothing, until it opens
     if (m_startGate.Enabled())
@@ -634,7 +642,7 @@ void PosixThread::Process()
         {
             // ExitThread() while held: leave without running any message.
             // ExitThread() cancels what is still queued once this thread ends.
-            t_self_exit = nullptr;
+            t_self_exit = nullptr; t_detached = nullptr;
             return;
         }
     }
@@ -685,7 +693,7 @@ void PosixThread::Process()
         {
             bool doExit = m_exit.load();
             pthread_mutex_unlock(&m_mutex);
-            if (doExit) { t_self_exit = nullptr; return; }
+            if (doExit) { t_self_exit = nullptr; t_detached = nullptr; return; }
             if (idle.IsDue())
                 idle.Run();
             continue;
@@ -762,7 +770,7 @@ void PosixThread::Process()
                 if (!selfExit) DMQ_ASSERT_TRUE(success);
 #endif
                 if (selfExit) {
-                    t_self_exit = nullptr;
+                    t_self_exit = nullptr; t_detached = nullptr;
                     return;
                 }
                 // Progress for ExitThread()'s bounded wait (single writer)
@@ -802,7 +810,7 @@ void PosixThread::Process()
         // msg goes out of scope here — may trigger self-destruction of 'this'.
         // After this point do not access any member; check selfExit in while().
     }
-    t_self_exit = nullptr;
+    t_self_exit = nullptr; t_detached = nullptr;
 }
 
 //----------------------------------------------------------------------------

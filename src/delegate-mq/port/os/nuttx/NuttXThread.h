@@ -335,8 +335,8 @@ private:
     // its own dispatched callback). A self-exiting thread cannot join or free
     // its own stack, so a later ExitThread() call (typically from
     // ~NuttXThread(), made from a different thread context) checks this to
-    // skip the message-send/semaphore handshake and go straight to the
-    // pthread_join() cleanup instead.
+    // skip the exit message: it waits, bounded, for Run()'s exit signal
+    // (posted as Run() returns), then pthread_join()s.
     std::atomic<bool> m_selfExited = false;
 
     // Messages finished: progress for the bounded waits (HangGuard.h), which

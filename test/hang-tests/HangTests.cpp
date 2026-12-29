@@ -213,16 +213,42 @@ int ReplyScopeStuck()
     return NO_FAULT;
 }
 
-// The exit handler gets a full limit of its own: a 0.7 s message, then a
-// 0.7 s exit handler, 1.4 s in all with no other progress. Must not fault.
+// The exit handler gets a full limit of its own. ExitThread() while a 0.9 s
+// idle handler runs (idle handlers add no progress), then a 0.9 s exit handler:
+// 1.8 s with no progress but the guard's, over the 1 s limit. Must not fault.
 int ExitHandlerOwnLimit()
 {
+    static std::atomic<bool> idling{ false };
     os::Thread thread("HangExitHandler");
-    thread.SetExitHandler(MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(700ms); })));
+    thread.SetExitHandler(MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(900ms); })));
+    thread.SetIdleHandler(MakeDelegate(std::function<void()>([] {
+        if (!idling.exchange(true))
+            std::this_thread::sleep_for(900ms);
+    })), 10ms);
     thread.CreateThread();
-    MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(700ms); }), thread)();
-    std::this_thread::sleep_for(50ms);      // the message is running
+    while (!idling.load())
+        std::this_thread::sleep_for(1ms);
     thread.ExitThread();
+    return PASSED;
+}
+
+// The same with a handler that exits its own thread while another call's
+// ExitPolicy::DRAIN exit waits for it: the Thread isn't freed, so its exit
+// handler still gets a full limit. 0.3 s, then a 0.9 s exit handler.
+int ExitHandlerOwnLimitDrain()
+{
+    static std::atomic<bool> exiting{ false };
+    static os::Thread thread("HangExitDrain");
+    thread.SetExitHandler(MakeDelegate(std::function<void()>([] { std::this_thread::sleep_for(900ms); })));
+    thread.CreateThread();
+    MakeDelegate(std::function<void()>([] {
+        while (!exiting.load())
+            std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(300ms);  // the other ExitThread() has claimed the exit
+        thread.ExitThread();                 // on itself: ends the loop after this handler
+    }), thread)();
+    exiting.store(true);
+    thread.ExitThread(ExitPolicy::DRAIN);
     return PASSED;
 }
 
@@ -257,6 +283,7 @@ const Case s_cases[] = {
     { "DrainGateKeepsMoving", &DrainGateKeepsMoving, PASSED },
     { "DrainGateBacklog",     &DrainGateBacklog,     PASSED },
     { "ExitHandlerOwnLimit",  &ExitHandlerOwnLimit,  PASSED },
+    { "ExitHandlerOwnLimitDrain", &ExitHandlerOwnLimitDrain, PASSED },
 };
 
 // Ends with the limit off too (no case blocks forever): run in hang_tests_off
