@@ -27,6 +27,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <type_traits>
 
 namespace bridgejson {
 
@@ -44,14 +45,32 @@ public:
         m_json += value ? "true" : "false";
         return *this;
     }
-    Writer& Add(const char* key, int value) { return Add(key, static_cast<long long>(value)); }
-    Writer& Add(const char* key, long long value) {
-        Key(key);
-        m_json += std::to_string(value);
-        return *this;
+    /// Any number type (int, unsigned, int64_t, size_t, float, double, ...).
+    /// @param decimals Digits after the decimal point; < 0: an integer is
+    /// written exactly, a floating-point value with up to 10 significant digits.
+    template <typename T, typename std::enable_if<std::is_arithmetic<T>::value
+        && !std::is_same<T, bool>::value, int>::type = 0>
+    Writer& Add(const char* key, T value, int decimals = -1) {
+        if (std::is_integral<T>::value && decimals < 0) {
+            Key(key);
+            if (std::is_signed<T>::value)
+                m_json += std::to_string(static_cast<long long>(value));
+            else
+                m_json += std::to_string(static_cast<unsigned long long>(value));
+            return *this;
+        }
+        return AddDouble(key, static_cast<double>(value), decimals);
     }
-    /// @param decimals Digits after the decimal point; < 0 uses up to 10 significant digits.
-    Writer& Add(const char* key, double value, int decimals = -1) {
+    /// An enum as its number
+    template <typename T, typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
+    Writer& Add(const char* key, T value, int decimals = -1) {
+        return Add(key, static_cast<typename std::underlying_type<T>::type>(value), decimals);
+    }
+
+    std::string Str() const { return m_json + "}"; }
+
+private:
+    Writer& AddDouble(const char* key, double value, int decimals) {
         Key(key);
         if (!std::isfinite(value)) {
             m_json += "null";       // JSON has no NaN/Inf
@@ -66,17 +85,48 @@ public:
         m_json += ss.str();
         return *this;
     }
-    std::string Str() const { return m_json + "}"; }
-
-private:
     void Key(const char* key) {
         m_json += m_json.size() > 1 ? "," : "";
         Quote(key);
         m_json += ':';
     }
+    /// Length of the valid UTF-8 sequence starting at s[i], or 0 if invalid
+    /// (overlong, surrogate, above U+10FFFF or cut short)
+    static size_t Utf8Len(const std::string& s, size_t i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len;
+        unsigned cp;
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
+        else return 0;
+        if (i + len > s.size()) return 0;
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)))
+            || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
+            return 0;
+        return len;
+    }
+    /// JSON must be valid UTF-8: a byte that doesn't start a valid sequence
+    /// is written as U+FFFD
     void Quote(const std::string& s) {
         m_json += '"';
-        for (unsigned char c : s) {
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c >= 0x80) {
+                const size_t len = Utf8Len(s, i);
+                if (len == 0) {
+                    m_json += "\xEF\xBF\xBD";
+                } else {
+                    m_json.append(s, i, len);
+                    i += len - 1;
+                }
+                continue;
+            }
             switch (c) {
                 case '"':  m_json += "\\\""; break;
                 case '\\': m_json += "\\\\"; break;
@@ -199,26 +249,59 @@ private:
                 case 'b': out += '\b'; break;
                 case 'f': out += '\f'; break;
                 case 'u': {
-                    // Basic Multilingual Plane only; enough for field values.
-                    if (m_pos + 4 > m_text->size()) return false;
-                    unsigned cp = static_cast<unsigned>(std::strtoul(m_text->substr(m_pos, 4).c_str(), nullptr, 16));
-                    m_pos += 4;
-                    if (cp < 0x80) {
-                        out += static_cast<char>(cp);
-                    } else if (cp < 0x800) {
-                        out += static_cast<char>(0xC0 | (cp >> 6));
-                        out += static_cast<char>(0x80 | (cp & 0x3F));
-                    } else {
-                        out += static_cast<char>(0xE0 | (cp >> 12));
-                        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-                        out += static_cast<char>(0x80 | (cp & 0x3F));
+                    // Exactly four hex digits; a surrogate pair becomes one
+                    // code point. Code point 0 and a lone surrogate are refused: a
+                    // NUL would cut the string short in a c_str() comparison.
+                    unsigned cp = 0;
+                    if (!Hex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        unsigned low = 0;
+                        if (m_pos + 2 > m_text->size() || (*m_text)[m_pos] != '\\' || (*m_text)[m_pos + 1] != 'u')
+                            return false;
+                        m_pos += 2;
+                        if (!Hex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                    } else if ((cp >= 0xDC00 && cp <= 0xDFFF) || cp == 0) {
+                        return false;
                     }
+                    AppendUtf8(out, cp);
                     break;
                 }
                 default: return false;
             }
         }
         return false;
+    }
+    bool Hex4(unsigned& cp) {
+        if (m_pos + 4 > m_text->size()) return false;
+        cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            char h = (*m_text)[m_pos++];
+            unsigned d;
+            if (h >= '0' && h <= '9') d = static_cast<unsigned>(h - '0');
+            else if (h >= 'a' && h <= 'f') d = static_cast<unsigned>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') d = static_cast<unsigned>(h - 'A' + 10);
+            else return false;
+            cp = cp * 16 + d;
+        }
+        return true;
+    }
+    static void AppendUtf8(std::string& out, unsigned cp) {
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
     }
     bool ParseValue(Value& v) {
         char c = Peek();

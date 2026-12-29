@@ -24,8 +24,8 @@ These hold in every application. The guide explains each one.
 
 - **Store every connection.** `Signal::Connect()` and every `Subscribe*()` return a `[[nodiscard]]` `dmq::ScopedConnection`; discarding it disconnects at once, with no callbacks and no error. Keep it in a member.
 - **Shutdown order:** stop the emitters (network nodes, timer loop, producers), then `ExitThread()` the worker explicitly, then destroy the object. Never rely on `~Thread()`. Objects created and destroyed at runtime are bound with `std::shared_ptr`, not raw `this`.
-- **Handlers must return.** A handler looping forever blocks `ExitThread()` and hangs shutdown. Loop on a stop flag, or use a `Timer`.
-- **Non-blocking async arguments are copied one way.** Take `std::string`, not `const char*`. Out-parameters need an async-wait call (`WAIT_INFINITE` or a timeout), and a call with a timeout must check `IsSuccess()` (or use `AsyncInvoke()`'s `std::optional`).
+- **Handlers must return.** A handler looping forever blocks `ExitThread()`, which faults after `DMQ_HANG_TIMEOUT_MS` (30 s) without a message finishing (`THREAD/WAIT_HUNG`, naming the thread). Loop on a stop flag, or use a `Timer`; give a handler that must run longer a larger limit.
+- **Non-blocking async arguments are copied one way.** Take `std::string`, not `const char*`. Out-parameters need an async-wait call (`WAIT_INFINITE` or a timeout), and a call with a timeout must check `IsSuccess()` (or use `AsyncInvoke()`'s `std::optional`). An async-wait call without a timeout waits forever (`WAIT_INFINITE`, not covered by the hang limit): pass one sized to the work.
 - **Something must call `Timer::ProcessTimers()`**, from a task (on RTOS ports, never an ISR). `NetworkNode` and `LinkNode` do nothing without it (they report `TIMER/NOT_DRIVEN` after 2 s). Connect timers with `MakeTimerDelegate`.
 - **ISRs reach threads only through `dmq::util::IsrDelegate::Post()`**, never an async delegate, `Signal` or DataBus call. Bulk data from an ISR goes through `dmq::util::SpscRing`.
 - **Choose each queue's `FullPolicy`.** The default `FAULT` halts when the queue is full; use `DROP` (with `SetDroppedHandler()`) or `TIMEOUT` for fast or untrusted sources.
@@ -40,7 +40,7 @@ The repository's `CLAUDE.md` holds rules for changing the library itself (no `st
 
 ## 4. Debugging a running system
 
-If the `delegatemq` MCP server is connected (its tools: `get_status`, `diagnose`, `thread_table`, ...), look at the live system before reasoning from the code: `get_status` (is data arriving?), then `diagnose`, then `thread_table`, `list_nodes`, `recent_logs` or `sample_traffic` for the detail. It sees only what the application reports through `SpyBridge`/`SpyReporter` and `NodeBridge`/`NodeReporter`; setup and options are in `tools/mcp/README.md`. Without it, the same data is in the `dmq-spy`, `dmq-monitor` and `dmq-thread` consoles (`tools/TOOLS.md`).
+If the `delegatemq` MCP server is connected (its tools: `get_status`, `diagnose`, `thread_table`, ...), look at the live system before reasoning from the code: `get_status` (is data arriving?), then `diagnose`, then `thread_table`, `list_nodes`, `recent_logs` or `sample_traffic` for the detail. It sees only what the application reports through `SpyBridge`/`SpyReporter` and `NodeBridge`/`NodeReporter`; to connect it from a clone of the repository, `pip install -r tools/mcp/requirements.txt`, then `claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py`; setup and options are in `tools/mcp/README.md`. Without it, the same data is in the `dmq-spy`, `dmq-monitor` and `dmq-thread` consoles (`tools/TOOLS.md`).
 
 If `send_command` is offered, you can drive the system to reproduce a problem or check a fix: state the command and why before sending it, start with values inside the normal range, and read the changes it returns. It acts on the real system, which may be hardware.
 

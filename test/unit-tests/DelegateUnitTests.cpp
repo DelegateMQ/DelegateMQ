@@ -1320,6 +1320,8 @@ extern void CanTransportTests();
 extern void McuTcpLwipTests();
 extern void McuTcpZephyrTests();
 extern void McuTcpNetXTests();
+extern void DesktopTcpTests();
+extern void DesktopIpcTests();
 extern void LogTests();
 extern void ErrorTests();
 extern void OneShotTimerTests();
@@ -1329,6 +1331,7 @@ extern void SpscRingTests();
 extern void AllocatorTests();
 #endif
 extern void StoreAsyncArgTests();
+extern void DelegateReviewTests();
 
 // The suites in the order RunDelegateUnitTests() runs them, by name for
 // DMQ_TEST (see test/main.cpp): the name is the function's, without "Tests".
@@ -1361,6 +1364,8 @@ static const NamedUnitTest s_unitTests[] = {
 	{ "McuTcpLwip", McuTcpLwipTests },
 	{ "McuTcpZephyr", McuTcpZephyrTests },
 	{ "McuTcpNetX", McuTcpNetXTests },
+	{ "DesktopTcp", DesktopTcpTests },
+	{ "DesktopIpc", DesktopIpcTests },
 	{ "Log", LogTests },
 	{ "Error", ErrorTests },
 	{ "OneShotTimer", OneShotTimerTests },
@@ -1370,6 +1375,7 @@ static const NamedUnitTest s_unitTests[] = {
 	{ "Allocator", AllocatorTests },
 #endif
 	{ "StoreAsyncArg", StoreAsyncArgTests },
+	{ "DelegateReview", DelegateReviewTests },
 };
 
 // Runs the suite with this name. Returns false if there is none.

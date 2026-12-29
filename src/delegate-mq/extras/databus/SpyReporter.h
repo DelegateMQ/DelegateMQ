@@ -2,6 +2,9 @@
 #define DMQ_SPY_REPORTER_H
 
 /// @file SpyReporter.h
+/// @see https://github.com/DelegateMQ/DelegateMQ
+/// David Lafreniere, 2026.
+///
 /// @brief Sends this node's DataBus traffic to dmq-spy through any DelegateMQ
 /// transport, so an embedded target shows up in the spy as itself, with its
 /// own clock, next to the desktop nodes.
@@ -36,6 +39,11 @@
 ///
 /// One transport per bridge, used only by the bridge: Send() runs on the
 /// bridge's thread.
+///
+/// Lifetime: the DataBus::Monitor() connection calls the bridge through a raw
+/// pointer, and Stop() can't wait for a publish already delivering to it on
+/// another thread. Make it static (as in the example), or destroy it only once
+/// nothing publishes.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/databus/DataBus.h"
@@ -43,6 +51,7 @@
 #include "delegate-mq/port/os/OsThread.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/serialize/serialize/msg_serialize.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 
 #include <atomic>
 #include <cstdint>
@@ -85,7 +94,8 @@ public:
     ///       any other: Thread::WatchdogCheckAll() faults. Leave it off if a
     ///       diagnostic must never stop the system.
     /// @return false if the thread could not be created, or a Stop() is
-    ///         still running on another thread.
+    ///         still running on another thread. True at once if already
+    ///         running, with every argument ignored: Stop() first to change one.
     bool Start(dmq::transport::ITransport& transport, const char* nodeId,
                std::optional<dmq::Duration> watchdog = std::nullopt)
     {
@@ -107,6 +117,9 @@ public:
     ///        the packets already queued (ExitPolicy::DRAIN); packets reported
     ///        after this call are dropped and counted. Start() may be called
     ///        again afterwards.
+    /// @note Waits for a Report() still dispatching on another thread, so not
+    ///       from an OnDropped or error handler that a Report() runs: it would
+    ///       wait for itself.
     void Stop()
     {
         bool otherStop = false;
@@ -127,6 +140,24 @@ public:
         if (otherStop) {
             WaitForOtherStop();
             return;
+        }
+        // A Report() past its check dispatches with m_mutex released: let it
+        // finish before the thread exits
+        // Bounded: faults after dmq::HANG_TIMEOUT with no Report() leaving
+        // (HangWait::IDLE_WAIT, see HangGuard.h)
+        dmq::detail::HangDeadline deadline;
+        for (;;) {
+            uint32_t progress;
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (m_reportsInFlight == 0)
+                    break;
+                progress = static_cast<uint32_t>(m_reportsInFlight);
+            }
+            // Outside m_mutex: the error and log handlers may report here
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("SpyReporter", dmq::HangWait::IDLE_WAIT);
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
         // Outside m_mutex: the thread may be in a drop's error handler
         // (dmq::ReportError()), which must not wait on a Report() or Start()
@@ -149,21 +180,30 @@ public:
     void Report(const char* topic, const char* value, uint64_t timestampUs)
     {
         // From the bridge's own thread (a log line from inside Send()): dropped.
-        // Sending it would loop, and taking m_mutex could deadlock with a Stop()
-        // that holds it while waiting for this thread to exit.
-        if (m_thread.IsCurrentThread()) {
+        // Sending it would queue a packet behind the one being sent, and its own
+        // send could log again: a loop.
+        if (OnOwnThread()) {
             Drop();
             return;
         }
-        // Held across the check and the dispatch, so Stop() can't exit the
-        // thread in between. The dispatch never blocks (FullPolicy::DROP).
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (!m_running.load()) {
+        bool running = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            running = m_running.load();
+            if (running)
+                ++m_reportsInFlight;    // Stop() waits for it before exiting the thread
+        }
+        // Dropped, and dispatched, with m_mutex released: a full queue runs
+        // Drop() here (dmq::ReportError(), OnDropped), whose handlers may take
+        // the application's own locks. The dispatch never blocks (FullPolicy::DROP).
+        if (!running) {
             Drop();
             return;
         }
         dmq::MakeDelegate(this, &SpyReporter::OnPacket, m_thread)(
             SpyPacket(topic ? topic : "", value ? value : "", timestampUs));
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        --m_reportsInFlight;
     }
 
     /// @brief Packets sent so far.
@@ -182,9 +222,13 @@ private:
     // Another thread's Stop() is waiting for the thread to exit: return once
     // it has, so the caller (a destructor) may free what the thread uses. Not
     // on the reporter's own thread, which that Stop() is waiting for.
+    // Not bounded here: that Stop()'s ExitThread() is (DMQ_HANG_TIMEOUT_MS,
+    // restarting while the thread finishes messages), so this ends once that
+    // does. A second limit, with no view of the thread's progress, could fault
+    // during an ExitPolicy::DRAIN that is still moving.
     void WaitForOtherStop()
     {
-        if (m_thread.IsCurrentThread())
+        if (OnOwnThread())
             return;
         for (;;) {
             {
@@ -194,6 +238,12 @@ private:
             }
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
+    }
+
+    // True on the bridge's thread
+    bool OnOwnThread() const
+    {
+        return dmq::ThisThread::GetCurrent() == static_cast<const dmq::IThread*>(&m_thread);
     }
 
     // Bridge thread: add the node name, serialize, send as one message
@@ -239,6 +289,7 @@ private:
     std::atomic<uint32_t> m_dropped{0};
     std::atomic<bool> m_running{false};    // under m_mutex; also read by Report()
     bool m_stopping = false;               // under m_mutex: Stop() waiting for the thread to exit
+    uint32_t m_reportsInFlight = 0;        // under m_mutex: Report() calls dispatching
     dmq::RecursiveMutex m_mutex;
 };
 

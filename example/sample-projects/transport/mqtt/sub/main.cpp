@@ -25,7 +25,7 @@ static std::atomic<int> received{0};
 void DataCb(Data& data)
 {
     if (data.dataPoints.size() > 0) {
-        cout << data.msg << " " << data.dataPoints[0].y << " " << data.dataPoints[0].y << endl;
+        cout << data.msg << " " << data.dataPoints[0].x << " " << data.dataPoints[0].y << endl;
         received++;
     }
     else
@@ -57,6 +57,7 @@ int main(int argc, char* argv[])
     this_thread::sleep_for(chrono::seconds(seconds));
 
     receiver.Stop();
+    recvThread.ExitThread();
 
     // Ensure the timer thread completes before main exits
     processTimerExit.store(true);

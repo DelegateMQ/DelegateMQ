@@ -120,6 +120,7 @@ extern "C" void AmpPrepare(void)
     amp::Shared& shared = amp::GetShared();
     shared.block.magic.store(0, std::memory_order_relaxed);
     shared.m4Fault.magic = 0;
+    shared.m4SendErrors = 0;
     // SRAM4 is Normal memory, the HSEM that releases the M4 Device memory: the
     // clears must reach SRAM4 before the M4 can run
     __DSB();
@@ -230,6 +231,12 @@ static int RunLinkTest()
     printf("  -> the Cortex-M4 ran %lu commands (up %lu ms); LD2 blinks every %lu ms; %lu doorbells here\n",
            static_cast<unsigned long>(s_last.commandsRun), static_cast<unsigned long>(s_last.m4UptimeMs),
            static_cast<unsigned long>(s_last.blinkMs), static_cast<unsigned long>(s_signal.GetWakeCount()));
+    const uint32_t m4SendErrors = amp::GetShared().m4SendErrors;
+    if (m4SendErrors != 0) {
+        printf("  [Error] the Cortex-M4 failed to send %lu answers\n",
+               static_cast<unsigned long>(m4SendErrors));
+        status = 5;
+    }
     if (s_remoteErrors != 0 || PrintM4Fault())
         status = 5;
 

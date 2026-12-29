@@ -246,19 +246,77 @@ int Add(int a, int b) { return a + b; }
 // The test suite runs on its own task, at the priority and stack size it
 // expects (EspTests.h); app_main waits for it
 SemaphoreHandle_t s_testsDone = nullptr;
+TaskHandle_t s_testTask = nullptr;
 
 void TestTask(void*)
 {
     RunEspTests();
     xSemaphoreGive(s_testsDone);
+    // RunTestsAndWait() deletes this task once the heartbeat has stopped
+    // reading its state
+    vTaskSuspend(nullptr);
+}
+
+// Heartbeat while the tests run (#10): a line every HEARTBEAT_MS from the
+// highest-priority task, with the test task's state. If the tests stop
+// printing and the heartbeat goes on, the board is hung and the last
+// heartbeat says how the test task is waiting; if the heartbeat stops too,
+// the console capture (or the whole board) stopped. run.py tells them apart.
+// Each line starts with a newline, so it never joins a test's line, and
+// run.py removes heartbeat lines before checking the output. "[HB] done"
+// marks the end: a stop after it is in the demo, which has no heartbeat.
+// Limit: the heartbeat prints through stdout like the tests, so a test hung
+// while holding the stdout lock stops it too and looks like a silent console.
+constexpr uint32_t HEARTBEAT_MS = 5000;
+SemaphoreHandle_t s_heartbeatStop = nullptr;    // given to stop it
+SemaphoreHandle_t s_heartbeatDone = nullptr;    // given when it has stopped
+
+const char* TaskStateName(eTaskState state)
+{
+    switch (state) {
+    case eRunning:   return "running";
+    case eReady:     return "ready";
+    case eBlocked:   return "blocked";
+    case eSuspended: return "suspended";
+    case eDeleted:   return "deleted";
+    default:         return "invalid";
+    }
+}
+
+void HeartbeatTask(void*)
+{
+    const TickType_t start = xTaskGetTickCount();
+    while (xSemaphoreTake(s_heartbeatStop, pdMS_TO_TICKS(HEARTBEAT_MS)) == pdFALSE) {
+        const unsigned secs = static_cast<unsigned>((xTaskGetTickCount() - start) / configTICK_RATE_HZ);
+        printf("\n[HB] %us TestTask %s, priority %u, stack free %u\n", secs,
+               TaskStateName(eTaskGetState(s_testTask)),
+               static_cast<unsigned>(uxTaskPriorityGet(s_testTask)),
+               static_cast<unsigned>(uxTaskGetStackHighWaterMark(s_testTask)));
+    }
+    printf("\n[HB] done\n");
+    xSemaphoreGive(s_heartbeatDone);
     vTaskDelete(nullptr);
 }
 
 void RunTestsAndWait()
 {
     s_testsDone = xSemaphoreCreateBinary();
-    xTaskCreate(TestTask, "TestTask", 16384, nullptr, ESP_TESTS_TASK_PRIORITY, nullptr);
+    s_heartbeatStop = xSemaphoreCreateBinary();
+    s_heartbeatDone = xSemaphoreCreateBinary();
+    DMQ_ASSERT_TRUE(s_testsDone != nullptr && s_heartbeatStop != nullptr && s_heartbeatDone != nullptr);
+    DMQ_ASSERT_TRUE(xTaskCreate(TestTask, "TestTask", 16384, nullptr, ESP_TESTS_TASK_PRIORITY,
+                                &s_testTask) == pdPASS);
+    DMQ_ASSERT_TRUE(xTaskCreate(HeartbeatTask, "Heartbeat", 4096, nullptr, configMAX_PRIORITIES - 1,
+                                nullptr) == pdPASS);
     xSemaphoreTake(s_testsDone, portMAX_DELAY);
+
+    // Stop the heartbeat, then delete the suspended test task
+    xSemaphoreGive(s_heartbeatStop);
+    xSemaphoreTake(s_heartbeatDone, portMAX_DELAY);
+    vTaskDelete(s_testTask);
+    s_testTask = nullptr;
+    vSemaphoreDelete(s_heartbeatDone);
+    vSemaphoreDelete(s_heartbeatStop);
     vSemaphoreDelete(s_testsDone);
 }
 
@@ -278,9 +336,11 @@ extern "C" void app_main(void)
     dmq::Init();
     PrintBoard();
 
+    // Drives Timer::ProcessTimers(): without it no dmq Timer ever fires
     TimerHandle_t timer = xTimerCreate("DmqTimers", pdMS_TO_TICKS(10), pdTRUE, nullptr,
                                        ProcessTimersCallback);
-    xTimerStart(timer, 0);
+    DMQ_ASSERT_TRUE(timer != nullptr);
+    DMQ_ASSERT_TRUE(xTimerStart(timer, 0) == pdPASS);
 
     // First the DelegateMQ test suite, the one the ESP32 runs under QEMU
     // (os/freertos-esp32's EspTests.cpp), now on this chip: it prints
@@ -290,7 +350,8 @@ extern "C" void app_main(void)
     // The demo's interrupt drain, after the tests (they install, then clear,
     // a post handler of their own)
     s_drainSem = xSemaphoreCreateBinary();
-    xTaskCreate(DrainTask, "IsrDrain", 4096, nullptr, 6, nullptr);
+    DMQ_ASSERT_TRUE(s_drainSem != nullptr);
+    DMQ_ASSERT_TRUE(xTaskCreate(DrainTask, "IsrDrain", 4096, nullptr, 6, nullptr) == pdPASS);
     IsrDelegates::SetPostHandler(&WakeDrainTask);
 
     printf("\n=========================================\n");

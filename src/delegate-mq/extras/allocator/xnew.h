@@ -17,6 +17,8 @@
 /// types copied for async delegates, see store_async_arg()).
 
 #include "xallocator.h"
+#include <new>
+#include <utility>
 
 namespace dmq {
     /// @brief Allocate and construct T in the fixed-block pool.
@@ -24,6 +26,8 @@ namespace dmq {
     template<typename T, typename... Args>
     inline T* xnew(Args&&... args)
     {
+        static_assert(alignof(T) <= XALLOC_ALIGNMENT,
+            "xnew: T is over-aligned for xallocator blocks (dmq::XALLOC_ALIGNMENT)");
         void* mem = xmalloc(sizeof(T));
         if (!mem) return nullptr;
 

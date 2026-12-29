@@ -5,8 +5,6 @@
 #include "Constants.h"
 #include "actuators/Actuators.h"
 #include "sensors/Sensors.h"
-#include <iostream>
-#include <cstdio>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -18,9 +16,7 @@ namespace process {
 CellProcess::CellProcess(actuators::Centrifuge& centrifuge, PumpProcess& pumpProcess) :
     StateMachine(ST_MAX_STATES),
     m_centrifuge(centrifuge),
-    m_pumpProcess(pumpProcess),
-    m_newChange(true),
-    m_processStartTime(std::chrono::steady_clock::now() - std::chrono::hours(1))
+    m_pumpProcess(pumpProcess)
 {
 }
 
@@ -36,7 +32,6 @@ void CellProcess::SetThread(dmq::IThread& thread)
     m_pumpConn = actuators::Actuators::GetInstance().OnPumpChanged.Connect(dmq::MakeDelegate(this, &CellProcess::OnPumpChanged, thread));
     m_timerConn = m_timer.OnExpired.Connect(dmq::util::MakeTimerDelegate(this, &CellProcess::OnTimerExpired, thread));
     m_pumpCompleteConn = m_pumpProcess.OnComplete.Connect(dmq::MakeDelegate(this, &CellProcess::OnPumpComplete, thread));
-    m_transitionConn = this->OnTransition.Connect(dmq::MakeDelegate([this](uint8_t, uint8_t) { m_newChange = true; }));
 }
 
 void CellProcess::StartProcess()
@@ -78,12 +73,20 @@ void CellProcess::FaultEvent()
 
 void CellProcess::AbortProcess()
 {
+    // Unlike the other external events, this one checks state before its
+    // transition map, so it moves to the state machine thread first: the
+    // check reads m_processStartTime, which the states write there.
+    if (!IsOnStateMachineThread()) {
+        dmq::MakeDelegate(this, &CellProcess::AbortProcess, *GetThread())();
+        return;
+    }
+
     // Debounce: Ignore aborts that happen within 1000ms of starting.
     // This prevents simulation "echoes" or race conditions from halting the system immediately.
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_processStartTime).count();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        dmq::Clock::now() - m_processStartTime).count();
 
-    if (elapsed < 1000) {
+    if (m_processStarted && elapsed < 1000) {
         DMQ_LOG_WRN("CellProcess", "ABORT IGNORED (Debounce Active, Elapsed: %lld ms)", (long long)elapsed);
         return;
     }
@@ -235,7 +238,8 @@ STATE_DEFINE(cellutron::process::CellProcess, Idle, NoEventData)
 
 STATE_DEFINE(cellutron::process::CellProcess, FillSolutionA, NoEventData)
 {
-    m_processStartTime = std::chrono::steady_clock::now();
+    m_processStartTime = dmq::Clock::now();
+    m_processStarted = true;
     DMQ_LOG_INF("CellProcess", "ST_FILL_SOLUTION_A");
     dmq::databus::DataBus::Publish<RunStatusMsg>(topics::STATUS_RUN, { RunStatus::PROCESSING });
     // Use Pump ID 1, Valve 1, Forward
@@ -287,8 +291,9 @@ STATE_DEFINE(cellutron::process::CellProcess, Aborting, NoEventData)
     DMQ_LOG_INF("CellProcess", "ST_ABORTING (Shutting down hardware)");
     dmq::databus::DataBus::Publish<RunStatusMsg>(topics::STATUS_RUN, { RunStatus::ABORTING });
 
-    // Stop single pump immediately
-    actuators::Actuators::GetInstance().SetPump(1, 0);
+    // Abandon the pump sequence: stops the pump and closes its valve, and a
+    // valve change still on its way can't restart it
+    m_pumpProcess.Abort();
 
     // Stop centrifuge ramp
     m_centrifuge.StopRamp(dmq::xmake_shared<actuators::Centrifuge::RampData>(0, std::chrono::milliseconds(1000)));
@@ -302,9 +307,10 @@ STATE_DEFINE(cellutron::process::CellProcess, Fault, NoEventData)
     DMQ_LOG_INF("CellProcess", "ST_FAULT");
     dmq::databus::DataBus::Publish<RunStatusMsg>(topics::STATUS_RUN, { RunStatus::FAULT });
     
-    // Stop single pump
-    actuators::Actuators::GetInstance().SetPump(1, 0);
-    
+    // Abandon the pump sequence: stops the pump and closes its valve, and a
+    // valve change still on its way can't restart it
+    m_pumpProcess.Abort();
+
     m_centrifuge.StopRamp(dmq::xmake_shared<actuators::Centrifuge::RampData>(0, std::chrono::milliseconds(2000)));
 }
 

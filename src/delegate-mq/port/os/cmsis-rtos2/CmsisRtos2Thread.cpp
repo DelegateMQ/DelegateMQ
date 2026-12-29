@@ -9,6 +9,7 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <cstdio>
 #include <stdexcept>
 #include <new>
@@ -46,6 +47,31 @@ static void WithRegistryLock(dmq::RecursiveMutex& lock, F&& f)
         f();
     } else {
         f();
+    }
+}
+
+// One step of a bounded wait (HangGuard.h), in ticks: at most HANG_WAIT_STEP,
+// below osWaitForever
+static uint32_t HangStepTicks()
+{
+    return CmsisRtos2ToTicks(dmq::detail::HangStep());
+}
+
+// Acquires a semaphore, bounded: faults (what, naming the thread) after
+// dmq::HANG_TIMEOUT without the semaphore or, with progress, without the
+// thread finishing a message. Any result but a timeout is misuse (an ISR).
+static void AcquireBounded(osSemaphoreId_t sem, const char* name, dmq::HangWait what,
+                           const std::atomic<uint32_t>* progress)
+{
+    auto now = [progress]() { return progress ? progress->load() : 0u; };
+    dmq::detail::HangDeadline deadline(now());
+    for (;;) {
+        const osStatus_t st = osSemaphoreAcquire(sem, HangStepTicks());
+        if (st == osOK)
+            return;
+        DMQ_ASSERT_TRUE(st == osErrorTimeout || st == osErrorResource);   // a timeout
+        if (deadline.Expired(now()))
+            DMQ_HUNG_WAIT(name, what);
     }
 }
 
@@ -107,6 +133,9 @@ CmsisRtos2Thread::CmsisRtos2Thread(const char* threadName, size_t maxQueueSize, 
 //----------------------------------------------------------------------------
 CmsisRtos2Thread::~CmsisRtos2Thread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     ExitThread();
 
     // A thread on an application stack that exited itself still runs on that
@@ -187,8 +216,15 @@ void CmsisRtos2Thread::ReapUserStackThread(osThreadId_t thread)
     // Process() sets m_threadParked as the thread's last access to this
     // object, then waits for good. Not terminated before: it may still be
     // running its exit handler, or on its way out of Run().
-    while (!m_threadParked.load())
+    // Bounded (HangWait::EXIT_REAP). After a self-exit the thread may still be
+    // in its exit handler, which advanced m_progress as it started: the handler
+    // gets a full limit of its own, the rest of the thread's exit is short.
+    dmq::detail::HangDeadline deadline(m_progress.load());
+    while (!m_threadParked.load()) {
+        if (deadline.Expired(m_progress.load()))
+            DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
         osDelay(1);
+    }
     // Terminated from here, it's off the stack when this returns (Keil RTX5
     // and Zephyr terminate a thread that isn't running at once; Zephyr's SMP
     // k_thread_abort() waits for one running on another CPU)
@@ -322,9 +358,8 @@ bool CmsisRtos2Thread::CreateThread(std::optional<dmq::Duration> watchdogTimeout
             // m_thread is now stored: let Run() proceed to the start handler (see
             // Run()), then wait for it to complete.
             osThreadFlagsSet(m_thread, START_FLAG);
-            const osStatus_t st = osSemaphoreAcquire(m_startSem, osWaitForever);
-            DMQ_ASSERT_TRUE(st == osOK);
-            (void)st;
+            // Bounded: a start handler that never returns faults, naming the thread
+            AcquireBounded(m_startSem, THREAD_NAME.c_str(), dmq::HangWait::START, nullptr);
         }
 
         if (watchdogMs != 0)
@@ -438,7 +473,7 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         // No more priority changes, and none in progress once the thread can
         // end (SetThreadPriority() never blocks, so this is short)
         m_priorityGate.Close();
-        m_priorityGate.WaitIdle([] { osDelay(1); });
+        m_priorityGate.WaitIdle([] { osDelay(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -472,19 +507,24 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
                 BAD_ALLOC();   // never skip the exit message: ExitThread() would wait forever
             if (msg)
             {
-                // Send pointer, wait forever to ensure it gets in.
-                if (!m_queue.Send(msg, /*highPriority=*/false, osWaitForever))
-                {
-                    delete msg; // Failed to send
+                // Wait until the message is sent, so the thread WILL receive it:
+                // never dropped. Bounded: a full queue that the thread stops
+                // draining (a handler that never returns, or one deadlocked with
+                // this caller) faults naming the thread (HangWait::EXIT_SEND),
+                // rather than waiting again at the semaphore below. A finished
+                // message restarts the limit.
+                dmq::detail::HangDeadline deadline(m_progress.load());
+                while (!m_queue.Send(msg, /*highPriority=*/false, HangStepTicks())) {
+                    if (deadline.Expired(m_progress.load()))
+                        DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SEND);
                 }
             }
 
             // Wait for thread to process the exit message and signal completion.
-            if (m_exitSem != NULL) {
-                const osStatus_t st = osSemaphoreAcquire(m_exitSem, osWaitForever);
-                DMQ_ASSERT_TRUE(st == osOK);
-                (void)st;
-            }
+            // Bounded: a handler that never returns faults naming the thread; a
+            // finished message (ExitPolicy::DRAIN) restarts the limit.
+            if (m_exitSem != NULL)
+                AcquireBounded(m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL, &m_progress);
 
             // On an application stack the thread doesn't end itself: terminate
             // it here, so the stack is free when this returns
@@ -500,7 +540,7 @@ void CmsisRtos2Thread::ExitThread(ExitPolicy policy)
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the queue once it's deleted
         // (see DispatchGate::DrainIdle())
-        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { osDelay(1); }),
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { osDelay(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
             THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
@@ -716,18 +756,29 @@ void CmsisRtos2Thread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. On a self-exit with
+    // a kernel stack the Thread may already be freed: no progress then
+    // (nothing waits for that thread). An application stack parks and is
+    // reaped, so it may.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress, m_userStack ? nullptr : &selfExit);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // osThreadNew() returns m_thread only after this thread may already be
     // running; wait for CreateThread() so the start handler can use it.
     const bool startSync = m_startSync;
     if (startSync) {
-        // An error result has osFlagsError set; a wait forever fails only
-        // on misuse
-        const uint32_t flags = osThreadFlagsWait(START_FLAG, osFlagsWaitAny, osWaitForever);
-        DMQ_ASSERT_TRUE((flags & osFlagsError) == 0);
-        (void)flags;
+        // An error result has osFlagsError set; anything but a timeout is
+        // misuse. Bounded (HangWait::START_HANDSHAKE): CreateThread() sets the
+        // flag right after storing m_thread.
+        dmq::detail::HangDeadline deadline;
+        for (;;) {
+            const uint32_t flags = osThreadFlagsWait(START_FLAG, osFlagsWaitAny, HangStepTicks());
+            if ((flags & osFlagsError) == 0)
+                break;
+            DMQ_ASSERT_TRUE(flags == osFlagsErrorTimeout);
+            if (deadline.Expired())
+                DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::START_HANDSHAKE);
+        }
     }
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
@@ -867,6 +918,8 @@ void CmsisRtos2Thread::Run()
                     delete msg;
                     return;
                 }
+                // Progress for ExitThread()'s bounded waits (single writer)
+                m_progress.store(m_progress.load() + 1u);
 
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
@@ -931,7 +984,7 @@ uint32_t CmsisRtos2Thread::MeasureStackFree(osThreadId_t thread)
 void CmsisRtos2Thread::FinishStackWatermark()
 {
     if (m_stackWatermark.IsLive())
-        m_stackWatermark.Finish(MeasureStackFree(osThreadGetId()), [] { osDelay(1); });
+        m_stackWatermark.Finish(MeasureStackFree(osThreadGetId()), [] { osDelay(1); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 }
 
 uint32_t CmsisRtos2Thread::GetStackFreeMin()

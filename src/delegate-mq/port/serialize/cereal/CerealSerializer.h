@@ -6,15 +6,33 @@
 /// David Lafreniere, 2025.
 ///
 /// @brief Serialize callable argument data using Cereal library for transport
-/// to a remote. Endianness handled internally by Cereal.
+/// to a remote.
+///
+/// The wire format is Cereal's binary archive, in the sender's native byte
+/// order: both sides must have the same endianness (and type sizes).
+///
+/// For trusted peers only: Cereal's binary archive reads a container's 64-bit
+/// count from the message and resizes to it before reading the elements, so a
+/// few bytes can make it allocate gigabytes.
 ///
 /// Cereal reports errors by throwing; the exception propagates to
 /// DelegateRemote, which reports ERR_SERIALIZE / ERR_DESERIALIZE_EXCEPTION.
+/// So this adapter needs exceptions, with DMQ_ASSERTS off (an #error says so
+/// otherwise).
+
+#include "delegate-mq/delegate/ISerializer.h"
+
+// DelegateRemote turns Cereal's exceptions into ERR_DESERIALIZE_EXCEPTION only
+// in a build with exceptions and without DMQ_ASSERTS. Otherwise a malformed
+// message would end the program. Checked before Cereal's headers, which don't
+// compile without exceptions.
+#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
+#error "CerealSerializer.h needs C++ exceptions and DMQ_ASSERTS off: Cereal throws on bad input"
+#endif
 
 #include <cereal/archives/binary.hpp>
 #include <cereal/types/string.hpp>
 #include <cereal/types/vector.hpp>
-#include "delegate-mq/delegate/ISerializer.h"
 #include <istream>
 #include <ostream>
 #include <streambuf>
@@ -57,7 +75,7 @@ public:
 } // namespace detail
 
 template <class R>
-struct Serializer; // Not defined
+class Serializer; // Not defined
 
 // Serialize all target function argument data using Cereal
 template<class RetType, class... Args>
@@ -80,11 +98,16 @@ public:
 
     // Read arguments from the received bytes
     virtual dmq::ByteReader& Read(dmq::ByteReader& is, Args&... args) override {
+        if (!is.good()) {
+            is.setfail();   // nothing read: fail(), not just eof()
+            return is;
+        }
         detail::ReaderStreamBuf buf(is);
         std::istream stream(&buf);
         {
             ::cereal::BinaryInputArchive archive(stream);
-            (archive(args), ...); // C++17 fold expression to deserialize
+            // A const T& argument refers to DelegateRemote's own storage
+            (archive(dmq::detail::ReadTarget(args)), ...); // C++17 fold expression to deserialize
         }
         is.skip(buf.consumed());
         if (stream.fail())

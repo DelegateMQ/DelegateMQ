@@ -95,7 +95,7 @@ private:
     dmq::Duration m_limit = dmq::Duration::zero();
     dmq::TimePoint m_last{};
     bool m_reported = false;
-    char m_name[32] = {};
+    char m_name[dmq::ErrorName::SIZE] = {};   // same limit as the error report's name
 };
 
 } // namespace dmq::util

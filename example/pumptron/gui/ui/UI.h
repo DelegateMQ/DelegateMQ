@@ -7,6 +7,7 @@
 #include "messages/AlarmMsg.h"
 #include "messages/HeartbeatMsg.h"
 #include "messages/PumpCommandMsg.h"
+#include "delegate-mq/extras/util/MonotonicGuard.h"
 #include <array>
 #include <atomic>
 #include <deque>
@@ -44,6 +45,11 @@ public:
 
     void Shutdown();
 
+    /// Log handler (dmq::SetLogHandler(), or SpyLogSink's next): warnings and
+    /// errors to the Events pane while the screen runs, which owns the
+    /// console; every line to stdout before and after.
+    static void LogSink(dmq::LogLevel level, const char* tag, const char* msg);
+
 private:
     UI() = default;
     ~UI();
@@ -62,6 +68,7 @@ private:
     void OnSystemEvent(const std::string& text);
 
     void SendCommand(PumpCommand command, uint16_t setpointRpm = 0);
+    void Resync(const char* why);
     void AddEvent(const std::string& text);
     void Refresh();
 
@@ -84,7 +91,16 @@ private:
     std::deque<std::string> m_busLines;
     uint32_t m_telemetryCount = 0;
     uint32_t m_heartbeatsSeen = 0;
+    uint32_t m_lastHeartbeat = 0;               ///< Last controller heartbeat counter
     bool m_waitLogged = false;
+
+    // A RELIABLE retry can land after a newer message: drop the older one,
+    // per topic, and per alarm code (each code has one publisher). Reset when
+    // the controller restarts, as its sequence numbers start over (UI thread).
+    dmq::util::MonotonicGuard<uint32_t> m_statusGuard;
+    std::array<dmq::util::MonotonicGuard<uint32_t>, ALARM_CODE_COUNT> m_alarmGuards{};
+
+    std::atomic<bool> m_screenActive{false};    ///< screen.Loop() is running (LogSink())
 
     // --- Setpoint slider (FTXUI thread only) ---
     int m_sliderRpm = 0;

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -176,6 +177,63 @@ void IsrDelegate_TargetDestroysAndCreatesOthers_ListStaysValid()
     std::cout << "IsrDelegate_TargetDestroysAndCreatesOthers_ListStaysValid() complete!" << std::endl;
 }
 
+// A target that posts to its own IsrDelegate: ProcessAll() runs only the posts
+// queued when it started, so an interrupt posting faster than the target runs
+// can't keep it from returning (issue #35, C6)
+IsrDelegate<void(int), 4>* s_self = nullptr;
+int s_selfCalls = 0;
+void Repost(int v)
+{
+    s_selfCalls++;
+    if (s_self)
+        DMQ_ASSERT_TRUE(s_self->Post(v + 1));
+}
+
+void IsrDelegate_TargetReposts_ProcessAllBounded()
+{
+    s_selfCalls = 0;
+    IsrDelegate<void(int), 4> self(MakeDelegate(&Repost));
+    s_self = &self;
+    DMQ_ASSERT_TRUE(self.Post(0));
+    DMQ_ASSERT_TRUE(IsrDelegates::ProcessAll() == 1);   // not the repost
+    DMQ_ASSERT_TRUE(s_selfCalls == 1);
+    DMQ_ASSERT_TRUE(IsrDelegates::ProcessAll() == 1);   // the repost, next pass
+    DMQ_ASSERT_TRUE(s_selfCalls == 2);
+    s_self = nullptr;
+    IsrDelegates::ProcessAll();                         // drain the last repost; it doesn't repost
+    std::cout << "IsrDelegate_TargetReposts_ProcessAllBounded() complete!" << std::endl;
+}
+
+// The targets run without the list lock: a thread holding a lock a target
+// waits for can still create and destroy IsrDelegates (issue #35, G3; this
+// deadlocked when ProcessAll() held the list lock across the targets)
+std::mutex s_appLock;
+void LockingTarget(int)
+{
+    std::lock_guard<std::mutex> lock(s_appLock);
+}
+
+void IsrDelegate_TargetWaitsOnLock_OtherThreadCreatesIsrDelegate()
+{
+    IsrDelegate<void(int)> isr(MakeDelegate(&LockingTarget));
+    DMQ_ASSERT_TRUE(isr.Post(1));
+    std::atomic<bool> holding{false};
+    std::atomic<bool> created{false};
+    std::thread other([&]() {
+        std::lock_guard<std::mutex> lock(s_appLock);
+        holding = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the target is waiting by now
+        IsrDelegate<void(int)> another(MakeDelegate(&Record));       // Link() and Unlink()
+        created = true;
+    });
+    while (!holding)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    DMQ_ASSERT_TRUE(IsrDelegates::ProcessAll() == 1);
+    other.join();
+    DMQ_ASSERT_TRUE(created);
+    std::cout << "IsrDelegate_TargetWaitsOnLock_OtherThreadCreatesIsrDelegate() complete!" << std::endl;
+}
+
 } // namespace
 
 void IsrDelegateTests()
@@ -187,5 +245,7 @@ void IsrDelegateTests()
     IsrDelegate_ConcurrentPosts_NothingLost();
     IsrDelegate_Destroyed_RemovedFromList();
     IsrDelegate_TargetDestroysAndCreatesOthers_ListStaysValid();
+    IsrDelegate_TargetReposts_ProcessAllBounded();
+    IsrDelegate_TargetWaitsOnLock_OtherThreadCreatesIsrDelegate();
     std::cout << "IsrDelegateTests() complete!" << std::endl;
 }

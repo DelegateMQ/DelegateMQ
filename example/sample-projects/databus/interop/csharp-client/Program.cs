@@ -22,11 +22,9 @@ const string ServerHost   = "127.0.0.1";
 const int    DataRecvPort = 8000;    // C++ server PUBs DataMsg here  — we bind
 const int    CmdSendPort  = 8001;    // C++ server SUBs CommandMsg here — we send
 
-// DmqDataBus's recv side always binds via MulticastTransport (join is
-// additive: the socket still receives ordinary unicast traffic to
-// DataRecvPort too), so a group is required even though the C++ server
-// in ../server/ only ever sends plain unicast — matches the group address
-// convention used by the databus/multicast sample.
+// The C++ server in ../server/ sends DataMsg to this multicast group on
+// DataRecvPort; DmqDataBus's recv side joins it, so any number of clients
+// receive each DataMsg. Must match MULTICAST_GROUP in server/main.cpp.
 const string MulticastGroup = "239.1.1.1";
 
 const ushort DataMsgId = 100;        // SystemTopic::DataMsgId
@@ -61,6 +59,11 @@ using var bus = new DmqDataBus();
 // duplicate filter to tell them apart.
 bus.SetNodeId(10);
 bus.RegisterCallback(DataMsgId, OnDataMsg);
+// Every error the native core and the C++ library detect, and the library's log
+bus.RegisterErrorCallback((code, remoteId, message) =>
+    Console.WriteLine($"[ERROR] {code} (remote ID {remoteId}): {message}"));
+bus.RegisterLogCallback((level, tag, message) =>
+    Console.WriteLine($"[LOG]  {level} {tag}: {message}"));
 bus.Start(ServerHost, DataRecvPort, CmdSendPort, MulticastGroup);
 
 Console.WriteLine($"DataBus C# Client — connected to {ServerHost}");

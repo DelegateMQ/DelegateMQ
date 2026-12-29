@@ -8,7 +8,8 @@ this as `python ... || exit 2`.
 
   review_bash_guard.py          dmq-reviewer: read-only git, check_rules.py on the tree or on
                                 library files, review_snapshot.py, review_model.py <range>
-  review_bash_guard.py --agy    agy-reviewer: the above plus the one agy review command
+  review_bash_guard.py --agy    agy-reviewer: the above plus the one agy review command and
+                                review_quota.py <model> (runs `agy usage --json`)
 
 Commands are checked against an allow-list of characters rather than a list of dangerous ones:
 shells have too many ways to run a nested command (`$(...)`, backticks, `<(...)` in bash,
@@ -43,8 +44,12 @@ READ_GIT = re.compile(
 CHECK_RULES = re.compile(PY + r" scripts/check_rules\.py( --list| src/delegate-mq/[\w./-]+( src/delegate-mq/[\w./-]+)*)?")
 # Writes only a git object, never a file, the index or a ref.
 SNAPSHOT = re.compile(PY + r" scripts/review_snapshot\.py( --range)?")
-# Picks the review model: reads git, writes nothing. A range only (never an option, never --hook).
-REVIEW_MODEL = re.compile(PY + r" scripts/review_model\.py( [\w~][\w./~-]*\.\.\.?[\w~][\w./~-]*)?")
+# Picks the review model: reads git and review_models.json, writes nothing. A range or
+# --role <role> only (never --hook, never --check-agy, which runs agy).
+REVIEW_MODEL = re.compile(PY + r" scripts/review_model\.py( [\w~][\w./~-]*\.\.\.?[\w~][\w./~-]*"
+                          r"| --role (usual|critical|runner))?")
+# Reads agy's quota (`agy usage --json`), writes nothing. A model name and --critical only.
+QUOTA = re.compile(PY + r" scripts/review_quota\.py [\w.-]+( --critical)?")
 # The command in .claude/skills/agy-review/SKILL.md, on one line. The prompt may hold anything
 # but what would end or expand a double-quoted string.
 AGY = re.compile(
@@ -59,7 +64,7 @@ MESSAGE = (
     "Blocked: review agents are read-only. Allowed, on one line, with no pipes, redirection or "
     "$(...): git status/diff/log/show/rev-parse/ls-files, git branch --show-current/--list, "
     "python scripts/check_rules.py [src/delegate-mq/<file>...], "
-    "python scripts/review_snapshot.py [--range], python scripts/review_model.py <base>...<id>{agy}. "
+    "python scripts/review_snapshot.py [--range], python scripts/review_model.py <base>...<id> or --role <role>{agy}. "
     "Use Read, Grep and Glob for everything else."
 )
 
@@ -87,6 +92,8 @@ def allowed(command: str, agy: bool = False) -> bool:
         return False
     if any(outside(a) for a in args[1:]):
         return False
+    if agy and QUOTA.fullmatch(command):
+        return True
     return any(p.fullmatch(command) for p in (READ_GIT, CHECK_RULES, SNAPSHOT, REVIEW_MODEL))
 
 
@@ -99,7 +106,8 @@ def main(argv: list[str]) -> int:
         ok = False
     if ok:
         return 0
-    extra = ", and the agy command in .claude/skills/agy-review/SKILL.md" if agy else ""
+    extra = (", python scripts/review_quota.py <model> [--critical], and the agy command in "
+             ".claude/skills/agy-review/SKILL.md") if agy else ""
     print(MESSAGE.format(agy=extra), file=sys.stderr)
     return 2
 

@@ -22,6 +22,8 @@
 /// `REMOTE/ERR_DISPATCH`), and a `Receive()` that returns < 0 is reported by
 /// `Participant`/`RemoteDispatcher` as `ERR_TRANSPORT_RECEIVE`.
 
+#include <cstdint>
+
 namespace dmq::transport {
 
 enum TransportError : int
@@ -38,8 +40,22 @@ enum TransportError : int
     TRANSPORT_ERR_RX_OVERFLOW     = -110,  ///< Received bytes dropped: the interrupt's byte ring was full (aux = bytes since the last report)
     TRANSPORT_ERR_RX_HW_ERROR     = -111,  ///< Receive hardware errors: UART noise/framing/overrun, CAN controller overrun
                                            ///< or lost frames (aux = errors since the last report)
-    TRANSPORT_ERR_ACK_FAILED      = -112   ///< Sending an ACK for a received RELIABLE message failed: the sender
+    TRANSPORT_ERR_ACK_FAILED      = -112,  ///< Sending an ACK for a received RELIABLE message failed: the sender
                                            ///< will retry, then give up (aux = the send's result or errno, seq = the message's)
+    TRANSPORT_ERR_ECHO_MISSING    = -113   ///< RS-485 with discardLocalEcho: sent bytes didn't echo back in time
+                                           ///< (aux = bytes given up on): the transceiver isn't echoing
+};
+
+/// A receive problem a byte stream counted inside its Read(), which runs under
+/// FramedStreamTransport's receive lock: handed back by IByteStream::TakeError()
+/// and reported by FramedStreamTransport once it has released its locks, so an
+/// error handler may call back into the transport (Close(), Send()).
+struct StreamFault
+{
+    int code = 0;                   ///< A TransportError code, e.g. TRANSPORT_ERR_RX_OVERFLOW
+    uint32_t count = 0;             ///< How many since the last report (`ErrorEvent::aux`)
+    const char* name = nullptr;     ///< The transport (`ErrorEvent::name`): a string literal
+    const char* what = nullptr;     ///< If set, also logged as a warning: the first report of a kind
 };
 
 } // namespace dmq::transport

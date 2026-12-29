@@ -18,7 +18,6 @@ public:
 
     void Initialize();
     void Shutdown();
-    void Tick(uint32_t ms);
 
     dmq::os::Thread& GetThread() { return m_thread; }
 
@@ -45,6 +44,7 @@ private:
 
     dmq::os::Thread m_thread;
 
+    bool m_initialized = false;
     std::atomic<bool> m_timerRunning{false};
     dmq::os::Thread m_backgroundTimer;
 

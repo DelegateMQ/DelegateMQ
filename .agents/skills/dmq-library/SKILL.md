@@ -129,9 +129,11 @@ Keep implementation details (`GetRemoteId`, `GetTopicName`, internal helpers) `p
 
 ## Blocking Waits (`WAIT_INFINITE`)
 
-A blocking call into another thread with `dmq::WAIT_INFINITE` (1000 hours) hangs the caller for good if that thread is stuck, exited or deadlocked on the caller. Library code uses it only where a timeout would be unsafe, and says why in a comment at the call: the target uses a pointer the caller frees after returning (`RemoteDispatcher::RemoteInvokeWait()`), or the caller relies on the work being finished when it returns (`RemoteDispatcher::Start()`, `RegisterEndpoint()`, the cleanup step of `Stop()`, the queue drain in `NetworkNode::RemovePeer()`).
+A blocking call into another thread with `dmq::WAIT_INFINITE` (1000 hours) hangs the caller for good if that thread is stuck, exited or deadlocked on the caller. Library code uses it only where a timeout would be unsafe, and says why in a comment at the call: the target uses a pointer the caller frees after returning (`RemoteDispatcher::RemoteInvokeWait()`), or the caller relies on the work being finished when it returns (`RemoteDispatcher::UnregisterEndpoint()`, the queue drain in `NetworkNode::RemovePeer()`).
 
 Anything else uses a bounded timeout, as a `DMQ_*` constant, and handles the timeout: log or report it, then carry on (a shutdown step that times out still shuts down). Reference: the flush in `RemoteDispatcher::Stop()` (`DMQ_STOP_FLUSH_TIMEOUT`). A timed-out call is abandoned, never run later, so it may bind raw `this` and must not depend on running. Don't add a new `WAIT_INFINITE` without that comment.
+
+**A wait that can't be abandoned is bounded by `DMQ_HANG_TIMEOUT_MS`** (`port/os/common/HangGuard.h`): one where giving up would free something still in use (`ExitThread()` waiting for its thread, a `Stop()`/`Detach()` waiting for calls in progress, a sleep-poll on an in-flight count). It can't carry on after a timeout, so it faults instead of hanging: wait in steps of `HangStep()` against a `HangDeadline`, feed it a counter that moves while the other side makes progress (an in-flight count, the thread's message counter), and call `DMQ_HUNG_WAIT(name, what)` with a `dmq::HangWait` once it expires. Copy the name and release every lock first (the error and log handlers may take them). A helper in a shared header takes a `DMQ_HANG_SITE(name)` from its caller, so the fault names the caller's file (`DispatchGate`, `StackWatermark`). Leave unbounded only a wait that ends whenever another bounded one does (the reporters' `WaitForOtherStop()`, which waits for a bounded `ExitThread()`), and say so at the wait. `hang_tests` (test/hang-tests) has a case per kind of wait.
 
 ## Lambdas in Library Internals
 
@@ -160,7 +162,7 @@ Templated helpers (`AttachErrorHandler<T>`, `GetOrCreateChannel<T>`) instantiate
 
 ## Port Exception — Desktop-Only Transport and OS Files
 
-Desktop-only files under `port/transport/` and `port/os/` (ZeroMQ, NNG, MQTT, Win32 TCP/UDP/pipe, Linux TCP/UDP, serial port, stdlib/Win32/Qt thread) may use `std::mutex`, `std::lock_guard`, `std::vector`, `std::thread` directly.
+Desktop-only files under `port/transport/` and `port/os/` (ZeroMQ, NNG, MQTT, Win32 TCP/UDP/multicast/pipe/shm, Linux TCP/UDP/multicast/UDS/shm/RPMsg, serial port, stdlib/Win32/Qt thread) may use `std::mutex`, `std::lock_guard`, `std::vector`, `std::thread` directly. The desktop TCP adapters share `common/SocketTcpTransport.h`, which follows every rule: it builds for the MCU stacks too.
 
 Embedded ports follow every rule: `port/transport/stm32-uart/`, `arm-lwip-*/`, `netx-udp/`, `zephyr-udp/`, and `port/os/freertos/`, `threadx/`, `zephyr/`, `cmsis-rtos2/`, `nuttx/`, `bare-metal/`. So does `extras/` (shared by all targets).
 

@@ -72,6 +72,7 @@
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <new>
 #include <tuple>
@@ -84,29 +85,67 @@ class IsrDelegates
 {
 public:
     /// Task context: call the target of every queued post, oldest first for
-    /// each IsrDelegate. Returns the number of posts called.
+    /// each IsrDelegate. Returns the number of posts called. Each IsrDelegate
+    /// runs the posts queued when its turn comes; later ones wait for the next
+    /// call, so a fast interrupt can't keep this call from returning.
+    ///
+    /// The targets and the drop reports run without the list lock, so a target
+    /// may create or destroy other IsrDelegates, and a thread holding a lock a
+    /// target needs can still create or destroy IsrDelegates. Destroying the
+    /// one being processed waits for its target (from another thread) or
+    /// faults (from that target itself).
     static size_t ProcessAll()
     {
         size_t called = 0;
-        dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
-        for (Node* node = GetHead(); node != nullptr; node = node->m_next) {
-            // A target that unlinks another IsrDelegate updates node->m_next,
-            // so the walk stays valid; unlinking this one faults (Unlink())
-            Node* const outer = GetProcessing();
-            GetProcessing() = node;
-            called += node->Process();
-            GetProcessing() = outer;
-        }
+        // Held for the whole pass: Unlink() of a busy IsrDelegate waits on it
+        const dmq::LockGuard<dmq::RecursiveMutex> invokeLock(GetInvokeLock());
+
+        // Marks the IsrDelegate being processed busy, so Unlink() waits for it,
+        // and moves to the next one under the list lock (another one may have
+        // been unlinked meanwhile). Also on a throwing target.
+        struct Cursor {
+            Node* node = nullptr;
+            Cursor()
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
+                node = GetHead();
+                if (node)
+                    node->m_busy = node->m_busy + 1;
+            }
+            void Next()
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
+                Node* const next = node->m_next;
+                node->m_busy = node->m_busy - 1;
+                node = next;
+                if (node)
+                    node->m_busy = node->m_busy + 1;
+            }
+            ~Cursor()
+            {
+                if (node) {
+                    const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
+                    node->m_busy = node->m_busy - 1;
+                }
+            }
+        } cursor;
+
+        for (; cursor.node != nullptr; cursor.Next())
+            called += cursor.node->Process();
         return called;
     }
 
     /// Optional: called by every successful Post(), in its context (usually an
     /// ISR), to wake the task that calls ProcessAll(). Must be ISR-safe.
-    /// nullptr (the default) for none.
-    static void SetPostHandler(void (*handler)()) { GetPostHandler() = handler; }
+    /// nullptr (the default) for none. May be changed while interrupts post.
+    static void SetPostHandler(void (*handler)()) { GetPostHandler().store(handler); }
 
-    /// Eagerly construct IsrDelegates' internal list lock (called by dmq::Init()).
-    static void Init() { (void)GetListLock(); }
+    /// Eagerly construct IsrDelegates' internal locks (called by dmq::Init()).
+    static void Init()
+    {
+        (void)GetListLock();
+        (void)GetInvokeLock();
+    }
 
     /// One IsrDelegate in the list (base of IsrDelegate<>)
     class Node
@@ -129,13 +168,33 @@ public:
         }
 
         /// Remove from the list. The derived class calls it first in its
-        /// destructor, before its members go: waits for a ProcessAll() calling
-        /// this one on another thread.
+        /// destructor, before its members go. If a ProcessAll() on another
+        /// thread is calling this one, waits for that whole ProcessAll() pass;
+        /// otherwise it doesn't wait for one.
         void Unlink()
         {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
-            // ProcessAll() on this thread is calling this one: destroyed from its own target
-            DMQ_ASSERT_TRUE(GetProcessing() != this);
+            {
+                const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
+                if (m_busy == 0) {
+                    UnlinkLocked();
+                    return;
+                }
+            }
+            // Busy: wait for the ProcessAll() calling it. Recursive, so on
+            // the thread that is calling it this doesn't wait, and the
+            // check below finds it still busy.
+            const dmq::LockGuard<dmq::RecursiveMutex> invokeLock(GetInvokeLock());
+            const dmq::LockGuard<dmq::RecursiveMutex> lock(GetListLock());
+            // Still busy while this thread holds the invoke lock: destroyed
+            // from its own target (or from a nested ProcessAll() in it)
+            DMQ_ASSERT_TRUE(m_busy == 0);
+            // Removed under both locks: no ProcessAll() can mark it busy again
+            UnlinkLocked();
+        }
+
+        /// Caller holds GetListLock()
+        void UnlinkLocked()
+        {
             for (Node** p = &GetHead(); *p != nullptr; p = &(*p)->m_next) {
                 if (*p == this) {
                     *p = m_next;
@@ -149,13 +208,14 @@ public:
 
         static void NotifyPost()
         {
-            if (auto handler = GetPostHandler())
+            if (auto handler = GetPostHandler().load())
                 handler();
         }
 
     private:
         friend class IsrDelegates;
         Node* m_next = nullptr;
+        size_t m_busy = 0;      // ProcessAll() calls processing it (under the list lock)
     };
 
 private:
@@ -167,23 +227,26 @@ private:
         return head;
     }
 
-    // The IsrDelegate ProcessAll() is calling (guarded by the list lock)
-    static Node*& GetProcessing()
-    {
-        static Node* processing = nullptr;
-        return processing;
-    }
-
+    // Guards the list and each node's m_busy; never held while a target runs
     static dmq::RecursiveMutex& GetListLock()
     {
         static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
         return s_lock.Get();
     }
 
-    // Set during init, before the interrupts that post are enabled
-    static void (*&GetPostHandler())()
+    // Held by ProcessAll() for its whole pass; Unlink() of a busy node waits on
+    // it. Lock order: this, then the list lock.
+    static dmq::RecursiveMutex& GetInvokeLock()
     {
-        static void (*handler)() = nullptr;
+        static dmq::detail::Immortal<dmq::RecursiveMutex> s_lock;
+        return s_lock.Get();
+    }
+
+    // Read in the interrupt: an atomic pointer (plain load/store, no
+    // read-modify-write), constant-initialized so no guard runs there
+    static std::atomic<void (*)()>& GetPostHandler()
+    {
+        static std::atomic<void (*)()> handler{nullptr};
         return handler;
     }
 };
@@ -212,7 +275,9 @@ public:
     explicit IsrDelegate(const dmq::UnicastDelegate<void(Args...)>& target)
         : m_target(target)
     {
-        DMQ_ASSERT_TRUE(!m_target.Empty());
+        // Also catches an empty delegate wrapped in the UnicastDelegate, which
+        // UnicastDelegate::Empty() alone doesn't
+        DMQ_ASSERT_TRUE(!m_target.Empty() && !(*m_target.GetDelegate() == nullptr));
         Link();
     }
 
@@ -254,10 +319,12 @@ private:
         // Drops since the last pass, reported here in task context: Post()
         // runs in the interrupt, where the error hook can't be called
         size_t newDrops = 0;
+        size_t budget = 0;      // posts queued now; later ones wait for the next pass
         {
             dmq::LockGuard<dmq::CriticalSection> lock(m_lock);
             newDrops = m_dropped - m_droppedReported;
             m_droppedReported = m_dropped;
+            budget = m_count;
         }
         if (newDrops != 0) {
             dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::ISR_POST_DROPPED),
@@ -265,7 +332,7 @@ private:
         }
 
         size_t called = 0;
-        for (;;) {
+        while (called < budget) {
             Slot slot;
             {
                 // Only taking the slot is in the critical section, not the call
@@ -279,6 +346,7 @@ private:
             std::apply([this](auto&... a) { m_target(a...); }, slot);
             called++;
         }
+        return called;
     }
 
     dmq::UnicastDelegate<void(Args...)> m_target;

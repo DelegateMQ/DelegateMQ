@@ -3,7 +3,7 @@
 This project builds the `DmqInterop` shared library (DLL), which provides a C-compatible API for DelegateMQ remote communication. It is designed to be consumed by other languages like Python and C#.
 
 ## Features
-- **Reliability**: Outgoing messages use the same stack as a C++ `NetworkNode` in `RELIABLE` mode (`ReliableTransport` → `RetryMonitor` → `TransportMonitor`): each message is tracked until the peer ACKs it, resent on timeout, and its outcome (`ACKED`, `TIMEOUT`, `DELIVERY_FAILED`) reported per sequence number.
+- **Reliability**: Outgoing messages use the same stack as a C++ `NetworkNode` in `RELIABLE` mode (`ReliableTransport` → `RetryMonitor` → `TransportMonitor`): each message is tracked until the peer ACKs it, resent on timeout, and its outcome (`ACKED`, `TIMEOUT`, `DELIVERY_FAILED`) reported per sequence number. Incoming messages are not checked for duplicates: when the sender retries a message whose ACK was lost, the callback receives it twice, so make callbacks idempotent or check a sequence field in the payload ([#101](https://github.com/DelegateMQ/DelegateMQ/issues/101)).
 - **Structured Errors**: An error callback with a code (`DmqErrorCode`), related remote ID and message, including backpressure (`CAP_EXCEEDED`, `PENDING_EXCEEDED`).
 - **Background Threading**: A native receive thread for incoming data, and a separate thread that drains ACKs and drives timeouts/retries, so ACK handling isn't held up by the multicast receive.
 - **Portability**: Uses standard Winsock/Sockets code compatible with Windows and Linux.
@@ -46,11 +46,14 @@ void DmqInterop_RegisterStatusCallback(DmqStatusCallback cb, void* context);
 // Errors: callback(context, DmqErrorCode, remoteId or 0, message)
 void DmqInterop_RegisterErrorCallback(DmqErrorCallback cb, void* context);
 
+// The C++ library's log lines: callback(context, DmqLogLevel, tag, message); NULL prints to stdout again
+void DmqInterop_RegisterLogCallback(DmqLogCallback cb, void* context);
+
 // Sends raw bytes; the sequence number (for matching status callbacks) is returned via seqNum
 int DmqInterop_Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum);
 
-// Stops the transport (blocks until native threads exit)
+// Stops the transport (blocks until native threads exit); unacknowledged messages end as DELIVERY_FAILED
 void DmqInterop_Stop();
 ```
 
-See `DmqInterop.h` for the status and error code values, and [docs/INTEROP.md](../../docs/INTEROP.md) for the reliability model.
+See `DmqInterop.h` for the status and error code values, and [docs/INTEROP.md](../../docs/INTEROP.md) for the reliability model and error handling. Every failure the DLL and the C++ library detect reaches the error callback, including the library's own recoverable errors (`DMQ_ERR_LIBRARY`) and rejected incoming frames (`DMQ_ERR_RECEIVE`).

@@ -2,8 +2,9 @@
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2025.
 /// 
-/// ClientApp and ServerApp communicate using Win32 UDP socket transport, msg_serialize
-/// serialization, and DelegateMQ dispatching. Application runs on Windows. Uses the 
+/// ClientApp and ServerApp communicate over a serial link (a PC COM port wired to the
+/// STM32's USART6) with ReliableTransport (ACK and retry), the built-in `serialize`
+/// serializer, and DelegateMQ dispatching. Application runs on Windows. Uses the
 /// libserialport library (https://github.com/sigrokproject/libserialport).
 /// See Examples Setup in DETAILS.md for more information about external library setup.
 /// 
@@ -100,7 +101,14 @@ int main()
 
     int err = NetworkMgr::Instance().Create();
     if (err)
+    {
+        // No serial link: nothing to run. Stop the threads started above first.
         std::cout << "NetworkMgr::Create() error: " << err << std::endl;
+        receiveThread.ExitThread();
+        processTimerExit.store(true);
+        timerThread.join();
+        return 1;
+    }
     NetworkMgr::Instance().Start();
     AlarmMgr::Instance();
     DataMgr::Instance();

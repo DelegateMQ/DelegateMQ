@@ -29,7 +29,8 @@ struct HasLinkState<L, std::void_t<decltype(std::declval<L&>().OnLinkStateChange
 ///
 /// Used by every controller platform (simulator, STM32F4, ESP32-S3, H755 CM4),
 /// so UDP, serial, and shared-memory links report errors identically:
-/// - dmq::SetErrorHandler()         -> logs every non-ISR DelegateMQ error and
+/// - dmq::SetErrorHandler()         -> logs every non-ISR DelegateMQ error
+///                                     (REMOTE and REPORTER rate-limited) and
 ///                                     escalates TRANSPORT/REMOTE/SERVICE/THREAD
 ///                                     errors to LINK_DEGRADED
 /// - DataBus::SubscribeError        -> LINK_DEGRADED (covers inbound & outbound)
@@ -99,12 +100,41 @@ private:
         return s_active;
     }
 
+    static std::atomic<uint32_t>& RemoteErrors()
+    {
+        static std::atomic<uint32_t> s_count{ 0 };
+        return s_count;
+    }
+
     static void OnDmqError(const dmq::ErrorEvent& e)
     {
         if (e.source == dmq::ErrorSource::TIMER &&
             e.code == static_cast<int>(dmq::TimerError::FELL_BEHIND) &&
             e.aux != 1 && (e.aux % 100) != 0)
             return;
+
+        // A diagnostic reporter (dmq-spy, dmq-monitor) that can't send: aux
+        // is its drop count. Log the first and every 100th only: the log line
+        // itself goes to dmq-spy through the same reporter (SpyLogSink), so
+        // logging each one would feed the failure back into itself. Not a
+        // link error: the tools are off the control path.
+        if (e.source == dmq::ErrorSource::REPORTER) {
+            if (e.aux == 1 || (e.aux % 100) == 0)
+                DMQ_LOG_ERR("DmqErr", "REPORTER code=%d, %d messages dropped so far", e.code, e.aux);
+            return;
+        }
+
+        // With no network every send fails (telemetry, heartbeats): count
+        // them all as link errors, but log the first and every 100th
+        if (e.source == dmq::ErrorSource::REMOTE) {
+            const uint32_t n = RemoteErrors().fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n == 1 || (n % 100) == 0)
+                DMQ_LOG_ERR("DmqErr", "REMOTE code=%d id=%u (%lu so far)", e.code,
+                            static_cast<unsigned>(e.id), static_cast<unsigned long>(n));
+            if (auto* self = Active().load(std::memory_order_acquire))
+                self->m_pump.ReportLinkError("REMOTE");
+            return;
+        }
 
         DMQ_LOG_ERR("DmqErr", "%s code=%d aux=%d id=%u seq=%u name=%s",
                     dmq::ErrorSourceName(e.source), e.code, e.aux,
@@ -114,7 +144,6 @@ private:
         // Escalate transport/remote/service/thread failures not already covered
         // by DataBus::SubscribeError or link reliability signals.
         if (e.source == dmq::ErrorSource::TRANSPORT ||
-            e.source == dmq::ErrorSource::REMOTE ||
             e.source == dmq::ErrorSource::SERVICE ||
             e.source == dmq::ErrorSource::THREAD) {
             if (auto* self = Active().load(std::memory_order_acquire))

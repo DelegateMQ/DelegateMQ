@@ -311,9 +311,11 @@ namespace dmq
     /// "use this port's default capacity" (dmq::DEFAULT_QUEUE_SIZE for the RTOS ports,
     /// dmq::THREAD_DESKTOP_QUEUE_SIZE for stdlib/Win32/POSIX/Qt), not "disable the cap." Every port's
     /// effective queue capacity is therefore always > 0 at runtime.
-    ///   - DROP:    DispatchDelegate() silently discards the message and returns immediately.
+    ///   - DROP:    DispatchDelegate() discards the message and returns false at once; the drop
+    ///              is reported (THREAD/QUEUE_DROPPED, and the thread's dropped handler).
     ///   - FAULT:   DispatchDelegate() triggers a system fault if the queue is full.
-    ///   - TIMEOUT: DispatchDelegate() waits up to dispatchTimeout, then logs and drops.
+    ///   - TIMEOUT: DispatchDelegate() waits up to dispatchTimeout, then drops and reports it
+    ///              (THREAD/QUEUE_TIMEOUT, and the thread's dropped handler).
     ///
     /// Use DROP for high-rate best-effort topics (sensor telemetry, display updates) where
     /// a stale sample is preferable to stalling the publisher. Use TIMEOUT for critical topics
@@ -354,6 +356,41 @@ namespace dmq
     /// Override via DMQ_STOP_FLUSH_TIMEOUT in DelegateMQConfig.h.
     inline constexpr std::chrono::milliseconds STOP_FLUSH_TIMEOUT{DMQ_STOP_FLUSH_TIMEOUT};
     static_assert(DMQ_STOP_FLUSH_TIMEOUT >= 0, "DMQ_STOP_FLUSH_TIMEOUT must not be negative");
+
+    /// @brief How long a wait the library can't abandon (a thread's start and exit,
+    /// a queue drain, a Stop() waiting for calls on other threads) may go without
+    /// progress before it reports ThreadError::WAIT_HUNG and faults; zero waits
+    /// forever. See port/os/common/HangGuard.h.
+    /// Override via DMQ_HANG_TIMEOUT_MS in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds HANG_TIMEOUT{DMQ_HANG_TIMEOUT_MS};
+    static_assert(DMQ_HANG_TIMEOUT_MS >= 0, "DMQ_HANG_TIMEOUT_MS must not be negative");
+
+    /// @brief RemoteDispatcher's network thread queue capacity (FullPolicy::FAULT).
+    /// Override via DMQ_REMOTE_DISPATCHER_QUEUE_SIZE in DelegateMQConfig.h.
+    inline constexpr size_t REMOTE_DISPATCHER_QUEUE_SIZE = DMQ_REMOTE_DISPATCHER_QUEUE_SIZE;
+    static_assert(DMQ_REMOTE_DISPATCHER_QUEUE_SIZE >= 1, "DMQ_REMOTE_DISPATCHER_QUEUE_SIZE must be at least 1");
+
+    /// @brief How long RemoteDispatcher's receive thread waits for a message's
+    /// handler to run on the network thread. Override via DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS.
+    inline constexpr std::chrono::milliseconds REMOTE_DISPATCHER_RECV_TIMEOUT{DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS};
+    static_assert(DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS >= 1, "DMQ_REMOTE_DISPATCHER_RECV_TIMEOUT_MS must be at least 1");
+
+    /// @brief How often RemoteDispatcher's network thread checks for ACK timeouts.
+    /// Override via DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS.
+    inline constexpr std::chrono::milliseconds REMOTE_DISPATCHER_POLL_INTERVAL{DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS};
+    static_assert(DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS >= 1, "DMQ_REMOTE_DISPATCHER_POLL_INTERVAL_MS must be at least 1");
+
+    /// @brief How long RemoteDispatcher's receive thread waits after a failed
+    /// Receive(). Override via DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS.
+    inline constexpr std::chrono::milliseconds REMOTE_DISPATCHER_RECV_RETRY{DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS};
+    static_assert(DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS >= 1, "DMQ_REMOTE_DISPATCHER_RECV_RETRY_MS must be at least 1");
+
+    /// @brief How long NetworkNode::Stop() and LinkNode::Stop() wait for a
+    /// Stop() (or a NetworkNode's Start() or AddPeer()) running on another
+    /// thread before giving up (reported).
+    /// Override via DMQ_NODE_STOP_WAIT_TIMEOUT in DelegateMQConfig.h.
+    inline constexpr std::chrono::milliseconds NODE_STOP_WAIT_TIMEOUT{DMQ_NODE_STOP_WAIT_TIMEOUT};
+    static_assert(DMQ_NODE_STOP_WAIT_TIMEOUT >= 0, "DMQ_NODE_STOP_WAIT_TIMEOUT must not be negative");
 
     // --- RESOURCE LIMITS & SBO CONFIGURATION ---
 
@@ -453,6 +490,12 @@ namespace dmq
     /// @brief Same as MAX_MONITOR_THREADS.
     inline constexpr size_t MAX_WATCHDOG_THREADS = MAX_MONITOR_THREADS;
 
+    /// @brief How often ThreadMonitor publishes. Override via DMQ_THREAD_MONITOR_PERIOD_MS.
+    inline constexpr std::chrono::milliseconds THREAD_MONITOR_PERIOD{DMQ_THREAD_MONITOR_PERIOD_MS};
+    static_assert(DMQ_THREAD_MONITOR_PERIOD_MS > 0, "DMQ_THREAD_MONITOR_PERIOD_MS must be greater than zero");
+    /// @brief ThreadMonitor's thread queue size. Override via DMQ_THREAD_MONITOR_QUEUE_SIZE.
+    inline constexpr size_t THREAD_MONITOR_QUEUE_SIZE = DMQ_THREAD_MONITOR_QUEUE_SIZE;
+
     /// @brief A watched thread's queue wait (and Qt's heartbeat timer) is its
     /// watchdog timeout divided by this.
     /// Override via DMQ_WATCHDOG_HEARTBEAT_DIVISOR in delegatemqconfig.h.
@@ -464,6 +507,12 @@ namespace dmq
     /// Override via DMQ_WATCHDOG_DESKTOP_TICK_MS in delegatemqconfig.h.
     inline constexpr std::chrono::milliseconds WATCHDOG_DESKTOP_TICK{DMQ_WATCHDOG_DESKTOP_TICK_MS};
     static_assert(DMQ_WATCHDOG_DESKTOP_TICK_MS >= 1, "DMQ_WATCHDOG_DESKTOP_TICK_MS must be at least 1");
+
+    /// @brief Seconds the Linux default FaultHandler() waits for Enter before it
+    /// ends the process, only when stdin is a terminal; 0: no wait.
+    /// Override via DMQ_FAULT_EXIT_WAIT_SEC in delegatemqconfig.h.
+    inline constexpr uint32_t FAULT_EXIT_WAIT_SEC = DMQ_FAULT_EXIT_WAIT_SEC;
+    static_assert(DMQ_FAULT_EXIT_WAIT_SEC >= 0 && DMQ_FAULT_EXIT_WAIT_SEC <= 86400, "DMQ_FAULT_EXIT_WAIT_SEC must be 0 to 86400 seconds");
 
     /// @brief Max threads registered for ThisThread::GetCurrent() at once on RTOS
     /// ports (see port/os/common/CurrentThreadStorage.h). Exceeding it faults.
@@ -596,6 +645,12 @@ namespace dmq
     /// Override via DMQ_SEQ_HISTORY_SIZE in delegatemqconfig.h.
     inline constexpr size_t SEQ_HISTORY_SIZE = DMQ_SEQ_HISTORY_SIZE;
 
+    /// @brief Duplicate-detection histories per remote Participant, one per
+    /// (sender node ID, remote ID). Override via DMQ_SEQ_HISTORY_MAX_KEYS in
+    /// delegatemqconfig.h.
+    inline constexpr size_t SEQ_HISTORY_MAX_KEYS = DMQ_SEQ_HISTORY_MAX_KEYS;
+    static_assert(DMQ_SEQ_HISTORY_MAX_KEYS >= 1, "DMQ_SEQ_HISTORY_MAX_KEYS must be at least 1");
+
     /// @brief Default node ID sent in every DmqHeader (0 = unset).
     /// Override via DMQ_NODE_ID in delegatemqconfig.h.
     static_assert(DMQ_NODE_ID >= 0 && DMQ_NODE_ID <= 255, "DMQ_NODE_ID must be 0-255");
@@ -604,6 +659,11 @@ namespace dmq
     /// @brief Max number of pending messages the TransportMonitor can track.
     /// Override via DMQ_TRANSPORT_MONITOR_MAX_PENDING in delegatemqconfig.h.
     inline constexpr size_t MAX_TRANSPORT_MONITOR_PENDING = DMQ_TRANSPORT_MONITOR_MAX_PENDING;
+
+    /// @brief Expired messages TransportMonitor::Process() handles per pass.
+    /// Override via DMQ_TRANSPORT_MONITOR_BATCH_SIZE in delegatemqconfig.h.
+    inline constexpr size_t TRANSPORT_MONITOR_BATCH_SIZE = DMQ_TRANSPORT_MONITOR_BATCH_SIZE;
+    static_assert(DMQ_TRANSPORT_MONITOR_BATCH_SIZE >= 1, "DMQ_TRANSPORT_MONITOR_BATCH_SIZE must be at least 1");
 
     /// @brief Largest serialized message (payload bytes) a dmq::ByteWriter holds;
     /// writing past it fails (ERR_MESSAGE_TOO_LARGE). Override via
@@ -619,9 +679,13 @@ namespace dmq
     inline constexpr size_t UDP_BUFFER_SIZE = DMQ_UDP_BUFFER_SIZE;
     inline constexpr std::chrono::milliseconds UDP_PUB_RECV_TIMEOUT{ DMQ_UDP_PUB_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UDP_SUB_RECV_TIMEOUT{ DMQ_UDP_SUB_RECV_TIMEOUT_MS };
+    // 65507: the largest IPv4 UDP payload (65535 less the IP and UDP
+    // headers); a datagram's size also fits lwIP's u16_t netbuf length
+    static_assert(DMQ_UDP_BUFFER_SIZE > 10 && DMQ_UDP_BUFFER_SIZE <= 65507,
+        "DMQ_UDP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit one IPv4 UDP datagram (65507 bytes)");
 
-    /// @brief MCU TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
-    /// NetXTcpTransport): frame buffer size (header + payload), max simultaneous
+    /// @brief TCP transports (ArmLwipTcpTransport, ZephyrTcpTransport,
+    /// NetXTcpTransport, LinuxTcpTransport, Win32TcpTransport): frame buffer size (header + payload), max simultaneous
     /// SERVER clients (fixed-size array, zero heap), default Receive() timeout
     /// (wait for a frame to start), and the longest a started frame may stall
     /// before the connection is dropped. Override via DMQ_TCP_BUFFER_SIZE /
@@ -631,9 +695,9 @@ namespace dmq
     inline constexpr size_t TCP_MAX_CLIENTS = DMQ_TCP_MAX_CLIENTS;
     inline constexpr std::chrono::milliseconds TCP_RECV_TIMEOUT{ DMQ_TCP_RECV_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds TCP_FRAME_TIMEOUT{ DMQ_TCP_FRAME_TIMEOUT_MS };
-    /// @brief MCU TCP send window wait before the peer is treated as dead (DMQ_TCP_SEND_TIMEOUT_MS).
+    /// @brief TCP send window wait before the peer is treated as dead (DMQ_TCP_SEND_TIMEOUT_MS).
     inline constexpr std::chrono::milliseconds TCP_SEND_TIMEOUT{ DMQ_TCP_SEND_TIMEOUT_MS };
-    /// @brief MCU TCP keepalive (DMQ_TCP_KEEPALIVE_IDLE_S, 0 = off; _INTERVAL_S; _COUNT).
+    /// @brief TCP keepalive (DMQ_TCP_KEEPALIVE_IDLE_S, 0 = off; _INTERVAL_S; _COUNT).
     inline constexpr int TCP_KEEPALIVE_IDLE_S = DMQ_TCP_KEEPALIVE_IDLE_S;
     inline constexpr int TCP_KEEPALIVE_INTERVAL_S = DMQ_TCP_KEEPALIVE_INTERVAL_S;
     inline constexpr int TCP_KEEPALIVE_COUNT = DMQ_TCP_KEEPALIVE_COUNT;
@@ -641,6 +705,18 @@ namespace dmq
         "DMQ_TCP_BUFFER_SIZE must exceed the 10-byte DmqHeader and fit 16-bit payload length");
     static_assert(DMQ_TCP_MAX_CLIENTS >= 1,
         "DMQ_TCP_MAX_CLIENTS must be at least 1");
+
+    /// @brief NetX transports: datagrams queued per NetXUdpTransport socket
+    /// (DMQ_NETX_UDP_QUEUE_MAX), connections queued on a NetXTcpTransport
+    /// SERVER's port (DMQ_NETX_TCP_LISTEN_QUEUE), and a NetXTcpTransport
+    /// CLIENT's connect timeout (DMQ_NETX_TCP_CONNECT_TIMEOUT_MS).
+    inline constexpr unsigned NETX_UDP_QUEUE_MAX = DMQ_NETX_UDP_QUEUE_MAX;
+    inline constexpr unsigned NETX_TCP_LISTEN_QUEUE = DMQ_NETX_TCP_LISTEN_QUEUE;
+    inline constexpr std::chrono::milliseconds NETX_TCP_CONNECT_TIMEOUT{ DMQ_NETX_TCP_CONNECT_TIMEOUT_MS };
+    static_assert(DMQ_NETX_UDP_QUEUE_MAX >= 1 && DMQ_NETX_TCP_LISTEN_QUEUE >= 1,
+        "DMQ_NETX_UDP_QUEUE_MAX and DMQ_NETX_TCP_LISTEN_QUEUE must be at least 1");
+    static_assert(DMQ_NETX_TCP_CONNECT_TIMEOUT_MS >= 1,
+        "DMQ_NETX_TCP_CONNECT_TIMEOUT_MS must be at least 1 (0 would make Create() fail at once)");
 
     /// @brief Framed stream (UART) transport sizes and timeouts.
     /// Override via DMQ_UART_RX_RING_SIZE / DMQ_UART_MAX_PAYLOAD /
@@ -651,6 +727,10 @@ namespace dmq
     inline constexpr std::chrono::milliseconds UART_TX_TIMEOUT{ DMQ_UART_TX_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UART_FRAME_TIMEOUT{ DMQ_UART_FRAME_TIMEOUT_MS };
     inline constexpr std::chrono::milliseconds UART_RECV_TIMEOUT{ DMQ_UART_RECV_TIMEOUT_MS };
+
+    /// @brief SerialTransport's max payload per frame. Override via
+    /// DMQ_SERIAL_MAX_PAYLOAD in delegatemqconfig.h.
+    inline constexpr size_t SERIAL_MAX_PAYLOAD = DMQ_SERIAL_MAX_PAYLOAD;
 
     /// @brief Shared-memory ring transport (ShmRingTransport) defaults: slots per
     /// direction, max payload per message, and the receive wait with a doorbell.
@@ -668,6 +748,10 @@ namespace dmq
     inline constexpr size_t RPMSG_MAX_PAYLOAD = DMQ_RPMSG_MAX_PAYLOAD;
     inline constexpr size_t RPMSG_RX_SLOTS = DMQ_RPMSG_RX_SLOTS;
     inline constexpr std::chrono::milliseconds RPMSG_RECV_TIMEOUT{ DMQ_RPMSG_RECV_TIMEOUT_MS };
+    /// @brief LinuxRpmsgTransport::Send()'s wait for room in a full vring.
+    /// Override via DMQ_RPMSG_SEND_TIMEOUT_MS.
+    inline constexpr std::chrono::milliseconds RPMSG_SEND_TIMEOUT{ DMQ_RPMSG_SEND_TIMEOUT_MS };
+    static_assert(DMQ_RPMSG_SEND_TIMEOUT_MS >= 0, "DMQ_RPMSG_SEND_TIMEOUT_MS must not be negative");
     static_assert(DMQ_RPMSG_MAX_PAYLOAD > 0 && DMQ_RPMSG_MAX_PAYLOAD <= 65535,
         "DMQ_RPMSG_MAX_PAYLOAD must be 1 to 65535");
     static_assert(DMQ_RPMSG_RX_SLOTS >= 2 && (DMQ_RPMSG_RX_SLOTS & (DMQ_RPMSG_RX_SLOTS - 1)) == 0,
@@ -807,10 +891,10 @@ namespace dmq
     // RTOS ports need).
     using Mutex = dmq::os::NuttXMutex;
     using RecursiveMutex = dmq::os::NuttXRecursiveMutex;
-    // ISR-safe (up_irq_save()/up_irq_restore(), NuttX's own architecture-
-    // portable interrupt-masking primitive, not a pthread_mutex_t) -- see
-    // NuttXCriticalSection.h, including its FLAT-vs-PROTECTED/KERNEL-build
-    // caveat.
+    // ISR-safe (enter_critical_section()/leave_critical_section(): masks
+    // interrupts and, under CONFIG_SMP, also takes the global lock, so it holds
+    // across cores; not a pthread_mutex_t) -- see NuttXCriticalSection.h,
+    // including its FLAT-vs-PROTECTED/KERNEL-build caveat.
     using CriticalSection = dmq::os::NuttXCriticalSection;
     // No dmq::ConditionVariable port for NuttX (no DMQ_HAS_CV) -- not
     // because NuttX lacks pthread_cond_t (it has a real one), but because

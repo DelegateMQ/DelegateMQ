@@ -378,6 +378,7 @@ inline void Init()
 #if defined(DMQ_HAS_SEMAPHORE)
     (void)dmq::detail::AsyncWaitResultLock();
 #endif
+    dmq::util::InitTimestamps();
     dmq::util::Timer::Init();
     dmq::util::IsrDelegates::Init();
 #if !defined(DMQ_THREAD_NONE)

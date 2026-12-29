@@ -9,7 +9,7 @@
 /// hardware-agnostic `ICanBus` driver interface.
 ///
 /// Platform adapters (Linux SocketCAN, STM32 FDCAN, STM32 bxCAN, ESP32 TWAI,
-/// Zephyr CAN, or in-memory test mocks) implement `ICanBus`; `IsoTpTransport`
+/// or in-memory test mocks) implement `ICanBus`; `IsoTpTransport`
 /// layers ISO 15765-2 segmentation/reassembly and DelegateMQ `ITransport`
 /// semantics on top with zero OS or HAL dependencies.
 
@@ -69,9 +69,23 @@ constexpr uint8_t CanDlcToLen(uint8_t dlc) noexcept
     return (dlc < 16u) ? kTable[dlc] : 64u;
 }
 
+/// @brief Received frames an `ICanBus` lost, counted by the driver and handed
+/// to its caller by `ICanBus::TakeFault()`.
+struct CanBusFault
+{
+    int         code  = 0;        ///< `TRANSPORT_ERR_RX_DROPPED` (software ring full) or `TRANSPORT_ERR_RX_HW_ERROR` (controller overrun, kernel drop)
+    uint32_t    count = 0u;       ///< Frames lost since the last fault of this kind (at least 1)
+    const char* name  = nullptr;  ///< Adapter that counted it, a string literal
+};
+
 /// @brief Minimal hardware-agnostic CAN bus driver interface.
 /// @details Implementations are expected to be safe for concurrent `SendFrame()`
 /// and `RecvFrame()` calls (or serialize hardware access internally).
+///
+/// A driver never reports or logs from `RecvFrame()`: its caller may hold
+/// locks an error handler needs (`IsoTpTransport` does). It counts lost frames
+/// instead, and the caller collects them with `TakeFault()` and reports them
+/// once its locks are released.
 class ICanBus
 {
 public:
@@ -91,6 +105,16 @@ public:
     /// @brief Maximum raw frame length supported by this bus (8 for Classic CAN,
     /// up to 64 for CAN-FD).
     virtual uint8_t MaxFrameLen() const { return CanFrame::CLASSIC_MAX_LEN; }
+
+    /// @brief Take one count of lost received frames, if any.
+    /// @details Called by `RecvFrame()`'s caller after `RecvFrame()`, on the
+    /// same thread or serialized with it (`IsoTpTransport` calls it under its
+    /// receive lock), until it returns false. It must not block, log, report or
+    /// call back. Code that uses an `ICanBus` directly calls it too, or lost
+    /// frames are counted and never reported.
+    /// @param[out] fault Set when it returns true.
+    /// @return true if `fault` holds a loss not taken before.
+    virtual bool TakeFault(CanBusFault& fault) { (void)fault; return false; }
 };
 
 /// @brief Point-to-point ISO 15765-2 (ISO-TP) channel configuration.

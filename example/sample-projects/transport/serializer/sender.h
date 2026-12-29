@@ -51,14 +51,20 @@ public:
         m_sendDelegate.SetDispatcher(&m_dispatcher);
         m_sendDelegate.SetErrorHandler(MakeDelegate(this, &Sender::ErrorHandler));
 
-        // Set the transport
-        CreateSenderTransport(m_transport);
+        // Set the transport. A failure is reported here and through
+        // IsCreated(); the transport logs the detail.
+        m_createErr = CreateSenderTransport(m_transport);
+        if (m_createErr != 0)
+            std::cout << "Sender: transport Create() failed (" << m_createErr << ")" << std::endl;
 
         // Create the sender thread
         m_thread.CreateThread();
     }
 
     ~Sender() { Stop(); }
+
+    /// false if the transport failed to open: nothing would be sent
+    bool IsCreated() const { return m_createErr == 0; }
 
     /// Messages the receiver acknowledged, and acknowledgment timeouts (each
     /// retry of a message that isn't acknowledged in time counts once).
@@ -135,6 +141,7 @@ private:
 
     std::atomic<int> m_acked{ 0 };
     std::atomic<int> m_timeouts{ 0 };
+    int m_createErr = 0;
 
     Thread m_thread;
     Timer m_sendTimer;

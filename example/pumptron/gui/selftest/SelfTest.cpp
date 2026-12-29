@@ -92,7 +92,8 @@ void SubscribeSelfTest()
         [](const AlarmMsg& m) {
             const auto i = static_cast<size_t>(m.code);
             if (i < std::size(g_alarmActive)) g_alarmActive[i] = m.active;
-            if (m.code == AlarmCode::LINK_DEGRADED && m.active) g_linkDegradedSeen = true;
+            if ((m.code == AlarmCode::LINK_DEGRADED || m.code == AlarmCode::CONTROLLER_LINK_DEGRADED) && m.active)
+                g_linkDegradedSeen = true;
         });
     g_subscribed = true;
 }

@@ -81,12 +81,12 @@ class heap_arg_deleter<T**> : public heap_arg_deleter_base
 public:
     // Capture the original inner pointer at construction so the destructor always
     // frees the xnew'd copy, regardless of whether the target function overwrites
-    // *arg (e.g. an outgoing-argument pattern like (*s) = new T).
+    // *arg. Only the library's own copies are freed: a pointer the target writes
+    // into *arg is the target's (it may point to a static, an existing object, or
+    // memory from plain new, which xdelete() can't free under DMQ_ALLOCATOR). A
+    // non-blocking caller never sees it, so the target must not allocate into *arg.
     heap_arg_deleter(T** arg) : m_arg(arg), m_inner(arg ? *arg : nullptr) {}
     virtual ~heap_arg_deleter() {
-        if (m_arg && *m_arg != m_inner) {
-            xdelete(*m_arg);    // free the newly assigned pointer if overwritten by target function
-        }
         xdelete(m_inner);       // free the original xnew'd inner copy (may be nullptr)
         xdelete(m_arg);         // free the outer pointer storage
     }
@@ -250,10 +250,24 @@ decltype(auto) store_async_arg(xlist<std::shared_ptr<heap_arg_deleter_base>>& he
         auto& lv = arg;
         return heap_copy_arg(heapArgs, lv);
     } else if constexpr (std::is_pointer_v<Param>) {
-        // Pointer and pointer-to-pointer: heap copy of the pointee, as before.
+        using Pointee = std::remove_pointer_t<Param>;
+        static_assert(!(std::is_pointer_v<Pointee> && std::is_pointer_v<std::remove_pointer_t<Pointee>>),
+            "Pointer-to-pointer-to-pointer (T***) arguments are not allowed on async delegates");
         auto& lv = arg;
-        Param heapPtr = heap_copy_arg(heapArgs, lv);
-        return heapPtr;
+        if constexpr (std::is_pointer_v<Pointee> && std::is_const_v<Pointee>) {
+            // T* const*: no heap_copy_arg() overload deduces it as a pointer to
+            // pointer (Arg** can't bind a const inner pointer), so Arg* would copy
+            // only the inner pointer, an address on the caller's stack. Copy both
+            // levels through the T** overload, which only reads them.
+            using Inner = std::remove_pointer_t<std::remove_cv_t<Pointee>>;
+            Inner** mutableArg = const_cast<Inner**>(static_cast<Param>(lv));
+            Param heapPtr = heap_copy_arg(heapArgs, mutableArg);
+            return heapPtr;
+        } else {
+            // Pointer and pointer-to-pointer: heap copy of the pointee, as before.
+            Param heapPtr = heap_copy_arg(heapArgs, lv);
+            return heapPtr;
+        }
     } else {
         return std::forward<A>(arg);
     }

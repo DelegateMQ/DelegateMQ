@@ -38,9 +38,20 @@ void SetBlink(amp::Command cmd)
                                    static_cast<uint32_t>(xTaskGetTickCount()), cmd.sentCycles });
 }
 
+// A Telemetry send failed (runs on the link task, which sends). No console
+// here: count it in SRAM4, where the M7 reads it after its test.
+void OnTelemetryError(DelegateRemoteId, DelegateError err, DelegateErrorAux)
+{
+    if (err != DelegateError::SUCCESS) {
+        amp::Shared& shared = amp::GetShared();
+        shared.m4SendErrors = shared.m4SendErrors + 1;
+    }
+}
+
 void LinkTask(void*)
 {
     RemoteChannel<void(amp::Telemetry)> telemetry(s_transport, s_telemetrySer, amp::TELEMETRY_ID);
+    telemetry.SetErrorHandler(MakeDelegate(&OnTelemetryError));
     s_telemetry = &telemetry;
 
     DelegateFreeRemote<void(amp::Command)> setBlink(&SetBlink, amp::SET_BLINK_ID);
@@ -128,8 +139,10 @@ extern "C" void AmpM4Main(void)
 {
     InitLed();
     dmq::Init();
-    xTaskCreate(LinkTask, "AmpLink", 1024, nullptr, 3, nullptr);
-    xTaskCreate(BlinkTask, "Blink", 256, nullptr, 1, nullptr);
+    if (xTaskCreate(LinkTask, "AmpLink", 1024, nullptr, 3, nullptr) != pdPASS)
+        M4RecordFault(__FILE__, __LINE__);
+    if (xTaskCreate(BlinkTask, "Blink", 256, nullptr, 1, nullptr) != pdPASS)
+        M4RecordFault(__FILE__, __LINE__);
     vTaskStartScheduler();
     M4RecordFault("vTaskStartScheduler() returned", 0);
 }

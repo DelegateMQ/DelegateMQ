@@ -359,6 +359,11 @@ private:
     // + stack-free cleanup instead.
     std::atomic<bool> m_selfExited = false;
 
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself
+    // (a plain store, no read-modify-write).
+    std::atomic<uint32_t> m_progress{ 0 };
+
     // Custom deleter for Zephyr kernel memory (wraps k_free)
     using ZephyrDeleter = void(*)(void*);
 

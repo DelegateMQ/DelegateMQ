@@ -30,6 +30,7 @@
 #include <chrono>
 #include <sstream>
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <tuple>
 
@@ -366,6 +367,11 @@ static Element DetailPanel(const NodeRecord& rec, const std::optional<HealthReco
         // Count semicolons to get topic count, then replace for display
         for (char c : rec.packet.topicsStr) if (c == ';') topicCount++;
         topicCount++;  // one more than the number of separators
+        // A long list ends "...+N" (NodeReporter): N topics left out
+        const std::string& s = rec.packet.topicsStr;
+        const size_t more = s.rfind("...+");
+        if (more != std::string::npos && (more == 0 || s[more - 1] == ';'))
+            topicCount += std::atoi(s.c_str() + more + 4) - 1;
         display = rec.packet.topicsStr;
         std::replace(display.begin(), display.end(), ';', ' ');
     }

@@ -47,8 +47,8 @@ The output executable is at `build/delegate_posix_linux`.
 ./build/delegate_posix_linux
 ```
 
-Unlike the RTOS simulator samples (which loop forever after their tests complete — their "OS"
-doesn't stop just because one task returned), this is a plain POSIX process: it runs the test
+This is a plain POSIX process (most RTOS simulator samples call `exit(0)` from their test task
+instead, since the simulated OS doesn't stop when one task returns): it runs the test
 sequence and exits normally with status 0, like any other Unix program.
 
 **Expected Output**

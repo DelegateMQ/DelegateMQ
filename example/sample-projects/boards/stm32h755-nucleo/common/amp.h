@@ -9,7 +9,8 @@
 ///
 /// Each core rings the other's doorbell with a hardware semaphore (HSEM): a
 /// release of HSEM_DOORBELL_M4 interrupts the M4, one of HSEM_DOORBELL_M7 the
-/// M7 (HsemSignal.h). HSEM 0 is the boot handshake (main.c on both cores).
+/// M7 (dmq::transport::Stm32HsemSignal, port/transport/shm-ring/Stm32HsemSignal.h).
+/// HSEM 0 is the boot handshake (main.c on both cores).
 ///
 /// Arguments are copied as raw bytes (raw::Serializer): both images come from
 /// the same compiler with the same ABI, and the messages are plain structs of
@@ -62,10 +63,13 @@ struct M4Fault {
 
 /// Everything in SRAM4. Not constructed by either core: side A's
 /// Transport::Create() initializes the control block, and the M7 clears the
-/// fault record before it releases the M4 (AmpPrepare()).
+/// fault record and the error count before it releases the M4 (AmpPrepare()).
 struct Shared {
     Transport::ControlBlock block;
     M4Fault m4Fault;
+    /// Telemetry sends that failed on the M4 (its RemoteChannel's error
+    /// handler counts them; one writer, the M4's link task). The M7 checks it.
+    volatile uint32_t m4SendErrors;
 };
 
 /// The shared region, at the start of SRAM4 in both images (the linker

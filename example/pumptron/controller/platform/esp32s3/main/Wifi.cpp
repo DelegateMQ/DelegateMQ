@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -16,7 +17,9 @@ namespace pumptron::esp32s3 {
 namespace {
     constexpr EventBits_t GOT_IP = BIT0;
     EventGroupHandle_t s_events = nullptr;
-    char s_address[16] = "0.0.0.0";
+    // The address, as lwIP stores it (network byte order): written by the
+    // event loop task, read by WifiAddress() on another
+    std::atomic<uint32_t> s_ip{0};
 
     // ESP-IDF's event loop task
     void OnEvent(void*, esp_event_base_t base, int32_t id, void* data)
@@ -29,19 +32,19 @@ namespace {
             esp_wifi_connect();
         } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
             const auto* event = static_cast<const ip_event_got_ip_t*>(data);
-            snprintf(s_address, sizeof(s_address), IPSTR, IP2STR(&event->ip_info.ip));
-            printf("Wi-Fi: connected, address %s\n", s_address);
+            s_ip.store(event->ip_info.ip.addr);
+            printf("Wi-Fi: connected, address " IPSTR "\n", IP2STR(&event->ip_info.ip));
             xEventGroupSetBits(s_events, GOT_IP);
         }
     }
 }
 
-bool StartWifi(uint32_t timeoutMs)
+WifiResult StartWifi(uint32_t timeoutMs)
 {
     if (strlen(CONFIG_APP_WIFI_SSID) == 0) {
         printf("Wi-Fi: no SSID set. Run 'pio run -t menuconfig' (or 'idf.py menuconfig'), "
                "\"Pumptron\" menu.\n");
-        return false;
+        return WifiResult::NOT_CONFIGURED;
     }
 
     esp_err_t err = nvs_flash_init();       // Wi-Fi keeps calibration data in NVS
@@ -76,12 +79,16 @@ bool StartWifi(uint32_t timeoutMs)
 
     printf("Wi-Fi: joining \"%s\"\n", CONFIG_APP_WIFI_SSID);
     const EventBits_t bits = xEventGroupWaitBits(s_events, GOT_IP, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeoutMs));
-    return (bits & GOT_IP) != 0;
+    return (bits & GOT_IP) != 0 ? WifiResult::CONNECTED : WifiResult::TIMEOUT;
 }
 
 const char* WifiAddress()
 {
-    return s_address;
+    static char address[16];
+    esp_ip4_addr_t ip;
+    ip.addr = s_ip.load();
+    snprintf(address, sizeof(address), IPSTR, IP2STR(&ip));
+    return address;
 }
 
 } // namespace pumptron::esp32s3

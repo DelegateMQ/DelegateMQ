@@ -37,10 +37,15 @@
 ///   finds it stopped and doesn't run; the state it checks is shared with the
 ///   queued call, so nothing touches the destroyed timer.
 /// - Built on dmq::util::Timer: something must call Timer::ProcessTimers(),
-///   as for any timer. Start()/Stop() take a dmq::RecursiveMutex: call them
-///   from a thread, not an interrupt. The callback runs holding it, so it may
-///   call Start() or Stop() itself, and another thread's Start()/Stop() waits
-///   for a callback that is running.
+///   as for any timer. Start()/Stop() take OS mutexes: call them from a
+///   thread, not an interrupt. The callback runs holding the callback lock, so
+///   it may call Start() or Stop() itself, and another thread's Start()/Stop()
+///   (and the destructor) waits for a callback that is running. The expiry
+///   itself never waits for a running callback, so Timer::ProcessTimers() isn't
+///   held up by it.
+/// - If the callback's thread rejects or discards the expiry (a full queue
+///   under FullPolicy::DROP, a thread that isn't running or exits), the thread
+///   reports it and the timer stops: IsRunning() is false again.
 /// - Allocates like the rest of the library: Start(timeout, callback) copies
 ///   the callback, and each expiry is an async call to the thread. Start(timeout)
 ///   and Stop() don't allocate.
@@ -62,13 +67,42 @@ namespace dmq::util {
 
 namespace detail {
 
+struct OneShotState;
+
+/// One queued expiry. Delivered: OnExpiredAsync() marks it. Destroyed without
+/// being delivered (the thread rejected or discarded the message): disarms the
+/// timer if it still belongs to the current Start(), so IsRunning() doesn't stay
+/// true for an expiry that will never run.
+struct OneShotExpiry
+{
+    XALLOCATOR
+    std::weak_ptr<OneShotState> state;
+    uint32_t gen = 0;
+    bool delivered = false;
+
+    OneShotExpiry(std::weak_ptr<OneShotState> s, uint32_t g) : state(std::move(s)), gen(g) {}
+    OneShotExpiry(const OneShotExpiry&) = delete;
+    OneShotExpiry& operator=(const OneShotExpiry&) = delete;
+    inline ~OneShotExpiry();
+};
+
 /// The timer's state, shared between the OneShotTimer and the expiries it
 /// queues, so a queued expiry outlives a destroyed timer harmlessly.
+///
+/// Two locks, so the expiry never waits for a running callback:
+/// - callbackLock (recursive): held while the callback runs and by Start(),
+///   Stop(), SetThread() and the destructor, so those wait for a running
+///   callback, and the callback may call them itself. Guards callback, firing.
+/// - tickLock: a leaf lock, never held across a callback. Guards thread,
+///   generation, armed, deadline and the Timer calls. OnTick() (inside
+///   Timer::ProcessTimers()) takes only this one.
+/// Lock order: callbackLock, tickLock, Timer's locks.
 struct OneShotState : std::enable_shared_from_this<OneShotState>
 {
     XALLOCATOR
 
-    dmq::RecursiveMutex lock;               // recursive: the callback may call Start()/Stop()
+    dmq::RecursiveMutex callbackLock;
+    dmq::Mutex tickLock;
     dmq::IThread* thread = nullptr;         // where the callback runs; nullptr: the timer thread
     uint32_t generation = 0;                // bumped by every Start() and Stop()
     bool armed = false;                     // Start()ed and not yet fired or stopped
@@ -76,15 +110,18 @@ struct OneShotState : std::enable_shared_from_this<OneShotState>
     dmq::UnicastDelegate<void()> callback;
     bool firing = false;                    // the callback is running (moved out of `callback`)
 
-    /// The timer thread, on each expiry (outside Timer's locks): stamp it with
-    /// the current generation and hand it to the callback's thread.
+    /// The timer thread, on each expiry (inside Timer::ProcessTimers()): stamp
+    /// it with the current generation and hand it to the callback's thread.
     void OnTick()
     {
         uint32_t gen = 0;
         dmq::IThread* target = nullptr;
         {
-            dmq::LockGuard<dmq::RecursiveMutex> guard(lock);
-            if (!armed)
+            dmq::LockGuard<dmq::Mutex> guard(tickLock);
+            // Before the deadline: a tick of the previous Start(), collected
+            // just before a restart. Stamped with the new generation, its
+            // dispatch could be rejected and disarm the new Start().
+            if (!armed || Timer::GetNow() < deadline)
                 return;
             gen = generation;
             target = thread;
@@ -93,19 +130,38 @@ struct OneShotState : std::enable_shared_from_this<OneShotState>
             OnExpired(gen);
             return;
         }
-        // Holds the state for the queued call; it checks for itself whether
-        // it still belongs to the current Start()
-        dmq::MakeDelegate(shared_from_this(), &OneShotState::OnExpired, *target)(gen);
+        // The queued call holds the state and checks for itself whether it
+        // still belongs to the current Start(); the token disarms the timer if
+        // the thread drops the call instead
+        auto expiry = dmq::xmake_shared<OneShotExpiry>(weak_from_this(), gen);
+        dmq::MakeDelegate(shared_from_this(), &OneShotState::OnExpiredAsync, *target)(std::move(expiry));
+    }
+
+    /// Clears `armed` if expiry gen still belongs to the current Start()
+    void Disarm(uint32_t gen)
+    {
+        dmq::LockGuard<dmq::Mutex> guard(tickLock);
+        if (armed && gen == generation)
+            armed = false;
+    }
+
+    void OnExpiredAsync(std::shared_ptr<OneShotExpiry> expiry)
+    {
+        expiry->delivered = true;
+        OnExpired(expiry->gen);
     }
 
     /// On the callback's thread: run the callback if this expiry belongs to
     /// the current Start(): same generation, deadline passed.
     void OnExpired(uint32_t gen)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> guard(lock);
-        if (!armed || gen != generation || Timer::GetNow() < deadline)
-            return;
-        armed = false;
+        dmq::LockGuard<dmq::RecursiveMutex> guard(callbackLock);
+        {
+            dmq::LockGuard<dmq::Mutex> tick(tickLock);
+            if (!armed || gen != generation || Timer::GetNow() < deadline)
+                return;
+            armed = false;
+        }
         // Moved out while it runs (no copy, no heap): a callback that calls
         // Start(timeout, other) replaces `callback` without destroying the
         // delegate that is running. Put back unless it was replaced.
@@ -123,6 +179,14 @@ struct OneShotState : std::enable_shared_from_this<OneShotState>
             putBack.running();
     }
 };
+
+inline OneShotExpiry::~OneShotExpiry()
+{
+    if (!delivered) {
+        if (auto s = state.lock())
+            s->Disarm(gen);
+    }
+}
 
 } // namespace detail
 
@@ -149,7 +213,8 @@ public:
     ///        after construction. Stops the timer first.
     void SetThread(dmq::IThread* thread)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->lock);
+        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->callbackLock);
+        dmq::LockGuard<dmq::Mutex> tick(m_state->tickLock);
         StopLocked();
         m_state->thread = thread;
     }
@@ -161,11 +226,16 @@ public:
     ///        it runs on the constructor's thread, so it needs no thread of its own
     void Start(dmq::Duration timeout, const dmq::Delegate<void()>& callback)
     {
+        // An empty callback is a bug, not "keep the old one". Checked on the
+        // delegate itself: a UnicastDelegate holding an empty delegate isn't Empty()
+        DMQ_ASSERT_TRUE(!(callback == nullptr));
         dmq::UnicastDelegate<void()> copy;
         copy = callback;
-        DMQ_ASSERT_TRUE(!copy.Empty());     // an empty callback is a bug, not "keep the old one"
-        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->lock);
-        StartLocked(timeout);
+        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->callbackLock);
+        {
+            dmq::LockGuard<dmq::Mutex> tick(m_state->tickLock);
+            StartLocked(timeout);
+        }
         m_state->callback = std::move(copy);
     }
 
@@ -173,8 +243,9 @@ public:
     ///        Faults (DMQ_ASSERT) if none was.
     void Start(dmq::Duration timeout)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->lock);
+        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->callbackLock);
         DMQ_ASSERT_TRUE(!m_state->callback.Empty() || m_state->firing);
+        dmq::LockGuard<dmq::Mutex> tick(m_state->tickLock);
         StartLocked(timeout);
     }
 
@@ -182,20 +253,22 @@ public:
     ///        the expiry is already queued to the thread.
     void Stop()
     {
-        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->lock);
+        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->callbackLock);
+        dmq::LockGuard<dmq::Mutex> tick(m_state->tickLock);
         StopLocked();
     }
 
-    /// @brief True from Start() until the callback runs or Stop().
+    /// @brief True from Start() until the callback runs, Stop(), or the
+    ///        callback's thread drops the expiry. Doesn't wait for a running callback.
     bool IsRunning() const
     {
-        dmq::LockGuard<dmq::RecursiveMutex> guard(m_state->lock);
+        dmq::LockGuard<dmq::Mutex> tick(m_state->tickLock);
         return m_state->armed;
     }
 
 private:
-    // Under m_state->lock, held across the Timer call so another thread's
-    // Start()/Stop() can't interleave (lock order: this, then Timer's)
+    // Under m_state->tickLock, held across the Timer call so another thread's
+    // Start()/Stop() can't interleave (lock order: tickLock, then Timer's)
     void StartLocked(dmq::Duration timeout)
     {
         // Before Timer::Start(), whose expiry is then never earlier than it

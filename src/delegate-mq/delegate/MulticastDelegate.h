@@ -123,11 +123,24 @@ inline void MulticastCopyFrom(xlist<std::shared_ptr<DelegateBase>>& dest, const 
 /// Used by the reentrant branch of move-assignment, which must keep `dest`'s
 /// own list object identity stable (an active broadcast's iterator into it may
 /// be live) rather than replacing it outright.
-inline void MulticastAppendAndClear(xlist<std::shared_ptr<DelegateBase>>& dest, xlist<std::shared_ptr<DelegateBase>>& src) {
-    for (auto& delegate : src) {
-        dest.push_back(std::move(delegate));
+inline void MulticastAppendAndClear(xlist<std::shared_ptr<DelegateBase>>& dest, xlist<std::shared_ptr<DelegateBase>>& src) noexcept {
+    // splice() relinks the nodes: no allocation (the move-assignment calling this
+    // is noexcept), and iterators into dest stay valid. xlist's allocator is
+    // stateless, so the two lists' allocators compare equal, as splice() requires.
+    dest.splice(dest.end(), src);
+}
+
+/// @brief The number of delegates still registered: entries removed during a
+/// broadcast are nulled and stay in the list until it ends, so they're skipped.
+inline std::size_t MulticastLiveCount(const xlist<std::shared_ptr<DelegateBase>>& delegates, bool cleanup) noexcept {
+    if (!cleanup)
+        return delegates.size();
+    std::size_t count = 0;
+    for (const auto& item : delegates) {
+        if (item)
+            ++count;
     }
-    src.clear();
+    return count;
 }
 
 /// @brief RAII guard marking an active broadcast. Increments `cnt` on
@@ -222,7 +235,7 @@ public:
     /// since multiple targets invoked.
     /// @param[in] args The arguments used when invoking the target functions
     void Broadcast(Args... args) {
-        (*this)(args...);
+        (*this)(std::forward<Args>(args)...);
     }
 
     /// Insert a delegate into the container.
@@ -291,7 +304,7 @@ public:
 
     /// Any registered delegates?
     /// @return `true` if delegate container is empty.
-    bool Empty() const { return m_delegates.empty(); }
+    bool Empty() const { return Size() == 0; }
 
     /// Removal all registered delegates.
     void Clear() {
@@ -300,7 +313,7 @@ public:
 
     /// Get the number of delegates stored.
     /// @return The number of delegates stored.
-    std::size_t Size() const { return m_delegates.size(); }
+    std::size_t Size() const { return detail::MulticastLiveCount(m_delegates, m_cleanup); }
 
     /// @brief Implicit conversion operator to `bool`.
     /// @return `true` if the container is not empty, `false` if the container is empty.

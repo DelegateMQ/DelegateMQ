@@ -65,7 +65,6 @@
     #include "delegate-mq/extras/util/TimerDelegate.h"  // the thread overload; not on bare metal
 #endif
 #include "delegate-mq/delegate/UnicastDelegate.h"
-#include <string>
 
 namespace dmq::databus {
 

@@ -152,12 +152,14 @@ On a byte stream the ACK carries a CRC like any frame.
 
 ### 4.3 Duplicate filtering
 
-A retry whose original arrived (only the ACK was lost) arrives twice. A receiver filters duplicates before delivery:
+A retry whose original arrived (only the ACK was lost) arrives twice. A receiver SHOULD filter duplicates before delivery:
 
 - The key is (`nodeId`, `id`). For each key the receiver remembers the last N sequence numbers it delivered (C++ default N = 8, `DMQ_SEQ_HISTORY_SIZE`) and when each arrived.
 - A message whose `seqNum` matches a remembered entry younger than the expiry window is a duplicate: ACK it, don't deliver it.
 - A match older than the window is a new message reusing the number (the sender restarted or wrapped). It is delivered and the entry's time refreshed.
 - The window SHOULD equal the sender's retry window, timeout × (retries + 1). C++ default: (3 + 1) × 2 s = 8 s (`DMQ_SEQ_HISTORY_EXPIRY_MS`).
+
+In the C++ library the DataBus `Participant` filters duplicates, and so do `NetworkNode` and `LinkNode`, which are built on it. `RemoteDispatcher`, `RemoteChannel`, a plain remote delegate and the interop DLL don't ([#101](https://github.com/DelegateMQ/DelegateMQ/issues/101)): with a `RetryMonitor` on the sending side, a lost ACK delivers the message to their handler twice. Their handlers MUST tolerate a repeat (be idempotent), or the payload carries its own sequence field for the handler to check.
 
 Consequence for senders: a sender that restarts and numbers from the start again has its first messages dropped as duplicates for up to one window, if the numbers collide with ones the receiver still remembers. A message that must survive a sender restart carries its own session or sequence field in the payload.
 

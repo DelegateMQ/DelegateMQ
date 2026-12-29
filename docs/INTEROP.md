@@ -64,14 +64,17 @@ void DmqInterop_RegisterStatusCallback(DmqStatusCallback cb, void* context);
 // Errors: callback(context, DmqErrorCode, remoteId or 0, message)
 void DmqInterop_RegisterErrorCallback(DmqErrorCallback cb, void* context);
 
+// The C++ library's log lines: callback(context, DmqLogLevel, tag, message); NULL prints to stdout again
+void DmqInterop_RegisterLogCallback(DmqLogCallback cb, void* context);
+
 // Send raw bytes to a Remote ID (DLL handles framing); returns the sequence number via seqNum
 int DmqInterop_Send(uint16_t remoteId, const uint8_t* data, uint32_t len, uint16_t* seqNum);
 
-// Stop and cleanup (blocks until native threads exit)
+// Stop and cleanup (blocks until native threads exit); unacknowledged messages end as DELIVERY_FAILED
 void DmqInterop_Stop();
 ```
 
-All callbacks may be registered before or after `Start`. Each `Register*` function takes a `void* context` that is passed back unchanged as the callback's first argument (e.g. `DmqMessageCallback(void* context, uint16_t remoteId, const uint8_t* data, uint32_t len)`), so a caller can reach its own state without globals; pass NULL if unused. Callbacks run on native threads (the receive thread, the ACK/retry thread, or, for an immediate send failure, the thread calling `Send`), so keep them short and thread-safe.
+All callbacks may be registered before or after `Start`. Each `Register*` function takes a `void* context` that is passed back unchanged as the callback's first argument (e.g. `DmqMessageCallback(void* context, uint16_t remoteId, const uint8_t* data, uint32_t len)`), so a caller can reach its own state without globals; pass NULL if unused. Callbacks run on native threads (the receive thread, the ACK/retry thread, or, for an immediate send failure, the thread calling `Send`), so keep them short and thread-safe. A callback may call `Send`, but not `Start` or `Stop`: a `Stop` from a callback thread would wait for the thread it runs on, so it is ignored and reported as `EXCEPTION`.
 
 ### Reliability and Delivery Status
 
@@ -86,11 +89,11 @@ Incoming messages (the multicast receive channel) are best-effort. Outgoing mess
 | :--- | :--- |
 | `ACKED` | The peer acknowledged the message. Final. |
 | `TIMEOUT` | An attempt timed out. A retry follows unless `DELIVERY_FAILED` is reported next. |
-| `DELIVERY_FAILED` | Abandoned: retries exhausted, or the send failed immediately. Final. |
+| `DELIVERY_FAILED` | Abandoned: retries exhausted, the send failed immediately, or `Stop` ran before the ACK arrived. Final. |
 
 A message that times out after the peer already received it is resent. DelegateMQ receivers discard the duplicate by sequence number, so a command is not applied twice.
 
-Call `DmqInterop_SetReliability(0, 0, 0)` for fire-and-forget sends with no status callbacks, when the peer doesn't send ACKs. `maxRetries = 0` tracks ACKs without resending. `DmqInterop_Stop` drops messages still awaiting an ACK without a final status.
+Call `DmqInterop_SetReliability(0, 0, 0)` for fire-and-forget sends with no status callbacks, when the peer doesn't send ACKs. `maxRetries = 0` tracks ACKs without resending. With reliability on, every `Send` that returns 0 ends in exactly one final status, `ACKED` or `DELIVERY_FAILED`: `DmqInterop_Stop` reports each message still awaiting an ACK as `DELIVERY_FAILED` before it returns.
 
 ### Building the DLL
 ```powershell
@@ -125,7 +128,7 @@ You can customize the DLL behavior using the following CMake variables:
 
 | Variable | Values | Description |
 | :--- | :--- | :--- |
-| `DMQ_TRANSPORT` | `DMQ_TRANSPORT_WIN32_UDP`, `DMQ_TRANSPORT_LINUX_UDP`, `DMQ_TRANSPORT_ZEROMQ`, `DMQ_TRANSPORT_NNG` (Windows) | Selects the physical network layer. |
+| `DMQ_TRANSPORT` | `DMQ_TRANSPORT_WIN32_UDP`, `DMQ_TRANSPORT_LINUX_UDP`, `DMQ_TRANSPORT_ZEROMQ` | Selects the physical network layer. |
 | `DMQ_ASSERTS` | `ON`, `OFF` | Enables/Disables internal library assertions. |
 | `DMQ_LOG` | `ON`, `OFF` | Enables/Disables internal library logging. |
 | `DMQ_FORCE_OPTIMIZE_DEBUG` | `ON`, `OFF` | Forces `-Os` template optimization in GCC/Clang unoptimized Debug builds. |
@@ -172,7 +175,7 @@ If you prefer MessagePack but want more safety, you can use a custom script (e.g
 
 ## Error Handling and Delivery Status
 
-Errors reach the language wrappers through an error callback with a code, the related remote ID (0 if none) and a message. Per-message delivery outcomes use the separate status callback, so an app can tell "still retrying" from "permanently failed" from "something is wrong with the interop layer".
+Every failure the DLL and the C++ library under it detect reaches the language wrappers through an error callback with a code, the related remote ID (0 if none) and a message. Per-message delivery outcomes use the separate status callback, so an app can tell "still retrying" from "permanently failed" from "something is wrong with the interop layer". The library's log lines (`DMQ_LOG_*`) go to an optional log callback; without one, they are printed to stdout.
 
 | Error code | Meaning |
 | :--- | :--- |
@@ -183,8 +186,10 @@ Errors reach the language wrappers through an error callback with a code, the re
 | `WATCHDOG` | A thread watchdog expired. The process aborts after the callback. |
 | `CALLBACK` | Raised by the wrappers: an exception in a user callback, including a payload that fails to deserialize. |
 | `TRANSPORT` | A transport couldn't be created (bind or multicast join failed); `Start` fails. |
+| `LIBRARY` | A recoverable error the C++ library reported (`dmq::ReportError`), e.g. a sequence-number collision that made `Send` fail. The remote ID is the event's; the message is `<SOURCE> code=<n> aux=<n> seq=<n> name=<name>`, with the codes listed in `extras/util/Error.h`. Errors already reported another way (`CAP_EXCEEDED`, `PENDING_EXCEEDED`, delivery failures) aren't repeated. |
+| `RECEIVE` | An incoming frame was rejected (malformed, truncated, wrong version) or the receive failed. At most one report a second per channel; the message counts the rest. |
 
-The wrappers never let an exception from a user callback escape into native code. In C#, that would terminate the process; in Python, ctypes would print and discard it. Instead, it is reported as `CALLBACK`. Without an error callback, errors are written to stderr.
+The wrappers never let an exception from a user callback escape into native code. In C#, that would terminate the process; in Python, ctypes would print and discard it. Instead, it is reported as `CALLBACK`. Without an error callback, errors are written to stderr. The native core is one per process, so use one `DmqDataBus` at a time; its callbacks are registered with the DLL from `start` to `stop`.
 
 ### 1. C# Usage
 ```csharp
@@ -194,6 +199,9 @@ bus.RegisterStatusCallback((remoteId, seq, status) => {
 });
 bus.RegisterErrorCallback((code, remoteId, msg) => {
     Console.WriteLine($"[DMQ ERROR] {code}: {msg}");
+});
+bus.RegisterLogCallback((level, tag, msg) => {
+    Console.WriteLine($"[DMQ {level}] {tag}: {msg}");
 });
 
 ushort seq = bus.Send(CommandId, cmd);   // matches the seq in status callbacks
@@ -210,8 +218,12 @@ def on_status(remote_id, seq, status):
 def on_error(code, remote_id, msg):
     print(f"[DMQ ERROR] {code.name}: {msg}")
 
+def on_log(level, tag, msg):
+    print(f"[DMQ {level.name}] {tag}: {msg}")
+
 bus.register_status_callback(on_status)
 bus.register_error_callback(on_error)
+bus.register_log_callback(on_log)
 
 seq = bus.send(COMMAND_ID, [250])   # matches the seq in status callbacks
 ```
@@ -223,7 +235,7 @@ seq = bus.send(COMMAND_ID, [250])   # matches the seq in status callbacks
 ### C# / .NET
 - **Location**: `interop/csharp/`
 - **Requirement**: .NET 10 SDK (the projects target `net10.0`)
-- **Usage**: Reference the `DelegateMQ.Interop` project and use the `DmqDataBus` class. It is `IDisposable` and provides a strongly-typed `RegisterCallback<T>` method, `SetReliability`, `SetNodeId`, `RegisterStatusCallback`, and `Send` returning the sequence number.
+- **Usage**: Reference the `DelegateMQ.Interop` project and use the `DmqDataBus` class. It is `IDisposable` and provides a strongly-typed `RegisterCallback<T>` method, `SetReliability`, `SetNodeId`, `RegisterStatusCallback`, `RegisterErrorCallback`, `RegisterLogCallback`, and `Send` returning the sequence number.
 
 ### Python
 - **Location**: `interop/python/`

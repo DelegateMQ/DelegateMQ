@@ -12,7 +12,8 @@
 # 2. Run this Python client app
 # 3. Python client and C++ server communicate and output data to console
 #
-# See DETAILS.md for more information.
+# See README.md in this folder, and docs/WIRE-PROTOCOL.md in the DelegateMQ
+# repository for the message header and ACK format.
 
 import sys
 import time
@@ -117,11 +118,12 @@ if __name__ == "__main__":
         # 3. Cleanup (Runs on both auto-exit and Ctrl+C)
         # Signal the thread to stop
         stop_event.set()
-        
-        client.stop()
-        
-        # Wait for thread to finish cleanly
+
+        # Wait for the actuator thread to finish before closing the sockets
+        # it sends on
         if actuator_thread.is_alive():
             actuator_thread.join()
-            
+
+        client.stop()
+
         print("Application exited.")

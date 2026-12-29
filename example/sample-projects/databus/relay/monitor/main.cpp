@@ -130,13 +130,9 @@ int main(int argc, char* argv[]) {
 
     std::atomic<bool> running{ true };
     std::thread recvThread([&]() {
-        while (running) {
-            // Drain; a shared-memory read sleeps until data or its 100 ms
-            // timeout, pipe/socket reads don't block
-            while (s.pipeParticipant->ProcessIncoming() == 0) {}
-            if (!args.shm)
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
+        // Each read waits for data, up to the transport's 100 ms receive timeout
+        while (running)
+            s.pipeParticipant->ProcessIncoming();
     });
 
     if (duration > 0) {

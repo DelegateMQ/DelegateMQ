@@ -8,6 +8,7 @@
 
 #include "delegate-mq/DelegateMQ.h"
 #include <iostream>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -233,6 +234,46 @@ void MonitorPublishTest()
     std::cout << "MonitorPublishTest() complete!" << std::endl;
 }
 
+/// Issue #35 (C4, C5): a registered Thread destroyed without Deregister() is
+/// not polled; Disable() doesn't wait out the publish period; Enable() and
+/// Disable() repeat cleanly.
+void MonitorLifecycleTest()
+{
+    const char* TOPIC = "test/ThreadStatsLife";
+    DataBus::ResetForTesting();
+
+    std::atomic<int> goneSeen{0};
+    std::atomic<int> received{0};
+    auto conn = DataBus::Subscribe<ThreadStatsPacket>(TOPIC, [&](const ThreadStatsPacket& p) {
+        received++;
+        if (p.thread_name == "MonGone") goneSeen++;
+    });
+
+    auto gone = std::make_unique<Thread>("MonGone");
+    DMQ_ASSERT_TRUE(gone->CreateThread());
+    ThreadMonitor::Register(gone.get());
+    gone.reset();                       // destroyed while registered
+
+    Thread kept("MonKept");
+    DMQ_ASSERT_TRUE(kept.CreateThread());
+    ThreadMonitor::Register(&kept);
+
+    for (int i = 0; i < 3; ++i) {
+        DMQ_ASSERT_TRUE(ThreadMonitor::Enable(TOPIC));     // publishes at once
+        DMQ_ASSERT_TRUE(ThreadMonitor::Enable(TOPIC));     // already enabled
+        DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() >= i + 1; }, std::chrono::seconds(5)));
+        const auto t0 = std::chrono::steady_clock::now();
+        ThreadMonitor::Disable();
+        DMQ_ASSERT_TRUE(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1000));
+    }
+    DMQ_ASSERT_TRUE(goneSeen.load() == 0);
+
+    ThreadMonitor::Deregister(&kept);
+    kept.ExitThread();
+    DataBus::ResetForTesting();
+    std::cout << "MonitorLifecycleTest() complete!" << std::endl;
+}
+
 } // namespace
 
 int ThreadMonitorTestMain()
@@ -241,6 +282,7 @@ int ThreadMonitorTestMain()
     SnapshotStatsTest();
     SerializerTest();
     MonitorPublishTest();
+    MonitorLifecycleTest();
     std::cout << "ThreadMonitorTest PASSED!" << std::endl;
     return 0;
 }

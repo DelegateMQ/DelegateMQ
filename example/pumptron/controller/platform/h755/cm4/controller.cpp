@@ -13,8 +13,10 @@
  *
  * The control loop has this core to itself; the network and the tools run on
  * the M7. This core's thread statistics (ThreadMonitor) go to the M7 over the
- * link, and on to dmq-thread as node "Controller". This core has no console: printf() output goes into a ring in SRAM4
- * that the M7 prints, each line marked [M4], and a fault is recorded there too.
+ * link, and on to dmq-thread as node "Controller". This core has no console:
+ * printf() output goes into a ring in SRAM4 that the M7 prints, each line
+ * marked [M4], and a fault is recorded there too. A fault halts this core;
+ * IWDG2 then resets the chip, and the M7 prints the fault record at startup.
  */
 
 #include "delegate-mq/DelegateMQ.h"
@@ -27,6 +29,7 @@
 #include "util/Topology.h"
 #include "H755Board.h"
 #include "Shared.h"
+#include "Iwdg.h"
 #include "delegate-mq/port/transport/shm-ring/Stm32HsemSignal.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
@@ -35,6 +38,9 @@
 #include "semphr.h"
 #include <cstdio>
 #include <cstring>
+
+/// Record a fault for the M7 and stop (defined below)
+extern "C" [[noreturn]] void M4RecordFault(const char* file, unsigned line);
 
 using namespace pumptron;
 using ControllerLink = dmq::databus::LinkNode<h755::ShmTransport>;
@@ -76,6 +82,12 @@ void StartupTask(void*)
     while (link.GetTransport().Create(h755::GetShared().block, h755::ShmTransport::Side::B, &s_signal) != 0)
         vTaskDelay(pdMS_TO_TICKS(ATTACH_POLL_MS));
 
+    // The pump before the link: Start() returns once it subscribes, so no
+    // command from the gateway arrives with no subscriber
+    pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
+    if (!pumpController.Start(WATCHDOG_TIMEOUT))
+        M4RecordFault("pump controller did not start", 0);
+
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.GetSendThread().SetThreadPriority(PRIORITY_LINK);
@@ -84,12 +96,13 @@ void StartupTask(void*)
     static dmq::util::ThreadStatsPacketSerializer threadStatsSer;
     link.Send<dmq::util::ThreadStatsPacket>(h755::M4_THREAD_STATS_TOPIC, h755::RID_M4_THREAD_STATS,
                                             threadStatsSer, dmq::databus::Reliability::UNRELIABLE);
-    link.Start("Gateway", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT);
+    // The link's own heartbeat, as on every other link: up/down to errorReporter
+    // here, and to the gateway's alarm on the M7
+    link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);
+    if (!link.Start("Gateway", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT))
+        M4RecordFault("link to the gateway did not start", 0);
     BaseType_t created = xTaskCreate(LinkRxTask, "LinkRx", LINK_RX_STACK_WORDS, nullptr, PRIORITY_LINK, nullptr);
     configASSERT(created == pdPASS);
-
-    pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
-    pumpController.Start(WATCHDOG_TIMEOUT);
 
     dmq::util::ThreadMonitor::Register(&pumpController.GetThread());
     dmq::util::ThreadMonitor::Register(&link.GetSendThread());
@@ -97,8 +110,12 @@ void StartupTask(void*)
 
     printf("Pumptron controller (%s) running, linked to the Cortex-M7\n", board.Name());
 
+    // Started last, as on the F4: from here on, if this loop stops (hung,
+    // starved, or the core halted on a fault), IWDG2 resets the chip
+    h755::IwdgStart(IWDG2);
     for (;;) {
         dmq::os::Thread::WatchdogCheckAll();
+        h755::IwdgRefresh(IWDG2);
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 }

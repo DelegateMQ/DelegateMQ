@@ -2,7 +2,7 @@
 
 This sample project demonstrates how to integrate **DelegateMQ** into a **ThreadX** environment. It uses ThreadX's official Linux/GNU simulation port (`ports/linux/gnu`), which implements ThreadX scheduling on top of POSIX threads and signals, to run and debug ThreadX application code as an ordinary Linux process — no cross-compiler or target hardware required.
 
-Unlike the FreeRTOS Windows-only samples (`os/freertos-bare-metal`, `databus/freertos`), this build is Linux-native and self-contained: no `-A Win32`, no IDE-specific project files, just `cmake` + `make`/`ninja`.
+Unlike the FreeRTOS Win32-simulator samples (`os/freertos-bare-metal`, which also has a Cortex-M3 QEMU target, and `databus/freertos`), this build is Linux-native and self-contained: no `-A Win32`, no IDE-specific project files, just `cmake` + `make`/`ninja`.
 
 ## Features Demonstrated
 
@@ -15,7 +15,7 @@ Identical test suite to `os/freertos-bare-metal`, on a different RTOS port — s
 5.  **RAII Connections**: Using `ScopedConnection` to automatically manage the lifetime of signal-slot connections.
 6.  **RTOS Timers**: Integrating DelegateMQ's `Timer` with a ThreadX software timer.
 7.  **FullPolicy Stress Tests**: `DelegateThreadsTests()` (Test 9) exercises `dmq::FullPolicy` (DROP/TIMEOUT/FAULT/default/unlimited-queue) behavior — see Known Limitation below for what's currently disabled here.
-8.  **PacedDispatch & TimerDelegate**: `TimerDelegateTests()` (Test 10) covers `dmq::util::PacedDispatch`'s at-most-one-in-flight gating logic and `dmq::util::TimerDelegate` dispatching to a real `dmq::os::Thread`, including a `dmq::util::Timer` wired straight to a `TimerDelegate` and driven by this sample's own periodic system timer. Unaffected by the Known Limitation below — it only ever has one worker thread alive.
+8.  **PacedDispatch & TimerDelegate**: `TimerDelegateTests()` (Test 10) covers `dmq::util::PacedDispatch`'s at-most-one-in-flight gating logic and `dmq::util::TimerDelegate` dispatching to a real `dmq::os::Thread`, including a `dmq::util::Timer` wired straight to a `TimerDelegate` and driven by this sample's own periodic system timer. Its `TimerDelegate_Equal_DifferentThread()` sub-test needs two worker threads alive at once and is skipped here (see Known Limitation below); the rest has one worker thread alive at a time.
 9.  **Application stack and queue memory**: Test 11 runs a thread on a static stack and queue (`Thread::SetStackMem()`, `SetQueueMem()`): create/exit cycles on the same memory, self-exits finished before it is reused, and destroyed threads' memory reused by new ones. One worker thread at a time.
 
 ## Prerequisites
@@ -46,18 +46,18 @@ cmake --build .
 ## Project Structure
 
 *   `main.c`: The application entry point. Calls `tx_kernel_enter()`, which invokes `tx_application_define()` once before starting the scheduler.
-*   `main_delegate.cpp`: Contains the DelegateMQ test logic, the "MainThread" `TX_THREAD` that runs it, and the periodic ThreadX software timer that drives `Timer::ProcessTimers()`.
+*   `main_delegate.cpp`: Contains the DelegateMQ test logic, the "MainThread" `TX_THREAD` that runs it, and the periodic ThreadX software timer that wakes the "TimerThread" that runs `Timer::ProcessTimers()`.
 *   `CMakeLists.txt`: Build configuration that pulls in the DelegateMQ library and links against ThreadX's own `azrtos::threadx` CMake target.
 
 ## How it Works
 
-`tx_kernel_enter()` performs low-level ThreadX initialization and then calls `tx_application_define()` — the ThreadX equivalent of "create initial tasks, then start the scheduler." There, `main_delegate()` creates a "MainThread" that runs the test suite and a periodic software timer that calls `Timer::ProcessTimers()` every tick.
+`tx_kernel_enter()` performs low-level ThreadX initialization and then calls `tx_application_define()` — the ThreadX equivalent of "create initial tasks, then start the scheduler." There, `main_delegate()` creates a "MainThread" that runs the test suite and a periodic software timer whose callback wakes a "TimerThread", which calls `Timer::ProcessTimers()` every tick.
 
 One of the tests creates a `dmq::os::Thread` object named "WorkerThread". When an asynchronous delegate is invoked on it, DelegateMQ wraps the call into a message and posts it to a ThreadX queue (`TX_QUEUE`); the WorkerThread's own event loop dequeues and executes it — the same cross-thread dispatch pattern as every other `dmq::os::Thread` port.
 
-### `Timer`'s lock is ISR-safe on this port
+### `Timer::ProcessTimers()` runs on a thread
 
-`Timer::ProcessTimers()` takes an internal lock (`Timer::GetLock()`) on every call. On most RTOS ports that lock is `dmq::RecursiveMutex` — a real OS mutex, which ThreadX (like every other RTOS here) forbids acquiring or creating from a genuine hardware ISR (`tx_mutex_get()`/`tx_mutex_create()` both return `TX_CALLER_ERROR` for an ISR caller). ThreadX is the one port where `dmq::CriticalSection` (what `Timer::GetLock()` actually uses) is implemented for real: `port/os/threadx/ThreadXCriticalSection.h` disables/restores interrupts directly instead of touching a `TX_MUTEX`, which is valid from both thread and ISR context. That's why this sample needs no special priming step even though the periodic timer above calls `Timer::ProcessTimers()` from ThreadX's internal timer thread — and it would work identically if called from a real `SysTick_Handler`-style ISR instead. Every other RTOS port (FreeRTOS, Zephyr, CMSIS-RTOS2) still aliases `dmq::CriticalSection` to `dmq::RecursiveMutex` and is *not* ISR-safe yet — see the comments next to each port's `using CriticalSection = ...;` in `DelegateOpt.h`.
+`Timer::ProcessTimers()` takes `Timer`'s process and invoke locks, which are `dmq::RecursiveMutex` (a `TX_MUTEX`), and posts each expired timer's callback to its thread's queue. ThreadX refuses mutex calls from a timer callback or an ISR (`tx_mutex_get()` returns `TX_CALLER_ERROR`), so the periodic `TX_TIMER` callback only signals a semaphore, and "TimerThread" (priority 1, above the application threads) waits on it and runs `ProcessTimers()`. `Timer::GetLock()`, the short lock around starting and stopping a timer, is `dmq::CriticalSection`, which on ThreadX disables interrupts (`port/os/threadx/ThreadXCriticalSection.h`).
 
 ### Known Limitation: two concurrent worker threads deadlock
 

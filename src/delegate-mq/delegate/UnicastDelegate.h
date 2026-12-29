@@ -73,8 +73,11 @@ public:
     /// @param[in] args The arguments used when invoking the target function
     /// @return The target function return value.
     RetType operator()(Args... args) const {
-        if (m_delegate)
-            return (*static_cast<DelegateType*>(m_delegate.get()))(args...);	// Invoke delegate callback
+        // Copy to prevent UAF: the target may clear or replace this container
+        // (an error handler that resets itself) while it runs
+        const auto keep = m_delegate;
+        if (keep)
+            return (*static_cast<DelegateType*>(keep.get()))(std::forward<Args>(args)...);	// Invoke delegate callback
         else
             return RetType();
     }
@@ -82,7 +85,7 @@ public:
     /// Invoke the bound target functions.
     /// @param[in] args The arguments used when invoking the target function
     void Broadcast(Args... args) const {
-        (*this)(args...);
+        (*this)(std::forward<Args>(args)...);
     }
 
     /// Assign a delegate to the container.
@@ -137,10 +140,23 @@ public:
     explicit operator bool() const { return !Empty(); }
 
     /// @brief Get the underlying delegate.
-    /// @return The underlying delegate pointer, or nullptr if empty.
+    /// @return The underlying delegate pointer, or nullptr if empty. Valid until the
+    /// container is next changed; not thread-safe, also on `UnicastDelegateSafe`:
+    /// use `GetDelegateShared()` when another thread may change it.
     const DelegateType* GetDelegate() const { return static_cast<const DelegateType*>(m_delegate.get()); }
 
+    /// @brief Get the underlying delegate, kept alive while the returned pointer is held.
+    /// @return The delegate, or nullptr if empty. Thread-safe on `UnicastDelegateSafe`.
+    std::shared_ptr<const DelegateType> GetDelegateShared() const {
+        auto delegate = SharedDelegate();
+        auto* typed = static_cast<const DelegateType*>(delegate.get());
+        return std::shared_ptr<const DelegateType>(std::move(delegate), typed);
+    }
+
 protected:
+    /// @brief A counted copy of the stored delegate; `UnicastDelegateSafe` takes it under its lock.
+    virtual std::shared_ptr<DelegateBase> SharedDelegate() const { return m_delegate; }
+
     /// Registered delegate. Stored as `DelegateBase` (not `DelegateType`) so the
     /// shared_ptr control block is shared across every `UnicastDelegate<Sig>`
     /// signature instead of duplicated per signature. Only `operator()`/

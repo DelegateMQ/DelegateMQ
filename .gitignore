@@ -410,3 +410,6 @@ dump_*.txt
 
 # Local developer environment notes (host IPs, COM ports, tool paths)
 /LOCAL-ENV.md
+# dmq-mcp package builds (python -m build tools/mcp)
+/tools/mcp/dist/
+/tools/mcp/*.egg-info/

@@ -36,7 +36,9 @@ public:
     // Read arguments from the received bytes
     virtual dmq::ByteReader& Read(dmq::ByteReader& is, Args&... args) override {
         ::serialize ser;
-        (ser.read(is, args), ...);  // C++17 fold expression to unserialize each argument
+        // A const T& argument refers to DelegateRemote's own storage
+        // (ISerializer::Read()), so a const std::string& reads like a string
+        (ser.read(is, dmq::detail::ReadTarget(args)), ...);  // C++17 fold expression to unserialize each argument
         return is;
     }
 };

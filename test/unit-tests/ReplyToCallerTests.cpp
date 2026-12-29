@@ -589,6 +589,40 @@ void ReplyToCallerTests()
         DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 4; }));
     }
 
+    // ------------------------------------------------------------------
+    // Issue #35 (G4): a late reply after ~ReplyScope() and the caller
+    // thread's destruction (the documented shutdown order) is dropped
+    // without touching the destroyed thread.
+    // ------------------------------------------------------------------
+    {
+        std::atomic<int> ran{ 0 };
+        auto callerThread = std::make_unique<Thread>("RtcGone");
+        DMQ_ASSERT_TRUE(callerThread->CreateThread());
+        auto scope = std::make_unique<ReplyScope>();
+        auto reply = scope->MakeReply([&](int) { ran.fetch_add(1); }, *callerThread);
+        scope.reset();                       // ~ReplyScope() first...
+        callerThread->ExitThread();
+        callerThread.reset();                // ...then the thread is destroyed
+        bool delivered = true;
+        MakeDelegate([&]() { delivered = reply(1); }, workerThread, std::chrono::seconds(5))();
+        DMQ_ASSERT_TRUE(!delivered);
+        DMQ_ASSERT_TRUE(ran.load() == 0);
+    }
+
+    // Issue #35 (G5): AsyncRequest with a UnicastDelegate holding an empty
+    // delegate is abandoned and counted, not run with a default result
+    {
+        ReplyScope scope;
+        std::atomic<int> replies{ 0 };
+        int (*nullWork)(int) = nullptr;
+        dmq::UnicastDelegate<int(int)> work = dmq::MakeDelegate(nullWork);
+        AsyncRequest(work, workerThread,
+                     scope.MakeReply([&](int) { replies.fetch_add(1); }, uiThread), 1);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return scope.GetAbandonedCount() == 1; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        DMQ_ASSERT_TRUE(replies.load() == 0);
+    }
+
     netThread.ExitThread();
     uiThread.ExitThread();
     workerThread.ExitThread();

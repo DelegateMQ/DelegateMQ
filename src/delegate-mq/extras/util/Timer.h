@@ -11,9 +11,6 @@
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/delegate/Signal.h"
 #include <atomic>
-#include <list>
-#include <new>
-#include <type_traits>
 
 namespace dmq::util {
 
@@ -41,7 +38,8 @@ namespace dmq::util {
 ///   - An async delegate (`MakeDelegate(..., thread)`) to dispatch work to a worker thread.
 ///     The target thread MUST use `FullPolicy::FAULT` or `FullPolicy::DROP` — never `TIMEOUT`.
 ///     (`FAULT` crashes immediately if the queue is full, making overflow visible during testing;
-///      `DROP` silently skips the dispatch, which is acceptable for periodic heartbeats.)
+///      `DROP` skips the dispatch and reports it through the thread's dropped handler
+///      (`THREAD/QUEUE_DROPPED`), which is acceptable for periodic heartbeats.)
 ///
 /// **Bare Metal: ProcessTimers() in an ISR:**
 /// The timer list is guarded by `dmq::CriticalSection`, which masks interrupts, so `Start()`,
@@ -55,6 +53,12 @@ namespace dmq::util {
 ///      allocates, inside the ISR.
 ///   3. Synchronous callbacks run in interrupt context: keep them short and ISR-safe. To hand work
 ///      to the main loop, post it through an `IsrDelegate`.
+///   4. Size the interrupt stack for it, and make the log and error handlers ISR-safe. Each pass
+///      keeps `DMQ_MAX_TIMER_EXPIRED` subscriber copies on the stack (about 1.3 KB on a 32-bit
+///      MCU with the defaults; lowering `DMQ_MAX_TIMER_EXPIRED` or `DMQ_SIGNAL_SBO_COUNT`
+///      shrinks it). A timer that falls behind or a full batch calls `DMQ_LOG_WRN` and
+///      `dmq::ReportError()` in interrupt context: install ISR-safe handlers, or none
+///      (`dmq::SetLogHandler(nullptr)`).
 /// If these don't fit, call `ProcessTimers()` from the main loop instead, with the timer ISR only
 /// advancing the clock and setting a flag.
 ///
@@ -94,8 +98,17 @@ namespace dmq::util {
 ///       for (;;) {
 ///           Timer::ProcessTimers();
 ///           const dmq::Duration next = Timer::GetNextExpiry();
-///           ulTaskNotifyTake(pdTRUE, next == dmq::Duration::max() ? portMAX_DELAY
-///                                                                 : pdMS_TO_TICKS(next.count()));
+///           if (next == dmq::Duration(0))
+///               continue;                                   // a timer is already due
+///           TickType_t ticks = portMAX_DELAY;
+///           if (next != dmq::Duration::max()) {
+///               // Round up: pdMS_TO_TICKS() rounds down, and a 0-tick wait spins
+///               // until the deadline when the tick is slower than 1 ms.
+///               const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(next).count();
+///               const uint64_t t = (static_cast<uint64_t>(ms) * configTICK_RATE_HZ + 999) / 1000;
+///               ticks = t >= portMAX_DELAY ? portMAX_DELAY - 1 : (t == 0 ? 1 : static_cast<TickType_t>(t));
+///           }
+///           ulTaskNotifyTake(pdTRUE, ticks);
 ///       }
 ///   }
 ///   // At startup: Timer::SetScheduleChangedHandler(&WakeTimerTask);
@@ -174,8 +187,9 @@ private:
     Timer& operator=(const Timer&);
 
     /// Called to check for expired timers and callback registered clients.
+    /// @param[in] now the time ProcessTimers() read once for the whole call
     /// @param[out] fellBehind set if a periodic timer missed whole periods
-    bool CheckExpired(bool& fellBehind);
+    bool CheckExpired(dmq::TimePoint now, bool& fellBehind);
 
     /// Cancels this timer's copied, not yet finished callbacks in a ProcessTimers()
     /// pass. Caller holds GetProcessLock().

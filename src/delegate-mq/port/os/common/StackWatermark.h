@@ -21,6 +21,7 @@
 /// Ports include this header directly, as they do ThreadMsg.h.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <atomic>
 #include <cstdint>
 
@@ -60,17 +61,24 @@ public:
     /// Record the final value and stop live queries. Returns once no query is
     /// running, after which the stack and control block may be freed.
     /// @param finalFree the thread's free stack, measured now
+    /// Bounded: a query that never returns faults after dmq::HANG_TIMEOUT with
+    /// none finishing (HangWait::STACK_QUERY, see HangGuard.h).
     /// @param pause called while a query is still running (a short sleep)
+    /// @param site the Thread's name and the caller's location: DMQ_HANG_SITE(name)
     template <typename Pause>
-    void Finish(uint32_t finalFree, Pause pause)
+    void Finish(uint32_t finalFree, Pause pause, const dmq::detail::HangSite& site)
     {
         {
             dmq::LockGuard<dmq::CriticalSection> lock(Lock());
             m_final.store(finalFree);
             m_live.store(false);
         }
-        while (m_queries.load() != 0)
+        dmq::detail::HangDeadline deadline(m_queries.load());
+        while (m_queries.load() != 0) {
+            if (deadline.Expired(m_queries.load()))
+                dmq::detail::ReportHungWait(site.name, dmq::HangWait::STACK_QUERY, site.file, site.line);
             pause();
+        }
     }
 
     bool IsLive() const { return m_live.load(); }

@@ -28,6 +28,7 @@ const char* AlarmCodeName(AlarmCode c) {
         case AlarmCode::ESTOP_LOCAL:    return "ESTOP_LOCAL";
         case AlarmCode::GUI_LINK_LOST:  return "GUI_LINK_LOST";
         case AlarmCode::LINK_DEGRADED:  return "LINK_DEGRADED";
+        case AlarmCode::CONTROLLER_LINK_DEGRADED: return "CONTROLLER_LINK_DEGRADED";
         case AlarmCode::COUNT:          break;
     }
     return "UNKNOWN";
@@ -96,7 +97,11 @@ bool StartMqttGateway(const MqttGatewayOptions& options)
     MqttBridge::Options bridgeOptions;
     bridgeOptions.brokerUri = options.brokerUri;
     bridgeOptions.topicPrefix = options.topicPrefix;
-    return MqttBridge::Start(bridgeOptions);
+    if (!MqttBridge::Start(bridgeOptions)) {
+        JsonTopics::Shutdown();     // drop the topics exposed above
+        return false;
+    }
+    return true;
 }
 
 void StopMqttGateway()

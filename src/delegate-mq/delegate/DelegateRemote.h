@@ -58,6 +58,9 @@ DMQ_OPTIMIZE_ON
 
 namespace dmq {
 
+namespace rpc { class RemoteDispatcher; }
+template <class Sig> class RemoteChannel;
+
 enum class DelegateError {
     SUCCESS = 0,
     ERR_BUFFER = 1,             // The ByteWriter / ByteReader failed (bad or truncated data)
@@ -70,7 +73,8 @@ enum class DelegateError {
     ERR_TYPE_MISMATCH = 8,
     ERR_TRANSPORT_RECEIVE = 9,  // Transport-level receive failure (bad frame, socket error)
     ERR_CAPACITY_EXCEEDED = 10, // A fixed-size capacity limit was reached (e.g. MAX_PARTICIPANTS)
-    ERR_MESSAGE_TOO_LARGE = 11  // The serialized arguments exceed MAX_MESSAGE_SIZE (DMQ_MAX_MESSAGE_SIZE)
+    ERR_MESSAGE_TOO_LARGE = 11, // The serialized arguments exceed MAX_MESSAGE_SIZE (DMQ_MAX_MESSAGE_SIZE)
+    ERR_NO_TARGET = 12          // A message arrived for a remote delegate with no target bound (nothing invoked)
     // Keep every value below 16: DataBus and Participant latch errors as bits
     // of a uint16_t (static_assert in DataBus.h on the last one)
 };
@@ -162,6 +166,14 @@ private:
 
 namespace detail {
 
+/// @brief The outcome of one send, recorded while the send lock is held and
+/// reported after it is released (`RemoteDispatchState::Report()`).
+struct RemoteSendResult {
+    DelegateError error = DelegateError::SUCCESS;
+    DelegateErrorAux aux = 0;
+    uint16_t seqNum = 0;   ///< The sequence number the send was given (valid on SUCCESS)
+};
+
 /// @brief Fully non-template holder for a `DelegateXRemote<...>` instance's dispatch
 /// state — remote id, dispatcher, output buffer, last error, last dispatched sequence
 /// number, and error-handler delegate. None of this depends on the bound function's
@@ -178,6 +190,10 @@ namespace detail {
 /// only ever reset to their defaults on a fresh object. The special members below
 /// deliberately leave them alone, mirroring the pre-refactor Assign()/copy-ctor/
 /// move-ctor/move-assign, none of which touched them either.
+/// @note Several threads may send through one delegate (a `RemoteChannel`) while
+/// another receives on it, so both are atomics read and written with plain
+/// loads and stores: each holds the result of the last call to finish, from
+/// whichever thread, like `DelegateAsyncWait::IsSuccess()`.
 class RemoteDispatchState {
 public:
     RemoteDispatchState() = default;
@@ -234,7 +250,7 @@ public:
     dmq::Mutex* GetSendMutex() const noexcept { return m_sendMutex; }
     void SetSendMutex(dmq::Mutex* mutex) noexcept { m_sendMutex = mutex; }
 
-    uint16_t GetLastSeqNum() const noexcept { return m_lastSeqNum; }
+    uint16_t GetLastSeqNum() const noexcept { return static_cast<uint16_t>(m_lastSeqNum.load()); }
 
     void SetErrorHandler(const Delegate<void(DelegateRemoteId, DelegateError, DelegateErrorAux)>& errorHandler) {
         m_errorHandler = errorHandler;  // Copy
@@ -250,28 +266,33 @@ public:
     /// @return The last error detected.
     /// @post Error is reset to SUCCESS after call.
     DelegateError GetError() noexcept {
-        DelegateError retVal = m_error;
-        m_error = DelegateError::SUCCESS;
-        return retVal;
+        return static_cast<DelegateError>(detail::LockedExchange<RemoteDispatchState>(
+            m_error, static_cast<uint32_t>(DelegateError::SUCCESS)));
     }
 
     /// Raise an error and callback the registered error handler.
     /// @param[in] error Error code.
     /// @param[in] auxCode Optional auxiliary code.
-    /// @throws std::runtime_error If no error handler is registered.
-    void RaiseError(DelegateError error, DelegateErrorAux auxCode = 0) {
-        m_error = error;
+    /// @param[in] throwIfUnhandled With no error handler: throw (true), or
+    /// only record and report the error (false, for a caller that returns it).
+    /// @throws std::runtime_error If no error handler is registered and
+    /// `throwIfUnhandled` is true (builds with exceptions, no `DMQ_ASSERTS`).
+    /// @note Call with no library lock held: the handler may send again.
+    void RaiseError(DelegateError error, DelegateErrorAux auxCode = 0, bool throwIfUnhandled = true) {
+        // Under the same lock as GetError()'s read-and-reset, so an error
+        // raised between its read and its reset isn't lost
+        (void)detail::LockedExchange<RemoteDispatchState>(m_error, static_cast<uint32_t>(error));
         dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(error), auxCode, m_id);
         if (m_errorHandler) {
             m_errorHandler(m_id, error, auxCode);
         }
-        else {
-#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
-            // No throw
-#else
+#if defined(__cpp_exceptions) && !defined(DMQ_ASSERTS)
+        else if (throwIfUnhandled) {
             throw std::runtime_error("Delegate remote error " + std::to_string(static_cast<int>(error)) + " id " + std::to_string(m_id));
-#endif
         }
+#else
+        (void)throwIfUnhandled;   // never throws here
+#endif
     }
 
     /// Raise success and callback the registered error handler.
@@ -280,59 +301,69 @@ public:
             m_errorHandler(m_id, dmq::DelegateError::SUCCESS, 0);
     }
 
-    /// @brief Check the byte buffer, dispatch it to the remote, and report success/error
-    /// through the error handler.
+    /// @brief Check the byte buffer and dispatch it to the remote.
     /// @details Everything past the argument serialization step is identical
     /// regardless of the delegate's signature or target class, so it lives here once
     /// instead of being duplicated in every `DelegateXRemote<...>::operator()`.
-    /// @param[in] writeFailed `true` if the caller's `ISerializer::Write()` call threw
-    /// (already reported through `RaiseError(ERR_SERIALIZE)` by the caller).
-    void SendSerialized(bool writeFailed) {
-        if (writeFailed)
-            return;
-
+    /// Called with the send lock held, so it reports nothing itself: the caller
+    /// passes the result to `Report()` once the lock is released.
+    /// @return The outcome of the send.
+    RemoteSendResult SendSerialized() {
         if (!m_stream || !m_stream->good()) {
-            RaiseError(m_stream && m_stream->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
-                                                          : DelegateError::ERR_BUFFER);
-            return;
+            return { m_stream && m_stream->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
+                                                        : DelegateError::ERR_BUFFER, 0 };
         }
 
-        if (!m_dispatcher) {
-            RaiseError(DelegateError::ERR_NO_DISPATCHER);
-            return;
-        }
+        if (!m_dispatcher)
+            return { DelegateError::ERR_NO_DISPATCHER, 0 };
 
         // Dispatch delegate invocation to the remote destination
+        uint16_t seqNum = 0;
+        int error = 0;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
-        int error = m_dispatcher->Dispatch(*m_stream, m_id, &m_lastSeqNum);
-        if (error)
-            RaiseError(DelegateError::ERR_DISPATCH, error);
-        else
-            RaiseSuccess();
+        error = m_dispatcher->Dispatch(*m_stream, m_id, &seqNum);
 #else
         try {
-            int error = m_dispatcher->Dispatch(*m_stream, m_id, &m_lastSeqNum);
-            if (error)
-                RaiseError(DelegateError::ERR_DISPATCH, error);
-            else
-                RaiseSuccess();
+            error = m_dispatcher->Dispatch(*m_stream, m_id, &seqNum);
         }
         catch (std::exception&) {
-            RaiseError(DelegateError::ERR_DISPATCH);
+            return { DelegateError::ERR_DISPATCH, 0 };
         }
 #endif
+        if (error)
+            return { DelegateError::ERR_DISPATCH, error };
+        m_lastSeqNum.store(seqNum);
+        return { DelegateError::SUCCESS, 0, seqNum };
+    }
+
+    /// @brief Report a send's outcome: the error, or success, to the handlers.
+    /// @details Called after the send lock is released: a handler may send again
+    /// on the same delegate or channel.
+    /// @param[in] result The outcome `SendSerialized()` (or the write step) recorded.
+    /// @param[in] throwIfUnhandled See `RaiseError()`.
+    void Report(const RemoteSendResult& result, bool throwIfUnhandled = true) {
+        if (result.error == DelegateError::SUCCESS)
+            RaiseSuccess();
+        else
+            RaiseError(result.error, result.aux, throwIfUnhandled);
     }
 
     bool Equal(const RemoteDispatchState& rhs) const noexcept {
         return m_id == rhs.m_id;
     }
 
+    /// Strict weak order over the fields `Equal()` compares.
+    bool Less(const RemoteDispatchState& rhs) const noexcept {
+        return m_id < rhs.m_id;
+    }
+
 private:
     DelegateRemoteId m_id = INVALID_REMOTE_ID;
-    mutable uint16_t m_lastSeqNum = 0;
+    // 32-bit, as on every port aligned 32-bit loads and stores are atomic (AtomicTraits.h)
+    std::atomic<uint32_t> m_lastSeqNum{0};
     UnicastDelegate<void(DelegateRemoteId, DelegateError, DelegateErrorAux)> m_errorHandler;
     IDispatcher* m_dispatcher = nullptr;
-    DelegateError m_error = DelegateError::SUCCESS;
+    std::atomic<uint32_t> m_error{static_cast<uint32_t>(DelegateError::SUCCESS)};
     dmq::ByteWriter* m_stream = nullptr;
     dmq::Mutex* m_sendMutex = nullptr;
 };
@@ -532,17 +563,44 @@ public:
     /// target function. Do not use the return value.
     /// @post Do not use the return value as its not valid.
     virtual RetType operator()(Args... args) override {
-        if (m_serializer && m_state.GetStream()) {
+        (void)SendWithResult(true, std::forward<Args>(args)...);   // reported to the error handler
+
+        // Do not wait for remote to invoke function call
+        return RetType();
+    }
+
+private:
+    friend class dmq::rpc::RemoteDispatcher;
+    template <class> friend class dmq::RemoteChannel;
+
+    /// @brief `operator()` that also returns this call's own outcome and
+    /// sequence number, which `GetError()` / `GetLastSeqNum()` can't give when
+    /// several threads send through one delegate. Reports to the error handler
+    /// as `operator()` does. Used by `dmq::rpc::RemoteDispatcher::RemoteInvokeWait()`.
+    /// @param[in] throwIfUnhandled See `RemoteDispatchState::RaiseError()`:
+    /// false returns an error instead of throwing it when no handler is set.
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
+        // The send's outcome, recorded under the send lock and reported once
+        // after it: exactly one success or error callback per call
+        detail::RemoteSendResult result;
+        if (!m_serializer) {
+            result.error = DelegateError::ERR_NO_SERIALIZER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+        if (!m_state.GetStream()) {
+            result.error = DelegateError::ERR_BUFFER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+
+        {
             // Remote delegates may share one stream (e.g. every delegate made from
             // one RemoteChannel); the send mutex keeps their sends from interleaving.
             detail::RemoteSendLock sendLock(m_state.GetSendMutex());
             // Start from an empty stream: a shorter message then carries no
             // tail of the previous one (no RTTI needed for the serializer to check)
             m_state.GetStream()->reset();
-            // Only true once the whole send succeeds (write + stream check + dispatch).
-            // RaiseSuccess() is deferred to that single point so a write/dispatch failure
-            // is never preceded by a spurious success callback, and a failure is never
-            // reported more than once for the same call.
             bool writeFailed = false;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
             // Serialize all target function arguments into a stream
@@ -556,22 +614,23 @@ public:
                 writeFailed = true;
                 // A serializer that writes through a stream (Cereal) throws when
                 // the ByteWriter refuses a write: report why
-                m_state.RaiseError(m_state.GetStream()->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
-                                                                     : DelegateError::ERR_SERIALIZE);
+                result.error = m_state.GetStream()->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
+                                                                 : DelegateError::ERR_SERIALIZE;
             }
 #endif
-            // Stream-good check, dispatch, and error/success reporting are identical
-            // regardless of signature or target class - see RemoteDispatchState::SendSerialized().
-            m_state.SendSerialized(writeFailed);
-        }
-        else {
-            m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
+            // Stream-good check and dispatch are identical regardless of signature
+            // or target class - see RemoteDispatchState::SendSerialized().
+            if (!writeFailed)
+                result = m_state.SendSerialized();
         }
 
-        // Do not wait for remote to invoke function call
-        return RetType();
+        // Handlers run with the send lock released: one may send again on this
+        // delegate or its channel without deadlocking
+        m_state.Report(result, throwIfUnhandled);
+        return result;
     }
 
+public:
     /// @brief Invoke delegate function asynchronously. Do not wait for return value.
     /// Called by the remote sender. Always safe to call.
     /// @param[in] args The function arguments, if any.
@@ -588,6 +647,11 @@ public:
     /// `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(ByteReader& is) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on remote delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on remote delegates (the caller would get a dangling reference)");
+
         if (!m_serializer) {
             m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
             return false;
@@ -598,6 +662,14 @@ public:
             return false;
         }
 
+        // A receiver with nothing bound (e.g. a sender-side delegate registered
+        // as an endpoint) would drop the message without a word
+        if (this->Empty()) {
+            m_state.RaiseError(DelegateError::ERR_NO_TARGET);
+            return false;
+        }
+
+        bool invoked = true;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
         if constexpr (ArgCnt::value == 0) {
             BaseType::operator()();
@@ -607,7 +679,7 @@ public:
             std::tuple<RemoteArg<Args>...> remoteArgs;
 
             // 2. Use std::apply to unpack the tuple elements
-            std::apply([this, &is](auto&... rArgs) {
+            std::apply([this, &is, &invoked](auto&... rArgs) {
 
                 // 3. Deserialize: Expand the pack to call Read(is, arg1, arg2...)
                 // rArgs.Get() returns the reference/pointer to the internal storage
@@ -618,6 +690,7 @@ public:
                     this->BaseType::operator()(rArgs.Get()...);
                 }
                 else {
+                    invoked = false;
                     this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
                 }
 
@@ -636,7 +709,7 @@ public:
             std::tuple<RemoteArg<Args>...> remoteArgs;
 
             // 2. Use std::apply to unpack the tuple elements
-            std::apply([this, &is](auto&... rArgs) {
+            std::apply([this, &is, &invoked](auto&... rArgs) {
 
                 // 3. Deserialize: Expand the pack to call Read(is, arg1, arg2...)
                 // rArgs.Get() returns the reference/pointer to the internal storage.
@@ -644,36 +717,39 @@ public:
                 // a corrupt stream or serializer bug. The invocation below is
                 // deliberately NOT wrapped -- if the bound target function throws,
                 // that is an application exception and must propagate to the caller,
-                // not be misreported as ERR_DESERIALIZE_EXCEPTION.
+                // not be misreported as ERR_DESERIALIZE_EXCEPTION. The error is
+                // raised after the catch, so a handler's own throw isn't caught here.
                 bool deserializeOk = true;
                 try {
                     m_serializer->Read(is, rArgs.Get()...);
                 }
                 catch (std::exception&) {
-                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE_EXCEPTION);
                     deserializeOk = false;
                 }
 
-                if (deserializeOk) {
-                    if (!is.fail()) {
-                        // 4. Invoke: Expand the pack to call operator()(arg1, arg2...)
-                        this->BaseType::operator()(rArgs.Get()...);
-                    }
-                    else {
-                        this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
-                    }
+                if (!deserializeOk) {
+                    invoked = false;
+                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE_EXCEPTION);
+                }
+                else if (!is.fail()) {
+                    // 4. Invoke: Expand the pack to call operator()(arg1, arg2...)
+                    this->BaseType::operator()(rArgs.Get()...);
+                }
+                else {
+                    invoked = false;
+                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
                 }
 
                 }, remoteArgs);
         }
 #endif
 
-        return true;
+        return invoked;
     }
 
     /// @brief Get the remote identifier.
     /// @return The remote identifier.
-    DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
+    DelegateRemoteId GetRemoteId() const noexcept { return m_state.GetRemoteId(); }
 
     /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
@@ -749,6 +825,18 @@ private:
     ISerializer<RetType(Args...)>* m_serializer = nullptr;
 
     // </common_code>
+
+public:
+    /// @brief Orders by the target function, then by the dispatch state that
+    /// `operator==` also compares (remote ID), so a `std::set` keeps two delegates
+    /// that `==` says differ.
+    bool operator<(const ClassType& rhs) const {
+        if (BaseType::operator<(rhs))
+            return true;
+        if (rhs.BaseType::operator<(*this))
+            return false;
+        return m_state.Less(rhs.m_state);
+    }
 };
 
 template <class C, class R>
@@ -990,17 +1078,44 @@ public:
     /// target function. Do not use the return value.
     /// @post Do not use the return value as its not valid.
     virtual RetType operator()(Args... args) override {
-        if (m_serializer && m_state.GetStream()) {
+        (void)SendWithResult(true, std::forward<Args>(args)...);   // reported to the error handler
+
+        // Do not wait for remote to invoke function call
+        return RetType();
+    }
+
+private:
+    friend class dmq::rpc::RemoteDispatcher;
+    template <class> friend class dmq::RemoteChannel;
+
+    /// @brief `operator()` that also returns this call's own outcome and
+    /// sequence number, which `GetError()` / `GetLastSeqNum()` can't give when
+    /// several threads send through one delegate. Reports to the error handler
+    /// as `operator()` does. Used by `dmq::rpc::RemoteDispatcher::RemoteInvokeWait()`.
+    /// @param[in] throwIfUnhandled See `RemoteDispatchState::RaiseError()`:
+    /// false returns an error instead of throwing it when no handler is set.
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
+        // The send's outcome, recorded under the send lock and reported once
+        // after it: exactly one success or error callback per call
+        detail::RemoteSendResult result;
+        if (!m_serializer) {
+            result.error = DelegateError::ERR_NO_SERIALIZER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+        if (!m_state.GetStream()) {
+            result.error = DelegateError::ERR_BUFFER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+
+        {
             // Remote delegates may share one stream (e.g. every delegate made from
             // one RemoteChannel); the send mutex keeps their sends from interleaving.
             detail::RemoteSendLock sendLock(m_state.GetSendMutex());
             // Start from an empty stream: a shorter message then carries no
             // tail of the previous one (no RTTI needed for the serializer to check)
             m_state.GetStream()->reset();
-            // Only true once the whole send succeeds (write + stream check + dispatch).
-            // RaiseSuccess() is deferred to that single point so a write/dispatch failure
-            // is never preceded by a spurious success callback, and a failure is never
-            // reported more than once for the same call.
             bool writeFailed = false;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
             // Serialize all target function arguments into a stream
@@ -1014,22 +1129,23 @@ public:
                 writeFailed = true;
                 // A serializer that writes through a stream (Cereal) throws when
                 // the ByteWriter refuses a write: report why
-                m_state.RaiseError(m_state.GetStream()->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
-                                                                     : DelegateError::ERR_SERIALIZE);
+                result.error = m_state.GetStream()->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
+                                                                 : DelegateError::ERR_SERIALIZE;
             }
 #endif
-            // Stream-good check, dispatch, and error/success reporting are identical
-            // regardless of signature or target class - see RemoteDispatchState::SendSerialized().
-            m_state.SendSerialized(writeFailed);
-        }
-        else {
-            m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
+            // Stream-good check and dispatch are identical regardless of signature
+            // or target class - see RemoteDispatchState::SendSerialized().
+            if (!writeFailed)
+                result = m_state.SendSerialized();
         }
 
-        // Do not wait for remote to invoke function call
-        return RetType();
+        // Handlers run with the send lock released: one may send again on this
+        // delegate or its channel without deadlocking
+        m_state.Report(result, throwIfUnhandled);
+        return result;
     }
 
+public:
     /// @brief Invoke delegate function asynchronously. Do not wait for return value.
     /// Called by the remote sender. Always safe to call.
     /// @param[in] args The function arguments, if any.
@@ -1046,6 +1162,11 @@ public:
     /// `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(ByteReader& is) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on remote delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on remote delegates (the caller would get a dangling reference)");
+
         if (!m_serializer) {
             m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
             return false;
@@ -1056,6 +1177,14 @@ public:
             return false;
         }
 
+        // A receiver with nothing bound (e.g. a sender-side delegate registered
+        // as an endpoint) would drop the message without a word
+        if (this->Empty()) {
+            m_state.RaiseError(DelegateError::ERR_NO_TARGET);
+            return false;
+        }
+
+        bool invoked = true;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
         if constexpr (ArgCnt::value == 0) {
             BaseType::operator()();
@@ -1065,7 +1194,7 @@ public:
             std::tuple<RemoteArg<Args>...> remoteArgs;
 
             // 2. Use std::apply to unpack the tuple elements
-            std::apply([this, &is](auto&... rArgs) {
+            std::apply([this, &is, &invoked](auto&... rArgs) {
 
                 // 3. Deserialize: Expand the pack to call Read(is, arg1, arg2...)
                 // rArgs.Get() returns the reference/pointer to the internal storage
@@ -1076,6 +1205,7 @@ public:
                     this->BaseType::operator()(rArgs.Get()...);
                 }
                 else {
+                    invoked = false;
                     this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
                 }
 
@@ -1094,7 +1224,7 @@ public:
             std::tuple<RemoteArg<Args>...> remoteArgs;
 
             // 2. Use std::apply to unpack the tuple elements
-            std::apply([this, &is](auto&... rArgs) {
+            std::apply([this, &is, &invoked](auto&... rArgs) {
 
                 // 3. Deserialize: Expand the pack to call Read(is, arg1, arg2...)
                 // rArgs.Get() returns the reference/pointer to the internal storage.
@@ -1102,36 +1232,39 @@ public:
                 // a corrupt stream or serializer bug. The invocation below is
                 // deliberately NOT wrapped -- if the bound target function throws,
                 // that is an application exception and must propagate to the caller,
-                // not be misreported as ERR_DESERIALIZE_EXCEPTION.
+                // not be misreported as ERR_DESERIALIZE_EXCEPTION. The error is
+                // raised after the catch, so a handler's own throw isn't caught here.
                 bool deserializeOk = true;
                 try {
                     m_serializer->Read(is, rArgs.Get()...);
                 }
                 catch (std::exception&) {
-                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE_EXCEPTION);
                     deserializeOk = false;
                 }
 
-                if (deserializeOk) {
-                    if (!is.fail()) {
-                        // 4. Invoke: Expand the pack to call operator()(arg1, arg2...)
-                        this->BaseType::operator()(rArgs.Get()...);
-                    }
-                    else {
-                        this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
-                    }
+                if (!deserializeOk) {
+                    invoked = false;
+                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE_EXCEPTION);
+                }
+                else if (!is.fail()) {
+                    // 4. Invoke: Expand the pack to call operator()(arg1, arg2...)
+                    this->BaseType::operator()(rArgs.Get()...);
+                }
+                else {
+                    invoked = false;
+                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
                 }
 
                 }, remoteArgs);
         }
 #endif
 
-        return true;
+        return invoked;
     }
 
     /// @brief Get the remote identifier.
     /// @return The remote identifier.
-    DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
+    DelegateRemoteId GetRemoteId() const noexcept { return m_state.GetRemoteId(); }
 
     /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.
@@ -1388,17 +1521,44 @@ public:
     /// target function. Do not use the return value.
     /// @post Do not use the return value as its not valid.
     virtual RetType operator()(Args... args) override {
-        if (m_serializer && m_state.GetStream()) {
+        (void)SendWithResult(true, std::forward<Args>(args)...);   // reported to the error handler
+
+        // Do not wait for remote to invoke function call
+        return RetType();
+    }
+
+private:
+    friend class dmq::rpc::RemoteDispatcher;
+    template <class> friend class dmq::RemoteChannel;
+
+    /// @brief `operator()` that also returns this call's own outcome and
+    /// sequence number, which `GetError()` / `GetLastSeqNum()` can't give when
+    /// several threads send through one delegate. Reports to the error handler
+    /// as `operator()` does. Used by `dmq::rpc::RemoteDispatcher::RemoteInvokeWait()`.
+    /// @param[in] throwIfUnhandled See `RemoteDispatchState::RaiseError()`:
+    /// false returns an error instead of throwing it when no handler is set.
+    detail::RemoteSendResult SendWithResult(bool throwIfUnhandled, Args... args) {
+        // The send's outcome, recorded under the send lock and reported once
+        // after it: exactly one success or error callback per call
+        detail::RemoteSendResult result;
+        if (!m_serializer) {
+            result.error = DelegateError::ERR_NO_SERIALIZER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+        if (!m_state.GetStream()) {
+            result.error = DelegateError::ERR_BUFFER;
+            m_state.Report(result, throwIfUnhandled);
+            return result;
+        }
+
+        {
             // Remote delegates may share one stream (e.g. every delegate made from
             // one RemoteChannel); the send mutex keeps their sends from interleaving.
             detail::RemoteSendLock sendLock(m_state.GetSendMutex());
             // Start from an empty stream: a shorter message then carries no
             // tail of the previous one (no RTTI needed for the serializer to check)
             m_state.GetStream()->reset();
-            // Only true once the whole send succeeds (write + stream check + dispatch).
-            // RaiseSuccess() is deferred to that single point so a write/dispatch failure
-            // is never preceded by a spurious success callback, and a failure is never
-            // reported more than once for the same call.
             bool writeFailed = false;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
             // Serialize all target function arguments into a stream
@@ -1412,22 +1572,23 @@ public:
                 writeFailed = true;
                 // A serializer that writes through a stream (Cereal) throws when
                 // the ByteWriter refuses a write: report why
-                m_state.RaiseError(m_state.GetStream()->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
-                                                                     : DelegateError::ERR_SERIALIZE);
+                result.error = m_state.GetStream()->overflowed() ? DelegateError::ERR_MESSAGE_TOO_LARGE
+                                                                 : DelegateError::ERR_SERIALIZE;
             }
 #endif
-            // Stream-good check, dispatch, and error/success reporting are identical
-            // regardless of signature or target class - see RemoteDispatchState::SendSerialized().
-            m_state.SendSerialized(writeFailed);
-        }
-        else {
-            m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
+            // Stream-good check and dispatch are identical regardless of signature
+            // or target class - see RemoteDispatchState::SendSerialized().
+            if (!writeFailed)
+                result = m_state.SendSerialized();
         }
 
-        // Do not wait for remote to invoke function call
-        return RetType();
+        // Handlers run with the send lock released: one may send again on this
+        // delegate or its channel without deadlocking
+        m_state.Report(result, throwIfUnhandled);
+        return result;
     }
 
+public:
     /// @brief Invoke delegate function asynchronously. Do not wait for return value.
     /// Called by the remote sender. Always safe to call.
     /// @param[in] args The function arguments, if any.
@@ -1444,6 +1605,11 @@ public:
     /// `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(ByteReader& is) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on remote delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on remote delegates (the caller would get a dangling reference)");
+
         if (!m_serializer) {
             m_state.RaiseError(DelegateError::ERR_NO_SERIALIZER);
             return false;
@@ -1454,6 +1620,14 @@ public:
             return false;
         }
 
+        // A receiver with nothing bound (e.g. a sender-side delegate registered
+        // as an endpoint) would drop the message without a word
+        if (this->Empty()) {
+            m_state.RaiseError(DelegateError::ERR_NO_TARGET);
+            return false;
+        }
+
+        bool invoked = true;
 #if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
         if constexpr (ArgCnt::value == 0) {
             BaseType::operator()();
@@ -1463,7 +1637,7 @@ public:
             std::tuple<RemoteArg<Args>...> remoteArgs;
 
             // 2. Use std::apply to unpack the tuple elements
-            std::apply([this, &is](auto&... rArgs) {
+            std::apply([this, &is, &invoked](auto&... rArgs) {
 
                 // 3. Deserialize: Expand the pack to call Read(is, arg1, arg2...)
                 // rArgs.Get() returns the reference/pointer to the internal storage
@@ -1474,6 +1648,7 @@ public:
                     this->BaseType::operator()(rArgs.Get()...);
                 }
                 else {
+                    invoked = false;
                     this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
                 }
 
@@ -1492,7 +1667,7 @@ public:
             std::tuple<RemoteArg<Args>...> remoteArgs;
 
             // 2. Use std::apply to unpack the tuple elements
-            std::apply([this, &is](auto&... rArgs) {
+            std::apply([this, &is, &invoked](auto&... rArgs) {
 
                 // 3. Deserialize: Expand the pack to call Read(is, arg1, arg2...)
                 // rArgs.Get() returns the reference/pointer to the internal storage.
@@ -1500,36 +1675,39 @@ public:
                 // a corrupt stream or serializer bug. The invocation below is
                 // deliberately NOT wrapped -- if the bound target function throws,
                 // that is an application exception and must propagate to the caller,
-                // not be misreported as ERR_DESERIALIZE_EXCEPTION.
+                // not be misreported as ERR_DESERIALIZE_EXCEPTION. The error is
+                // raised after the catch, so a handler's own throw isn't caught here.
                 bool deserializeOk = true;
                 try {
                     m_serializer->Read(is, rArgs.Get()...);
                 }
                 catch (std::exception&) {
-                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE_EXCEPTION);
                     deserializeOk = false;
                 }
 
-                if (deserializeOk) {
-                    if (!is.fail()) {
-                        // 4. Invoke: Expand the pack to call operator()(arg1, arg2...)
-                        this->BaseType::operator()(rArgs.Get()...);
-                    }
-                    else {
-                        this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
-                    }
+                if (!deserializeOk) {
+                    invoked = false;
+                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE_EXCEPTION);
+                }
+                else if (!is.fail()) {
+                    // 4. Invoke: Expand the pack to call operator()(arg1, arg2...)
+                    this->BaseType::operator()(rArgs.Get()...);
+                }
+                else {
+                    invoked = false;
+                    this->m_state.RaiseError(DelegateError::ERR_DESERIALIZE);
                 }
 
                 }, remoteArgs);
         }
 #endif
 
-        return true;
+        return invoked;
     }
 
     /// @brief Get the remote identifier.
     /// @return The remote identifier.
-    DelegateRemoteId GetRemoteId() noexcept { return m_state.GetRemoteId(); }
+    DelegateRemoteId GetRemoteId() const noexcept { return m_state.GetRemoteId(); }
 
     /// @brief Set the remote identifier.
     /// @param[in] id The remote identifier.

@@ -21,7 +21,7 @@ All external event methods (public methods that trigger a transition) must follo
 1.  Take exactly **one** argument: `std::shared_ptr<const T>` where `T` inherits from `EventData`.
 2.  Use `BEGIN_TRANSITION_MAP` for automatic thread marshaling.
 3.  Pass the shared pointer as the data argument in `END_TRANSITION_MAP`.
-4.  **No Extra Code**: External event functions must contain **only** the transition map macros. Do not set variables or add logic, as these methods are not thread-safe. All logic must reside within the state actions (`ST_` methods).
+4.  **No Extra Code**: External event functions must contain **only** the transition map macros. Do not set variables or add logic, as these methods are not thread-safe. All logic must reside within the state actions (`ST_` methods). The one exception, `CellProcess::AbortProcess()`, first moves itself to the state machine thread (`IsOnStateMachineThread()`), and only then checks its debounce.
 
 ### Asynchronous Signaling
 When a state machine waits for an external signal (e.g., from hardware or another thread):
@@ -42,7 +42,7 @@ When a state machine waits for an external signal (e.g., from hardware or anothe
 *   **`cellutron::process`**: High-level process logic, state machines, and system coordinators.
 *   **`cellutron::actuators`**: Low-level actuator abstractions (Valve, Pump, Centrifuge) and management.
 *   **`cellutron::sensors`**: Low-level sensor abstractions and monitoring.
-*   **Global**: `dmq::os::Thread`, `dmq::util::Timer`, and `dmq::FullPolicy` are types from the DelegateMQ extras/ports. Always use the fully qualified names.
+*   **Global**: `dmq::os::Thread`, `dmq::util::Timer`, and `dmq::os::FullPolicy` are types from the DelegateMQ extras/ports. Always use the fully qualified names.
 *   **DelegateMQ Inclusions**: Always include `DelegateMQ.h` as the primary entry point for the library. It automatically includes all necessary delegate types, port abstractions, and transport layers based on the build configuration. 
     *   *Exception*: `common/util/NetworkTypes.h` includes the platform UDP transport header directly (`Win32UdpTransport.h` or `LinuxUdpTransport.h`) to define the `cellutron::Network` `NetworkNode` alias.
 

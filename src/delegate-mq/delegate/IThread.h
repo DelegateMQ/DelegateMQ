@@ -31,7 +31,15 @@ public:
 	/// thread-safely transfer ownership of the `msg` into the target thread's processing queue.
 	///
 	/// Once the message is received by the target thread's main loop, that loop is responsible
-	/// for calling `IInvoker::Invoke(msg)` to actually execute the function.
+	/// for calling `IThreadInvoker::Invoke(msg)` to actually execute the function.
+	///
+	/// An implementation must also:
+	/// - Report every message it rejects (`dmq::ReportError`, e.g. `THREAD/QUEUE_DROPPED` or
+	///   `THREAD/NOT_RUNNING`) as well as returning false: a non-blocking async delegate
+	///   ignores the return value, so the report is the only trace of the lost call.
+	/// - Call `msg->Cancel()` on a message it discards without invoking it (a full queue,
+	///   an exit that discards the queue): it releases an async-wait caller blocked on that
+	///   message, which otherwise waits until its timeout.
 	///
 	/// @param[in] msg A shared pointer to the delegate message. This pointer must remain valid
 	/// until the target thread finishes execution.
@@ -40,6 +48,11 @@ public:
 
 	/// @brief Returns true if the calling thread is this thread.
 	/// Used to decide whether to marshal an event or execute inline.
+	/// @note Safe from any thread at any time, also while another thread runs
+	///       ExitThread() or CreateThread(). False from an interrupt. After a
+	///       thread exits itself (ExitThread() from its own handler), the rest
+	///       of that handler sees false on the stdlib, Qt, POSIX, Win32, FreeRTOS
+	///       and CMSIS-RTOS2 ports and true on ThreadX, Zephyr and NuttX.
 	virtual bool IsCurrentThread() = 0;
 
 	/// @brief Refresh this thread's watchdog heartbeat, if it has a watchdog.

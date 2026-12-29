@@ -84,6 +84,7 @@
 ///                    Defaults to `dmq::NETWORK_NODE_MAX_TOPICS`.
 
 #include "NetworkNode.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -153,8 +154,10 @@ public:
     /// Called outside LinkNode's lock. Same signature as NetworkNode: (remoteId, seqNum, senderNodeId).
     dmq::Signal<void(dmq::DelegateRemoteId, uint16_t, uint8_t)> OnDuplicateDropped;
 
-    /// Fired (on the publishing thread) when an outgoing frame is dropped
-    /// because the send thread queue is full (FullPolicy::DROP).
+    /// Fired when the send thread's queue is full (FullPolicy::DROP): on the
+    /// publishing thread when an outgoing frame is dropped, and on the
+    /// Timer::ProcessTimers() thread when a monitor tick is dropped, which also
+    /// delays that period's retries and heartbeat.
     dmq::Signal<void(size_t)> OnSendDropped;
 
     /// Fired on the send thread when the link goes up or down: (peerName, up).
@@ -187,6 +190,8 @@ public:
         // busy link starves the stack it sends through. NORMAL is 12 of 24 on
         // ESP-IDF, 3 of 6 on a 7-priority STM32 build. Set your own with
         // GetSendThread()/GetRecvThread().SetPriority() after construction.
+        // Can't fail: NORMAL is in range on every port, and before
+        // CreateThread() every port only stores it
         (void)m_sendThread.SetPriority(dmq::os::ThreadPriority::NORMAL);
         (void)m_recvThread.SetPriority(dmq::os::ThreadPriority::NORMAL);
     }
@@ -235,19 +240,23 @@ public:
     ///          heartbeat, so a peer that only ACKs still counts as alive.
     ///          Checked every monitor period (Start()'s `monitorPeriod`).
     /// @param interval Zero turns heartbeats off (the default).
-    /// @param timeout  Zero means 3 x interval.
+    /// @param timeout  Zero means 3 x interval. Both are capped at about
+    ///                 12.4 days (INT32_MAX / 2 milliseconds).
     void SetHeartbeat(dmq::Duration interval, dmq::Duration timeout = dmq::Duration::zero())
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         const auto ivMs = std::chrono::duration_cast<std::chrono::milliseconds>(interval).count();
         const auto toMs = std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
-        m_hbIntervalMs = (ivMs > 0) ? static_cast<uint32_t>(ivMs) : 0u;
-        m_hbTimeoutMs = (toMs > 0) ? static_cast<uint32_t>(toMs) : 3u * m_hbIntervalMs;
+        m_hbIntervalMs = detail::ClampHeartbeatMs(ivMs);
+        m_hbTimeoutMs = detail::ClampHeartbeatMs((toMs > 0) ? static_cast<long long>(toMs) : 3LL * m_hbIntervalMs);
     }
 
     /// @brief Reopen the transport while the link is down, every `retryInterval`.
     /// @details `reopen` calls the transport's Create() again (the LinkNode keeps
-    ///          running; topics, services and pending retries carry over) and
+    ///          running; topics, services and pending retries carry over: a
+    ///          retry whose send fails while the link is down waits for the
+    ///          next timeout instead of being abandoned, see
+    ///          RetryMonitor::SetRetryOnSendFailure()) and
     ///          returns 0 on success, e.g. a TCP client reconnecting:
     ///          `link.SetReconnect(dmq::MakeDelegate(std::function<int()>(
     ///              [&]{ return link.GetTransport().Create(Tcp::Type::CLIENT, ip, port); })));`
@@ -268,6 +277,8 @@ public:
     {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         m_reopen = std::move(reopen);
+        // Retries outlive a short outage only while something reopens the link
+        m_retry.SetRetryOnSendFailure(!m_reopen.Empty());
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(retryInterval).count();
         m_retryIntervalMs = (ms > 0) ? static_cast<uint32_t>(ms) : 1000u;
     }
@@ -432,31 +443,95 @@ public:
     ///          dmq::ReportError() (ReliabilityError::DISCARDED with aux =
     ///          dropped count). After Stop() returns, the link may be restarted
     ///          by re-opening GetTransport() and calling Start() again.
+    ///          A Stop() while another thread's Stop() is running waits for it
+    ///          to finish, so a destructor that follows can't free the node
+    ///          under it; one called from a handler that Stop() itself runs,
+    ///          on the link's threads or inside a Poll() returns at once. The
+    ///          wait is bounded by DMQ_NODE_STOP_WAIT_TIMEOUT (5 s): a Stop() in
+    ///          a handler on another thread that the first Stop() waits for (an
+    ///          inline send's callback, a Services() handler or cancelled
+    ///          request) would otherwise deadlock. It then logs, reports
+    ///          RELIABILITY/STOP_WAIT_TIMEOUT and returns with the other Stop()
+    ///          still running: destroying the link then is unsafe. Start()
+    ///          returns false until Stop() returns, also from the
+    ///          OnLinkStateChanged(false) handler Stop() fires.
     /// @note With RecvMode::INTERNAL_BLOCKING, Stop() waits for the receive
-    ///       loop's current Receive() to return, and with EXTERNAL_POLL for a
-    ///       Poll() in progress on another thread: up to the transport's
-    ///       receive timeout (Close() wakes some transports sooner). A
+    ///       loop's current Receive() to return: up to the transport's receive
+    ///       timeout (the transport is closed only after that thread exits).
+    ///       With EXTERNAL_POLL it waits for a Poll() in progress on another
+    ///       thread; Close() wakes some transports' Receive() sooner there. A
     ///       transport whose Receive() has no timeout (waits forever for data)
     ///       hangs Stop() on a silent link: give it a finite one.
     void Stop()
     {
+        const uintptr_t self = dmq::ThisThread::CurrentKey();
+        const dmq::TimePoint waitStart = dmq::Clock::now();
+        // Ends the claim last, after the handlers below have run (an exception
+        // included): a Stop() waiting on another thread returns only then, so
+        // its caller can't destroy the link under this one
+        struct StopExit {
+            LinkNode& node;
+            bool claimed = false;
+            ~StopExit() {
+                if (!claimed) return;
+                dmq::LockGuard<dmq::RecursiveMutex> lock(node.m_mutex);
+                node.m_stoppingInProgress = false;
+                node.m_stopper = 0;
+            }
+        } stopExit{ *this };
+
         std::shared_ptr<Participant> reliablePart;
         std::shared_ptr<Participant> unreliablePart;
         bool ownRecv = false;
-        {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            if (!m_running) return;
-            m_running = false;
-            m_stoppingInProgress = true;
-            m_stopping.store(true, std::memory_order_release);
-            if (m_rxParticipant)
-                m_rxParticipant->SetStopping(true);
-            m_recvTimer.Stop();
-            m_monitorTimer.Stop();
-            reliablePart   = m_reliableParticipant;
-            unreliablePart = m_unreliableParticipant;
-            ownRecv        = m_ownRecvThread;
-            m_ownRecvThread = false;
+        dmq::xstring waitedPeer;
+        for (;;) {
+            {
+                dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+                if (!m_stoppingInProgress) {
+                    if (!m_running) return;
+                    m_running = false;
+                    m_stoppingInProgress = true;
+                    m_stopper = self;
+                    m_stopping.store(true, std::memory_order_release);
+                    if (m_rxParticipant)
+                        m_rxParticipant->SetStopping(true);
+                    m_recvTimer.Stop();
+                    m_monitorTimer.Stop();
+                    reliablePart   = m_reliableParticipant;
+                    unreliablePart = m_unreliableParticipant;
+                    ownRecv        = m_ownRecvThread;
+                    m_ownRecvThread = false;
+                    stopExit.claimed = true;
+                    break;
+                }
+                // The other Stop() waits for this thread: it is the stopping
+                // thread itself (a handler Stop() runs), one of the link's
+                // threads (ExitThread() joins them), or a Poll() caller
+                // GetCurrent(): one pointer compare covers the threads and
+                // the stopper alike
+                dmq::IThread* const current = dmq::ThisThread::GetCurrent();
+                const bool onLinkThread = current != nullptr &&
+                    (current == static_cast<dmq::IThread*>(&m_sendThread) ||
+                     current == static_cast<dmq::IThread*>(&m_recvThread));
+                if (m_stopper == self || onLinkThread ||
+                    (m_pollsInFlight > 0 && m_pollOwner == self))
+                    return;
+                if (dmq::Clock::now() - waitStart >= dmq::NODE_STOP_WAIT_TIMEOUT) {
+                    waitedPeer = m_peerName;
+                    break;
+                }
+            }
+            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!stopExit.claimed) {
+            // Logged and reported with m_mutex released
+            const unsigned ms = static_cast<unsigned>(dmq::NODE_STOP_WAIT_TIMEOUT.count());
+            DMQ_LOG_ERR("LinkNode", "[%s] Stop() gave up after %u ms waiting for another thread's Stop()",
+                        waitedPeer.c_str(), ms);
+            dmq::ReportError(dmq::ErrorSource::RELIABILITY,
+                             static_cast<int>(dmq::ReliabilityError::STOP_WAIT_TIMEOUT),
+                             static_cast<int>(ms), 0, 0, waitedPeer.empty() ? nullptr : waitedPeer.c_str());
+            return;
         }
 
         // Detach services with no lock held (waits for an active handler
@@ -517,20 +592,23 @@ public:
         // Receive()) finishes before this returns: it uses this node and its
         // transport, and the application may destroy them next. Not when
         // Stop() runs inside that Poll() (a handler on the polling task).
-        const uintptr_t self = dmq::ThisThread::CurrentKey();
+        // Bounded: faults after dmq::HANG_TIMEOUT with no Poll() leaving
+        // (HangWait::IDLE_WAIT, see HangGuard.h)
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
                 if (m_pollsInFlight == 0 || (m_pollsInFlight == 1 && m_pollOwner == self))
                     break;
+                progress = static_cast<uint32_t>(m_pollsInFlight);
             }
+            // Outside m_mutex: the error and log handlers may publish
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("LinkNode", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
 
-        {
-            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-            m_stoppingInProgress = false;
-        }
 
         // The send thread (the only other writer) has exited: a plain
         // load/store, no atomic read-modify-write (none on Cortex-M0)
@@ -758,7 +836,7 @@ private:
 
         if (hbIntervalMs > 0u && static_cast<uint32_t>(now - m_lastHbSentMs) >= hbIntervalMs) {
             m_lastHbSentMs = now;
-            const int rc = m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable, own seq
+            const int rc = m_hbDispatcher.Dispatch(m_hbWriter, LINK_HEARTBEAT_REMOTE_ID);   // unreliable; numbered from the shared Dispatcher sequence
             // Reported once when sending starts failing, not every interval
             if (rc != 0 && !m_hbFailing)
                 detail::ReportHeartbeatFailed("LinkNode", m_peerName.c_str(), rc);
@@ -771,9 +849,12 @@ private:
             // Signed age: the receive thread can stamp a frame after `now` was
             // read (the heartbeat send above takes time). Unsigned, that newer
             // stamp wraps to ~49 days and a busy link looks silent.
+            // RxSeen() first: the receive thread stores the time, then the
+            // flag, so a flag seen set comes with at least that frame's time
+            const bool seen = m_rxTap.RxSeen();
             now = detail::LinkNowMs();
             const int32_t age = static_cast<int32_t>(now - m_rxTap.LastRxMs());
-            fresh = m_rxTap.RxSeen() && age <= static_cast<int32_t>(hbTimeoutMs);
+            fresh = seen && age <= static_cast<int32_t>(hbTimeoutMs);
         }
         const bool up = connected && fresh;
 
@@ -920,6 +1001,7 @@ private:
 
     bool                    m_running = false;
     bool                    m_stoppingInProgress = false;
+    uintptr_t               m_stopper = 0;               // under m_mutex: the thread (CurrentKey()) in Stop()
     int                     m_pollsInFlight = 0;         // under m_mutex: Poll() calls in progress
     uintptr_t               m_pollOwner = 0;             // under m_mutex: the last caller's ThisThread::CurrentKey()
     mutable dmq::RecursiveMutex m_mutex;

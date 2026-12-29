@@ -186,14 +186,10 @@ int main(int argc, char* argv[]) {
             s.udpInParticipant->ProcessIncoming();  // blocks up to the 100 ms UDP timeout
     });
     std::thread pipeThread([&]() {
-        while (running) {
-            // Drain. Pipe/socket reads don't block, so pause between drains;
-            // a shared-memory read sleeps until the monitor's next send (or
-            // the 100 ms receive timeout), woken by its event or semaphore.
-            while (s.pipeParticipant->ProcessIncoming() == 0) {}
-            if (!args.shm)
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
+        // Each read waits for the monitor's next send, up to the transport's
+        // 100 ms receive timeout (pipe, Unix socket and shared memory alike)
+        while (running)
+            s.pipeParticipant->ProcessIncoming();
     });
 
     if (duration > 0) {

@@ -13,6 +13,7 @@
 #include "delegate-mq/extras/util/Fault.h"
 #include "delegate-mq/port/transport/zephyr-tcp/ZephyrTcpTransport.h"
 
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -53,8 +54,8 @@ void TestZephyrRoundTripFragmentedAndAck()
     dmq_tcp_sim::Simulator::Instance().Reset();
     dmq_tcp_sim::Simulator::Instance().SetChunkLimits(2, 1);
 
-    ZephyrTcpTransport server;
-    ZephyrTcpTransport client;
+    auto serverHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& client = *clientHeap;
     CountingMonitor mon;
     client.SetTransportMonitor(&mon);
 
@@ -110,8 +111,8 @@ void TestZephyrCloseUnblocksReceive()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ZephyrTcpTransport server;
-    ZephyrTcpTransport client;
+    auto serverHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ZephyrTcpTransport::Type::SERVER, "127.0.0.1", 6001) == 0);
     DMQ_ASSERT_TRUE(client.Create(ZephyrTcpTransport::Type::CLIENT, "127.0.0.1", 6001) == 0);
     client.SetRecvTimeout(2000ms);
@@ -143,7 +144,7 @@ void TestZephyrMidFrameStallWithinFrameTimeout()
 {
     dmq_tcp_sim::Simulator::Instance().Reset();
 
-    ZephyrTcpTransport server;
+    auto serverHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& server = *serverHeap;
     DMQ_ASSERT_TRUE(server.Create(ZephyrTcpTransport::Type::SERVER, "127.0.0.1", 6002) == 0);
     server.SetRecvTimeout(20ms);
 
@@ -193,8 +194,8 @@ void TestZephyrAcceptFailureBacksOff()
     auto& sim = dmq_tcp_sim::Simulator::Instance();
     sim.Reset();
 
-    ZephyrTcpTransport server;
-    ZephyrTcpTransport client;
+    auto serverHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& server = *serverHeap;
+    auto clientHeap = std::make_unique<ZephyrTcpTransport>(); ZephyrTcpTransport& client = *clientHeap;
     DMQ_ASSERT_TRUE(server.Create(ZephyrTcpTransport::Type::SERVER, "127.0.0.1", 6010) == 0);
     DMQ_ASSERT_TRUE(client.Create(ZephyrTcpTransport::Type::CLIENT, "127.0.0.1", 6010) == 0);
 

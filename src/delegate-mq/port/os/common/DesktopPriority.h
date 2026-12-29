@@ -24,16 +24,16 @@
 /// here: false for any band but NORMAL. The desktop ports ignore a step and
 /// the DMQ_PRIORITY_BAND_* config, which are for the RTOS ports.
 ///
-/// A port keeps the thread's OS id, band and "band set" flag as atomics,
-/// calls StartDesktopPriority() on the new thread before its start handler,
-/// SetDesktopPriority() from SetPriority(), and clears the id at the start of
-/// ExitThread(), while the thread still holds it, so a later call can't reach
-/// a reused id. Included by the
+/// A port keeps a DesktopPriorityState, calls StartDesktopPriority() on the
+/// new thread before its start handler, SetDesktopPriority() from
+/// SetPriority(), and StopDesktopPriority() at the start of ExitThread(),
+/// while the thread still holds its OS id. Included by the
 /// ports' .cpp files only: it pulls in <windows.h>.
 
-#include "ThreadPriority.h"
-#include <atomic>
+#include "DesktopPriorityState.h"
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include <cstdint>
+#include <mutex>
 
 #if defined(_WIN32)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -109,44 +109,60 @@ inline bool SetNativeThreadPriority(uint64_t id, ThreadPriority band)
 }
 
 /// From the new thread, before its start handler: record its OS id, and
-/// apply a band set before CreateThread(). Best effort: a refusal leaves the
-/// thread at its default priority. Applies again if a concurrent
-/// SetPriority() changed the band meanwhile, so the newest band wins.
-inline void StartDesktopPriority(std::atomic<uint64_t>& id,
-    const std::atomic<ThreadPriority>& band, const std::atomic<bool>& bandSet)
+/// apply a band set before CreateThread(). A refusal leaves the thread at its
+/// default priority and is reported: THREAD/PRIORITY_REFUSED (aux = the
+/// band), and a warning.
+inline void StartDesktopPriority(DesktopPriorityState& s, const char* threadName)
 {
-    const uint64_t tid = CurrentNativeThreadId();
-    id.store(tid);
-    if (!bandSet.load())
-        return;
-    ThreadPriority applied;
-    do {
-        applied = band.load();
-        (void)SetNativeThreadPriority(tid, applied);
-    } while (band.load() != applied);
+    bool refused = false;
+    ThreadPriority band = ThreadPriority::NORMAL;
+    {
+        const std::lock_guard<std::mutex> lock(s.lock);
+        s.id = CurrentNativeThreadId();
+        if (s.bandSet)
+        {
+            band = s.band;
+            refused = !SetNativeThreadPriority(s.id, band);
+        }
+    }
+    // Outside the lock: the error handler may call SetPriority()
+    if (refused)
+    {
+        DMQ_LOG_WRN("Thread", "'%s' priority band %d refused by the OS at start: default priority",
+                    threadName ? threadName : "", static_cast<int>(band));
+        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::PRIORITY_REFUSED),
+                         static_cast<int>(band), 0, 0, threadName);
+    }
 }
 
-/// SetPriority() on a desktop port: store the band, and apply it now if the
-/// thread is running (id != 0). An invalid band changes nothing.
+/// SetPriority() on a desktop port: apply the band now if the thread is
+/// running, and store it (for the next CreateThread()) only if accepted.
 /// @return false if the band is invalid, the OS refused it on the running
 /// thread, or the platform has no per-thread priority here and newBand isn't
-/// NORMAL.
-/// @note Don't call it concurrently with ExitThread(): a thread that has just
-/// exited may have had its OS id reused.
-inline bool SetDesktopPriority(const std::atomic<uint64_t>& id,
-    std::atomic<ThreadPriority>& band, std::atomic<bool>& bandSet, ThreadPriority newBand)
+/// NORMAL. The stored band is then unchanged.
+inline bool SetDesktopPriority(DesktopPriorityState& s, ThreadPriority newBand)
 {
     if (!IsPriorityBand(newBand))
         return false;
-    band.store(newBand);
-    bandSet.store(true);
-#if defined(_WIN32) || defined(__linux__)
-    const uint64_t running = id.load();
-    return running == 0 ? true : SetNativeThreadPriority(running, newBand);
-#else
-    (void)id;
-    return newBand == ThreadPriority::NORMAL;
+#if !defined(_WIN32) && !defined(__linux__)
+    if (newBand != ThreadPriority::NORMAL)
+        return false;
 #endif
+    const std::lock_guard<std::mutex> lock(s.lock);
+    if (s.id != 0 && !SetNativeThreadPriority(s.id, newBand))
+        return false;
+    s.band = newBand;
+    s.bandSet = true;
+    return true;
+}
+
+/// At the start of ExitThread(), while the thread still holds its OS id:
+/// from here on SetDesktopPriority() only stores the band. Waits for one in
+/// progress, so none reaches the id once the thread ends.
+inline void StopDesktopPriority(DesktopPriorityState& s)
+{
+    const std::lock_guard<std::mutex> lock(s.lock);
+    s.id = 0;
 }
 
 } // namespace dmq::os::detail

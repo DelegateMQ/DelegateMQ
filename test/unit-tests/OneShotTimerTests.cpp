@@ -86,7 +86,38 @@ struct Repeater {
     }
 };
 
+// A callback that restarts its own timer, does slow work while the new expiry
+// comes due, then destroys the timer (issue #35, C1: the expiry used to wait
+// for the callback inside ProcessTimers(), and the destroy then deadlocked)
+// Counts ticks of a plain periodic Timer, to see ProcessTimers() isn't blocked
+std::atomic<int> s_probeTicks{0};
+void OnProbe() { s_probeTicks++; }
+
+struct SlowRestartDestroy {
+    std::unique_ptr<OneShotTimer> timer = std::make_unique<OneShotTimer>(&TestThread());
+    std::atomic<bool> ran{false};
+    std::atomic<int> probeTicks{0};     // probe ticks during the slow work
+    void Run()
+    {
+        timer->Start(5ms);
+        const int before = s_probeTicks.load();
+        std::this_thread::sleep_for(60ms);
+        probeTicks = s_probeTicks.load() - before;
+        timer.reset();
+        ran = true;
+    }
+};
+
 } // namespace
+
+// Test 15: a plain Timer whose callback restarts a OneShotTimer
+static OneShotTimer* s_restartTarget = nullptr;
+static std::atomic<bool> s_restarted{false};
+static void RestartOneShot()
+{
+    s_restartTarget->Start(10s);
+    s_restarted = true;
+}
 
 void OneShotTimerTests()
 {
@@ -246,6 +277,73 @@ void OneShotTimerTests()
         t.Start(20ms, dmq::MakeDelegate(&OnFired));
         DMQ_ASSERT_TRUE(WaitFired(1));
         DMQ_ASSERT_TRUE(!s_onTestThread.load());
+    }
+
+    // 13. A slow callback that restarts its own timer doesn't hold up
+    //     ProcessTimers(), and may then destroy the timer (C1)
+    {
+        Timer probe;
+        s_probeTicks = 0;
+        auto probeConn = probe.OnExpired.Connect(dmq::MakeDelegate(&OnProbe));
+        probe.Start(5ms);
+
+        SlowRestartDestroy d;
+        d.timer->Start(10ms, dmq::MakeDelegate(&d, &SlowRestartDestroy::Run));
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!d.ran.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        DMQ_ASSERT_TRUE(d.ran.load());
+        DMQ_ASSERT_TRUE(d.timer == nullptr);
+        // The probe kept ticking (every 5 ms) during the 60 ms of slow work
+        DMQ_ASSERT_TRUE(d.probeTicks.load() >= 3);
+        probe.Stop();
+    }
+
+    // 14. The callback's thread rejects the expiry (not running): the thread
+    //     reports it and the timer stops instead of staying armed (C9)
+    {
+        s_fired = 0;
+        Thread stopped("OneShotStopped");             // never created
+        OneShotTimer t(&stopped);
+        t.Start(10ms, dmq::MakeDelegate(&OnFired));
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (t.IsRunning() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        DMQ_ASSERT_TRUE(!t.IsRunning());
+        DMQ_ASSERT_TRUE(s_fired.load() == 0);
+    }
+
+    // 15. A tick collected just before a restart (another timer's callback in
+    //     the same ProcessTimers() pass calls Start()) belongs to the old
+    //     Start(): its rejected dispatch must not disarm the new one. Both
+    //     orders of the two timers in the list are tried.
+    {
+        Thread stopped("OneShotStale");                // never created: rejects
+        for (int i = 0; i < 40; ++i) {
+            auto t = std::make_unique<OneShotTimer>(&stopped);
+            auto restarter = std::make_unique<Timer>();
+            s_restartTarget = t.get();
+            s_restarted = false;
+            auto conn = restarter->OnExpired.Connect(dmq::MakeDelegate(&RestartOneShot));
+            // A timer joins the list at its first Start(): alternate the order
+            if (i % 2 == 0) {
+                t->Start(2ms, dmq::MakeDelegate(&OnFired));
+                restarter->Start(2ms, true);
+            } else {
+                // Joins the list first, but can't fire before t is armed;
+                // the second Start() keeps its list position
+                restarter->Start(10s, true);
+                t->Start(2ms, dmq::MakeDelegate(&OnFired));
+                restarter->Start(2ms, true);
+            }
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!s_restarted.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(1ms);
+            DMQ_ASSERT_TRUE(s_restarted.load());
+            std::this_thread::sleep_for(15ms);          // the rest of that pass
+            DMQ_ASSERT_TRUE(t->IsRunning());            // restarted for 10 s
+            t->Stop();
+        }
     }
 
     TestThread().ExitThread();

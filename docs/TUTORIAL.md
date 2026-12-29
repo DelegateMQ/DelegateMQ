@@ -131,6 +131,7 @@ Timers are essential for heartbeats, watchdogs, and periodic sensor polling. Del
 
 ```cpp
 #include "delegate-mq/extras/util/Timer.h"
+#include "delegate-mq/extras/util/TimerDelegate.h"
 
 int main() {
     dmq::os::Thread logThread("LogThread");
@@ -140,9 +141,10 @@ int main() {
     bool running = true;
 
     // 1. Connect a callback to the timer
-    // We want the heartbeat to run on the LogThread
+    // We want the heartbeat to run on the LogThread. MakeTimerDelegate allows
+    // one tick in flight at a time, so a slow handler can't flood the queue.
     auto conn = heartbeatTimer.OnExpired.Connect(
-        dmq::MakeDelegate([]() { std::cout << "HEARTBEAT\n"; }, logThread)
+        dmq::util::MakeTimerDelegate([]() { std::cout << "HEARTBEAT\n"; }, logThread)
     );
 
     // 2. Start the timer (1000ms, periodic)
@@ -211,7 +213,7 @@ motorChannel.SetErrorHandler(dmq::MakeDelegate(&OnMotorError));
 dmq::ScopedConnection errConn = dispatcher.OnError.Connect(dmq::MakeDelegate(&OnMotorError));
 ```
 
-Common errors are `ERR_SERIALIZE`/`ERR_DESERIALIZE` (serializer failure), `ERR_TRANSPORT_RECEIVE` (bad frame or socket error) and `ERR_NO_DISPATCHER`. For reliable delivery, a transport with ACK and retry reports lost messages through `dispatcher.OnDeliveryFailed` once retries run out, and `dispatcher.OnStatus` reports each `TIMEOUT` while a message is still being retried.
+Common errors are `ERR_SERIALIZE`/`ERR_DESERIALIZE` (serializer failure), `ERR_TRANSPORT_RECEIVE` (bad frame or socket error) and `ERR_NO_DISPATCHER` (no channel registered for the message's id). For reliable delivery, a transport with ACK and retry reports lost messages through `dispatcher.OnDeliveryFailed` once retries run out, and `dispatcher.OnStatus` reports each `TIMEOUT` while a message is still being retried.
 
 ---
 
@@ -249,7 +251,7 @@ auto errConn = dmq::databus::DataBus::SubscribeError(
 - **Reported once**: each error is reported once per topic, so a fault inside a fast publish loop doesn't flood the handler. Call `DataBus::EnableContinuousErrors(true)` to report every occurrence.
 - **Per node**: `Participant::SubscribeError` catches errors for a single remote node only.
 - **Process-wide hook**: `dmq::SetErrorHandler(&fn)` (`extras/util/Error.h`) observes recoverable runtime errors across DelegateMQ subsystems (DataBus, RPC, framing/SHM transports, reliability, thread queue drops, timers, and reporters) through one POD `dmq::ErrorEvent`, firing alongside `SubscribeError`.
-- **Hard faults**: a programming error, such as `ERR_TYPE_MISMATCH` or `ERR_CAPACITY_EXCEEDED`, is reported to `SubscribeError` first and then faults (assert or exception), so the handler gets one last diagnostic.
+- **Hard faults**: a programming error, `ERR_TYPE_MISMATCH` or a full participant table (`ERR_CAPACITY_EXCEEDED` for `DMQ_MAX_PARTICIPANTS`), is reported to `SubscribeError` first and then faults (assert or exception), so the handler gets one last diagnostic. A full duplicate-detection table also reports `ERR_CAPACITY_EXCEEDED`, but evicts its oldest entry and keeps running ([DATABUS.md](DATABUS.md#error--status-reporting)).
 
 ---
 

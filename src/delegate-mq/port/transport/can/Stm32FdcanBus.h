@@ -22,6 +22,12 @@
 /// - **Polled (`isrDriven = false`):** `RecvFrame()` drains the hardware RX FIFO
 ///   directly without requiring NVIC interrupts (handy for simple bring-up tests).
 ///
+/// Frames lost (software ring full, hardware FIFO overrun) are counted and
+/// handed to the caller by `TakeFault()`; `IsoTpTransport` reports them.
+///
+/// @note Call `Attach()` and `Detach()` while no `RecvFrame()` runs (before
+/// `IsoTpTransport::Create()`, after `Close()`): `Attach()` drains the RX ring,
+/// which has one consumer. The RX interrupt may run at any time.
 /// @note Requires `HAL_FDCAN_MODULE_ENABLED` in `stm32*xx_hal_conf.h`.
 
 #if defined(DMQ_STM32_HAL_HEADER)
@@ -92,7 +98,9 @@ public:
         }
 
         const dmq::LockGuard<dmq::Mutex> lock(m_txMutex);
-        m_hfdcan = hfdcan;
+        // Unpublish the handle first: the ISR ignores the bus until everything
+        // below is set up, then sees it all (release/acquire on m_hfdcan)
+        m_hfdcan.store(nullptr, std::memory_order_release);
         m_rxFifo = rxFifo;
         m_enableFd = enableFd;
         m_enableBrs = enableBrs;
@@ -103,12 +111,14 @@ public:
         while (m_rxRing.TryPeekPop() != nullptr) {
             m_rxRing.CommitPop();
         }
+        m_rxDropsTaken = m_rxRing.GetDroppedCount();   // only new drops count
 #if defined(DMQ_HAS_SEMAPHORE)
         if (!m_rxSem.has_value()) {
             m_rxSem.emplace();
         }
         while (m_rxSem->Wait(std::chrono::milliseconds(0))) {}
 #endif
+        m_hfdcan.store(hfdcan, std::memory_order_release);
         return 0;
     }
 
@@ -116,7 +126,7 @@ public:
     void Detach()
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_txMutex);
-        m_hfdcan = nullptr;
+        m_hfdcan.store(nullptr, std::memory_order_release);
 #if defined(DMQ_HAS_SEMAPHORE)
         if (m_rxSem.has_value()) {
             (void)m_rxSem->Signal();
@@ -128,7 +138,7 @@ public:
     /// hardware RX FIFO into the lock-free software ring and wake `RecvFrame()`.
     void OnRxFifoCallbackFromIsr()
     {
-        FDCAN_HandleTypeDef* h = m_hfdcan;
+        FDCAN_HandleTypeDef* h = m_hfdcan.load(std::memory_order_acquire);
         if (h == nullptr) {
             return;
         }
@@ -143,10 +153,7 @@ public:
             if (rxHdr.RxFrameType != FDCAN_DATA_FRAME) {
                 continue;
             }
-            f.isExtended = (rxHdr.IdType == FDCAN_EXTENDED_ID);
-            f.id = rxHdr.Identifier;
-            f.isFd = (rxHdr.FDFormat == FDCAN_FD_CAN);
-            f.len = HalDlcToLen(rxHdr.DataLength);
+            FillFrame(f, rxHdr);
 
             if (m_rxRing.Push(f)) {
                 pushedAny = true;
@@ -162,8 +169,8 @@ public:
         }
     }
 
-    /// Each new drop is also reported to the error hook by the next RecvFrame()
-    /// (`TRANSPORT/TRANSPORT_ERR_RX_DROPPED`, aux = drops since the last report).
+    /// Frames the ISR dropped (software ring full). Each new drop is also handed
+    /// out by TakeFault() (`TRANSPORT_ERR_RX_DROPPED`, count = drops since the last one).
     uint32_t GetRxDroppedCount() const { return m_rxRing.GetDroppedCount(); }
 
     uint8_t MaxFrameLen() const override
@@ -174,7 +181,8 @@ public:
     int SendFrame(const CanFrame& frame) override
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_txMutex);
-        if (m_hfdcan == nullptr) {
+        FDCAN_HandleTypeDef* h = m_hfdcan.load(std::memory_order_acquire);
+        if (h == nullptr) {
             return -1;
         }
 
@@ -185,9 +193,9 @@ public:
         }
 
         // Wait briefly if all hardware TX FIFO slots are occupied during a multi-frame burst
-        if (HAL_FDCAN_GetTxFifoFreeLevel(m_hfdcan) == 0u && m_txTimeoutMs > 0u) {
+        if (HAL_FDCAN_GetTxFifoFreeLevel(h) == 0u && m_txTimeoutMs > 0u) {
             const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(m_txTimeoutMs);
-            while (HAL_FDCAN_GetTxFifoFreeLevel(m_hfdcan) == 0u) {
+            while (HAL_FDCAN_GetTxFifoFreeLevel(h) == 0u) {
                 if (dmq::Clock::now() >= deadline) {
                     return -1;
                 }
@@ -196,7 +204,9 @@ public:
         }
 
         FDCAN_TxHeaderTypeDef txHdr{};
-        txHdr.Identifier = frame.id;
+        // Masked like the other adapters: a wider ID would spill into the
+        // XTD/RTR/ESI bits of the message RAM header
+        txHdr.Identifier = frame.isExtended ? (frame.id & 0x1FFFFFFFu) : (frame.id & 0x7FFu);
         txHdr.IdType = frame.isExtended ? FDCAN_EXTENDED_ID : FDCAN_STANDARD_ID;
         txHdr.TxFrameType = FDCAN_DATA_FRAME;
         txHdr.DataLength = LenToHalDlc(frame.len);
@@ -212,15 +222,14 @@ public:
             std::memcpy(txBuf, frame.data, frame.len);
         }
 
-        return (HAL_FDCAN_AddMessageToTxFifoQ(m_hfdcan, &txHdr, txBuf) == HAL_OK) ? 0 : -1;
+        return (HAL_FDCAN_AddMessageToTxFifoQ(h, &txHdr, txBuf) == HAL_OK) ? 0 : -1;
     }
 
     int RecvFrame(CanFrame& frame, uint32_t timeoutMs) override
     {
-        if (m_hfdcan == nullptr) {
+        if (m_hfdcan.load(std::memory_order_acquire) == nullptr) {
             return -1;
         }
-        ReportRxLoss();
 
         if (!m_isrDriven) {
             return RecvPolled(frame, timeoutMs);
@@ -236,7 +245,7 @@ public:
 
         const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(timeoutMs);
         for (;;) {
-            if (m_hfdcan == nullptr) {
+            if (m_hfdcan.load(std::memory_order_acquire) == nullptr) {
                 return -1;
             }
             if (PopRing(frame)) {
@@ -262,27 +271,43 @@ public:
         }
     }
 
-private:
-    // RecvFrame()'s task: report frames the ISR dropped (software ring full)
-    // and frames the controller lost (hardware FIFO overrun) since the last call
-    void ReportRxLoss()
+    /// Frames the ISR dropped (software ring full), then frames the controller
+    /// lost (hardware FIFO overrun), since the last call. RecvFrame()'s task.
+    bool TakeFault(CanBusFault& fault) override
     {
         const uint32_t drops = m_rxRing.GetDroppedCount();
-        if (drops > m_rxDropsReported) {
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_DROPPED,
-                             static_cast<int>(drops - m_rxDropsReported), 0, 0, "Stm32FdcanBus");
+        if (drops != m_rxDropsTaken) {   // wrap-safe
+            fault.code = TRANSPORT_ERR_RX_DROPPED;
+            fault.count = drops - m_rxDropsTaken;
+            fault.name = "Stm32FdcanBus";
+            m_rxDropsTaken = drops;
+            return true;
         }
-        m_rxDropsReported = drops;   // lower: the ring was reset
-        auto* h = m_hfdcan;
+        FDCAN_HandleTypeDef* h = m_hfdcan.load(std::memory_order_acquire);
         if (h != nullptr) {
             const uint32_t overrun = (m_rxFifo == FDCAN_RX_FIFO0) ? FDCAN_FLAG_RX_FIFO0_MESSAGE_LOST : FDCAN_FLAG_RX_FIFO1_MESSAGE_LOST;
             if (__HAL_FDCAN_GET_FLAG(h, overrun) != 0u) {
                 __HAL_FDCAN_CLEAR_FLAG(h, overrun);
                 // At least one frame lost; the controller doesn't count them
-                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
-                                 1, 0, 0, "Stm32FdcanBus");
+                fault.code = TRANSPORT_ERR_RX_HW_ERROR;
+                fault.count = 1u;
+                fault.name = "Stm32FdcanBus";
+                return true;
             }
         }
+        return false;
+    }
+
+private:
+    /// A Classic frame carries at most 8 bytes: DLC 9..15 means 8 there
+    /// (ISO 11898-1), and only CAN-FD maps them to 12..64
+    static void FillFrame(CanFrame& f, const FDCAN_RxHeaderTypeDef& rxHdr) noexcept
+    {
+        f.isExtended = (rxHdr.IdType == FDCAN_EXTENDED_ID);
+        f.id = rxHdr.Identifier;
+        f.isFd = (rxHdr.FDFormat == FDCAN_FD_CAN);
+        const uint8_t len = HalDlcToLen(rxHdr.DataLength);
+        f.len = (!f.isFd && len > CanFrame::CLASSIC_MAX_LEN) ? CanFrame::CLASSIC_MAX_LEN : len;
     }
 
     bool PopRing(CanFrame& out)
@@ -303,7 +328,7 @@ private:
             : dmq::TimePoint{};
 
         for (;;) {
-            FDCAN_HandleTypeDef* h = m_hfdcan;
+            FDCAN_HandleTypeDef* h = m_hfdcan.load(std::memory_order_acquire);
             if (h == nullptr) {
                 return -1;
             }
@@ -316,10 +341,7 @@ private:
                 if (rxHdr.RxFrameType != FDCAN_DATA_FRAME) {
                     continue;
                 }
-                frame.isExtended = (rxHdr.IdType == FDCAN_EXTENDED_ID);
-                frame.id = rxHdr.Identifier;
-                frame.isFd = (rxHdr.FDFormat == FDCAN_FD_CAN);
-                frame.len = HalDlcToLen(rxHdr.DataLength);
+                FillFrame(frame, rxHdr);
                 return 0;
             }
             if (timeoutMs == 0u || dmq::Clock::now() >= deadline) {
@@ -364,7 +386,7 @@ private:
         }
     }
 
-    FDCAN_HandleTypeDef* m_hfdcan = nullptr;
+    std::atomic<FDCAN_HandleTypeDef*> m_hfdcan{ nullptr };   ///< Read by the ISR: published last by Attach()
     uint32_t m_rxFifo = FDCAN_RX_FIFO0;
     bool     m_enableFd = true;
     bool     m_enableBrs = false;
@@ -373,7 +395,7 @@ private:
 
     dmq::Mutex m_txMutex;
     dmq::util::SpscRing<CanFrame, RxSlots> m_rxRing;
-    uint32_t m_rxDropsReported = 0;     // RecvFrame()'s task only
+    uint32_t m_rxDropsTaken = 0;        // TakeFault() (RecvFrame()'s task) and Attach()
 #if defined(DMQ_HAS_SEMAPHORE)
     std::optional<dmq::Semaphore> m_rxSem;
 #endif

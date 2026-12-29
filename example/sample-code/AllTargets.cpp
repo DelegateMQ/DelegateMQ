@@ -53,8 +53,9 @@ namespace Example
             std::cout << "LambdaNoCapture " << i << " " << ++callCnt << endl;
         };
 
-        auto LambdaForcedCapture = +[](int i) {
-            std::cout << "LambdaForcedCapture " << i << " " << ++callCnt << endl;
+        // Unary + converts a captureless lambda to a plain function pointer
+        auto LambdaFuncPtr = +[](int i) {
+            std::cout << "LambdaFuncPtr " << i << " " << ++callCnt << endl;
         };
 
         Class testClass;
@@ -69,7 +70,7 @@ namespace Example
         delegateA += MakeDelegate(&FreeFunc);
         delegateA += MakeDelegate(LambdaCapture);
         delegateA += MakeDelegate(LambdaNoCapture);
-        delegateA += MakeDelegate(LambdaForcedCapture);
+        delegateA += MakeDelegate(LambdaFuncPtr);
         delegateA += MakeDelegate(&Class::StaticFunc);
         delegateA += MakeDelegate(&testClass, &Class::MemberFunc);
         delegateA += MakeDelegate(&testClass, &Class::MemberFuncConst);
@@ -80,7 +81,7 @@ namespace Example
         delegateA += MakeDelegate(&FreeFunc, workerThread1);
         delegateA += MakeDelegate(LambdaCapture, workerThread1);
         delegateA += MakeDelegate(LambdaNoCapture, workerThread1);
-        delegateA += MakeDelegate(LambdaForcedCapture, workerThread1);
+        delegateA += MakeDelegate(LambdaFuncPtr, workerThread1);
         delegateA += MakeDelegate(&Class::StaticFunc, workerThread1);
         delegateA += MakeDelegate(&testClass, &Class::MemberFunc, workerThread1);
         delegateA += MakeDelegate(&testClass, &Class::MemberFuncConst, workerThread1);
@@ -91,7 +92,7 @@ namespace Example
         delegateA += MakeDelegate(&FreeFunc, workerThread1, WAIT_INFINITE);
         delegateA += MakeDelegate(LambdaCapture, workerThread1, WAIT_INFINITE);
         delegateA += MakeDelegate(LambdaNoCapture, workerThread1, WAIT_INFINITE);
-        delegateA += MakeDelegate(LambdaForcedCapture, workerThread1, WAIT_INFINITE);
+        delegateA += MakeDelegate(LambdaFuncPtr, workerThread1, WAIT_INFINITE);
         delegateA += MakeDelegate(&Class::StaticFunc, workerThread1, WAIT_INFINITE);
         delegateA += MakeDelegate(&testClass, &Class::MemberFunc, workerThread1, WAIT_INFINITE);
         delegateA += MakeDelegate(&testClass, &Class::MemberFuncConst, workerThread1, WAIT_INFINITE);
@@ -101,15 +102,15 @@ namespace Example
         // Invoke all callable function targets stored within the delegate container
         delegateA(123);
 
-        // Wait for async delegate invocations to complete
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // No wait needed: the blocking calls above ran last on the same FIFO thread,
+        // so the earlier non-blocking calls have already run
 
         // Remove all callable function targets from the delegate container
         // Synchronous delegates
         delegateA -= MakeDelegate(&FreeFunc);
         delegateA -= MakeDelegate(LambdaCapture);
         delegateA -= MakeDelegate(LambdaNoCapture);
-        delegateA -= MakeDelegate(LambdaForcedCapture);
+        delegateA -= MakeDelegate(LambdaFuncPtr);
         delegateA -= MakeDelegate(&Class::StaticFunc);
         delegateA -= MakeDelegate(&testClass, &Class::MemberFunc);
         delegateA -= MakeDelegate(&testClass, &Class::MemberFuncConst);
@@ -120,7 +121,7 @@ namespace Example
         delegateA -= MakeDelegate(&FreeFunc, workerThread1);
         delegateA -= MakeDelegate(LambdaCapture, workerThread1);
         delegateA -= MakeDelegate(LambdaNoCapture, workerThread1);
-        delegateA -= MakeDelegate(LambdaForcedCapture, workerThread1);
+        delegateA -= MakeDelegate(LambdaFuncPtr, workerThread1);
         delegateA -= MakeDelegate(&Class::StaticFunc, workerThread1);
         delegateA -= MakeDelegate(&testClass, &Class::MemberFunc, workerThread1);
         delegateA -= MakeDelegate(&testClass, &Class::MemberFuncConst, workerThread1);
@@ -131,7 +132,7 @@ namespace Example
         delegateA -= MakeDelegate(&FreeFunc, workerThread1, WAIT_INFINITE);
         delegateA -= MakeDelegate(LambdaCapture, workerThread1, WAIT_INFINITE);
         delegateA -= MakeDelegate(LambdaNoCapture, workerThread1, WAIT_INFINITE);
-        delegateA -= MakeDelegate(LambdaForcedCapture, workerThread1, WAIT_INFINITE);
+        delegateA -= MakeDelegate(LambdaFuncPtr, workerThread1, WAIT_INFINITE);
         delegateA -= MakeDelegate(&Class::StaticFunc, workerThread1, WAIT_INFINITE);
         delegateA -= MakeDelegate(&testClass, &Class::MemberFunc, workerThread1, WAIT_INFINITE);
         delegateA -= MakeDelegate(&testClass, &Class::MemberFuncConst, workerThread1, WAIT_INFINITE);

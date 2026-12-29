@@ -16,8 +16,6 @@ using namespace dmq::transport;
 using namespace dmq::serialization;
 using namespace std;
 
-typedef std::function<void(dmq::DelegateRemoteId, dmq::DelegateError, dmq::DelegateErrorAux)> ErrorCallback;
-
 /// @brief Sender is an active object with a thread. The thread sends data to the 
 /// Receiver every time the timer expires. 
 class Sender
@@ -52,7 +50,6 @@ public:
 
         // Start a timer to send data
         m_sendTimerConn = m_sendTimer.OnExpired.Connect(MakeDelegate(this, &Sender::Send, m_thread));
-        //m_sendTimerConn = m_sendTimer.OnExpired.Connect(MakeDelegate(this, &Sender::SendV2, m_thread));
         m_sendTimer.Start(std::chrono::milliseconds(500));
     }
 
@@ -83,44 +80,6 @@ public:
         data.msg = "Data Message ";
 
         m_sendDelegate(data);
-    }
-
-    // Send data to the remote and capture send success or error with lambda
-    void SendV2()
-    {
-        if (!m_thread.IsCurrentThread())
-            return MakeDelegate(this, &Sender::SendV2, m_thread)();
-
-        bool success = false;
-
-        // Callback to capture invoke m_sendDelegate() success or error
-        ErrorCallback errorCb = [&success](dmq::DelegateRemoteId id, dmq::DelegateError err, dmq::DelegateErrorAux aux) {
-            if (id == Data::DATA_ID) {
-                // Send success?
-                if (err == dmq::DelegateError::SUCCESS)
-                    success = true;
-            }
-        };
-
-        // Register for callback
-        m_sendDelegate.SetErrorHandler(MakeDelegate(errorCb));
-
-        // Create data
-        Data data;
-        for (int i = 0; i < 5; i++)
-        {
-            DataPoint dataPoint;
-            dataPoint.x = x++;
-            dataPoint.y = y++;
-            data.dataPoints.push_back(dataPoint);
-        }
-        data.msg = "Data Message ";
-
-        // Send data to remote receiver
-        m_sendDelegate(data);
-
-        // Send complete; unregister from callback
-        m_sendDelegate.ClearErrorHandler();
     }
 
 private:

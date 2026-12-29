@@ -1,5 +1,5 @@
-#ifndef SIGNAL_H
-#define SIGNAL_H
+#ifndef DMQ_SIGNAL_H
+#define DMQ_SIGNAL_H
 
 /// @file Signal.h
 /// @brief Thread-safe Signal/slot with RAII connection handles; no allocation requirement.
@@ -329,8 +329,10 @@ public:
 
     /// @brief Subscribe a UnicastDelegate and return a RAII connection handle.
     [[nodiscard]] ScopedConnection Connect(const UnicastDelegate<RetType(Args...)>& delegate) {
-        if (delegate.GetDelegate())
-            return Connect(*delegate.GetDelegate());
+        // A counted copy, taken under the lock of a UnicastDelegateSafe: another
+        // thread clearing it can't free the delegate while it is cloned here
+        if (auto d = delegate.GetDelegateShared())
+            return Connect(*d);
         return {};
     }
 
@@ -392,4 +394,4 @@ private:
 
 DMQ_OPTIMIZE_OFF
 
-#endif // SIGNAL_H
+#endif // DMQ_SIGNAL_H

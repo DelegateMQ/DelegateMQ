@@ -36,10 +36,10 @@
 
 #include "delegate-mq/delegate/IThread.h"
 #include "delegate-mq/delegate/UnicastDelegate.h"
-#include "delegate-mq/extras/util/Timer.h"
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/StartGate.h"
 #include "delegate-mq/port/os/common/ThreadPriority.h"
+#include "delegate-mq/port/os/common/DesktopPriorityState.h"
 #include "delegate-mq/port/os/common/ThreadWatchdog.h"
 #include <deque>
 #include <atomic>
@@ -129,7 +129,7 @@ public:
     /// this one too) has finished with it
     bool IsThreadCreated() const { return m_created.load(); }
 
-    /// Get the ID of this thread instance
+    /// Get the ID of this thread instance: 0 when the thread isn't running
     DWORD GetThreadId();
 
     /// Get the ID of the currently executing thread
@@ -164,6 +164,8 @@ public:
     /// FullPolicy::TIMEOUT (queue stayed full for dispatchTimeout, discarded).
     /// Optional; unset by default. Called synchronously on the calling (producer)
     /// thread, with the queue depth at the time of the drop.
+    /// @note Set it before CreateThread(): producers read it without a lock, so
+    /// changing it while other threads post is a data race.
     void SetDroppedHandler(const dmq::UnicastDelegate<void(size_t)>& handler) { m_droppedHandler = handler; }
     void SetDroppedHandler(dmq::UnicastDelegate<void(size_t)>&& handler) { m_droppedHandler = std::move(handler); }
 
@@ -177,10 +179,13 @@ public:
     /// Set the priority as a portable band (port/os/common/ThreadPriority.h),
     /// mapped to the OS's thread priorities (DesktopPriority.h). Can be called
     /// before or after CreateThread(); set before, it applies as the thread
-    /// starts, best effort.
+    /// starts, and an OS refusal then is reported (THREAD/PRIORITY_REFUSED,
+    /// dmq::SetErrorHandler) with the thread left at its default priority.
     /// @param band the band
     /// @param step ignored here (on an RTOS port, native levels within the band)
     /// @return false if Windows refused the running thread's new priority
+    /// @note A refused band isn't stored: the next CreateThread() keeps the last
+    /// accepted one.
     bool SetPriority(dmq::os::ThreadPriority band, int step = 0);
 
     /// @brief Register a handler invoked on the worker thread before it processes
@@ -276,7 +281,13 @@ private:
     static dmq::RecursiveMutex& GetWatchdogLock();
 
     HANDLE m_hThread = NULL;
-    DWORD m_threadId = 0;
+    // Atomic: IsCurrentThread() reads it on any thread while CreateThread()
+    // and ExitThread() set and clear it (#61). 0 while no thread runs.
+    std::atomic<DWORD> m_threadId{0};
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself.
+    std::atomic<uint32_t> m_progress{ 0 };
     // m_hThread != NULL, for DispatchDelegate(), which reads it on other
     // threads without m_cs (m_hThread itself is written by Create/ExitThread)
     std::atomic<bool> m_created{false};
@@ -292,13 +303,19 @@ private:
     // Condition variable to wake up blocked producers when space is available
     CONDITION_VARIABLE m_cvNotFull;
 
+    // ExitThread() in progress (under m_cs): only one call waits on and closes
+    // m_hThread; another waits on m_cvExitDone until it is finished
+    bool m_exitClaimed = false;
+    CONDITION_VARIABLE m_cvExitDone;
+
     std::deque<std::shared_ptr<ThreadMsg>> m_highQueue;
     std::deque<std::shared_ptr<ThreadMsg>> m_normalQueue;
 
     const dmq::xstring THREAD_NAME;
     const dmq::xstring CPU_NAME;
 
-    // Max queue size for back pressure (0 = unlimited)
+    // Max queue size, both priority lanes together (0 at construction:
+    // dmq::THREAD_DESKTOP_QUEUE_SIZE)
     const size_t MAX_QUEUE_SIZE;
 
     // Policy applied when the thread message queue is full.
@@ -314,10 +331,8 @@ private:
     dmq::UnicastDelegate<void()> m_startHandler;
     uint32_t m_coreMask = 0;  // SetCoreAffinity(); 0 = any core
 
-    // SetPriority(): the thread's OS id while it runs (0 otherwise) and its band
-    std::atomic<uint64_t> m_nativeThreadId{0};
-    std::atomic<dmq::os::ThreadPriority> m_priorityBand{dmq::os::ThreadPriority::NORMAL};
-    std::atomic<bool> m_priorityBandSet{false};
+    // SetPriority(): the band, and the OS id while the thread runs
+    dmq::os::detail::DesktopPriorityState m_priority;
     dmq::UnicastDelegate<void()> m_exitHandler;
     dmq::UnicastDelegate<void()> m_idleHandler;
     dmq::Duration m_idleInterval = dmq::Duration::zero();

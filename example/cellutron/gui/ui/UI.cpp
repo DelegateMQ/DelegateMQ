@@ -1,5 +1,5 @@
 #include "UI.h"
-#include "messages/CentrifugeStatusMsg.h"
+#include "alarms/Alarms.h"
 #include "messages/CentrifugeSpeedMsg.h"
 #include "messages/RunStatusMsg.h"
 #include "messages/StartProcessMsg.h"
@@ -8,6 +8,7 @@
 #include "messages/ActuatorStatusMsg.h"
 #include "messages/HeartbeatMsg.h"
 #include "Constants.h"
+#include "delegate-mq/extras/util/LogSinks.h"
 
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/screen/screen.hpp>
@@ -17,7 +18,6 @@
 #include <atomic>
 #include <string>
 #include <vector>
-#include <iostream>
 
 using namespace dmq;
 using namespace dmq::os;
@@ -39,29 +39,46 @@ void UI::AddLog(const std::string& msg) {
     }
 }
 
-void UI::Start() {
+void UI::Refresh() {
+    auto* screen = ScreenInteractive::Active();
+    if (screen) screen->PostEvent(Event::Custom);
+}
+
+void UI::LogSink(dmq::LogLevel level, const char* tag, const char* msg) {
+    UI& ui = GetInstance();
+    if (!ui.m_screenActive.load()) {
+        dmq::log::StdioSink(level, tag, msg);
+        return;
+    }
+    ui.AddLog(std::string("[") + dmq::LogLevelName(level) + "] " + (tag ? tag : "") + ": " + (msg ? msg : ""));
+    Refresh();
+}
+
+void UI::Initialize() {
+    if (m_initialized) return;
+    m_initialized = true;
+
     // AddLog() is mutex-protected, so it's safe to call from OnMessageDropped()
     // even though that callback runs synchronously on the producer's (dropping)
     // thread, not m_thread.
     m_thread.SetDroppedHandler(dmq::MakeDelegate(this, &UI::OnMessageDropped));
 
     // 1. Start the DelegateMQ worker thread with Watchdog
-    m_thread.CreateThread(WATCHDOG_TIMEOUT);
+    if (!m_thread.CreateThread(WATCHDOG_TIMEOUT))
+        DMQ_LOG_ERR("UI", "failed to create UIThread");
 
     // 2. Setup DataBus Subscriptions
-    auto statusConn = dmq::databus::DataBus::Subscribe<CentrifugeStatusMsg>(topics::STATUS_CENTRIFUGE, dmq::MakeDelegate(this, &UI::OnCentrifugeStatus), &m_thread);
-
     dmq::databus::QoS rpmQos;
     rpmQos.minSeparation = std::chrono::milliseconds(40);
-    auto cmdConn = dmq::databus::DataBus::Subscribe<CentrifugeSpeedMsg>(topics::RPM, dmq::MakeDelegate(this, &UI::OnRpm), &m_thread, rpmQos);
+    m_rpmConn = dmq::databus::DataBus::Subscribe<CentrifugeSpeedMsg>(topics::RPM, dmq::MakeDelegate(this, &UI::OnRpm), &m_thread, rpmQos);
+    m_runConn = dmq::databus::DataBus::Subscribe<RunStatusMsg>(topics::STATUS_RUN, dmq::MakeDelegate(this, &UI::OnRunStatus), &m_thread);
+    m_pumpConn = dmq::databus::DataBus::Subscribe<ActuatorStatusMsg>(topics::STATUS_ACTUATOR, dmq::MakeDelegate(this, &UI::OnActuatorStatus), &m_thread);
+    m_faultConn = dmq::databus::DataBus::Subscribe<FaultMsg>(topics::FAULT, dmq::MakeDelegate(this, &UI::OnFault), &m_thread);
 
-    auto runConn = dmq::databus::DataBus::Subscribe<RunStatusMsg>(topics::STATUS_RUN, dmq::MakeDelegate(this, &UI::OnRunStatus), &m_thread);
+    // 3. The active alarm, from the Alarms subsystem
+    m_alarmConn = util::Alarms::GetInstance().OnAlarmChanged.Connect(dmq::MakeDelegate(this, &UI::OnAlarmChanged, m_thread));
 
-    auto pumpConn = dmq::databus::DataBus::Subscribe<ActuatorStatusMsg>(topics::STATUS_ACTUATOR, dmq::MakeDelegate(this, &UI::OnActuatorStatus), &m_thread);
-
-    auto faultConn = dmq::databus::DataBus::Subscribe<FaultMsg>(topics::FAULT, dmq::MakeDelegate(this, &UI::OnFault), &m_thread);
-
-    // 3. Controller Presence Watchdog: Monitor periodic heartbeat for offline detection
+    // 4. Controller Presence Watchdog: Monitor periodic heartbeat for offline detection
     // Use explicit 'new' to ensure the XALLOCATOR overloaded operator new is called.
     // std::make_unique and dmq::xmake_shared bypass class-specific operator new.
     m_controllerWatchdog.reset(new dmq::databus::DeadlineSubscription<HeartbeatMsg>(
@@ -71,13 +88,15 @@ void UI::Start() {
         dmq::MakeDelegate(this, &UI::OnControllerTimeout),
         &m_thread
     ));
+}
 
-    // 4. Build FTXUI Components
+void UI::Run() {
+    // Build FTXUI Components
     std::string btnLabel = " START ";
 
     auto btnControl = Button(&btnLabel, [this] {
         auto now = dmq::Clock::now();
-        if (std::chrono::duration_cast<dmq::Duration>(now - m_lastClickTime).count() < 500) {
+        if (now - m_lastClickTime < std::chrono::milliseconds(500)) {
             return;
         }
         m_lastClickTime = now;
@@ -96,7 +115,7 @@ void UI::Start() {
 
     auto renderer = Renderer(component, [&] {
         LockGuard<dmq::Mutex> lock(m_uiMutex);
-        
+
         uint16_t rpm = m_currentRpm.load();
         float rpm_fraction = static_cast<float>(rpm) / static_cast<float>(MAX_CENTRIFUGE_RPM);
 
@@ -130,7 +149,7 @@ void UI::Start() {
 
         auto rpm_gauge = gauge(rpm_fraction) | vscroll_indicator | frame | size(HEIGHT, EQUAL, 3) | color(isOffline ? Color::GrayDark : Color::Blue);
         auto pump_gauge = gauge(pump_fraction) | vscroll_indicator | frame | size(HEIGHT, EQUAL, 3) | color(isOffline ? Color::GrayDark : Color::Green);
-        
+
         Elements log_elements;
         int start_idx = std::max(0, (int)m_logs.size() - 6);
         for (size_t i = start_idx; i < m_logs.size(); ++i) {
@@ -162,6 +181,7 @@ void UI::Start() {
                             text(" Status: "),
                             text(status_text) | color(status_color) | bold,
                         }) | center,
+                        text(m_alarmText) | color(m_alarmActive.load() ? Color::Red : Color::Green) | bold | center,
                     }) | flex,
                 }),
             }),
@@ -175,29 +195,23 @@ void UI::Start() {
         }) | border;
     });
 
-    // 5. Run Screen (blocks)
+    // Run Screen (blocks). While it runs, LogSink() puts log lines in the
+    // System Logs pane instead of on stdout.
     try {
         auto screen = ScreenInteractive::TerminalOutput();
+        m_screenActive = true;
         screen.Loop(renderer);
     } catch (const std::exception&) {
     }
-
-    // 6. Cleanup after UI exit
-    Shutdown();
+    m_screenActive = false;
 }
 
-void UI::OnCentrifugeStatus(CentrifugeStatusMsg msg) {
-    auto* screen = ScreenInteractive::Active();
-    if (screen) screen->PostEvent(Event::Custom);
-}
-
-void UI::OnRpm(CentrifugeSpeedMsg msg) {
+void UI::OnRpm(const CentrifugeSpeedMsg& msg) {
     m_currentRpm = msg.rpm;
-    auto* screen = ScreenInteractive::Active();
-    if (screen) screen->PostEvent(Event::Custom);
+    Refresh();
 }
 
-void UI::OnRunStatus(RunStatusMsg msg) {
+void UI::OnRunStatus(const RunStatusMsg& msg) {
     std::string status_text;
     switch (msg.status) {
         case RunStatus::IDLE: status_text = "IDLE"; break;
@@ -207,33 +221,29 @@ void UI::OnRunStatus(RunStatusMsg msg) {
     }
     AddLog("Status Changed: " + status_text);
     m_runStatus = msg.status;
-    auto* screen = ScreenInteractive::Active();
-    if (screen) screen->PostEvent(Event::Custom);
+    Refresh();
 }
 
-void UI::OnActuatorStatus(ActuatorStatusMsg msg) {
+void UI::OnActuatorStatus(const ActuatorStatusMsg& msg) {
     if (msg.type == ActuatorType::PUMP && msg.id == 1) {
         m_currentPumpSpeed = msg.value;
-        auto* screen = ScreenInteractive::Active();
-        if (screen) screen->PostEvent(Event::Custom);
+        Refresh();
     }
 }
 
-void UI::OnFault(FaultMsg msg) {
+void UI::OnFault(const FaultMsg&) {
     AddLog(">>> CRITICAL FAULT RECEIVED <<<");
     m_runStatus = RunStatus::FAULT;
     m_currentRpm = 0;
     m_currentPumpSpeed = 0;
-    auto* screen = ScreenInteractive::Active();
-    if (screen) screen->PostEvent(Event::Custom);
+    Refresh();
 }
 
 void UI::OnHeartbeat(const HeartbeatMsg&) {
     // Heartbeat received -> Controller is online
     if (m_isOffline.load()) {
         m_isOffline = false;
-        auto* screen = ScreenInteractive::Active();
-        if (screen) screen->PostEvent(Event::Custom);
+        Refresh();
     }
 }
 
@@ -242,8 +252,17 @@ void UI::OnControllerTimeout() {
     m_isOffline = true;
     m_currentRpm = 0;
     m_currentPumpSpeed = 0;
-    auto* screen = ScreenInteractive::Active();
-    if (screen) screen->PostEvent(Event::Custom);
+    Refresh();
+}
+
+void UI::OnAlarmChanged(std::string message, bool active) {
+    {
+        LockGuard<dmq::Mutex> lock(m_uiMutex);
+        m_alarmText = message;
+    }
+    m_alarmActive = active;
+    if (active) AddLog(message);
+    Refresh();
 }
 
 void UI::OnMessageDropped(size_t queueDepth) {
@@ -251,8 +270,19 @@ void UI::OnMessageDropped(size_t queueDepth) {
 }
 
 void UI::Shutdown() {
-    m_controllerWatchdog.reset();
+    if (!m_initialized) return;
+    m_initialized = false;
+
+    // Disconnect first so nothing new is queued, exit the thread (it drains
+    // what is queued), and only then destroy the DeadlineSubscription its
+    // queued callbacks point to.
+    m_alarmConn.Disconnect();
+    m_rpmConn.Disconnect();
+    m_runConn.Disconnect();
+    m_pumpConn.Disconnect();
+    m_faultConn.Disconnect();
     m_thread.ExitThread();
+    m_controllerWatchdog.reset();
 }
 
 } // namespace gui

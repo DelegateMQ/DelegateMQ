@@ -33,6 +33,7 @@
 #include "ClockPortableTest.h"
 #include "CountingSemaphorePortableTest.h"
 #include "PriorityPortableTest.h"
+#include "ExitPortableTest.h"
 #include <iostream>
 #include <random>
 #include <chrono>
@@ -500,6 +501,11 @@ void DelegateThreadsTests(const Options& options)
 
     std::cout << "HighResClock and sleep_until():" << std::endl;
     ClockPortableTest::Run(options.highResClock);
+
+#if defined(DMQ_THREAD_STDLIB) || defined(DMQ_THREAD_WIN32) || defined(DMQ_THREAD_POSIX) || defined(DMQ_THREAD_QT)
+    std::cout << "ExitThread() during an exit:" << std::endl;
+    ExitPortableTest::Run();
+#endif
 
     std::cout << "Thread priority bands:" << std::endl;
     PriorityPortableTest::Run(options.priorityOrder && options.concurrentThreads);

@@ -21,6 +21,12 @@ A robust, fixed-block memory allocator suite for C++ applications, designed for 
 
 ## Basic Usage
 
+Build with `DMQ_ALLOCATOR` and include the allocator types through `DelegateOpt.h` (or `DelegateMQ.h`), not their own headers: `DelegateOpt.h` defines what they depend on (`BAD_ALLOC()`, `dmq::Mutex`) and selects the `std::` fallbacks without `DMQ_ALLOCATOR`.
+
+```cpp
+#include "delegate-mq/delegate/DelegateOpt.h"
+```
+
 ### Using XALLOCATOR in a class
 
 ```cpp
@@ -38,25 +44,23 @@ delete obj;
 ### Using STL containers
 
 ```cpp
-#include "xlist.h"
-
-// xlist is a typedef for std::list using stl_allocator
-xlist<int> myList;
+// xlist is an alias for std::list using stl_allocator
+dmq::xlist<int> myList;
 myList.push_back(10);
 ```
 
 ### Using xmake_shared
 
 ```cpp
-auto sp = xmake_shared<MyClass>(args...);
+auto sp = dmq::xmake_shared<MyClass>(args...);
 ```
 
 ## Memory Alignment
 
 The `xallocator` implementation ensures that all allocated blocks are correctly aligned for the target architecture:
 
-- **Power-of-Two Rounding**: All requested block sizes are rounded up to the next power of two (8, 16, 32, 64, etc.). This inherently satisfies the natural alignment requirements of all standard C++ types (`int`, `double`, `long long`, etc.) and modern SIMD/AVX vector instructions.
-- **Header Alignment**: A `BLOCK_HEADER_SIZE` (16 bytes on 64-bit, 8 bytes on 32-bit) is added to each block to store metadata. Both the raw block and the user's data pointer remain aligned on 8 or 16-byte boundaries.
+- **Power-of-Two Rounding**: All requested block sizes, header included, are rounded up to the next power of two (16, 32, 64, etc.).
+- **Header Alignment**: A `BLOCK_HEADER_SIZE` (16 bytes on 64-bit or with `DMQ_ALLOCATOR_SAFEGUARDS`, 8 bytes on 32-bit) is added to each block to store metadata. The user's data pointer is aligned to `dmq::XALLOC_ALIGNMENT`: the header size or `alignof(std::max_align_t)`, whichever is smaller (8 bytes on 32-bit targets, 8 or 16 on 64-bit). That covers every standard type (`int`, `double`, `long long`, ...), but not an over-aligned one (`alignas(32)`, AVX vectors): `xnew`, `stl_allocator` and `XALLOCATOR` reject such a type at compile time.
 - **Efficiency vs. Safety**: This strategy prioritizes "automatic" alignment and safety over maximum memory density. While it may result in some internal fragmentation, it ensures that memory is always safe for any data type without manual alignment configuration.
 
 ## Static Pools (No Heap)

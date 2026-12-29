@@ -85,6 +85,7 @@ include_directories(
 # NOTE: Added before target creation so libraries are defined for linking
 add_subdirectory(unit-tests)
 add_subdirectory(stress-tests)
+add_subdirectory(hang-tests)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../example/sample-code ${CMAKE_BINARY_DIR}/sample-code)
 
 # Add an executable target

@@ -33,8 +33,17 @@
 /// 
 /// * Cannot use a `void*` as a target function argument.
 /// 
-/// * Cannot use rvalue reference (T&&) as a target function argument.
-/// 
+/// * Cannot use rvalue reference (T&&) as a target function argument, or a reference
+/// return type (a `static_assert` stops both).
+///
+/// * A pointer or reference argument is copied to the heap as its declared type: a
+/// `Derived` passed as `Base*` or `const Base&` arrives as a `Base` copy (sliced). Pass
+/// a `std::shared_ptr<Base>` by value to keep the object's real type.
+///
+/// * A `T**` argument: the target gets a pointer to a heap copy of the caller's pointee.
+/// A pointer the target writes into `*arg` is never seen by the caller (the call
+/// doesn't wait) and isn't freed by the library, so don't allocate into it.
+///
 /// * Cannot insert `DelegateMemberAsync` into an ordered container. e.g. `std::list` ok, 
 /// `std::set` not ok.
 /// 
@@ -124,10 +133,31 @@ public:
         return m_thread == rhs.m_thread && m_priority == rhs.m_priority;
     }
 
+    /// Strict weak order over the fields `Equal()` compares.
+    bool Less(const AsyncDispatchState& rhs) const noexcept {
+        if (m_thread != rhs.m_thread)
+            return std::less<IThread*>{}(m_thread, rhs.m_thread);
+        return m_priority < rhs.m_priority;
+    }
+
 private:
     IThread* m_thread = nullptr;
     Priority m_priority = Priority::NORMAL;
 };
+
+/// @brief Checks that an async call has a thread to go to, before anything is
+/// allocated for it.
+/// @param[in] thread The destination thread, or `nullptr` if unbound (a delegate
+/// bound through its sync base class).
+/// @return `true` if the call can be dispatched. `false` after reporting
+/// `THREAD/NOT_RUNNING`.
+inline bool AsyncTargetReady(const IThread* thread) {
+    if (!thread) {
+        dmq::ReportError(dmq::ErrorSource::THREAD, static_cast<int>(dmq::ThreadError::NOT_RUNNING));
+        return false;
+    }
+    return true;
+}
 
 /// @brief Builds the heap-copied argument message and dispatches it to `thread`.
 /// @details Templated only on `Args...`, not on the owning delegate's target-object or
@@ -136,11 +166,11 @@ private:
 /// own copy of this logic.
 /// @param[in] invoker The already-cloned delegate to invoke on the destination thread,
 /// type-erased through `IThreadInvoker`.
-/// @param[in] thread The destination thread, or `nullptr` if unbound.
+/// @param[in] thread The destination thread, checked by `AsyncTargetReady()`.
 /// @param[in] priority The message priority.
 /// @param[in] args The function arguments, if any.
 template <class... Args>
-void DispatchAsync(std::shared_ptr<IThreadInvoker> invoker, IThread* thread, Priority priority, Args&&... args) {
+void DispatchAsync(std::shared_ptr<IThreadInvoker> invoker, IThread& thread, Priority priority, Args&&... args) {
     // Create a new message instance for sending to the destination thread. Erase to
     // the non-templated DelegateMsg base BEFORE constructing the shared_ptr (rather
     // than xmake_shared<DelegateAsyncMsg<Args...>>) so the shared_ptr control block
@@ -152,14 +182,12 @@ void DispatchAsync(std::shared_ptr<IThreadInvoker> invoker, IThread* thread, Pri
     DelegateMsg* msgBase = rawMsg;
     std::shared_ptr<DelegateMsg> msg(msgBase, std::default_delete<DelegateMsg>(), dmq::stl_allocator<DelegateMsg>());
 
-    if (thread) {
-        // Dispatch message onto the callback destination thread. Invoke()
-        // will be called by the destintation thread. A rejected message
-        // (FullPolicy::DROP, a thread that has exited) is reported by the
-        // thread (SetDroppedHandler()), not logged here: a log handler that
-        // dispatches (SpyLogSink) would recurse on a full queue.
-        (void)thread->DispatchDelegate(msg);
-    }
+    // Dispatch message onto the callback destination thread. Invoke()
+    // will be called by the destintation thread. A rejected message
+    // (FullPolicy::DROP, a thread that has exited) is reported by the
+    // thread (SetDroppedHandler()), not logged here: a log handler that
+    // dispatches (SpyLogSink) would recurse on a full queue.
+    (void)thread.DispatchDelegate(msg);
 }
 
 } // namespace detail
@@ -323,6 +351,9 @@ public:
     virtual RetType operator()(Args... args) override {
         if (this->Empty())
             return RetType();
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncTargetReady(thread))
+            return RetType();
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -335,7 +366,7 @@ public:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        detail::DispatchAsync(delegate, m_state.GetThread(), m_state.GetPriority(), std::forward<Args>(args)...);
+        detail::DispatchAsync(delegate, *thread, m_state.GetPriority(), std::forward<Args>(args)...);
 
         // Do not wait for destination thread return value from async function call
         return RetType();
@@ -357,6 +388,11 @@ public:
     /// @param[in] msg The delegate message created and sent within `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async delegates (the caller would get a dangling reference)");
+
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncMsg<Args...>>(msg);
         if (delegateMsg == nullptr)
@@ -387,6 +423,18 @@ private:
     detail::AsyncDispatchState m_state;
 
     // </common_code>
+
+public:
+    /// @brief Orders by the target function, then by the dispatch state that
+    /// `operator==` also compares (thread, priority), so a `std::set` keeps two delegates
+    /// that `==` says differ.
+    bool operator<(const ClassType& rhs) const {
+        if (BaseType::operator<(rhs))
+            return true;
+        if (rhs.BaseType::operator<(*this))
+            return false;
+        return m_state.Less(rhs.m_state);
+    }
 };
 
 template <class C, class R>
@@ -613,6 +661,9 @@ public:
     virtual RetType operator()(Args... args) override {
         if (this->Empty())
             return RetType();
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncTargetReady(thread))
+            return RetType();
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -625,7 +676,7 @@ public:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        detail::DispatchAsync(delegate, m_state.GetThread(), m_state.GetPriority(), std::forward<Args>(args)...);
+        detail::DispatchAsync(delegate, *thread, m_state.GetPriority(), std::forward<Args>(args)...);
 
         // Do not wait for destination thread return value from async function call
         return RetType();
@@ -647,6 +698,11 @@ public:
     /// @param[in] msg The delegate message created and sent within `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async delegates (the caller would get a dangling reference)");
+
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncMsg<Args...>>(msg);
         if (delegateMsg == nullptr)
@@ -832,6 +888,9 @@ public:
     virtual RetType operator()(Args... args) override {
         if (this->Empty())
             return RetType();
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncTargetReady(thread))
+            return RetType();
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -844,7 +903,7 @@ public:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        detail::DispatchAsync(delegate, m_state.GetThread(), m_state.GetPriority(), std::forward<Args>(args)...);
+        detail::DispatchAsync(delegate, *thread, m_state.GetPriority(), std::forward<Args>(args)...);
 
         // Do not wait for destination thread return value from async function call
         return RetType();
@@ -866,6 +925,11 @@ public:
     /// @param[in] msg The delegate message created and sent within `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async delegates (the caller would get a dangling reference)");
+
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncMsg<Args...>>(msg);
         if (delegateMsg == nullptr)
@@ -1063,6 +1127,9 @@ public:
     virtual RetType operator()(Args... args) override {
         if (this->Empty())
             return RetType();
+        IThread* thread = m_state.GetThread();
+        if (!detail::AsyncTargetReady(thread))
+            return RetType();
 
         // Create a clone instance of this delegate. Erase to the non-templated
         // IThreadInvoker interface BEFORE constructing the shared_ptr (rather than
@@ -1075,7 +1142,7 @@ public:
         IThreadInvoker* invokerBase = rawClone;
         std::shared_ptr<IThreadInvoker> delegate(invokerBase, std::default_delete<IThreadInvoker>(), dmq::stl_allocator<IThreadInvoker>());
 
-        detail::DispatchAsync(delegate, m_state.GetThread(), m_state.GetPriority(), std::forward<Args>(args)...);
+        detail::DispatchAsync(delegate, *thread, m_state.GetPriority(), std::forward<Args>(args)...);
 
         // Do not wait for destination thread return value from async function call
         return RetType();
@@ -1097,6 +1164,11 @@ public:
     /// @param[in] msg The delegate message created and sent within `operator()(Args... args)`.
     /// @return `true` if target function invoked; `false` if error. 
     virtual bool Invoke(std::shared_ptr<DelegateMsg> msg) override {
+        static_assert(!(std::disjunction_v<std::is_rvalue_reference<Args>...>),
+            "Rvalue reference (T&&) arguments are not allowed on async delegates");
+        static_assert(!std::is_reference_v<RetType>,
+            "Reference return values are not allowed on async delegates (the caller would get a dangling reference)");
+
         // Typecast the base pointer to back correct derived to instance
         auto delegateMsg = dmq::MsgCast<DelegateAsyncMsg<Args...>>(msg);
         if (delegateMsg == nullptr)

@@ -89,7 +89,10 @@ public:
 
 private:
     NetworkMgr();
-    ~NetworkMgr() = default;
+    // Stop the dispatcher while the transports and channels it uses still
+    // exist: members are destroyed in reverse order, and m_dispatcher (declared
+    // first, since m_retryMonitor uses its TransportMonitor) would go last.
+    ~NetworkMgr() { m_dispatcher.Stop(); }
 
     // Opens the UDP sockets and wires ACK/status routing. Must run on the
     // network thread, same as the transport-creation calls RemoteDispatcher's old
@@ -149,6 +152,14 @@ private:
     dmq::ScopedConnection m_baseErrorConn;
     dmq::ScopedConnection m_baseStatusConn;
     dmq::ScopedConnection m_baseDeliveryFailedConn;
+
+    // The peer's SUB socket ACKs straight back to the address our messages
+    // came from: our PUB socket's port, not our SUB listen port. The
+    // dispatcher's receive thread reads only m_recvTransport, so the network
+    // thread drains the PUB socket's ACKs on this timer.
+    void DrainAcks();
+    dmq::util::Timer m_ackTimer;
+    dmq::ScopedConnection m_ackTimerConn;
 };
 
 #endif

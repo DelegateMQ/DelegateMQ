@@ -18,7 +18,8 @@ public:
     }
 
     /// Start data collection locally and remotely.
-    /// @return `true` if all async commands sent successfully. 
+    /// @return `true` if the board acknowledged both the START command and the
+    /// actuator command.
     bool Start()
     {
         // Send START command
@@ -26,15 +27,13 @@ public:
         command.action = CommandMsg::Action::START;
         command.pollTime = 1000;
 
-        // Use the blocking "Wait" function. 
+        // Use the blocking "Wait" function.
         bool sendCommandMsgSuccess = NetworkMgr::Instance().SendCommandMsgWait(command);
 
-        // Send Actuator command (using Future approach for demo)
+        // Send Actuator command, also blocking until the board's ACK
         ActuatorMsg msg;
         msg.actuatorId = 1;
-
-        // Sends immediately and returns.
-        NetworkMgr::Instance().SendActuatorMsg(msg);
+        bool sendActuatorMsgSuccess = NetworkMgr::Instance().SendActuatorMsgWait(msg);
 
         // Start local data collection
         m_pollTimerConn = m_pollTimer.OnExpired.Connect(MakeDelegate(this, &ClientApp::PollData, m_thread));
@@ -45,7 +44,7 @@ public:
         m_actuatorTimer.Start(std::chrono::milliseconds(500), true);
 
         // Return true if both succeeded
-        return (sendCommandMsgSuccess);
+        return sendCommandMsgSuccess && sendActuatorMsgSuccess;
     }
 
     void Stop()
@@ -126,7 +125,7 @@ private:
         msg.actuatorId = 1;
         NetworkMgr::Instance().SendActuatorMsg(msg);
 
-        // THROTTLE: Give the serial port 50ms to flush the first packet
+        // THROTTLE: Give the serial port 250 ms to flush the first packet
         // and receive the ACK before queuing the next one.
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
 

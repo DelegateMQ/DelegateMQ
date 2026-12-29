@@ -11,11 +11,22 @@
 /// - A re-created thread starts with a queue count of 0 and works normally.
 /// - Run under AddressSanitizer, the exits also cover the Worker being deleted
 ///   by its own thread before ExitThread() returns.
+/// - A handler that exits its own thread, with messages and an async-wait
+///   sender queued behind it, and keeps running a while: the queued messages
+///   are canceled and reported (THREAD/DISCARDED), the sender returns at once,
+///   the thread can be created again while the old one is still running, and
+///   the old QThread is deleted only once it has finished, as the main thread
+///   runs Qt's deferred deletes (deleting it while running is a qFatal). The
+///   old worker no longer touches the new thread's queue count.
 
 #include "delegate-mq/DelegateMQ.h"
+#include <QCoreApplication>
+#include <QPointer>
+#include <QThread>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <thread>
 
@@ -49,7 +60,7 @@ void FillQueue(Thread& t)
 template <typename Invoke>
 void ExitWithBlockedProducer(Thread& t, int iteration, Invoke invoke)
 {
-    t.CreateThread();
+    DMQ_ASSERT_TRUE(t.CreateThread());
     DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
 
     FillQueue(t);
@@ -77,7 +88,7 @@ void ExitWithBlockedProducer(Thread& t, int iteration, Invoke invoke)
     DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
 
     // The re-created thread works normally
-    t.CreateThread();
+    DMQ_ASSERT_TRUE(t.CreateThread());
     DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
     auto add = MakeDelegate(&Add, t, WAIT_INFINITE);
     auto sum = add.AsyncInvoke(2, 3);
@@ -108,11 +119,123 @@ void ExitThread_ReleasesBlockedAsyncWaitProducer()
     std::cout << "ExitThread_ReleasesBlockedAsyncWaitProducer() complete!" << std::endl;
 }
 
+// --- Self-exit with messages queued behind it ---
+
+Thread* g_selfThread = nullptr;
+std::atomic<bool> g_selfGo{ false };
+std::atomic<bool> g_selfRunning{ false };
+std::atomic<bool> g_selfExited{ false };
+std::atomic<int> g_selfDiscarded{ 0 };
+
+void OnSelfExitError(const dmq::ErrorEvent& e)
+{
+    if (e.source == dmq::ErrorSource::THREAD &&
+        e.code == static_cast<int>(dmq::ThreadError::DISCARDED) &&
+        e.name != nullptr && std::strcmp(e.name, "QtSelfExit") == 0)
+        g_selfDiscarded += e.aux;
+}
+
+// Exits its own thread once the test has queued messages behind it, then
+// keeps the old QThread running while the test re-creates the Thread
+void SelfExitThenLinger()
+{
+    g_selfRunning = true;
+    while (!g_selfGo.load())
+        std::this_thread::sleep_for(milliseconds(1));
+    g_selfThread->ExitThread();
+    g_selfExited = true;
+    std::this_thread::sleep_for(milliseconds(200));
+}
+
+// Deliver the main thread's posted events, deferred deletes included: main()
+// never runs exec()
+void PumpMainEvents(milliseconds duration)
+{
+    const auto end = steady_clock::now() + duration;
+    while (steady_clock::now() < end)
+    {
+        QCoreApplication::processEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        std::this_thread::sleep_for(milliseconds(10));
+    }
+}
+
+void SelfExit_CancelsQueued_DeletesQThreadWhenFinished()
+{
+    Thread t("QtSelfExit");
+    g_selfThread = &t;
+    const dmq::ErrorHandler previous = dmq::GetErrorHandler();
+    dmq::SetErrorHandler(&OnSelfExitError);
+
+    DMQ_ASSERT_TRUE(t.CreateThread());
+    for (int i = 0; i < ITERATIONS; i++)
+    {
+        g_selfGo = false;
+        g_selfRunning = false;
+        g_selfExited = false;
+        g_selfDiscarded = 0;
+        g_producerRan = 0;
+        QPointer<QThread> oldThread(t.GetThreadId());
+        DMQ_ASSERT_TRUE(!oldThread.isNull());
+
+        MakeDelegate(&SelfExitThenLinger, t)();
+        for (int m = 0; m < 3; m++)
+            MakeDelegate(&ProducerMsg, t)();
+
+        // Queued behind the self-exit: canceled by it, so it returns at once
+        // with no value, not after its timeout
+        std::atomic<bool> waitReturned{ false };
+        std::thread waiter([&]() {
+            auto add = MakeDelegate(&Add, t, DISPATCH_TIMEOUT);
+            auto sum = add.AsyncInvoke(1, 1);
+            DMQ_ASSERT_TRUE(!sum.has_value());
+            waitReturned = true;
+        });
+        // The self-exit handler is running and all 4 messages are queued behind it
+        for (int w = 0; w < 1000 && !(g_selfRunning.load() && t.GetQueueSize() == 4); w++)
+            std::this_thread::sleep_for(milliseconds(5));
+        DMQ_ASSERT_TRUE(g_selfRunning.load() && t.GetQueueSize() == 4);
+
+        const auto start = steady_clock::now();
+        g_selfGo = true;
+        while (!g_selfExited.load())
+            std::this_thread::sleep_for(milliseconds(1));
+        DMQ_ASSERT_TRUE(!t.IsThreadCreated());
+        DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
+
+        // Again at once, while the old QThread still runs its last handler
+        DMQ_ASSERT_TRUE(t.CreateThread());
+        waiter.join();
+        DMQ_ASSERT_TRUE(waitReturned.load());
+        DMQ_ASSERT_TRUE(steady_clock::now() - start < RETURN_LIMIT);
+
+        // Deferred deletes run while the old QThread lingers, then after
+        PumpMainEvents(milliseconds(400));
+        DMQ_ASSERT_TRUE(oldThread.isNull());   // deleted once it finished
+
+        DMQ_ASSERT_TRUE(g_producerRan.load() == 0);   // canceled, never run
+        DMQ_ASSERT_TRUE(g_selfDiscarded.load() == 4);  // reported
+
+        // The new thread's queue count is its own
+        DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
+        auto add = MakeDelegate(&Add, t, WAIT_INFINITE);
+        auto sum = add.AsyncInvoke(2, 3);
+        DMQ_ASSERT_TRUE(sum.has_value() && sum.value() == 5);
+        DMQ_ASSERT_TRUE(t.GetQueueSize() == 0);
+    }
+    t.ExitThread();
+    dmq::SetErrorHandler(previous);
+    g_selfThread = nullptr;
+    g_producerRan = 0;
+    std::cout << "SelfExit_CancelsQueued_DeletesQThreadWhenFinished() complete!" << std::endl;
+}
+
 } // namespace
 
 void QtThreadExitTests()
 {
     ExitThread_ReleasesBlockedProducer();
     ExitThread_ReleasesBlockedAsyncWaitProducer();
+    SelfExit_CancelsQueued_DeletesQThreadWhenFinished();
     std::cout << "QtThreadExitTests() complete!" << std::endl;
 }

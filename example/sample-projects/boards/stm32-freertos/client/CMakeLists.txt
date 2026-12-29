@@ -68,9 +68,12 @@ target_link_libraries(${DELEGATE_APP} PRIVATE
     libserialport
 )
 
+# Copy the DLL that matches the import library linked above: the one in
+# SERIALPORT_LIBRARY_DIR (src/delegate-mq/External.cmake picks it), whatever
+# this build's configuration
 add_custom_command(TARGET ${DELEGATE_APP} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${SERIALPORT_ROOT}/x64/Debug/libserialport.dll"      # Source
+    "${SERIALPORT_LIBRARY_DIR}/libserialport.dll"         # Source
     $<TARGET_FILE_DIR:${DELEGATE_APP}>                    # Destination (EXE folder)
 )
 

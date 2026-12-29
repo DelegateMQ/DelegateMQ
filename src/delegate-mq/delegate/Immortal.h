@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <new>
 #include <type_traits>
 
@@ -129,9 +130,19 @@ private:
     T& InitSlow()
     {
         auto& cs = ImmortalLock<dmq::CriticalSection, ImmortalInitLockTag>::Get();
+#if defined(DMQ_HAS_THREADING)
+        // The calling thread: 0 where the port can't tell (in an ISR, or before
+        // an RTOS scheduler runs), and then re-entry isn't detected
+        const uintptr_t self = dmq::ThisThread::CurrentKey();
+        // Bounded wait for another thread's construction (dmq::HANG_TIMEOUT):
+        // started on the first pass that finds it in progress
+        bool waiting = false;
+        dmq::TimePoint waitStart{};
+#endif
         for (;;)
         {
             bool shouldConstruct = false;
+            bool reentered = false;
             {
                 dmq::LockGuard<dmq::CriticalSection> guard(cs);
                 const uint8_t s = m_state.load(std::memory_order_acquire);
@@ -141,8 +152,20 @@ private:
                 {
                     m_state.store(IN_PROGRESS, std::memory_order_relaxed);
                     shouldConstruct = true;
+#if defined(DMQ_HAS_THREADING)
+                    m_initOwner = self;
+#endif
                 }
+#if defined(DMQ_HAS_THREADING)
+                else if (self != 0 && m_initOwner == self)
+                {
+                    // T's own constructor called Get(): waiting would wait for itself
+                    reentered = true;
+                }
+#endif
             }
+            // Faulted outside the critical section (the fault handler may log)
+            DMQ_ASSERT_TRUE(!reentered);
 
             if (shouldConstruct)
             {
@@ -173,6 +196,26 @@ private:
             }
 
 #if defined(DMQ_HAS_THREADING)
+            // Another thread is constructing T. Bounded: a constructor that
+            // never returns faults (HangWait::INIT). Included before Error.h
+            // and Log.h, so no report through them: a last line, then the fault.
+            if (dmq::HANG_TIMEOUT.count() != 0)
+            {
+                const dmq::TimePoint now = dmq::Clock::now();
+                if (!waiting)
+                {
+                    waiting = true;
+                    waitStart = now;
+                }
+                else if (now - waitStart >= dmq::HANG_TIMEOUT)
+                {
+                    printf("DelegateMQ: INIT wait hung: a library singleton's construction on another thread "
+                           "made no progress for %u ms (DMQ_HANG_TIMEOUT_MS)\n",
+                           static_cast<unsigned>(dmq::HANG_TIMEOUT.count()));
+                    fflush(stdout);
+                    DMQ_ASSERT_TRUE(false);
+                }
+            }
             // Sleep 1 ms (at least 1 tick) so a higher-priority waiter yields
             // the CPU to a lower-priority initializer.
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
@@ -186,6 +229,9 @@ private:
 
     alignas(T) unsigned char m_storage[sizeof(T)]{};
     std::atomic<uint8_t> m_state{NOT_STARTED};
+#if defined(DMQ_HAS_THREADING)
+    uintptr_t m_initOwner = 0;      // under the init lock: the thread constructing T
+#endif
 };
 
 } // namespace dmq::detail

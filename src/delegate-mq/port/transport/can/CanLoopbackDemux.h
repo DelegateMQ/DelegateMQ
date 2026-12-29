@@ -15,6 +15,10 @@
 /// self-tests on a single board with zero external wiring or transceivers:
 /// every frame still traverses the real CAN peripheral, bit-timing engine,
 /// hardware RX FIFO, and ISR.
+///
+/// Each endpoint's `TakeFault()` hands out the frames dropped from its own ring
+/// and, when no other endpoint is reading the controller, the physical bus's
+/// own losses.
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/util/SpscRing.h"
@@ -34,7 +38,7 @@ namespace dmq::transport {
 /// @brief Two-endpoint ID demux over one self-looping physical `ICanBus`.
 /// @tparam RingSlots Power-of-2 RX buffer depth per virtual endpoint
 ///         (DMQ_CAN_RX_SLOTS). A full ring drops the frame, counted
-///         (GetRxDroppedCount()) and logged.
+///         (GetRxDroppedCount()) and handed out by that endpoint's TakeFault().
 template <size_t RingSlots = dmq::CAN_RX_SLOTS>
 class CanLoopbackDemux
 {
@@ -83,10 +87,38 @@ private:
             return m_owner.m_phy.MaxFrameLen();
         }
 
+        /// Frames dropped from this endpoint's ring (`TRANSPORT_ERR_RX_DROPPED`),
+        /// then the physical bus's own losses. Called by this endpoint's reader.
+        bool TakeFault(CanBusFault& fault) override
+        {
+            const uint32_t drops = (m_idx == 0) ? m_owner.m_ringA.GetDroppedCount()
+                                                : m_owner.m_ringB.GetDroppedCount();
+            if (drops != m_dropsTaken) {   // wrap-safe
+                fault.code = TRANSPORT_ERR_RX_DROPPED;
+                fault.count = drops - m_dropsTaken;
+                fault.name = "CanLoopbackDemux";
+                m_dropsTaken = drops;
+                return true;
+            }
+            return m_owner.TakePhyFault(fault);
+        }
+
     private:
         CanLoopbackDemux& m_owner;
         int m_idx;
+        uint32_t m_dropsTaken = 0;   ///< This endpoint's reader only
     };
+
+    /// The physical bus's losses, taken by whichever endpoint asks while no
+    /// endpoint is reading the controller (its one consumer). Never waits.
+    bool TakePhyFault(CanBusFault& fault)
+    {
+        if (!m_rxMutex.try_lock()) {
+            return false;   // the reader takes them on its next call
+        }
+        const RxUnlock rxUnlock{ m_rxMutex };
+        return m_phy.TakeFault(fault);
+    }
 
     bool PopFor(int idx, CanFrame& out)
     {
@@ -128,26 +160,18 @@ private:
             return -1;
         }
         int dst = -1;
-        bool dropped = false;
         {
+            // A full ring drops the frame and counts it: the endpoint fell
+            // RingSlots frames behind. Its TakeFault() hands the count out; no
+            // report or log here, under the reader's locks.
             const dmq::LockGuard<dmq::Mutex> lock(m_ringMutex);
             if (f.id == m_rxIdA) {
-                dropped = !m_ringA.Push(f);
+                (void)m_ringA.Push(f);
                 dst = 0;
             } else if (f.id == m_rxIdB) {
-                dropped = !m_ringB.Push(f);
+                (void)m_ringB.Push(f);
                 dst = 1;
             }
-        }
-        if (dropped) {
-            // The endpoint fell RingSlots frames behind (counted by the ring).
-            // Its ISO-TP layer then sees a sequence error or N_Cr timeout:
-            // say why, for the first drop and every 100th after.
-            const uint32_t n = GetRxDroppedCount();
-            if (n == 1u || n % 100u == 0u)
-                DMQ_LOG_WRN("CanLoopbackDemux", "endpoint %c RX ring full (%u slots), frame dropped (%u so far)",
-                            (dst == 0) ? 'A' : 'B', static_cast<unsigned>(RingSlots), static_cast<unsigned>(n));
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_DROPPED, static_cast<int>(n), 0, 0, "CanLoopbackDemux");
         }
         if (dst >= 0) {
             SignalEndpoint(dst);
@@ -193,7 +217,8 @@ private:
                     return 0;
                 }
                 // Drain any immediately available frames without blocking first
-                while (m_phy.RecvFrame(raw, 0u) == 0) {
+                int drc = 0;
+                while ((drc = m_phy.RecvFrame(raw, 0u)) == 0) {
                     const int dst = RouteFrame(raw);
                     if (dst == idx && PopFor(idx, out)) {
                         return 0;
@@ -201,6 +226,9 @@ private:
                     if (dst == (1 - idx)) {
                         routedToOther = true;
                     }
+                }
+                if (drc < 0) {
+                    return drc;   // a bus error, not "no data"
                 }
 
                 // If the other endpoint has unread frames queued, release m_rxMutex

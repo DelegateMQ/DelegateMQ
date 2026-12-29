@@ -31,10 +31,12 @@
     #include <arpa/inet.h>
 #endif
 
+#include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/TransportAck.h"
 #include "delegate-mq/port/transport/common/ITransportMonitor.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/transport/common/DeferredLog.h"
 #include "MQTTClient.h"
 
 #include <cstring>
@@ -48,18 +50,25 @@
 
 namespace dmq::transport {
 
-/// Received messages MqttTransport drops: `ErrorEvent::code` under
-/// `ErrorSource::TRANSPORT` (aux = total drops so far).
+/// Errors MqttTransport reports: `ErrorEvent::code` under `ErrorSource::TRANSPORT`.
 enum MqttError : int
 {
-    MQTT_ERR_TOO_LARGE      = -3,    ///< A received message exceeds BUFFER_SIZE (4096 bytes); dropped
-    MQTT_ERR_RX_QUEUE_FULL  = -10    ///< 256 messages awaited Receive(); the oldest was dropped
+    MQTT_ERR_TOO_LARGE      = -3,    ///< A received message exceeds the buffer (DMQ_MAX_MESSAGE_SIZE plus header); dropped (aux = total drops)
+    MQTT_ERR_RX_QUEUE_FULL  = -10,   ///< 256 messages awaited Receive(); the oldest was dropped (aux = total drops)
+    MQTT_ERR_CONN_LOST      = -11    ///< The broker connection was lost; Create() again to reconnect
 };
 
 /// @brief MQTT transport example.
 /// @note Received messages wait in a queue of 256 for Receive(). A receiver
 /// that falls further behind loses the oldest; each drop is counted
 /// (GetRxDroppedCount()) and reported (MqttError).
+/// @note A lost broker connection is reported (MQTT_ERR_CONN_LOST) and the
+/// next Receive() returns -1; the transport doesn't reconnect by itself:
+/// call Create() again. IsConnected() tells whether it is connected.
+/// @note Don't call Create(), Close() or the destructor from an error handler
+/// that runs on Paho's thread (MQTT_ERR_CONN_LOST and the receive drops are
+/// reported there): Paho can't tear a client down from its own callback, and
+/// Close() waits for that thread. Hand the reconnect to another thread.
 class MqttTransport : public ITransport
 {
     XALLOCATOR
@@ -96,105 +105,90 @@ public:
     int Create(Type type, const char* address = DEFAULT_ADDRESS,
                const char* topic = DEFAULT_TOPIC, const char* clientId = nullptr)
     {
-        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        int rc = MQTTCLIENT_FAILURE;
         if (address == nullptr || topic == nullptr || *topic == '\0')
             return MQTTCLIENT_NULL_PARAMETER;
         if (type != Type::PUB && type != Type::SUB)
             return MQTTCLIENT_BAD_STRUCTURE;
 
-        // Clean up any existing client before re-opening
-        Close();
+        DeferredLog<> log("MqttTransport");   // first: logs after the locks are released
+        // Create() and Close() one at a time: neither returns while the other
+        // is still setting up or tearing down a Paho client
+        const std::lock_guard<std::mutex> life(m_lifeMutex);
+        CloseLife();    // clean up any existing client before re-opening
 
-        m_topic = topic;
         const std::string id = clientId ? std::string(clientId) : MakeClientId(type);
-        DMQ_LOG_INF("MqttTransport", "broker %s, topic %s, client %s", address, m_topic.c_str(), id.c_str());
-
+        log.Inf("broker %s, topic %s, client %s", address, topic, id.c_str());
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            m_topic = topic;
+            m_type = type;
+        }
         {
             std::lock_guard<std::mutex> q_lock(m_queueMtx);
             while (!m_rxQueue.empty()) {
                 m_rxQueue.pop();
             }
             m_stop = false;
+            m_connLost = false;
         }
 
+        // Paho calls outside m_mutex: connect and subscribe wait for Paho's
+        // thread, whose callbacks may call into the application, which may
+        // Send() on this transport
         MQTTClient_connectOptions conn_opts = MQTTClient_connectOptions_initializer;
-        m_type = type;
-        if (m_type == Type::PUB)
-        {
-            if ((rc = MQTTClient_create(&m_client, address, id.c_str(),
-                MQTTCLIENT_PERSISTENCE_NONE, NULL)) != MQTTCLIENT_SUCCESS)
-            {
-                m_client = nullptr;
-                return rc;
-            }
+        conn_opts.keepAliveInterval = 20;
+        conn_opts.cleansession = 1;
 
-            conn_opts.keepAliveInterval = 20;
-            conn_opts.cleansession = 1;
-            if ((rc = MQTTClient_connect(m_client, &conn_opts)) != MQTTCLIENT_SUCCESS)
-            {
-                MQTTClient_destroy(&m_client);
-                m_client = nullptr;
-                return rc;
+        MQTTClient client = nullptr;
+        const char* step = "MQTTClient_create";
+        int rc = MQTTClient_create(&client, address, id.c_str(), MQTTCLIENT_PERSISTENCE_NONE, NULL);
+        if (rc == MQTTCLIENT_SUCCESS) {
+            // Callbacks on both ends: they make Paho run its own thread, which
+            // handles PUBACKs and keepalive pings (a PUB without them got
+            // neither unless the application called MQTTClient_yield()) and
+            // reports a lost connection
+            step = "MQTTClient_setCallbacks";
+            rc = MQTTClient_setCallbacks(client, this, connlost, msgarrvd, delivered);
+        }
+        if (rc == MQTTCLIENT_SUCCESS) {
+            step = "MQTTClient_connect";
+            rc = MQTTClient_connect(client, &conn_opts);
+            if (rc == MQTTCLIENT_SUCCESS && type == Type::SUB) {
+                step = "MQTTClient_subscribe";
+                rc = MQTTClient_subscribe(client, topic, QOS);
+                if (rc != MQTTCLIENT_SUCCESS)
+                    (void)MQTTClient_disconnect(client, 1000);   // failing anyway; rc is reported
             }
         }
-        else if (m_type == Type::SUB)
-        {
-            if ((rc = MQTTClient_create(&m_client, address, id.c_str(),
-                MQTTCLIENT_PERSISTENCE_NONE, NULL)) != MQTTCLIENT_SUCCESS)
+        if (rc != MQTTCLIENT_SUCCESS) {
+            if (client)
+                MQTTClient_destroy(&client);
             {
-                m_client = nullptr;
-                return rc;
+                std::lock_guard<std::mutex> q_lock(m_queueMtx);
+                m_stop = true;
             }
-
-            // Register callbacks to populate internal queue
-            if ((rc = MQTTClient_setCallbacks(m_client, this, connlost, msgarrvd, delivered)) != MQTTCLIENT_SUCCESS)
-            {
-                MQTTClient_destroy(&m_client);
-                m_client = nullptr;
-                return rc;
-            }
-
-            conn_opts.keepAliveInterval = 20;
-            conn_opts.cleansession = 1;
-            if ((rc = MQTTClient_connect(m_client, &conn_opts)) != MQTTCLIENT_SUCCESS)
-            {
-                MQTTClient_destroy(&m_client);
-                m_client = nullptr;
-                return rc;
-            }
-
-            if ((rc = MQTTClient_subscribe(m_client, m_topic.c_str(), QOS)) != MQTTCLIENT_SUCCESS)
-            {
-                MQTTClient_disconnect(m_client, 1000);
-                MQTTClient_destroy(&m_client);
-                m_client = nullptr;
-                return rc;
-            }
+            m_queueCv.notify_all();     // a Receive() waiting returns -1 now
+            log.Err("%s failed (%d)", step, rc);
+            return rc;
         }
+
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        m_client = client;      // only now can Send() use it
         return MQTTCLIENT_SUCCESS;
     }
 
+    /// @brief Disconnect. A Receive() waiting on another thread returns -1.
     void Close()
     {
-        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_client)
-        {
-            if (m_type == Type::SUB)
-            {
-                MQTTClient_unsubscribe(m_client, m_topic.c_str());
-            }
-            MQTTClient_disconnect(m_client, 1000);
-            MQTTClient_destroy(&m_client);
-            m_client = nullptr;
-        }
+        const std::lock_guard<std::mutex> life(m_lifeMutex);
+        CloseLife();
+    }
 
-        // Wake up any blocked Receive
-        {
-            std::lock_guard<std::mutex> q_lock(m_queueMtx);
-            m_stop = true;
-        }
-        m_queueCv.notify_all();
+    /// @brief True between a successful Create() and Close() or a lost connection.
+    bool IsConnected()
+    {
+        const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+        return m_client != nullptr && MQTTClient_isConnected(m_client) != 0;
     }
 
     virtual int Send(const dmq::ByteWriter& os, const DmqHeader& header) override
@@ -213,10 +207,10 @@ public:
         // Prepare header values in Network Byte Order
         DmqHeader wireHeader = header;
         wireHeader.SetLength(payloadLen);
-        wireHeader.Encode(m_sendBuffer);
+        wireHeader.Encode(m_sendBuffer.data());
 
         if (payloadLen > 0) {
-            memcpy(m_sendBuffer + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
+            memcpy(m_sendBuffer.data() + DmqHeader::HEADER_SIZE, payload.data(), payloadLen);
         }
 
         size_t totalSize = DmqHeader::HEADER_SIZE + payloadLen;
@@ -224,15 +218,16 @@ public:
         MQTTClient_message pubmsg = MQTTClient_message_initializer;
         MQTTClient_deliveryToken token;
         
-        pubmsg.payload = static_cast<void*>(m_sendBuffer);
+        pubmsg.payload = static_cast<void*>(m_sendBuffer.data());
         pubmsg.payloadlen = static_cast<int>(totalSize);
         pubmsg.qos = QOS;
         pubmsg.retained = 0;
 
-        int rc;
-        if ((rc = MQTTClient_publishMessage(m_client, m_topic.c_str(), &pubmsg, &token)) != MQTTCLIENT_SUCCESS)
+        const int rc = MQTTClient_publishMessage(m_client, m_topic.c_str(), &pubmsg, &token);
+        if (rc != MQTTCLIENT_SUCCESS)
         {
-            return -1;
+            m_sendErrors.fetch_add(1u, std::memory_order_relaxed);
+            return -1;      // the caller reports it (RemoteChannel: ERR_TRANSPORT)
         }
         return 0;
     }
@@ -243,9 +238,13 @@ public:
         std::unique_lock<std::mutex> q_lock(m_queueMtx);
         
         // Wait for data or stop signal
-        if (m_queueCv.wait_for(q_lock, m_recvTimeout, [this] { return !m_rxQueue.empty() || m_stop; }))
+        if (m_queueCv.wait_for(q_lock, m_recvTimeout, [this] { return !m_rxQueue.empty() || m_stop || m_connLost; }))
         {
             if (m_stop) return -1;
+            if (m_connLost) {
+                m_connLost = false;     // once: reported when it happened
+                return -1;
+            }
 
             if (m_rxQueue.empty()) return RECEIVE_NO_DATA;
 
@@ -310,6 +309,9 @@ public:
 
     /// @brief Received messages dropped: receive queue full, or too large.
     uint32_t GetRxDroppedCount() const { return m_rxDropped.load(); }
+
+    /// @brief Publishes Paho refused (Send() returned -1).
+    uint32_t GetSendErrorCount() const { return m_sendErrors.load(std::memory_order_relaxed); }
 
 private:
     /// Random client ID, so two apps (or two runs) never share one by accident.
@@ -378,10 +380,53 @@ private:
         dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(err), static_cast<int>(n), 0, 0, "MqttTransport");
     }
 
+    // Paho thread: the connection to the broker is gone. Reported, and the
+    // next Receive() returns -1
     static void connlost(void* context, char* cause)
     {
-        (void)context;
+        MqttTransport* instance = static_cast<MqttTransport*>(context);
         DMQ_LOG_ERR("MqttTransport", "connection lost: %s", cause ? cause : "unknown");
+        if (!instance)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(instance->m_queueMtx);
+            instance->m_connLost = true;
+        }
+        instance->m_queueCv.notify_all();
+        dmq::ReportError(dmq::ErrorSource::TRANSPORT, static_cast<int>(MQTT_ERR_CONN_LOST), 0, 0, 0, "MqttTransport");
+    }
+
+    /// Close() under m_lifeMutex. Takes the client under m_mutex (so a Send()
+    /// in progress finishes first) and tears it down outside it: disconnect
+    /// waits for Paho's thread, whose callbacks may call into the application.
+    void CloseLife()
+    {
+        MQTTClient client = nullptr;
+        bool sub = false;
+        std::string topic;
+        {
+            const std::lock_guard<dmq::RecursiveMutex> lock(m_mutex);
+            client = m_client;
+            m_client = nullptr;
+            sub = (m_type == Type::SUB);
+            topic = m_topic;
+        }
+
+        // Wake up any blocked Receive
+        {
+            std::lock_guard<std::mutex> q_lock(m_queueMtx);
+            m_stop = true;
+        }
+        m_queueCv.notify_all();
+
+        if (client)
+        {
+            // Best effort: the session ends with the disconnect either way
+            if (sub)
+                (void)MQTTClient_unsubscribe(client, topic.c_str());
+            (void)MQTTClient_disconnect(client, 1000);
+            MQTTClient_destroy(&client);    // after this no callback runs on `this`
+        }
     }
 
     MQTTClient m_client = nullptr;
@@ -398,12 +443,16 @@ private:
     std::vector<char> m_rxMsg;   ///< The message Receive() last returned (the reader views it)
     std::mutex m_queueMtx;
     std::condition_variable m_queueCv;
-    bool m_stop = false;
+    bool m_stop = true;          ///< Closed (until Create() succeeds): Receive() returns -1
+    bool m_connLost = false;     ///< connlost() fired: the next Receive() returns -1 (m_queueMtx)
+    std::atomic<uint32_t> m_sendErrors{ 0 };
     std::atomic<uint32_t> m_rxDropped{ 0 };   ///< Received messages dropped (see ReportRxDrop())
 
-    static constexpr size_t BUFFER_SIZE = 4096;
-    char m_sendBuffer[BUFFER_SIZE] = { 0 };
+    /// A whole message (DMQ_MAX_MESSAGE_SIZE) plus header
+    static constexpr size_t BUFFER_SIZE = dmq::MAX_MESSAGE_SIZE + DmqHeader::HEADER_SIZE;
+    std::vector<char> m_sendBuffer = std::vector<char>(BUFFER_SIZE);       // heap: desktop only
     dmq::RecursiveMutex m_mutex;
+    std::mutex m_lifeMutex;     ///< Create() and Close(); never taken by Paho's callbacks
 };
 
 }

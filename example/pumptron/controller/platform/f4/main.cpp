@@ -146,19 +146,28 @@ static void StartupTask(void*)
         Error_Handler();
     }
 
+    // The pump before the link: Start() returns once it subscribes, so no
+    // command from an already-running GUI arrives with no subscriber
+    pumpController.GetThread().SetStackMem(s_pumpStack, PUMP_STACK_WORDS);
+    pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
+    if (!pumpController.Start(WATCHDOG_TIMEOUT)) {
+        printf("Controller: ERROR - pump controller did not start\n");
+        Error_Handler();
+    }
+
     ConfigureControllerLink(link);
     pumpController.Serve(link.Services());   // request/reply: GetStatus
     link.GetSendThread().SetStackMem(s_linkTxStack, LINK_TX_STACK_WORDS);
     link.GetSendThread().SetThreadPriority(PRIORITY_LINK);
     link.SetHeartbeat(HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT);   // GUI up/down -> errorReporter
-    link.Start("GUI", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT);
+    if (!link.Start("GUI", ControllerLink::RecvMode::EXTERNAL_POLL, WATCHDOG_TIMEOUT)) {
+        printf("Controller: ERROR - link did not start\n");
+        Error_Handler();
+    }
 
+    // Static task: xTaskCreateStatic() returns null only for null buffers
     xTaskCreateStatic(LinkRxTask, "LinkRx", LINK_RX_STACK_WORDS, nullptr, PRIORITY_LINK,
                       s_linkRxStack, &s_linkRxTcb);
-
-    pumpController.GetThread().SetStackMem(s_pumpStack, PUMP_STACK_WORDS);
-    pumpController.GetThread().SetThreadPriority(PRIORITY_PUMP);
-    pumpController.Start(WATCHDOG_TIMEOUT);
 
     printf("Pumptron controller (STM32F4 Discovery) running, USART6 %d baud\n", SERIAL_BAUD);
 
@@ -235,7 +244,8 @@ int main()
     TimerHandle_t sysTimer = xTimerCreate("SysTimer",
         pdMS_TO_TICKS(std::chrono::duration_cast<std::chrono::milliseconds>(TIMER_TICK_PERIOD).count()),
         pdTRUE, nullptr, SysTimerCallback);
-    xTimerStart(sysTimer, 0);
+    if (!sysTimer || xTimerStart(sysTimer, 0) != pdPASS)
+        Error_Handler();
 
     xTaskCreateStatic(StartupTask, "Startup", STARTUP_STACK_WORDS, nullptr, configMAX_PRIORITIES - 1,
                       s_startupStack, &s_startupTcb);

@@ -15,7 +15,7 @@ interop/csharp/       — reusable C# DataBus library  (DmqDataBus, Serializer)
 example/sample-projects/databus/interop/
 ├── server/           — C++ DataBus server (CMake)
 ├── python-client/    — Python client
-└── csharp-client/    — C# client (.NET 8)
+└── csharp-client/    — C# client (.NET 10)
 ```
 
 ---
@@ -45,8 +45,9 @@ build\Release\delegate_databus_interop_server.exe [duration_seconds]
 ./build/delegate_databus_interop_server [duration_seconds]
 ```
 
-Default duration is 30 seconds.  The server prints one line per published
-`DataMsg` and one line each time it receives a `CommandMsg`.
+With no duration (or 0) the server runs until you press `q` + Enter or
+Ctrl+C. The clients default to 30 seconds. The server prints one line per
+published `DataMsg` and one line each time it receives a `CommandMsg`.
 
 ---
 
@@ -104,17 +105,17 @@ Defined in `server/SystemMessages.h`; wire encoding via `MSGPACK_DEFINE`:
 
 ```cpp
 struct Actuator {
-    int    id;
-    double position;
-    double voltage;
+    int   id       = 0;
+    float position = 0.0f;
+    float voltage  = 0.0f;
     MSGPACK_DEFINE(id, position, voltage);   // wire: [id, position, voltage]
 };
 
 struct Sensor {
-    int    id;
-    double supplyVoltage;
-    double reading;
-    MSGPACK_DEFINE(id, supplyVoltage, reading); // wire: [id, supplyV, readingV]
+    int   id       = 0;
+    float supplyV  = 0.0f;
+    float readingV = 0.0f;
+    MSGPACK_DEFINE(id, supplyV, readingV);   // wire: [id, supplyV, readingV]
 };
 
 struct DataMsg {

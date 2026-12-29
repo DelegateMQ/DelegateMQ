@@ -44,13 +44,13 @@ private:
 
     void OnInit();
     void OnShutdown();
-    void OnStart(StartProcessMsg msg);
-    void OnStop(StopProcessMsg msg);
-    void OnRunStatus(RunStatusMsg msg);
-    void OnSpeed(CentrifugeSpeedMsg msg);
-    void OnFault(FaultMsg msg);
-    void OnActuator(ActuatorStatusMsg msg);
-    void OnSensor(SensorStatusMsg msg);
+    void OnStart(const StartProcessMsg& msg);
+    void OnStop(const StopProcessMsg& msg);
+    void OnRunStatus(const RunStatusMsg& msg);
+    void OnSpeed(const CentrifugeSpeedMsg& msg);
+    void OnFault(const FaultMsg& msg);
+    void OnActuator(const ActuatorStatusMsg& msg);
+    void OnSensor(const SensorStatusMsg& msg);
 
     // Called when the logging queue is full under FullPolicy::DROP and a
     // log message is discarded. See dmq::os::Thread::SetDroppedHandler().
@@ -58,6 +58,7 @@ private:
 
     std::ofstream m_file;
     size_t m_writeCount = 0;
+    bool m_initialized = false;
     
     // Use standardized thread name for Active Object subsystem
     dmq::os::Thread m_thread{"LogsThread", dmq::DEFAULT_QUEUE_SIZE, dmq::os::FullPolicy::DROP, dmq::DEFAULT_DISPATCH_TIMEOUT, "GUI"};

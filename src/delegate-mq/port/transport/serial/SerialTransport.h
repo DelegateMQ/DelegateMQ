@@ -19,7 +19,9 @@
 /// thread can poll it between other work, and gives each byte of a started
 /// frame up to a second (OS scheduling latency). SetRecvTimeout() and
 /// SetFrameTimeout() change them. Frame errors are counted and reported
-/// (SetRecvErrorHandler()).
+/// (SetRecvErrorHandler()). A write may take a second plus twice the frame's
+/// time on the wire at the port's baud rate, so a large frame at a low rate
+/// isn't cut off. The largest payload is DMQ_SERIAL_MAX_PAYLOAD (4096).
 ///
 /// @note This class requires `libserialport` to be linked.
 
@@ -33,14 +35,15 @@
 
 namespace dmq::transport {
 
-/// Largest payload a SerialTransport sends or receives
-inline constexpr size_t SERIAL_MAX_PAYLOAD = 4096;
+/// Largest payload a SerialTransport sends or receives (DMQ_SERIAL_MAX_PAYLOAD)
+inline constexpr size_t SERIAL_MAX_PAYLOAD = dmq::SERIAL_MAX_PAYLOAD;
 
 class SerialTransport : public FramedStreamTransport<SERIAL_MAX_PAYLOAD>, private IByteStream
 {
 public:
     SerialTransport()
     {
+        SetReportName("SerialTransport");
         SetRecvTimeout(std::chrono::milliseconds(10));
         SetFrameTimeout(std::chrono::milliseconds(1000));
     }
@@ -82,6 +85,7 @@ public:
             return -1;
         }
         m_port = port;
+        m_baudRate = (baudRate > 0) ? baudRate : 1;
         SetStream(this);
         return 0;
     }
@@ -111,7 +115,11 @@ private:
     // so m_port is open.
     bool Write(const uint8_t* data, size_t len) override
     {
-        const int written = sp_blocking_write(m_port, data, len, 1000);
+        // A second, plus twice the time the bytes take on the wire (10 bits each)
+        const uint64_t wireMs = (static_cast<uint64_t>(len) * 10u * 1000u) / static_cast<uint64_t>(m_baudRate);
+        const uint64_t ms = 1000u + 2u * wireMs;
+        const int written = sp_blocking_write(m_port, data, len,
+            static_cast<unsigned int>(ms > 0x7FFFFFFFu ? 0x7FFFFFFFu : ms));
         return written == static_cast<int>(len);
     }
 
@@ -127,6 +135,7 @@ private:
     }
 
     sp_port* m_port = nullptr;
+    int m_baudRate = 1;         ///< Set by Create(), before SetStream(this)
     std::mutex m_portMutex;     ///< Create() and Close(): m_port's lifetime
 };
 

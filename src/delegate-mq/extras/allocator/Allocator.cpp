@@ -24,7 +24,11 @@ Allocator::Allocator(size_t size, uint32_t objects, char* memory, const char* na
     m_deallocations(0),
     m_name(name)
 {
-    // If using a fixed memory pool 
+    // BlockSize() wraps for a size near SIZE_MAX, and the pool size can overflow
+    DMQ_ASSERT_TRUE(m_blockSize >= size);
+    DMQ_ASSERT_TRUE(m_maxObjects == 0 || m_blockSize <= static_cast<size_t>(-1) / m_maxObjects);
+
+    // If using a fixed memory pool
 	if (m_maxObjects)
 	{
 		// If caller provided an external memory pool
@@ -33,9 +37,11 @@ Allocator::Allocator(size_t size, uint32_t objects, char* memory, const char* na
 			m_pPool = memory;
 			m_allocatorMode = STATIC_POOL;
 		}
-		else 
+		else
 		{
-			m_pPool = new char[m_blockSize * m_maxObjects];
+			m_pPool = new (std::nothrow) char[m_blockSize * m_maxObjects];
+			if (!m_pPool)
+				BAD_ALLOC();
 			m_allocatorMode = HEAP_POOL;
 		}
 	}
@@ -85,28 +91,18 @@ void* Allocator::Allocate([[maybe_unused]] size_t size)
             }
             else
             {
-                // Get the pointer to the new handler
-                std::new_handler handler = std::set_new_handler(0);
-                std::set_new_handler(handler);
-
-                while (!pBlock)
-                {
-                    if (handler)
-                    {
-                        (*handler)();
-                        pBlock = Pop();
-                    }
-                    else
-                    {
-                        BAD_ALLOC();
-                    }
-                }
+                // Pool full. Not std::get_new_handler(): a global new-handler
+                // frees heap memory, never a block of this pool, so looping on
+                // it could spin forever (under DECLARE_ALLOCATOR's lock)
+                BAD_ALLOC();
             }
         }
         else
         {
-        	m_blockCnt++;
-            pBlock = static_cast<void*>(new char[m_blockSize]);
+            pBlock = static_cast<void*>(new (std::nothrow) char[m_blockSize]);
+            if (!pBlock)
+                BAD_ALLOC();
+            m_blockCnt++;
         }
     }
 
@@ -128,21 +124,29 @@ void Allocator::Deallocate(void* pBlock)
 	if (!pBlock)
 		return;
 
+	CheckBlock(pBlock);
+
+    Push(pBlock);
+	m_blocksInUse--;
+	m_deallocations++;
+}
+
+//------------------------------------------------------------------------------
+// CheckBlock
+//------------------------------------------------------------------------------
+void Allocator::CheckBlock([[maybe_unused]] const void* pBlock) const
+{
 #ifdef DMQ_ALLOCATOR_SAFEGUARDS
-	if (m_allocatorMode == STATIC_POOL || m_allocatorMode == HEAP_POOL)
+	if (pBlock && (m_allocatorMode == STATIC_POOL || m_allocatorMode == HEAP_POOL))
 	{
 		// Check that pBlock is within the pool range
-		char* pCharBlock = static_cast<char*>(pBlock);
+		const char* pCharBlock = static_cast<const char*>(pBlock);
 		DMQ_ASSERT_TRUE(pCharBlock >= m_pPool && pCharBlock < (m_pPool + (m_blockSize * m_maxObjects)));
 
 		// Check that pBlock is aligned on a block boundary
 		DMQ_ASSERT_TRUE((static_cast<size_t>(pCharBlock - m_pPool) % m_blockSize) == 0);
 	}
 #endif
-
-    Push(pBlock);
-	m_blocksInUse--;
-	m_deallocations++;
 }
 
 //------------------------------------------------------------------------------

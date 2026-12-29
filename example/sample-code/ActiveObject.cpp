@@ -38,8 +38,9 @@ namespace Example
             // Is caller executing on m_thread?
             if (!m_thread.IsCurrentThread())
             {
-                // Create an asynchronous delegate and reinvoke the function call on m_thread
-                return MakeDelegate(this, &ActiveObject::GetValue, m_thread, WAIT_INFINITE)();
+                // Reinvoke the function call on m_thread and wait for it. The
+                // std::optional is empty if the call didn't run (thread not running)
+                return AsyncInvoke(this, &ActiveObject::GetValue, m_thread, WAIT_INFINITE).value_or(0.0);
             }
 
             // m_value is always returned on m_thread

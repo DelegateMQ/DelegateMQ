@@ -2,12 +2,11 @@
 /// @brief Examples of receiving asynchronous callbacks on a specific thread.
 /// Demonstrates RAII ScopedConnection lifetime management with Signal.
 
+#include "AsyncCallback.h"
 #include "delegate-mq/DelegateMQ.h"
 #include <iostream>
 #include <memory>
 #include <string>
-#include <vector>
-#include <functional>
 
 using namespace dmq;
 using namespace dmq::os;

@@ -33,11 +33,9 @@ SERVER_HOST    = "127.0.0.1"
 DATA_RECV_PORT = 8000    # C++ server PUBs DataMsg here  — we bind and receive
 CMD_SEND_PORT  = 8001    # C++ server SUBs CommandMsg here — we send
 
-# DmqDataBus's recv side always binds via MulticastTransport (join is
-# additive: the socket still receives ordinary unicast traffic to
-# DATA_RECV_PORT too), so a group is required even though the C++ server
-# in ../server/ only ever sends plain unicast — matches the group address
-# convention used by the databus/multicast sample.
+# The C++ server in ../server/ sends DataMsg to this multicast group on
+# DATA_RECV_PORT; DmqDataBus's recv side joins it, so any number of clients
+# receive each DataMsg. Must match MULTICAST_GROUP in server/main.cpp.
 MULTICAST_GROUP = "239.1.1.1"
 
 DATA_MSG_ID = 100        # SystemTopic::DataMsgId
@@ -91,6 +89,11 @@ if __name__ == "__main__":
     # duplicate filter to tell them apart.
     bus.set_node_id(11)
     bus.register_callback(DATA_MSG_ID, on_data_msg)
+    # Every error the native core and the C++ library detect, and the library's log
+    bus.register_error_callback(
+        lambda code, remote_id, message: print(f"[ERROR] {code} (remote ID {remote_id}): {message}"))
+    bus.register_log_callback(
+        lambda level, tag, message: print(f"[LOG]  {level.name} {tag}: {message}"))
     bus.start(SERVER_HOST, DATA_RECV_PORT, CMD_SEND_PORT, MULTICAST_GROUP)
 
     print(f"DataBus Python Client — connected to {SERVER_HOST}")

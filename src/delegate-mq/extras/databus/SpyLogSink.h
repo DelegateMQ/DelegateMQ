@@ -17,8 +17,10 @@
 /// @endcode
 ///
 /// - A line becomes a message on topic "log/<level>/<tag>" (e.g.
-///   "log/ERR/RetryMonitor") with the text as its value, stamped with
-///   dmq::Clock like DataBus traffic. dmq-spy's filter selects by level or tag
+///   "log/ERR/RetryMonitor") with the text as its value. The topic is at most
+///   47 characters, so a tag longer than 39 is cut to fit (the text is
+///   not). Stamped with dmq::Clock like DataBus traffic. dmq-spy's filter
+///   selects by level or tag
 ///   ("log/ERR", "RetryMonitor"), and --log, --echo and the CSV/JSON output
 ///   take log lines like any message.
 /// - Only queues the line to the SpyReporter's thread: the logging thread
@@ -34,6 +36,7 @@
 
 #include "delegate-mq/delegate/DelegateOpt.h"
 #include "delegate-mq/extras/databus/SpyReporter.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 
 #include <atomic>
 #include <chrono>
@@ -60,21 +63,31 @@ public:
         dmq::SetLogHandler(&SpyLogSink::Handler);
     }
 
-    /// @brief Stop sending to dmq-spy: the log handler becomes the next
-    ///        handler given to Attach() (nullptr: none). Returns once no
-    ///        thread is still handing a line to the SpyReporter, so the
-    ///        SpyReporter may be destroyed after it.
+    /// @brief Stop sending to dmq-spy: if this sink is the log handler, it
+    ///        becomes the next handler given to Attach() (nullptr: none). A
+    ///        handler set since Attach(), or none at all (no Attach()), is left
+    ///        as it is. Returns once no thread is still handing a line to the
+    ///        SpyReporter, so the SpyReporter may be destroyed after it.
     /// @note Not from a log handler, an OnDropped handler or anything else
     ///       that runs inside a log call: it would wait for itself.
+    /// @note Not while another thread calls dmq::SetLogHandler(): the check
+    ///       and the restore are two steps (no atomic exchange on Cortex-M0).
     static void Detach()
     {
-        dmq::SetLogHandler(Next().load());
+        if (dmq::GetLogHandler() == &SpyLogSink::Handler)
+            dmq::SetLogHandler(Next().load());
         Spy().store(nullptr);
         // Sleep, not yield(): on an RTOS, yield() runs only tasks of the same
         // priority, so a lower-priority task inside Handler() would never
-        // finish and this would spin forever
-        while (InFlight().load() != 0)
+        // finish and this would spin forever. Bounded: faults after
+        // dmq::HANG_TIMEOUT with no log call leaving (HangWait::IDLE_WAIT); the
+        // log handler is already restored, so the report doesn't come back here.
+        dmq::detail::HangDeadline deadline;
+        while (InFlight().load() != 0) {
+            if (deadline.Expired(static_cast<uint32_t>(InFlight().load())))
+                DMQ_HUNG_WAIT("SpyLogSink", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     /// @brief Lines not sent to dmq-spy because the sink was busy with

@@ -20,7 +20,9 @@ int NetworkMgr::Create()
 {
     // Hand our transports to m_dispatcher. ZeroMQ handles its own
     // reliability, so send/recv are attached directly (no ReliableTransport
-    // wrapping, no AttachRetryMonitor() call -- see class doc comment).
+    // wrapping, no AttachRetryMonitor() call -- see class doc comment). The
+    // blocking Send*Wait() calls still see the ACK: the dispatcher registers
+    // those sends itself, so the channels below are built on GetSendTransport().
     m_dispatcher.Attach(m_sendTransport, m_recvTransport);
 
     // Initialize one RemoteChannel per message signature.
@@ -122,5 +124,5 @@ bool NetworkMgr::SendActuatorMsgWait(ActuatorMsg& msg) {
 }
 
 std::future<bool> NetworkMgr::SendActuatorMsgFuture(ActuatorMsg& msg) {
-    return std::async(&NetworkMgr::SendActuatorMsgWait, this, std::ref(msg));
+    return std::async(std::launch::async, &NetworkMgr::SendActuatorMsgWait, this, std::ref(msg));
 }

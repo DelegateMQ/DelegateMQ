@@ -139,16 +139,35 @@ public:
     }
 
     /// @brief Ring the peer's doorbell. Called by `ShmRingTransport::Send()`.
+    /// A doorbell that can't ring (the semaphore is held by someone else, or
+    /// the HSEM clock is off) is counted: GetNotifyFailCount().
     void NotifyPeer() override
     {
         // HSEM only interrupts on release of a semaphore that was taken
-        if (HAL_HSEM_FastTake(m_peerId) == HAL_OK)
+        if (HAL_HSEM_FastTake(m_peerId) == HAL_OK) {
             HAL_HSEM_Release(m_peerId, 0u);
+        } else {
+            // Called under the transport's send lock: one writer at a time,
+            // so a plain load/store (no read-modify-write)
+            m_notifyFails.store(m_notifyFails.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        }
+    }
+
+    /// @brief Doorbells NotifyPeer() couldn't ring (`HAL_HSEM_FastTake()`
+    /// failed). The message is in the ring; the peer finds it at its next
+    /// wake-up or receive timeout. Non-zero means another user holds
+    /// `peerId`, or the HSEM clock is off.
+    uint32_t GetNotifyFailCount() const noexcept
+    {
+        return m_notifyFails.load(std::memory_order_relaxed);
     }
 
     /// @brief Wait until the peer notifies this core or `timeout` elapses.
+    /// Faults if Start() hasn't run: the wait would return at once, every
+    /// time, and the receive thread would spin.
     bool WaitForData(std::chrono::milliseconds timeout) override
     {
+        DMQ_ASSERT_TRUE(m_started);
 #if defined(DMQ_HAS_SEMAPHORE)
         if (!m_sem.has_value())
             return false;
@@ -207,6 +226,7 @@ private:
     IRQn_Type m_irq = DefaultIrq();
     bool m_started = false;
     std::atomic<uint32_t> m_wakes{ 0u };
+    std::atomic<uint32_t> m_notifyFails{ 0u };
 #if defined(DMQ_HAS_SEMAPHORE)
     std::optional<dmq::Semaphore> m_sem;
 #else

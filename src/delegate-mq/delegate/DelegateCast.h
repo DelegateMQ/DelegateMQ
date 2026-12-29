@@ -95,7 +95,8 @@ std::shared_ptr<T> MsgCast(const std::shared_ptr<Msg>& msg) noexcept
         const void* CastTo(dmq::TypeId id) const noexcept override { \
             return id == dmq::TypeIdOf<ThisType>() ? static_cast<const void*>(static_cast<const ThisType*>(this)) \
                                                    : ParentType::CastTo(id); \
-        }
+        } \
+        dmq::TypeId GetTypeId() const noexcept override { return dmq::TypeIdOf<ThisType>(); }
 #else
     #define DMQ_DELEGATE_CAST_TO(ThisType, ParentType)
 #endif

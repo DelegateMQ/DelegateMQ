@@ -6,7 +6,10 @@
 #include <iostream>
 #include <cstdint>
 #include <mutex>
+#include <deque>
 #include <string>
+#include <thread>
+#include <atomic>
 #include <chrono>
 
 using namespace dmq;
@@ -25,27 +28,29 @@ static void ProcessTimers()
     }
 }
 
-// The "transport" is simply a shared byte buffer
+// The "transport" is simply a shared queue of messages, one entry per send.
+// Keeping each message separate frames it: two sends between polls arrive
+// as two messages, not one buffer the receiver can't split.
 class Transport
 {
 public:
     static void Send(const char* data, size_t size) {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_buffer.append(data, size);
+        m_queue.emplace_back(data, size);
     }
-    // Take everything sent so far (an isolated copy)
-    static std::string Receive() {
+    // Take every message sent so far (isolated copies)
+    static std::deque<std::string> Receive() {
         std::lock_guard<std::mutex> lk(m_mutex);
-        std::string temp;
-        temp.swap(m_buffer);
+        std::deque<std::string> temp;
+        temp.swap(m_queue);
         return temp;
     }
 private:
-    static std::string m_buffer;
+    static std::deque<std::string> m_queue;
     static std::mutex m_mutex;
 };
 
-std::string Transport::m_buffer;
+std::deque<std::string> Transport::m_queue;
 std::mutex Transport::m_mutex;
 
 // Dispatcher sends data to the transport for transmission to the receiver
@@ -136,6 +141,10 @@ public:
         m_sendDelegate.SetSerializer(&m_serializer);
         m_sendDelegate.SetDispatcher(&m_dispatcher);
 
+        // Register the Error Handler so a send failure is reported here
+        // (without one, the delegate throws on failure).
+        m_sendDelegate.SetErrorHandler(MakeDelegate(this, &Sender::ErrorHandler));
+
         m_thread.CreateThread();
 
         // Start a timer to send data
@@ -161,6 +170,14 @@ public:
         data.msg = "Hello!";
 
         m_sendDelegate(data);
+    }
+
+    // Handle DelegateMQ internal errors (serialize or dispatch failure). Also
+    // called with SUCCESS after each send: report only failures.
+    void ErrorHandler(DelegateRemoteId id, DelegateError err, DelegateErrorAux aux)
+    {
+        if (err != DelegateError::SUCCESS)
+            std::cerr << "[Error] Sender ID: " << id << " Code: " << (int)err << std::endl;
     }
 
 private:
@@ -210,13 +227,16 @@ public:
     // Poll called periodically on m_thread context
     void Poll()
     {
-        // Get incoming data
-        const std::string received = Transport::Receive();
-        dmq::ByteReader arg_data(received.data(), received.size());
+        // Get every message that arrived since the last poll
+        const std::deque<std::string> received = Transport::Receive();
 
-        // Incoming remote delegate data arrived?
-        if (arg_data.size() > 0)
+        // One Invoke() per message
+        for (const std::string& msg : received)
         {
+            if (msg.empty())
+                continue;
+            dmq::ByteReader arg_data(msg.data(), msg.size());
+
             // Try/Catch Block
             // Protect the thread loop from crashing on bad data
             try

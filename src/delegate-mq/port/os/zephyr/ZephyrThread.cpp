@@ -9,6 +9,8 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
+#include <cerrno>
 #include <cstdio>
 #include <stdexcept>
 #include <new>
@@ -29,6 +31,30 @@ static void WithWatchdogLock(dmq::RecursiveMutex& lock, F&& f)
     } else {
         const dmq::LockGuard<dmq::RecursiveMutex> guard(lock);
         f();
+    }
+}
+
+// One step of a bounded wait (HangGuard.h): at most HANG_WAIT_STEP
+static k_timeout_t HangStepTimeout()
+{
+    return ZephyrToTimeout(dmq::detail::HangStep());
+}
+
+// Takes a semaphore, bounded: faults (what, naming the thread) after
+// dmq::HANG_TIMEOUT without the semaphore or, with progress, without the
+// thread finishing a message. Any result but a timeout is misuse (an ISR).
+static void TakeBounded(struct k_sem* sem, const char* name, dmq::HangWait what,
+                        const std::atomic<uint32_t>* progress)
+{
+    auto now = [progress]() { return progress ? progress->load() : 0u; };
+    dmq::detail::HangDeadline deadline(now());
+    for (;;) {
+        const int st = k_sem_take(sem, HangStepTimeout());
+        if (st == 0)
+            return;
+        DMQ_ASSERT_TRUE(st == -EAGAIN);   // a timeout
+        if (deadline.Expired(now()))
+            DMQ_HUNG_WAIT(name, what);
     }
 }
 
@@ -68,6 +94,9 @@ ZephyrThread::ZephyrThread(const char* threadName, size_t maxQueueSize, FullPoli
 //----------------------------------------------------------------------------
 ZephyrThread::~ZephyrThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     // Deleting a ZephyrThread from one of its own callbacks is not supported: the
     // destructor would free the stack and control block the thread is still
     // running on, and ThreadX/Zephyr (unlike FreeRTOS, whose idle task frees a
@@ -212,11 +241,10 @@ bool ZephyrThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // Wait for the start handler to complete
         if (m_startSync) {
-            // Fails only on misuse (an ISR): returning early would let the
-            // start handler run after CreateThread() returned
-            const int started = k_sem_take(&m_startSem, K_FOREVER);
-            DMQ_ASSERT_TRUE(started == 0);
-            (void)started;
+            // Returning early would let the start handler run after
+            // CreateThread() returned. Bounded: a start handler that never
+            // returns faults, naming the thread.
+            TakeBounded(&m_startSem, THREAD_NAME.c_str(), dmq::HangWait::START, nullptr);
         }
 
         if (watchdogMs != 0)
@@ -262,7 +290,7 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // No more priority changes, and none in progress once the thread can
         // end (SetThreadPriority() never blocks, so this is short)
         m_priorityGate.Close();
-        m_priorityGate.WaitIdle([] { k_sleep(K_MSEC(1)); });
+        m_priorityGate.WaitIdle([] { k_sleep(K_MSEC(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -304,7 +332,7 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
             // The messages already queued will never run: cancel them now, so
             // a sender waiting on one (async-wait) isn't left waiting until the
             // deferred cleanup, which may never come. The queue itself stays.
-            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { k_sleep(K_MSEC(1)); }),
+            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { k_sleep(K_MSEC(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
                 THREAD_NAME.c_str());
             m_discardedAtExit = 0;
             return;
@@ -318,19 +346,24 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
                 BAD_ALLOC();   // never skip the exit message: ExitThread() would wait forever
             if (msg)
             {
-                // Wait forever to ensure message is sent
-                if (!m_queue.Send(msg, /*highPriority=*/false, K_FOREVER))
-                {
-                    delete msg;
+                // Wait until the message is sent, so the thread WILL receive it:
+                // never dropped. Bounded: a full queue that the thread stops
+                // draining (a handler that never returns, or one deadlocked with
+                // this caller) faults naming the thread (HangWait::EXIT_SEND),
+                // rather than waiting again at the semaphore below. A finished
+                // message restarts the limit.
+                dmq::detail::HangDeadline deadline(m_progress.load());
+                while (!m_queue.Send(msg, /*highPriority=*/false, HangStepTimeout())) {
+                    if (deadline.Expired(m_progress.load()))
+                        DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SEND);
                 }
             }
 
-            // Wait for thread to actually finish to avoid use-after-free of the stack.
-            // Fails only on misuse (an ISR): returning early would free the
-            // stack of a thread still running
-            const int exited = k_sem_take(&m_exitSem, K_FOREVER);
-            DMQ_ASSERT_TRUE(exited == 0);
-            (void)exited;
+            // Wait for thread to actually finish to avoid use-after-free of the stack:
+            // returning early would free the stack of a thread still running.
+            // Bounded: a handler that never returns faults naming the thread;
+            // a finished message (ExitPolicy::DRAIN) restarts the limit.
+            TakeBounded(&m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL, &m_progress);
         }
 
         // k_sem_give() in Run() fires just before it returns -- taking the
@@ -350,14 +383,23 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // teardown takes -- there is no risk of deadlock.
         {
             // Fails only on misuse (a join from the thread itself, ruled out
-            // above): the stack is freed below
-            const int joined = k_thread_join(&m_thread, K_FOREVER);
-            DMQ_ASSERT_TRUE(joined == 0);
-            (void)joined;
+            // above): the stack is freed below. Bounded (HangWait::EXIT_JOIN):
+            // the thread has signaled its exit, or self-exited and may still be
+            // in its exit handler, which advanced m_progress as it started (a
+            // full limit of its own); its teardown after that is short.
+            dmq::detail::HangDeadline deadline(m_progress.load());
+            for (;;) {
+                const int joined = k_thread_join(&m_thread, HangStepTimeout());
+                if (joined == 0)
+                    break;
+                DMQ_ASSERT_TRUE(joined == -EAGAIN || joined == -EBUSY);   // a timeout
+                if (deadline.Expired(m_progress.load()))
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_JOIN);
+            }
         }
 
         // The thread is done: its last stack reading, before the stack is freed below
-        m_stackWatermark.Finish(MeasureStackFree(), [] { k_sleep(K_MSEC(1)); });
+        m_stackWatermark.Finish(MeasureStackFree(), [] { k_sleep(K_MSEC(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         // The thread has finished (or, on a self-exit, is in its last handler):
         // stop watchdog checks. Not earlier, so a thread that hangs while
@@ -367,7 +409,7 @@ void ZephyrThread::ExitThread(ExitPolicy policy)
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is written to the queue's buffers once freed
         // (see DispatchGate::DrainIdle())
-        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { k_sleep(K_MSEC(1)); }),
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { k_sleep(K_MSEC(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
             THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
@@ -448,10 +490,12 @@ k_tid_t ZephyrThread::GetCurrentThreadId()
 bool ZephyrThread::IsCurrentThread()
 {
     // Never from an interrupt: k_current_get() returns the thread it
-    // interrupted there. Never for a thread that isn't created.
-    if (k_is_in_isr() || m_stackBase == nullptr)
+    // interrupted there. Only the address of m_thread, not m_stackBase: a
+    // thread that isn't created is never the current one, and another
+    // thread's ExitThread() clears m_stackBase while this runs (#61).
+    if (k_is_in_isr())
         return false;
-    return GetThreadId() == GetCurrentThreadId();
+    return GetCurrentThreadId() == &m_thread;
 }
 
 //----------------------------------------------------------------------------
@@ -683,7 +727,9 @@ void ZephyrThread::Run()
 
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. Always: deleting
+    // the Thread from its own callback faults on this port, so it is alive.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
@@ -823,6 +869,8 @@ void ZephyrThread::Run()
                     delete msg;
                     return;
                 }
+                // Progress for ExitThread()'s bounded waits (single writer)
+                m_progress.store(m_progress.load() + 1u);
 
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;

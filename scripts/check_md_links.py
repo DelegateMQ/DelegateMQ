@@ -9,6 +9,9 @@ Description:
                  raw.githubusercontent.com/...): use a relative path, or #section.
                  scripts/package_readme.py makes them absolute for the PlatformIO
                  package only.
+      relative   in a page only a package registry shows (REGISTRY_PAGES:
+                 tools/mcp/PYPI.md), any link that isn't a full URL: the
+                 registry shows the page without the repository.
       missing    a relative link whose file or folder doesn't exist
       folder     a link to a folder: GitHub lists it, but an editor's preview
                  can't open it. Link to a file in it (its README.md).
@@ -37,6 +40,9 @@ HTML_ATTR = re.compile(r'\b(?:src|href)="([^"]+)"')
 FENCE = re.compile(r"^[ \t]*```.*?^[ \t]*```[ \t]*$", re.MULTILINE | re.DOTALL)
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
+# Pages shown on their own on a package registry, without the repository:
+# their links to it must be absolute
+REGISTRY_PAGES = {"tools/mcp/PYPI.md"}
 
 
 def strip_code(text):
@@ -81,6 +87,11 @@ def check(md_path):
     for lineno, line in enumerate(text.splitlines(), 1):
         for target in MD_LINK.findall(line) + HTML_ATTR.findall(line):
             m = THIS_REPO.match(target)
+            if os.path.relpath(md_path, REPO_ROOT).replace(os.sep, "/") in REGISTRY_PAGES:
+                if not (m or SCHEME.match(target) or target.startswith("//")):
+                    problems.append((lineno, "relative", target,
+                                     "a package registry shows this page alone: use a full URL"))
+                continue
             if m:
                 rest = m.group(1)
                 hint = rest if rest else "(the README itself)"

@@ -32,6 +32,9 @@
 ///   one thread), Pop*() from one other. Each index has one writer; release
 ///   stores and acquire loads publish the values. A second producer or
 ///   consumer needs a lock of its own (or use IsrDelegate, which has one).
+///   Both contexts on one core, or on cores that share coherent memory: across
+///   cores with their own caches (e.g. the Cortex-M7 and M4 of an STM32H755,
+///   where the M7's D-cache isn't coherent) place the ring in uncached memory.
 /// - **No read-modify-write atomics**: plain 32-bit loads and stores only, so it
 ///   links and runs on every port, Cortex-M0 included (no LDREX/STREX), and is
 ///   safe in an interrupt.
@@ -124,7 +127,9 @@ public:
     /// @brief Reserve the next free slot for in-place writing (avoids a stack
     /// copy for large `T`, e.g. packet buffers in an ISR). Producer only.
     /// Follow every non-null return with `CommitPush()`.
-    /// @return pointer to the writable slot, or `nullptr` if full (counted).
+    /// @return pointer to the writable slot, or `nullptr` if full. Each
+    /// `nullptr` return counts one drop, so a producer that retries counts
+    /// every failed try.
     T* TryAcquirePush()
     {
         const uint32_t head = m_head.load(std::memory_order_relaxed);
@@ -180,14 +185,14 @@ public:
         return true;
     }
 
-    /// @brief Take up to max values, oldest first. Consumer only.
+    /// @brief Take up to maxCount values, oldest first. Consumer only.
     /// @return how many were taken (0: empty).
-    size_t PopN(T* values, size_t max)
+    size_t PopN(T* values, size_t maxCount)
     {
         const uint32_t tail = m_tail.load(std::memory_order_relaxed);
         const uint32_t head = m_head.load(std::memory_order_acquire);
         const size_t avail = static_cast<size_t>(head - tail);
-        const size_t n = max < avail ? max : avail;
+        const size_t n = maxCount < avail ? maxCount : avail;
         if (n > 0) {    // an empty poll writes nothing
             CopyOut(tail, values, n);
             m_tail.store(tail + static_cast<uint32_t>(n), std::memory_order_release);

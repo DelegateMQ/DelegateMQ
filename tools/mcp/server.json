@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.DelegateMQ/dmq-mcp",
+  "title": "DelegateMQ",
+  "description": "Observe a running DelegateMQ system: DataBus traffic, node health, thread queues, logs.",
+  "repository": {
+    "url": "https://github.com/DelegateMQ/DelegateMQ",
+    "source": "github",
+    "subfolder": "tools/mcp"
+  },
+  "websiteUrl": "https://github.com/DelegateMQ/DelegateMQ/blob/master/tools/mcp/README.md",
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "dmq-mcp",
+      "version": "1.0.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

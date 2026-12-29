@@ -145,8 +145,13 @@ private:
         // board's). The M7 copied them: they're in system memory, which this
         // core can't read (__HAL_ADC_CALC_TEMPERATURE() would bus fault here).
         const h755::TempCalibration& cal = h755::GetShared().tempCal;
-        if (!cal.valid || cal.cal2 == cal.cal1)
+        if (!cal.valid || cal.cal2 == cal.cal1) {
+            if (!m_calWarned) {
+                m_calWarned = true;
+                printf("H755Board: WARNING - no temperature calibration from the M7, ambient not measured\n");
+            }
             return false;
+        }
         *c = static_cast<float>(cal.cal2TempC - cal.cal1TempC) *
                  (static_cast<float>(raw) - static_cast<float>(cal.cal1)) /
                  static_cast<float>(cal.cal2 - cal.cal1) +
@@ -156,6 +161,7 @@ private:
 
     ADC_HandleTypeDef m_adc = {};
     bool m_tempOk = false;
+    bool m_calWarned = false;
     bool m_ambientSeeded = false;
     float m_ambientC = 25.0f;
 };

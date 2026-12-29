@@ -8,6 +8,8 @@
 #include "delegate-mq/port/os/common/ThreadMsg.h"
 #include "delegate-mq/port/os/common/ThreadHooks.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
+#include <cerrno>
 #include <cstdio>
 #include <stdexcept>
 #include <cstring> // for memset
@@ -21,6 +23,25 @@
 namespace dmq::os {
 
 using namespace dmq::util;
+
+// Waits on a semaphore, bounded: faults (what, naming the thread) after
+// dmq::HANG_TIMEOUT without the semaphore or, with progress, without the
+// thread finishing a message. Resumes after a signal (EINTR); any result but a
+// timeout is misuse and faults.
+static void WaitBounded(sem_t* sem, const char* name, dmq::HangWait what,
+                        const std::atomic<uint32_t>* progress)
+{
+    auto now = [progress]() { return progress ? progress->load() : 0u; };
+    dmq::detail::HangDeadline deadline(now());
+    for (;;) {
+        const int r = detail::NuttXSemWaitFor(sem, dmq::detail::HangStep());
+        if (r == 0)
+            return;
+        DMQ_ASSERT_TRUE(r == ETIMEDOUT);
+        if (deadline.Expired(now()))
+            DMQ_HUNG_WAIT(name, what);
+    }
+}
 
 // The system tick, for the shortest watchdog timeout (CONFIG_USEC_PER_TICK,
 // 10 ms by default)
@@ -70,6 +91,9 @@ NuttXThread::NuttXThread(const char* threadName, size_t maxQueueSize, FullPolicy
 //----------------------------------------------------------------------------
 NuttXThread::~NuttXThread()
 {
+    // First: ThreadMonitor (DMQ_DATABUS_TOOLS) stops polling this thread
+    NotifyThreadDestroyed(this);
+
     // Deleting a NuttXThread from one of its own callbacks is not supported,
     // as on ThreadX and Zephyr: the thread couldn't be joined, so its queue and
     // the messages in it would never be cleaned up. Fault instead. To stop a
@@ -194,6 +218,8 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
 
         // Created from here on, before the start handler runs: it may exit this
         // thread, post to it or ask IsCurrentThread(), as on the other ports
+        m_currentId.store(m_thread);
+        m_hasCurrentId.store(true);
         m_created.store(true);
         // Posts are accepted from here on
         m_gate.Open();
@@ -204,11 +230,10 @@ bool NuttXThread::CreateThread(std::optional<dmq::Duration> watchdogTimeout)
         // higher priority) thread may already be running: release Run() to the
         // start handler now, then wait for it to complete.
         sem_post(&m_goSem);
-        // Resumes after a signal (EINTR): returning early would let the start
-        // handler run after CreateThread() returned
-        const bool started = detail::NuttXSemWait(&m_startSem);
-        DMQ_ASSERT_TRUE(started);
-        (void)started;
+        // Returning early would let the start handler run after CreateThread()
+        // returned. Bounded: a start handler that never returns faults,
+        // naming the thread.
+        WaitBounded(&m_startSem, THREAD_NAME.c_str(), dmq::HangWait::START, nullptr);
 
         if (watchdogMs != 0)
         {
@@ -254,7 +279,7 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         // No more priority changes, and none in progress once the thread can
         // end (SetThreadPriority() never blocks, so this is short)
         m_priorityGate.Close();
-        m_priorityGate.WaitIdle([] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); });
+        m_priorityGate.WaitIdle([] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str()));
 
         // Set before m_exit: Run() reads it for every message ahead of the exit message
         m_discard.store(policy == ExitPolicy::DISCARD);
@@ -294,7 +319,7 @@ void NuttXThread::ExitThread(ExitPolicy policy)
             // The messages already queued will never run: cancel them now, so
             // a sender waiting on one (async-wait) isn't left waiting until the
             // deferred cleanup, which may never come. The queue itself stays.
-            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }),
+            ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
                 THREAD_NAME.c_str());
             m_discardedAtExit = 0;
             return;
@@ -308,19 +333,35 @@ void NuttXThread::ExitThread(ExitPolicy policy)
                 BAD_ALLOC();   // never skip the exit message: ExitThread() would wait forever
             if (msg)
             {
-                // Wait forever to ensure message is sent
-                if (!m_queue.Send(msg, /*highPriority=*/false, NuttXDelegateQueue::WAIT_FOREVER))
-                {
-                    delete msg;
+                // Wait until the message is sent, so the thread WILL receive it:
+                // never dropped. Bounded: a full queue that the thread stops
+                // draining (a handler that never returns, or one deadlocked with
+                // this caller) faults naming the thread (HangWait::EXIT_SEND),
+                // rather than waiting again at the semaphore below. A finished
+                // message restarts the limit.
+                // One step can run long if the wall clock is set back meanwhile:
+                // the queue's finite send is mq_timedsend(), on CLOCK_REALTIME.
+                // The limit itself is monotonic, checked between steps.
+                const dmq::Duration step = std::chrono::duration_cast<dmq::Duration>(dmq::detail::HangStep());
+                dmq::detail::HangDeadline deadline(m_progress.load());
+                while (!m_queue.Send(msg, /*highPriority=*/false, step)) {
+                    if (deadline.Expired(m_progress.load()))
+                        DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_SEND);
                 }
             }
 
-            // Wait for thread to actually finish before joining. Resumes after
-            // a signal (EINTR), which used to return before the thread had
-            // finished
-            const bool exited = detail::NuttXSemWait(&m_exitSem);
-            DMQ_ASSERT_TRUE(exited);
-            (void)exited;
+            // Wait for thread to actually finish before joining. Bounded: a
+            // handler that never returns faults naming the thread; a finished
+            // message (ExitPolicy::DRAIN) restarts the limit.
+            WaitBounded(&m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_SIGNAL, &m_progress);
+        }
+        else
+        {
+            // A self-exit: Run() signals as it returns, after the exit handler,
+            // which advanced m_progress as it started (a full limit of its
+            // own). Waited for here, bounded, so pthread_join() below (which
+            // has no timeout) returns at once.
+            WaitBounded(&m_exitSem, THREAD_NAME.c_str(), dmq::HangWait::EXIT_JOIN, &m_progress);
         }
 
         // pthread_join() waits for the thread to leave Run() -- sem_wait()
@@ -334,20 +375,27 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         const int joined = pthread_join(m_thread, nullptr);
         DMQ_ASSERT_TRUE(joined == 0);
         (void)joined;
+        // At once, so no thread created from here on can reuse the id
+        m_hasCurrentId.store(false);
 
         // NuttX wakes the joiner before the thread has finished exiting:
         // nx_pthread_exit() completes the join, then runs nxtask_exithook()
         // and up_exit() on the thread's own stack. A kernel stack is freed
         // only after that, but SetStackMem()'s may be reused as soon as this
         // returns: wait until the kernel has released the thread (its pid,
-        // released in up_exit() just before the last context switch). No
-        // timeout: the thread has already returned and only runs the kernel's
-        // exit path, which doesn't block, so the pid always goes (NuttX hands
-        // out pids in increasing order: one is reused only after a wrap).
+        // released in up_exit() just before the last context switch). The
+        // thread has already returned and only runs the kernel's exit path,
+        // which doesn't block, so the pid always goes (NuttX hands out pids in
+        // increasing order: one is reused only after a wrap). Bounded all the
+        // same (HangWait::EXIT_REAP), as the other ports' reaps.
         if (m_stackMem != nullptr) {
+            dmq::detail::HangDeadline deadline;
             struct sched_param param;
-            while (sched_getparam(static_cast<pid_t>(m_thread), &param) == 0)
+            while (sched_getparam(static_cast<pid_t>(m_thread), &param) == 0) {
+                if (deadline.Expired())
+                    DMQ_HUNG_WAIT(THREAD_NAME.c_str(), dmq::HangWait::EXIT_REAP);
                 dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
 
         // The thread has finished (or, on a self-exit, is in its last handler):
@@ -358,7 +406,7 @@ void NuttXThread::ExitThread(ExitPolicy policy)
         // A post that got in before the gate closed may still be inside its
         // send: drain, wait for it, drain again, so nothing is sent to the queue once it's closed
         // (see DispatchGate::DrainIdle())
-        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }),
+        ReportDiscarded(m_discardedAtExit + m_gate.DrainIdle(m_queue, [] { dmq::ThisThread::sleep_for(std::chrono::milliseconds(1)); }, DMQ_HANG_SITE(THREAD_NAME.c_str())),
             THREAD_NAME.c_str());
         m_discardedAtExit = 0;
         m_queue.Destroy();
@@ -442,9 +490,12 @@ pthread_t NuttXThread::GetCurrentThreadId()
 //----------------------------------------------------------------------------
 bool NuttXThread::IsCurrentThread()
 {
-    if (!m_created.load())
+    // Never from an interrupt: pthread_self() there is the task it
+    // interrupted. The atomic copy, not m_thread: the next CreateThread()
+    // writes m_thread while another thread may be asking (#61).
+    if (up_interrupt_context() || !m_hasCurrentId.load())
         return false;
-    return pthread_equal(GetThreadId(), GetCurrentThreadId()) != 0;
+    return pthread_equal(m_currentId.load(), GetCurrentThreadId()) != 0;
 }
 
 //----------------------------------------------------------------------------
@@ -636,16 +687,27 @@ void NuttXThread::Run()
     bool selfExit = false;
     m_selfExitPtr = &selfExit;
 
+    // Signals ExitThread() as Run() returns, on every path (a self-exit
+    // included), after the exit handler: declared before exitGuard, so it runs
+    // after it. 'this' is still alive on a self-exit (deleting the Thread from
+    // its own callback faults on this port), and ExitThread() waits for it
+    // before pthread_join(), bounded.
+    struct ExitSignal
+    {
+        sem_t* sem;
+        ~ExitSignal() { sem_post(sem); }
+    } exitSignal{ &m_exitSem };
+
     // Exit and idle handlers are copied onto this stack frame so they work on
     // every return path, including a self-exit where 'this' may already be freed.
-    ThreadExitGuard exitGuard(m_exitHandler);
+    // The exit handler gets a full hang limit of its own. Always: deleting
+    // the Thread from its own callback faults on this port, so it is alive.
+    ThreadExitGuard exitGuard(m_exitHandler, &m_progress);
     ThreadIdleTimer idle(m_idleHandler, m_idleInterval);
 
-    // Wait for CreateThread() to store m_thread (see CreateThread()), resuming
-    // after a signal (EINTR)
-    const bool released = detail::NuttXSemWait(&m_goSem);
-    DMQ_ASSERT_TRUE(released);
-    (void)released;
+    // Wait for CreateThread() to store m_thread (see CreateThread()). Bounded
+    // (HangWait::START_HANDSHAKE): it posts right after storing it.
+    WaitBounded(&m_goSem, THREAD_NAME.c_str(), dmq::HangWait::START_HANDSHAKE, nullptr);
 
     // dmq::ThisThread::GetCurrent() returns this thread from here on. Reset
     // before the exit handler runs (and destroyed before exitGuard on a
@@ -657,8 +719,9 @@ void NuttXThread::Run()
         m_startHandler();
 
     // A start handler that exited this thread (ExitThread() on itself) leaves
-    // right after the signal below: once CreateThread() returns, the Thread may
-    // be destroyed, so nothing after the signal may touch 'this'.
+    // right after the signal below. Only exitGuard (m_progress) and exitSignal
+    // (m_exitSem) touch 'this' after it: safe, as the Thread can only go away
+    // through ExitThread(), which waits for exitSignal first (m_selfExited).
     const bool exitedInStart = selfExit;
 
     sem_post(&m_startSem);
@@ -783,6 +846,8 @@ void NuttXThread::Run()
                     delete msg;
                     return;
                 }
+                // Progress for ExitThread()'s bounded waits (single writer)
+                m_progress.store(m_progress.load() + 1u);
 
 #if defined(DMQ_DATABUS_TOOLS)
                 const dmq::HighResClock::duration invokeTime = dmq::HighResClock::now() - start;
@@ -821,10 +886,9 @@ void NuttXThread::Run()
     m_watchdog.Beat();   // the exit handler gets the full timeout
     exitGuard.Fire();
 
-    // Clear before signalling: once ExitThread() returns, 'this' may be destroyed
+    // Clear before signalling: once ExitThread() returns, 'this' may be destroyed.
+    // exitSignal signals ExitThread() as this returns.
     m_selfExitPtr = nullptr;
-    // Signal that we are about to exit
-    sem_post(&m_exitSem);
 }
 
 #if defined(DMQ_DATABUS_TOOLS)

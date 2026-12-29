@@ -9,7 +9,7 @@ A robust, header-only C++ binary serialization library designed for DelegateMQ. 
 - **STL Support**: Native support for `std::vector`, `std::array`, `std::list`, `std::map`, `std::set`, `std::string`, and `std::wstring`, including nested containers (e.g. `std::vector<std::vector<int>>`, `std::map<std::string, std::list<int>>`).
 - **Custom Allocators**: Fully compatible with custom allocators, including DelegateMQ's `xstring`, `xlist`, `xmap` and `xset`. Declare message fields with these types and `DMQ_ALLOCATOR` switches them between the fixed-block allocator and the heap, with no serializer changes.
 - **Versioning**: Supports forward and backward compatibility for user-defined objects.
-- **Type Safety**: Uses compile-time checks to ensure only supported types are serialized.
+- **Type Safety**: Uses compile-time checks to ensure only supported types are serialized (see [Supported Types](#supported-types)).
 - **Pointer Support**: Supports serializing containers of pointers with automatic memory allocation during deserialization.
 
 ## Buffers
@@ -17,22 +17,42 @@ A robust, header-only C++ binary serialization library designed for DelegateMQ. 
 - **Writing**: `write()` appends to a `dmq::ByteWriter`. It backfills each user-defined object's size with `seekp()`, which a `ByteWriter` always supports. The writer grows up to `DMQ_MAX_MESSAGE_SIZE`; a write past it fails the writer (`fail()`, `overflowed()`).
 - **Reading**: `read()` reads from a `dmq::ByteReader`, a view of received bytes that doesn't copy them. Reading past the end fails the reader. Check `good()` after reading.
 
+## Malformed Input
+
+`read()` treats received bytes as untrusted: a truncated, corrupt or hostile message fails the reader (`fail()`) and never leaves uninitialized values behind.
+
+- Every read is bounded by the end of the data and by the end of the `serialize::I` object it is in. A field that would run past either fails (`STREAM_ERROR` at the end of the data, `INVALID_INPUT` at an object's end) instead of reading the next object's bytes.
+- A string or container count is checked against the bytes that remain, at the smallest size an element can take, before anything is allocated for it (the same two errors).
+- A container whose object ends before its count is reached, an object size smaller than its 2-byte size field, a `bool` byte other than 0 or 1, and a repeated key in a map of pointers fail with `INVALID_INPUT`.
+- A failed read of a pointer container deletes the objects it allocated (also when an exception is thrown), and a failed container read leaves the container empty; a `std::array` keeps the elements read before the failure.
+- The first failure is reported once (`getLastError()`, the error handler); later reads on the failed reader return without another report.
+
+Only a whole field may be missing at the end of an object: that is how an older sender's smaller object is read (see [Versioning](#versioning--compatibility)).
+
 ## Limits
 
 Set in `DelegateMQConfig.h` (defaults in `DelegateMQConfig_Default.h`). They apply on write and on read, so a received message can't make the receiver allocate more than this. Exceeding one fails the write or read (the writer or reader reports `fail()`) with the error shown.
 
 | Setting | Default | Limits | Error |
 |---|---|---|---|
-| `DMQ_SERIALIZE_MAX_STRING_SIZE` | 1024 | String length in bytes, not counting a terminator (none is sent); at most 65535 | `STRING_TOO_LONG` |
+| `DMQ_SERIALIZE_MAX_STRING_SIZE` | 1024 | String length in characters (bytes for a `std::string`, 2-byte characters for a `std::wstring`), not counting a terminator (none is sent); at most 65535 | `STRING_TOO_LONG` |
 | `DMQ_SERIALIZE_MAX_CONTAINER_SIZE` | 64 | Elements in a vector, list, set or map; at most 65535 | `CONTAINER_TOO_MANY` |
-| `DMQ_SERIALIZE_MAX_NESTING` | 5 | Depth of `serialize::I` objects nested inside each other | `NESTING_TOO_DEEP` |
+| `DMQ_SERIALIZE_MAX_NESTING` | 5 | Depth of `serialize::I` objects nested inside each other, checked on read | `NESTING_TOO_DEEP` |
+
+## Supported Types
+
+- **Literals**: the fixed-width integers (`int32_t`, `uint64_t`, ...), `char`, `bool` (one byte, 0 or 1), `float`, `double` and enums. `long`, `unsigned long`, `long double` and `wchar_t` fail to compile: their size differs between platforms (`long` is 4 bytes on Windows and 32-bit ARM, 8 on 64-bit Linux) and isn't on the wire, so a mixed pair of nodes would misread every field after one. `long` is allowed where it is the platform's `int32_t` or `int64_t`. `size_t` can't be told apart from those types: use `uint32_t` or `uint64_t` for a field that holds one.
+- **C arrays** (`int a[4]`, `MyData a[2]`) fail to compile: use `std::array`. A `char` buffer is read with `read(is, buf, sizeof(buf))` and written with `write(os, buf)`, as a string.
+- **Strings**: `std::string`, `xstring`, `std::wstring` (two bytes per character on the wire: writing a character above U+FFFF, possible where `wchar_t` is 4 bytes, fails with `INVALID_INPUT`), `char*`.
+- **Containers**: `std::vector`, `std::array`, `std::list`, `std::map`, `std::set` and their `x` versions, by value or (except `std::array`) by pointer to a `serialize::I` type. `std::vector<bool>` writes each element with its own type tag (2 bytes), unlike every other container, so it can't be read as a `std::array<bool, N>`. Other standard containers (`std::deque`, `std::unordered_map`, `std::multimap`, ...) fail to compile; define `DMQ_SERIALIZE_NO_CONTAINER_CHECK` to skip that check and the headers it includes.
+- **User-defined types** that inherit from `serialize::I`.
 
 ## Basic Usage
 
 ### Serializing Primitives
 
 ```cpp
-#include "msg_serialize.h"
+#include "delegate-mq/port/serialize/serialize/msg_serialize.h"
 
 serialize ms;
 int value = 123;
@@ -77,13 +97,13 @@ struct MyData : public serialize::I {
 The library handles standard containers and those using custom allocators (like fixed-block pools) automatically.
 
 ```cpp
-xlist<int> myList = {1, 2, 3};
+dmq::xlist<int> myList = {1, 2, 3};
 dmq::ByteWriter os;
 serialize ms;
 
 ms.write(os, myList);
 
-xlist<int> outList;
+dmq::xlist<int> outList;
 dmq::ByteReader is(os);
 ms.read(is, outList);
 ```
@@ -97,7 +117,7 @@ What a message type's fields allocate matters more on an MCU than how they're se
 | `std::array<T, N>`, `char[N]` | None | **Best.** Fixed size, no heap and no pool. |
 | `xlist`, `xmap`, `xset` | One same-size node per element, from one fixed-block pool | **Good.** Freed nodes are reused exactly. |
 | `xstring` | One block sized to the string, from a fixed-block pool | **Good**, bounded by `DMQ_SERIALIZE_MAX_STRING_SIZE`. |
-| `std::vector` | One contiguous block that is reallocated larger as it grows | **Host-side only.** Each growth step needs a new, larger block size, so a vector touches several pools and each keeps its blocks. In static-pool mode the largest block is 4096 bytes. |
+| `std::vector` | One contiguous block that is reallocated larger as it grows | **Host-side only.** Each growth step needs a new, larger block size, so a vector touches several pools and each keeps its blocks. In static-pool mode the largest block is 16384 bytes. |
 
 - On the MCU, declare message fields with `std::array`, `xlist`/`xmap`/`xset` and `xstring`. On desktop or gateway nodes, `std::vector` is fine.
 - `std::array<T, N>` deliberately uses the vector type marker rather than a separate array type, so its bytes match a vector's (marker, count, elements) and one node can use `std::vector<T>` while the other uses `std::array<T, N>` for the same field. The count on the wire catches a mismatch: reading into a `std::array` fails with `INVALID_INPUT` unless exactly `N` elements arrive, and a list, set or map fails with `TYPE_MISMATCH`. As with vectors, the marker identifies the container kind, not the element type.
@@ -113,9 +133,9 @@ When serializing objects derived from `serialize::I`, the library records the ob
 
 ### Pointer Containers
 
-When serializing `std::vector<T*>` or `std::list<T*>`, the library:
+When serializing `std::vector<T*>`, `std::list<T*>`, `std::set<T*>` or `std::map<K, V*>`, the library:
 1.  Writes a boolean flag for each element indicating if it's null.
 2.  For non-null elements, it serializes the pointed-to object.
-3.  During deserialization, it calls `new T` to recreate the objects. 
+3.  During deserialization, it calls `new T` to recreate the objects (`BAD_ALLOC()` if that fails). If the read fails part way, it deletes the objects it created and leaves the container empty.
 
 *Note: The caller is responsible for managing the memory of objects created during pointer container deserialization.*

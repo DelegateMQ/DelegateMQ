@@ -94,8 +94,12 @@ void MainTask(void* pvParameters) {
     BSP_LED_On(LED4);
     printf("--- MainTask Started ---\n");
 
+    // This timer drives Timer::ProcessTimers(): without it no dmq Timer ever
+    // fires, so a failure here is fatal (red LED5).
     TimerHandle_t xSystemTimer = xTimerCreate("SysTimer", mainTIMER_FREQUENCY_MS, pdTRUE, NULL, TimerCallback);
-    if (xSystemTimer) xTimerStart(xSystemTimer, 0);
+    configASSERT(xSystemTimer != NULL);
+    BaseType_t timerStarted = xTimerStart(xSystemTimer, 0);
+    configASSERT(timerStarted == pdPASS);
 
     #if defined(RUN_SIMPLE_TESTS)
         printf("Mode: SIMPLE TESTS\n");
@@ -113,8 +117,9 @@ void MainTask(void* pvParameters) {
         #error "Please select a test mode in main.cpp"
     #endif
 
+    // Heartbeat on orange LED3 (blue LED6 is the tests' activity LED)
     for(;;) {
-        BSP_LED_Toggle(LED6);
+        BSP_LED_Toggle(LED3);
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
@@ -133,8 +138,10 @@ int main(void)
     BSP_LED_Init(LED3); BSP_LED_Init(LED4); BSP_LED_Init(LED5); BSP_LED_Init(LED6);
     BSP_LED_On(LED3);
 
-    xTaskCreate(MainTask, "MainTask", 2048, NULL, 2, NULL);
-    xTaskCreate(WatchdogTask, "Watchdog", 256, NULL, configMAX_PRIORITIES - 1, NULL);
+    BaseType_t created = xTaskCreate(MainTask, "MainTask", 2048, NULL, 2, NULL);
+    configASSERT(created == pdPASS);
+    created = xTaskCreate(WatchdogTask, "Watchdog", 256, NULL, configMAX_PRIORITIES - 1, NULL);
+    configASSERT(created == pdPASS);
 
     vTaskStartScheduler();
 
@@ -296,10 +303,20 @@ void vApplicationGetTimerTaskMemory( StaticTask_t **ppxTimerTaskTCBBuffer,
     *pulTimerTaskStackSize = TIMER_STACK_SIZE;
 }
 
+// Fatal error: interrupts off, red LED5 on, stop. configASSERT()
+// (FreeRTOSConfig.h) and the hooks below end here. BSP_LED_On() is one GPIO
+// register write, safe with interrupts disabled and from any context.
+void vAssertCalled(const char* pcFile, unsigned long ulLine)
+{
+    (void)pcFile; (void)ulLine;   // a debugger shows them in this frame
+    taskDISABLE_INTERRUPTS();
+    BSP_LED_On(LED5);
+    for (;;) {}
+}
+
 void vApplicationMallocFailedHook(void)
 {
-    taskDISABLE_INTERRUPTS();
-    for (;;) {}
+    vAssertCalled(__FILE__, __LINE__);
 }
 
 } // extern "C"
@@ -307,13 +324,12 @@ void vApplicationMallocFailedHook(void)
 extern "C" void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
     printf("CRITICAL: Stack Overflow in task: %s\n", pcTaskName);
-    taskDISABLE_INTERRUPTS();
-    for(;;);
+    vAssertCalled(__FILE__, __LINE__);
 }
 
 #ifdef  USE_FULL_ASSERT
 void assert_failed(uint8_t* file, uint32_t line)
 {
-  while (1) {}
+  vAssertCalled(reinterpret_cast<const char*>(file), line);
 }
 #endif

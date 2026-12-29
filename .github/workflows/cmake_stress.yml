@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - master
+      - develop
   pull_request:
     branches:
       - master
+      - develop
 
 # Least privilege for GITHUB_TOKEN: these jobs only check out code.
 permissions:
@@ -14,7 +16,7 @@ permissions:
 
 jobs:
   windows-msvc:
-    name: Windows (MSVC)
+    name: Stress tests (Windows, MSVC)
     runs-on: windows-2022
     timeout-minutes: 20
 

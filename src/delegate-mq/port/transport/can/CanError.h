@@ -25,7 +25,8 @@ enum CanError : int
     CAN_ERR_CF_TIMEOUT   = -8,   ///< Receive(): Consecutive Frame (N_Cr) timeout mid-message
     CAN_ERR_OVERFLOW     = -9,   ///< Peer sent FC OVFLW, or incoming First Frame exceeds MaxPayload
     CAN_ERR_RX_QUEUE_FULL = -10, ///< Receive(): a message completed while DMQ_CAN_RX_QUEUE_DEPTH messages awaited Receive(); dropped
-    CAN_ERR_RX_ABORTED   = -11   ///< A new SF/FF arrived mid-reassembly: the half-received message was dropped (N_UNEXP_PDU)
+    CAN_ERR_RX_ABORTED   = -11,  ///< A new SF/FF arrived mid-reassembly: the half-received message was dropped (N_UNEXP_PDU); aux = messages dropped
+    CAN_ERR_BUS          = -12   ///< ICanBus::RecvFrame() failed (bus off, driver or HAL error); reported once per run of failures, counted every time
 };
 
 } // namespace dmq::transport

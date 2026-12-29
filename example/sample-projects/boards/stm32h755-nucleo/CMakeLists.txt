@@ -12,7 +12,8 @@
 #                     the link (cm4/amp_cm4.cpp)
 #
 # The link: remote delegates over ShmRingTransport, its rings in SRAM4, each
-# core woken by a hardware semaphore interrupt (common/amp.h, HsemSignal.h)
+# core woken by a hardware semaphore interrupt (common/amp.h,
+# port/transport/shm-ring/Stm32HsemSignal.h)
 #
 # The STM32Cube H7 package (HAL, CMSIS) comes from STM32CUBE_H7_DIR, by default
 # where STM32CubeMX downloads it. FreeRTOS is the example workspace's

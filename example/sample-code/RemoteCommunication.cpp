@@ -8,13 +8,15 @@
 ///
 /// **Key Components:**
 /// * **MockTransport:** Implements `ITransport` — `Send()` stores the serialized payload
-///   and `DmqHeader` in a shared buffer; `Receive()` retrieves them for the polling side.
+///   and `DmqHeader` in a shared buffer; `Receive()` retrieves them for the polling side,
+///   or returns `RECEIVE_NO_DATA` when the buffer is empty.
 /// * **Data:** User-defined type inheriting `serialize::I` — binary serialization
 ///   handled by `msg_serialize` via the predefined `Serializer<>`.
 /// * **RemoteChannel<Sig>:** Single setup object per message signature — owns the
 ///   `Dispatcher`, stream, and serializer. `Bind()` wires everything in one call.
 /// * **Active Objects:** Both `Sender` and `Receiver` run on their own `Thread` and
-///   use `Timer` objects to drive periodic sending and polling.
+///   use `Timer` objects to drive periodic sending and polling. The timers only fire
+///   while something calls `Timer::ProcessTimers()` (here, test/main.cpp's loop).
 
 #include "RemoteCommunication.h"
 #include "delegate-mq/DelegateMQ.h"
@@ -56,12 +58,16 @@ namespace Example
 
     // Mock transport implementing ITransport.
     // Send() stores the payload + header in a shared buffer (thread-safe).
-    // Receive() retrieves the stored payload and header, returning -1 if none available.
+    // Receive() retrieves the stored payload and header, returning RECEIVE_NO_DATA if none available.
     class MockTransport : public ITransport
     {
     public:
         int Send(const dmq::ByteWriter& os, const DmqHeader& header) override {
             std::lock_guard<std::mutex> lk(m_mutex);
+            // One-message buffer: refuse to overwrite an unread message. A real
+            // transport would queue it (or block) instead.
+            if (m_hasData)
+                return -1;
             m_payload.assign(os.data(), os.size());
             m_header = header;
             m_hasData = true;
@@ -71,7 +77,7 @@ namespace Example
         int Receive(dmq::ByteReader& is, DmqHeader& header) override {
             std::lock_guard<std::mutex> lk(m_mutex);
             if (!m_hasData)
-                return -1;
+                return RECEIVE_NO_DATA;
             m_rxPayload = m_payload;    // the reader views this copy until the next Receive()
             is.assign(m_rxPayload.data(), m_rxPayload.size());
             header = m_header;
@@ -93,16 +99,14 @@ namespace Example
     public:
         Sender(MockTransport& transport, DelegateRemoteId id)
             : m_thread("Sender")
-            , m_channel(transport, m_serializer)
-            , m_id(id)
+            , m_channel(transport, m_serializer, id)    // send-only: id here, no Bind() needed
         {
         }
 
         void Init()
         {
-            // Sender-side bind: no-op target (only the signature matters for dispatch)
-            // Bind a raw lambda (no std::function wrapper needed)
-            m_channel.Bind([](Data msg) { std::cout << "Remote lambda data: " << msg.x << std::endl; }, m_id);
+            // Report send failures (e.g. the transport refused the message)
+            m_channel.SetErrorHandler(MakeDelegate(this, &Sender::OnSendError));
 
             m_thread.CreateThread();
 
@@ -141,6 +145,14 @@ namespace Example
             m_channel(data);
         }
 
+        // Called on m_thread after each send; SUCCESS is reported too
+        void OnSendError(DelegateRemoteId id, DelegateError error, DelegateErrorAux aux)
+        {
+            if (error != DelegateError::SUCCESS)
+                cout << "Sender: send failed, id " << id << " error " << static_cast<int>(error)
+                     << " aux " << aux << endl;
+        }
+
     private:
         Thread m_thread;
         Timer m_sendTimer;
@@ -148,7 +160,6 @@ namespace Example
 
         dmq::serialization::Serializer<void(Data)> m_serializer;
         dmq::RemoteChannel<void(Data)> m_channel;
-        DelegateRemoteId m_id;
     };
 
     // Receiver is an active object that polls the transport and dispatches incoming data.
@@ -193,8 +204,15 @@ namespace Example
         {
             DmqHeader header;
             dmq::ByteReader is;
-            if (m_transport.Receive(is, header) == 0)
-                m_channel.GetEndpoint()->Invoke(is);
+            int rc = m_transport.Receive(is, header);
+            if (rc == ITransport::RECEIVE_NO_DATA)
+                return;     // nothing arrived: poll again next tick
+            if (rc < 0) {
+                cout << "Receiver: transport receive error " << rc << endl;
+                return;
+            }
+            if (!m_channel.GetEndpoint()->Invoke(is))
+                cout << "Receiver: failed to invoke DataUpdate" << endl;
         }
 
         // Remote target function: called when Sender dispatches a Data value

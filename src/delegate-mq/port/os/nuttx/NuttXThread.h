@@ -295,6 +295,11 @@ private:
     int m_priority;
 
     pthread_t m_thread{};
+    // m_thread while the thread runs, for IsCurrentThread() on any thread:
+    // CreateThread() writes m_thread itself (pthread_create()). A pid_t:
+    // 32 bits, plain loads and stores (#61)
+    std::atomic<pthread_t> m_currentId{};
+    std::atomic<bool> m_hasCurrentId{false};
     NuttXDelegateQueue m_queue;
 
     // Optional handler invoked when a message is dropped (FullPolicy::DROP or TIMEOUT)
@@ -330,9 +335,14 @@ private:
     // its own dispatched callback). A self-exiting thread cannot join or free
     // its own stack, so a later ExitThread() call (typically from
     // ~NuttXThread(), made from a different thread context) checks this to
-    // skip the message-send/semaphore handshake and go straight to the
-    // pthread_join() cleanup instead.
+    // skip the exit message: it waits, bounded, for Run()'s exit signal
+    // (posted as Run() returns), then pthread_join()s.
     std::atomic<bool> m_selfExited = false;
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the thread itself
+    // (a plain store, no read-modify-write).
+    std::atomic<uint32_t> m_progress{ 0 };
 
     // Stack size in bytes, applied via pthread_attr_setstacksize() before
     // pthread_create(); NuttX allocates and frees the stack itself, unlike

@@ -6,7 +6,8 @@ namespace Example
     /// Execute the reply-to-caller example: an async service delivers each
     /// completion on the thread that made the request, found with
     /// dmq::ThisThread::GetCurrent().
-    void ReplyToCallerExample();
+    /// @return true if every reply arrived, each on the expected thread.
+    bool ReplyToCallerExample();
 }
 
 #endif

@@ -25,7 +25,7 @@ int main(void)
     HAL_PWREx_EnterSTOPMode(PWR_MAINREGULATOR_ON, PWR_STOPENTRY_WFE, PWR_D2_DOMAIN);
     __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_ID_BOOT));
     // HSEM 0 was only for the wake-up: its notification off again, so the
-    // HSEM interrupt (HsemSignal.cpp) sees only the link's doorbell
+    // HSEM interrupt (HSEM2_IRQHandler in amp_cm4.cpp) sees only the link's doorbell
     HAL_HSEM_DeactivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_ID_BOOT));
 
     // The clocks are set now: SystemCoreClock is this core's 200 MHz

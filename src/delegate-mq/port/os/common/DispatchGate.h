@@ -27,6 +27,7 @@
 /// read-modify-write, for Cortex-M0). Closed until the first Open().
 
 #include "delegate-mq/delegate/DelegateOpt.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -69,30 +70,48 @@ public:
 
     bool IsOpen() const { return !m_closed.load(); }
 
-    /// After Close(): wait until every post that got in has left.
+    /// After Close(): wait until every post that got in has left. Bounded: a
+    /// post that never leaves faults after dmq::HANG_TIMEOUT without one
+    /// leaving (HangWait::PRIORITY_GATE, see HangGuard.h).
     /// @param sleep yields for about one tick; called only while one is in
     /// progress, so never before the scheduler runs (no post can be)
+    /// @param site the Thread's name and the caller's location: DMQ_HANG_SITE(name)
     template <class Sleep>
-    void WaitIdle(Sleep sleep) const
+    void WaitIdle(Sleep sleep, const dmq::detail::HangSite& site) const
     {
-        while (m_inFlight.load() != 0u)
+        dmq::detail::HangDeadline deadline(m_inFlight.load());
+        while (m_inFlight.load() != 0u) {
+            if (deadline.Expired(m_inFlight.load()))
+                dmq::detail::ReportHungWait(site.name, dmq::HangWait::PRIORITY_GATE, site.file, site.line);
             sleep();
+        }
     }
 
     /// After Close(): drain the queue (cancelling each message, see
     /// CancelThreadMsg()), wait for the posts in progress, drain what they
     /// added. The queue is then empty for good and may be deleted.
     /// @param queue the port's delegate queue (its DrainAndDelete())
+    /// Bounded: posts that stay in progress fault after dmq::HANG_TIMEOUT with
+    /// none leaving and nothing drained (HangWait::DRAIN, see HangGuard.h).
     /// @param sleep as for WaitIdle()
+    /// @param site as for WaitIdle()
     /// @return the messages discarded, for ReportDiscarded()
     template <class Queue, class Sleep>
-    size_t DrainIdle(Queue& queue, Sleep sleep) const
+    size_t DrainIdle(Queue& queue, Sleep sleep, const dmq::detail::HangSite& site) const
     {
         // Drain on every pass: each message taken frees a slot, so a post
         // blocked on a full queue finishes now, even when more posts are
         // blocked than the queue has slots
         size_t discarded = queue.DrainAndDelete();
+        // Progress: a message drained (discarded rises) or a post leaving
+        // (in-flight falls). The difference moves on either; a sum wouldn't
+        // when a drained slot lets a blocked post in and out (+1 and -1).
+        // Unsigned: wraps harmlessly, only a change matters.
+        auto progress = [&]() { return static_cast<uint32_t>(discarded) - m_inFlight.load(); };
+        dmq::detail::HangDeadline deadline(progress());
         while (m_inFlight.load() != 0u) {
+            if (deadline.Expired(progress()))
+                dmq::detail::ReportHungWait(site.name, dmq::HangWait::DRAIN, site.file, site.line);
             sleep();
             discarded += queue.DrainAndDelete();
         }

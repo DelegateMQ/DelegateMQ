@@ -47,8 +47,21 @@ namespace CsharpSample
         /// Usage: CsharpSample [seconds]. With no argument it runs until Ctrl+C.
         static int Main(string[] args)
         {
-            int duration = args.Length > 0 ? int.Parse(args[0]) : 0;
+            int duration = 0;
+            if (args.Length > 0 && (!int.TryParse(args[0], out duration) || duration < 0))
+            {
+                Console.WriteLine("Usage: CsharpSample [seconds]");
+                return 1;
+            }
             Console.WriteLine("Starting C# Interop Sample...");
+
+            // Ctrl+C ends the loop below, so `using` stops the native threads
+            using var stop = new ManualResetEventSlim(false);
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = true;
+                stop.Set();
+            };
 
             // 2. Initialize the DataBus wrapper
             // Note: DmqDataBus is IDisposable and will shut down native threads when disposed.
@@ -80,11 +93,19 @@ namespace CsharpSample
                 }
             });
 
-            // Errors from the native core, and exceptions from our own callbacks
-            // (e.g. a SensorData payload that fails to deserialize).
+            // Every error: the native core's (e.g. Transport when a port can't be bound),
+            // the C++ library's (Library), rejected incoming frames (Receive, rate-limited)
+            // and exceptions in our own callbacks (Callback, e.g. a SensorData payload
+            // that fails to deserialize).
             bus.RegisterErrorCallback((code, remoteId, message) =>
             {
                 Console.WriteLine($"[ERROR] {code} (remote ID {remoteId}): {message}");
+            });
+
+            // The C++ library's log lines (DMQ_LOG_*); without this they go to stdout.
+            bus.RegisterLogCallback((level, tag, message) =>
+            {
+                Console.WriteLine($"[LOG]  {level} {tag}: {message}");
             });
 
             // Commands are reliable by default: tracked until the server ACKs them and
@@ -111,14 +132,22 @@ namespace CsharpSample
             Console.WriteLine("Running polling rate toggle loop (Press Ctrl+C to exit)...");
             int pollingRate = 250;
             var deadline = DateTime.UtcNow.AddSeconds(duration);
-            while (duration == 0 || DateTime.UtcNow < deadline)
+            while (!stop.IsSet && (duration == 0 || DateTime.UtcNow < deadline))
             {
                 var cmd = new Command { PollingRateMs = pollingRate };
 
                 // Send serialized command to the C++ server via the DLL; the returned
-                // sequence number tags its status callbacks.
-                ushort seq = bus.Send(CommandId, cmd);
-                Console.WriteLine($"[SEND] Command seq={seq}: pollingRateMs={cmd.PollingRateMs}");
+                // sequence number tags its status callbacks. A send that fails at once
+                // throws; its cause also reaches the error callback.
+                try
+                {
+                    ushort seq = bus.Send(CommandId, cmd);
+                    Console.WriteLine($"[SEND] Command seq={seq}: pollingRateMs={cmd.PollingRateMs}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[FAIL] Command not sent: {ex.Message}");
+                }
 
                 // Toggle between 250 and 1000ms
                 pollingRate = (pollingRate == 250) ? 1000 : 250;
@@ -126,8 +155,11 @@ namespace CsharpSample
                 // Wait 5 s before the next command, or less at the end of a timed run
                 int waitMs = duration == 0 ? 5000
                     : (int)Math.Clamp((deadline - DateTime.UtcNow).TotalMilliseconds, 0, 5000);
-                Thread.Sleep(waitMs);
+                stop.Wait(waitMs);
             }
+
+            // A command still awaiting its ACK is reported as DeliveryFailed here
+            bus.Stop();
 
             // A timed run fails if either direction didn't work
             Console.WriteLine($"Received {s_sensorCount} sensor messages, {s_ackedCount} commands acknowledged");

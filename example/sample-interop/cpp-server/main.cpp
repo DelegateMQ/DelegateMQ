@@ -1,29 +1,32 @@
 /// @file main.cpp
 /// @see https://github.com/DelegateMQ/DelegateMQ
 /// David Lafreniere, 2026.
-/// 
+///
 /// @brief C++ server for DelegateMQ cross-language interop demonstration.
-/// 
-/// @details This application sends sensor data to and receives commands 
+///
+/// @details This application sends sensor data to and receives commands
 /// from C# and Python clients using the DelegateMQ DataBus.
 ///
-/// Usage: cpp_server [seconds]. With no argument it runs until stopped.
+/// Usage: InteropServer [seconds]. With no argument it runs until Ctrl+C.
 
 #include "delegate-mq/extras/databus/DataBus.h"
 #include "delegate-mq/port/serialize/msgpack/MsgpackSerializer.h"
 #include "delegate-mq/extras/util/NetworkConnect.h"
+#include "delegate-mq/extras/util/Error.h"
 #include <iostream>
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <algorithm>
+#include <csignal>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 
 // SensorData is published over multicast so the C# and Python clients can both
 // receive it concurrently; Command stays unicast since the server is its only recipient.
-// Each client sends commands to its own port: a Participant filters retries by
-// sequence number, and two clients sharing one would each start at seq 1, so one
-// client's commands would be dropped as duplicates of the other's.
+// Each client sends commands to its own port, received by its own Participant, so
+// each client's sequence numbers are checked for duplicates apart from the other's.
 #ifdef _WIN32
 #include "delegate-mq/port/transport/win32-udp/Win32UdpTransport.h"
 #include "delegate-mq/port/transport/win32-udp/MulticastTransport.h"
@@ -59,10 +62,34 @@ enum RemoteId : dmq::DelegateRemoteId {
     CommandId = 101
 };
 
+// A command's polling rate is clamped to this range: it comes from the network
+static constexpr int MIN_POLLING_RATE_MS = 50;
+static constexpr int MAX_POLLING_RATE_MS = 60000;
+
 static std::atomic<bool> g_running{ true };
+
+// Lines come from the main loop, both receive threads and the error handler
+static std::mutex g_printMutex;
+template <typename... Args>
+static void Print(const Args&... args) {
+    std::lock_guard<std::mutex> lock(g_printMutex);
+    (std::cout << ... << args) << std::endl;
+}
+
+static void OnSignal(int) { g_running = false; }
+
+// Every recoverable error the library reports (a send that failed, a malformed
+// frame, a full queue...). Runs on the thread that hit it, outside library locks.
+static void OnDmqError(const dmq::ErrorEvent& e) {
+    Print("[ERROR] ", dmq::ErrorSourceName(e.source), " code=", e.code, " aux=", e.aux,
+          " id=", e.id, " seq=", e.seq, " name=", e.name ? e.name : "");
+}
 
 int main(int argc, char* argv[]) {
     const int duration = (argc > 1) ? std::atoi(argv[1]) : 0;   // seconds; 0 = until stopped
+    std::signal(SIGINT, OnSignal);
+    dmq::SetErrorHandler(&OnDmqError);
+
     dmq::util::NetworkContext netContext;
     std::cout << "Starting C++ Interop Server..." << std::endl;
 
@@ -80,14 +107,14 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    // Participants in DelegateMQ currently wrap a single ITransport. 
+    // Participants in DelegateMQ currently wrap a single ITransport.
     // We create one for outgoing (Publisher) and one incoming (Subscriber) per client.
     auto pubParticipant = std::make_shared<Participant>(*pubTransport);
     auto csharpSubParticipant = std::make_shared<Participant>(*csharpSubTransport);
     auto pythonSubParticipant = std::make_shared<Participant>(*pythonSubTransport);
 
+    // Only pubParticipant has outgoing topics, so only it is added to the DataBus.
     DataBus::AddParticipant(pubParticipant);
-    // DataBus::AddParticipant(subParticipant); // Only needed if subParticipant had outgoing topics
 
     // 4. Register Serializers
     static dmq::serialization::msgpack::Serializer<void(SensorData)> sensorSer;
@@ -101,17 +128,35 @@ int main(int argc, char* argv[]) {
     static std::atomic<int> pollingRateMs{ 1000 };
     DataBus::AddIncomingTopic<Command>("CommandTopic", CommandId, *csharpSubParticipant, cmdSer);
     DataBus::AddIncomingTopic<Command>("CommandTopic", CommandId, *pythonSubParticipant, cmdSer);
-    
-    auto cmdConn = DataBus::Subscribe<Command>("CommandTopic", [](Command cmd) {
-        std::cout << "[RECV] Command: pollingRateMs=" << cmd.pollingRateMs << std::endl;
-        pollingRateMs = cmd.pollingRateMs;
+
+    auto cmdConn = DataBus::Subscribe<Command>("CommandTopic", [](const Command& cmd) {
+        const int rate = std::clamp(cmd.pollingRateMs, MIN_POLLING_RATE_MS, MAX_POLLING_RATE_MS);
+        Print("[RECV] Command: pollingRateMs=", cmd.pollingRateMs,
+              rate != cmd.pollingRateMs ? " (clamped to " + std::to_string(rate) + ")" : "");
+        pollingRateMs = rate;
     });
 
-    // Report DataBus errors, e.g. a client command that fails to deserialize
-    // (ERR_DESERIALIZE) because its MessagePack layout doesn't match Command.
+    // DataBus errors, e.g. a client command that fails to deserialize
+    // (ERR_DESERIALIZE) because its MessagePack layout doesn't match Command. The
+    // receiving participants aren't on the DataBus, so their errors are forwarded
+    // to it explicitly.
     auto errConn = DataBus::SubscribeError([](const dmq::xstring& topic, dmq::DelegateError err) {
-        std::cout << "[ERROR] DataBus topic=" << topic << " error=" << static_cast<int>(err) << std::endl;
+        Print("[ERROR] DataBus topic=", topic, " error=", static_cast<int>(err));
     });
+    auto csharpErrFwd = DataBus::ForwardParticipantErrors(*csharpSubParticipant);
+    auto pythonErrFwd = DataBus::ForwardParticipantErrors(*pythonSubParticipant);
+
+    // A retried command the server already applied is dropped, not applied twice.
+    // So is the first command of a client restarted within the duplicate window
+    // (about 8 s) under the same node ID: it is ACKed but not applied. Print both.
+    auto onDuplicate = [](const char* client) {
+        return [client](dmq::DelegateRemoteId id, uint16_t seq, uint8_t node) {
+            Print("[DUP]  ", client, " id=", id, " seq=", seq, " node=", static_cast<int>(node),
+                  " dropped as a duplicate");
+        };
+    };
+    auto csharpDupConn = csharpSubParticipant->OnDuplicateDropped.Connect(dmq::MakeDelegate(onDuplicate("C#")));
+    auto pythonDupConn = pythonSubParticipant->OnDuplicateDropped.Connect(dmq::MakeDelegate(onDuplicate("Python")));
 
     // Start a thread per client to process incoming messages from its subTransport.
     // ProcessIncoming() returns after the transport's receive timeout, so the
@@ -130,14 +175,22 @@ int main(int argc, char* argv[]) {
     int id = 0;
     while (g_running) {
         SensorData data{ ++id, 25.5f + (float)(id % 10) };
-        std::cout << "[SEND] SensorData id=" << data.id << " val=" << data.value << " (Rate: " << pollingRateMs << "ms)" << std::endl;
+        Print("[SEND] SensorData id=", data.id, " val=", data.value, " (Rate: ", pollingRateMs.load(), "ms)");
         DataBus::Publish<SensorData>("SensorTopic", data);
-        
-        std::this_thread::sleep_for(std::chrono::milliseconds(pollingRateMs.load()));
+
+        // Wait out the polling period in short slices, so Ctrl+C and the end of a
+        // timed run take effect at once
+        const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(pollingRateMs.load());
+        while (g_running && std::chrono::steady_clock::now() < next)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (duration > 0 && std::chrono::steady_clock::now() >= deadline)
             g_running = false;
     }
 
+    // Shutdown: stop publishing, then the receivers, then close the transports
+    // while every Participant that uses them is still alive.
+    pubParticipant->StopSending();
+    DataBus::RemoveParticipant(pubParticipant);
     csharpSubParticipant->SetStopping(true);
     pythonSubParticipant->SetStopping(true);
     for (auto& t : recvThreads)

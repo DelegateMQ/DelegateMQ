@@ -81,11 +81,10 @@ int main()
     CHECK(received == 5);
 
     // One-shot timer, its callback on the worker thread
-    Timer timer;
     std::atomic<bool> fired{ false };
-    auto onTimer = MakeDelegate(std::function<void()>([&] { fired = worker.IsCurrentThread(); }), worker);
-    ScopedConnection timerConn = timer.OnExpired.Connect(onTimer);
-    timer.Start(std::chrono::milliseconds(50), true);
+    OneShotTimer timer{ &worker };
+    timer.Start(std::chrono::milliseconds(50),
+                MakeDelegate(std::function<void()>([&] { fired = worker.IsCurrentThread(); })));
     for (int i = 0; i < 200 && !fired; i++)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     CHECK(fired);

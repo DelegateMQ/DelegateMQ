@@ -12,8 +12,11 @@ code is unchanged across every port; only `DMQ_THREAD` changes.
 
 Test 11 (`QtThreadExitTests.cpp`) is Qt-only: it exits a thread while a producer is
 blocked on its full `FullPolicy::TIMEOUT` queue, checks the producer returns and its
-message is dropped, then re-creates the thread. Run it under AddressSanitizer too: the
-exits cover the worker being deleted by its own thread.
+message is dropped, then re-creates the thread. It also exits a thread from its own
+handler with messages queued behind it: they are canceled and reported, the thread is
+created again while the old one still runs, and the old `QThread` is deleted only once it
+has finished, as `main()` runs Qt's deferred deletes. Run it under AddressSanitizer too:
+the exits cover the worker being deleted by its own thread.
 
 Built and run in CI by `.github/workflows/qt.yml`. Not built by `build_all.py`, since most
 machines don't have Qt installed.
@@ -36,12 +39,18 @@ and macOS with Qt 6 should work, but they aren't built.
 
 ## Port Notes
 
-- **No message priority.** Qt's event queue is first-in, first-out, so `dmq::Priority` is
-  ignored: a `Priority::URGENT` message runs after every message dispatched before it. The
-  other thread ports run URGENT messages first. None of the tests here depend on ordering.
+- **No message priority.** Messages wait in the `QtThread`'s own first-in, first-out queue
+  (a queued signal per message wakes the worker to take the next one), so `dmq::Priority`
+  is ignored: a `Priority::URGENT` message runs after every message dispatched before it.
+  The other thread ports run URGENT messages first. None of the tests here depend on ordering.
 - **No main event loop needed.** `main()` creates a `QCoreApplication`, as a Qt program
   would, but never calls `exec()`. Each worker thread runs its own event loop, and the
-  dispatching thread only needs to emit.
+  dispatching thread only needs to emit. One exception: after a thread exits itself
+  (`ExitThread()` from its own handler), its `QThread` is deleted by the thread that
+  created it, once that thread runs its posted events and deferred deletes (an event
+  loop, or `QCoreApplication::processEvents()` then
+  `QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete)`); until then it
+  stays allocated.
 
 ## Build Instructions
 
@@ -80,6 +89,7 @@ TimerDelegateTests() complete!
 [Test 11] Qt ExitThread() With a Blocked Producer:
 ExitThread_ReleasesBlockedProducer() complete!
 ExitThread_ReleasesBlockedAsyncWaitProducer() complete!
+SelfExit_CancelsQueued_DeletesQThreadWhenFinished() complete!
 QtThreadExitTests() complete!
 
 =========================================

@@ -4,7 +4,7 @@ This project demonstrates the use of the **DelegateMQ** C++ library on embedded 
 
 ## Overview
 
-The application runs a suite of tests in `main.cpp` verifying the following DelegateMQ features on bare-metal/RTOS hardware:
+`server/Src/main.cpp` starts FreeRTOS and runs one test mode, each in its own file under `server/Src/`: `simple_tests.cpp`, `stress_tests.cpp`, `network_tests.cpp` or `databus_tests.cpp`. Together they verify the following DelegateMQ features on bare-metal/RTOS hardware:
 * **Unicast Delegates:** Binding to free functions and lambdas.
 * **Multicast Delegates:** Broadcasting events to multiple listeners.
 * **Signals & Slots:** RAII-based connection management using `ScopedConnection`.
@@ -75,7 +75,7 @@ python run.py --tests-elf <build>/stm32_freertos_server.elf --network-elf <build
 
 It needs USART6 (PC6 TX, PC7 RX) wired to the PC's COM3 (a USB-UART adapter, or the base board's RS-232 port), and finds the board's ST-LINK by its target (an STM32F407), so another board's ST-LINK on the same PC is never flashed. `build_all.py` on Windows builds both firmware variants and the PC client and, when the board and COM3 are connected, runs this.
 
-In network mode the console is SWV ITM only (USART6 carries the messages). Without the IDE, STM32CubeProgrammer reads it: `STM32_Programmer_CLI -c port=SWD sn=<ST-LINK serial> mode=UR -swv freq=168 portnumber=0 swv.log -RA`. That is how the network firmware's startup fault was found: `NetworkMgr` gave the dispatcher thread a static stack after `RemoteDispatcher` had already started it, which `SetStackMem()` now refuses; `NetworkMgr` ends the thread, gives it the stack, and creates it again.
+In network mode the console is SWV ITM only (USART6 carries the messages). Without the IDE, STM32CubeProgrammer reads it: `STM32_Programmer_CLI -c port=SWD sn=<ST-LINK serial> mode=UR -swv freq=168 portnumber=0 swv.log -RA`. That is how the network firmware's startup fault was found: `NetworkMgr` gave the dispatcher thread a static stack after `RemoteDispatcher` had already started it, which `SetStackMem()` refuses. `RemoteDispatcher` now creates that thread in `Attach()`, so `NetworkMgr` gives it the stack first.
 
 ### 2. Selecting the Test Mode
 Open `server/Src/main.cpp` and uncomment exactly **ONE** of the following lines to choose the operating mode:
@@ -87,6 +87,7 @@ Open `server/Src/main.cpp` and uncomment exactly **ONE** of the following lines 
 #define RUN_SIMPLE_TESTS      // Self-checking tests (delegates, timers); the default
 //#define RUN_STRESS_TESTS      // Runs high-load async dispatch tests
 //#define RUN_NETWORK_TESTS     // Runs Remote Client-Server Demo (Requires RS-232)
+//#define RUN_DATABUS_TESTS     // Publishes sensor and actuator topics on the DataBus
 ```
 
 The CMake build's `-DSTM32_TEST_MODE=<mode>` overrides this without editing the file.
@@ -112,14 +113,14 @@ This mode turns the STM32 into a **Server** that streams telemetry to a PC **Cli
 * **Verify:** The client should print `Client start!` and begin displaying Sensor Data received from the STM32.
 
 ### 4. Success Indicator
-* The **Blue LED (LD6)** on the STM32 will toggle every time a `DataMsg` packet is successfully sent to the PC.
+* The **Blue LED (LD6)** on the STM32 toggles each time the server sends a `DataMsg` to the PC (once per poll, while polling is started).
 
 ## 💡 LED Status Indicators
 
-* 🟠 **Orange (LED3):** System Initialization (main entered).
-* 🟢 **Green (LED4):** FreeRTOS Scheduler Started & Test Task Running.
-* 🔵 **Blue (LED6):** **Activity Heartbeat** (Toggles on successful data tx or timer tick).
-* 🔴 **Red (LED5):** **ERROR** - Initialization failed, Heap Exhausted, or Assertion triggered.
+* 🟠 **Orange (LED3):** On when `main()` starts; once the selected test mode has started, blinks once a second as the heartbeat of `MainTask`. The simple tests also toggle it when their one-shot timer fires.
+* 🟢 **Green (LED4):** On once `MainTask` runs. Simple and stress tests: stays on for PASS. Network mode: on while the client has polling started, off after STOP.
+* 🔵 **Blue (LED6):** Test activity: toggles on each `DataMsg` sent (network mode) or each DataBus publish (DataBus mode).
+* 🔴 **Red (LED5):** **ERROR**, steady on: a simple or stress test failed, or a fatal fault stopped the board (heap exhausted, stack overflow, a failed `configASSERT()`, a HAL init error). Blinking fast: the FreeRTOS scheduler did not start.
 
 ## 📝 Configuring printf Output (SWV ITM)
 
@@ -140,11 +141,14 @@ This project redirects `printf` to the **SWV ITM Data Console**. To view debug l
 * Ensure the STM32 is running `RUN_NETWORK_TESTS`.
 * Check that the PC COM port matches the one configured in `ClientApp`.
 
-### Blue LED never turns on
+### Orange LED never blinks
 * The Scheduler is likely not receiving ticks. Check `stm32f4xx_it.c` to ensure `SysTick_Handler` calls `xPortSysTickHandler`.
 
+### Red LED On
+* A test failed (see its output), or the board stopped in `vAssertCalled()` (`Src/main.cpp`): break in with the debugger, its `pcFile`/`ulLine` arguments name the failed check. Heap exhausted (`vApplicationMallocFailedHook`): increase `configTOTAL_HEAP_SIZE` in `FreeRTOSConfig.h`. Stack overflow: the hook prints the task's name; increase that task's stack.
+
 ### Red LED Blinking Fast
-* Heap Exhaustion. Increase `configTOTAL_HEAP_SIZE` in `FreeRTOSConfig.h`.
+* `vTaskStartScheduler()` returned: FreeRTOS could not start (not enough heap for its own objects).
 
 ### Linker Error: `undefined reference to xTimerCreate`
 * Ensure `#define configUSE_TIMERS 1` is set in `FreeRTOSConfig.h`.

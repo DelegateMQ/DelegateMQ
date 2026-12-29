@@ -9,8 +9,7 @@
 /// end-to-end (socket(), sendto()/recvfrom(), header framing) instead of
 /// just DelegateMQ's in-process delegate/thread mechanics.
 ///
-/// sender.h/receiver.h are copied unchanged from the former linux-udp-serializer
-/// (now transport/serializer's udp/builtin build):
+/// sender.h/receiver.h follow transport/serializer's udp/builtin build:
 /// both reference dmq::transport::UdpTransport generically, which resolves
 /// to ZephyrUdpTransport here purely from DMQ_TRANSPORT_ZEPHYR_UDP at
 /// compile time -- the same portability the dmq::os::Thread alias already
@@ -68,6 +67,13 @@ int main() {
     // tick, so construction order here doesn't race real traffic.
     Receiver receiver(id);
     Sender sender(id);
+
+    // A transport that failed to open (reported by Sender or Receiver) would
+    // only show as no messages: stop here instead
+    if (!receiver.IsCreated() || !sender.IsCreated()) {
+        printf("Transport Create() failed: see the error above\n");
+        exit(1);
+    }
 
     sender.Start();
     receiver.Start();

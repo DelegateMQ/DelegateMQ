@@ -13,11 +13,13 @@
 #include <deque>
 
 namespace dmq {
-template <typename T, typename Alloc = stl_allocator<T>>
-using xqueue = std::queue<T, std::deque<T, Alloc>>;
+/// @tparam T element type
+/// @tparam Container the underlying container, as std::queue's: the same
+/// parameter as the std::queue fallback without DMQ_ALLOCATOR (DelegateOpt.h)
+template <typename T, typename Container = std::deque<T, stl_allocator<T>>>
+using xqueue = std::queue<T, Container>;
 
 } // namespace dmq
 
 
 #endif
-

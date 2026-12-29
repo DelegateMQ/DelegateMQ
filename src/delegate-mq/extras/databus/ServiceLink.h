@@ -79,9 +79,11 @@
 #include "delegate-mq/extras/dispatcher/Dispatcher.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
 #include "delegate-mq/port/transport/common/DmqHeader.h"
+#include "delegate-mq/port/os/common/HangGuard.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 
@@ -199,18 +201,46 @@ inline bool ReadEnvelope(dmq::ByteReader& is, ServiceEnvelope& e)
 using WriteFn = void (*)(void* serializer, dmq::ByteWriter& os, const void* value);
 using ReadFn = bool (*)(void* serializer, dmq::ByteReader& is, void* out);   // out: std::optional<T>*
 
+// A serializer that throws (msgpack, cereal: bad input, a full ByteWriter)
+// fails the buffer instead, as DelegateRemote does, so no exception skips the
+// link's counters or leaks a request slot
 template <class T>
 void WriteValue(void* serializer, dmq::ByteWriter& os, const void* value)
 {
+#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
     static_cast<dmq::ISerializer<void(T)>*>(serializer)->Write(os, *static_cast<const T*>(value));
+#else
+    try {
+        static_cast<dmq::ISerializer<void(T)>*>(serializer)->Write(os, *static_cast<const T*>(value));
+    }
+    catch (std::exception&) {
+        os.setfail();
+    }
+#endif
+}
+
+/// Read a T from is; false (is failed) if it can't be read
+template <class T>
+bool ReadInto(void* serializer, dmq::ByteReader& is, T& value)
+{
+#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
+    static_cast<dmq::ISerializer<void(T)>*>(serializer)->Read(is, value);
+#else
+    try {
+        static_cast<dmq::ISerializer<void(T)>*>(serializer)->Read(is, value);
+    }
+    catch (std::exception&) {
+        is.setfail();
+    }
+#endif
+    return !is.fail();
 }
 
 template <class T>
 bool ReadValue(void* serializer, dmq::ByteReader& is, void* out)
 {
     T value{};
-    static_cast<dmq::ISerializer<void(T)>*>(serializer)->Read(is, value);
-    if (is.fail())
+    if (!ReadInto<T>(serializer, is, value))
         return false;
     static_cast<std::optional<T>*>(out)->emplace(std::move(value));
     return true;
@@ -454,6 +484,7 @@ public:
     {
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
         m_recvThread = thread;
+        m_clearRecvThread = false;      // a handler's Detach() no longer clears this one
     }
 
     /// Blocking request: the reply's value goes to *out (a std::optional<Rep>)
@@ -473,6 +504,18 @@ public:
             slot->out = out;
             m_blocked++;
         }
+        // Frees the slot and leaves m_blocked on every way out (Detach() and
+        // Shutdown() wait for m_blocked), a throw included
+        struct Leave {
+            ServiceLinkState& s;
+            Pending* slot;
+            ~Leave() {
+                dmq::LockGuard<dmq::Mutex> lock(s.m_lock);
+                slot->Free();
+                s.m_blocked--;
+            }
+        };
+        const Leave leave{ *this, slot };
 
         RequestStatus st = SendRequest(id, b, write, req);
         if (st == RequestStatus::OK)
@@ -481,8 +524,6 @@ public:
         dmq::LockGuard<dmq::Mutex> lock(m_lock);
         if (st == RequestStatus::OK)
             st = slot->done ? slot->status : RequestStatus::TIMEOUT;
-        slot->Free();
-        m_blocked--;
         return st;
     }
 
@@ -598,6 +639,9 @@ public:
             // Attached already: Detach() first
             DMQ_ASSERT_TRUE(m_in == nullptr);
             m_in = &in;
+            // Attached again before the handler that detached it returned: the
+            // end of its message no longer clears the receive thread
+            m_clearRecvThread = false;
             for (auto& s : m_services)
                 if (s.used)
                     AttachInvokerLocked(s.id, s.invoker);
@@ -619,8 +663,16 @@ public:
             dmq::LockGuard<dmq::Mutex> lock(m_lock);
             DetachInvokersLocked();
             onReceiveThread = OnReceiveThreadLocked();
-            m_recvThread = nullptr;     // the next Attach() may receive on another thread
-            m_recvKey = 0;
+            // The next Attach() may receive on another thread. From a handler
+            // on the receive thread, the end of its OnMessage() clears it: a
+            // second Detach() or Shutdown() there must still know it is the
+            // message it would otherwise wait for.
+            if (onReceiveThread && m_inMessage != 0) {
+                m_clearRecvThread = true;
+            } else {
+                m_recvThread = nullptr;
+                m_recvKey = 0;
+            }
         }
         {
             // No send in progress once this is set, and none starts until
@@ -706,9 +758,21 @@ public:
             // driving Poll()/ProcessIncoming()), which has no IThread
             m_recvKey = dmq::ThisThread::CurrentKey();
         }
+        // Leaves m_inMessage on every way out, a handler's throw included:
+        // Detach() and Shutdown() wait for it
+        struct Leave {
+            ServiceLinkState& s;
+            ~Leave() {
+                dmq::LockGuard<dmq::Mutex> lock(s.m_lock);
+                if (--s.m_inMessage == 0 && s.m_clearRecvThread) {
+                    s.m_clearRecvThread = false;
+                    s.m_recvThread = nullptr;
+                    s.m_recvKey = 0;
+                }
+            }
+        };
+        const Leave leave{ *this };
         HandleMessage(id, is);
-        dmq::LockGuard<dmq::Mutex> lock(m_lock);
-        m_inMessage--;
     }
 
     void HandleMessage(dmq::DelegateRemoteId id, dmq::ByteReader& is)
@@ -959,14 +1023,22 @@ private:
     /// the serializers, which may go right after) and, with blockedToo, for
     /// blocked callers to leave. On the receive thread itself, that message is
     /// the caller: ProcessIncoming() is never concurrent, so no other is.
+    /// Bounded: faults after dmq::HANG_TIMEOUT with no caller leaving and the
+    /// message not finished (HangWait::IDLE_WAIT, see HangGuard.h).
     void WaitIdle(bool onReceiveThread, bool blockedToo)
     {
+        dmq::detail::HangDeadline deadline;
         for (;;) {
+            uint32_t progress;
             {
                 dmq::LockGuard<dmq::Mutex> lock(m_lock);
                 if ((!blockedToo || m_blocked == 0) && (onReceiveThread || m_inMessage == 0))
                     break;
+                progress = static_cast<uint32_t>(m_blocked + m_inMessage);
             }
+            // Outside m_lock: the error and log handlers may send through this link
+            if (deadline.Expired(progress))
+                DMQ_HUNG_WAIT("ServiceLink", dmq::HangWait::IDLE_WAIT);
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
     }
@@ -1065,7 +1137,17 @@ private:
             return RequestStatus::BAD_MESSAGE;
         }
         m_dispatcher.SetTransport(route);
+#if !defined(__cpp_exceptions) || defined(DMQ_ASSERTS)
         return (m_dispatcher.Dispatch(m_writer, id) == 0) ? RequestStatus::OK : RequestStatus::SEND_FAILED;
+#else
+        // A transport that throws is a failed send, as in DelegateRemote
+        try {
+            return (m_dispatcher.Dispatch(m_writer, id) == 0) ? RequestStatus::OK : RequestStatus::SEND_FAILED;
+        }
+        catch (std::exception&) {
+            return RequestStatus::SEND_FAILED;
+        }
+#endif
     }
 
     /// Cancel p with `status`. A blocking request is woken (its caller frees the slot); an
@@ -1181,6 +1263,7 @@ private:
     RequestId m_nextId = 0;
     size_t m_blocked = 0;                       // callers inside Call()
     dmq::IThread* m_recvThread = nullptr;
+    bool m_clearRecvThread = false;             // Detach() from a handler: OnMessage() clears m_recvThread
     uintptr_t m_recvKey = 0;                    // under m_lock: ThisThread::CurrentKey() of the last OnMessage()
     uint32_t m_dropped = 0;
 };
@@ -1207,8 +1290,7 @@ public:
                    const ServiceEnvelope& env, dmq::ByteReader& is) override
     {
         Req req{};
-        static_cast<dmq::ISerializer<void(Req)>*>(reqSer)->Read(is, req);
-        if (is.fail()) {
+        if (!ReadInto<Req>(reqSer, is, req)) {
             state->SendReply(id, env, RequestStatus::BAD_MESSAGE, nullptr, nullptr, nullptr);
             return;
         }

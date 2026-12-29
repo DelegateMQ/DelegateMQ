@@ -61,6 +61,10 @@
 #include "Backpressure.h"
 #include "SystemLifecycle.h"
 #include "RequestReply.h"
+#include "ErrorHandling.h"
+#include "LatestValue.h"
+#include "IsrToThread.h"
+#include "PeriodicTask.h"
 #include "main.h"
 
 using namespace dmq;
@@ -228,6 +232,15 @@ int main(void)
         stress_test_databus();
         return 0;
 #endif
+
+        // A DataBusDeath child process (DataBusDeathTests.cpp): run the one
+        // case, which must fault, before anything else starts. Never returns.
+        const char* deathCase = std::getenv("DMQ_DEATH_TEST");
+        if (deathCase && *deathCase)
+        {
+            extern void RunDataBusDeathCase(const char* name);
+            RunDataBusDeathCase(deathCase);
+        }
 
         // A crash (access violation, SIGSEGV, ...) goes to FaultHandler(), which
         // prints every thread's stack (port/fault/Fault.cpp)
@@ -560,7 +573,7 @@ public:
             return true;
             };
 
-        return AsyncInvoke(storeLambda, m_thread, WAIT_INFINITE, data);
+        return AsyncInvoke(storeLambda, m_thread, WAIT_INFINITE, data).value_or(false);
     }
 
 private:
@@ -605,7 +618,10 @@ void RunAllExamples()
     AsyncCallbackExample();
 
     // Run reply-to-caller example (completions on the requesting thread)
-    ReplyToCallerExample();
+    if (!ReplyToCallerExample()) {
+        std::cerr << "ReplyToCallerExample failed" << std::endl;
+        std::exit(1);
+    }
 
     // Run signal-slot example
     RunSignalSlotExamples();
@@ -659,7 +675,10 @@ void RunAllExamples()
     MessagePriorityExample();
 
     // Run scatter-gather example
-    ScatterGatherExample();
+    if (!ScatterGatherExample()) {
+        std::cerr << "ScatterGatherExample failed" << std::endl;
+        std::exit(1);
+    }
 
     // OneShotTimer: debounce and a reply timeout
     DebounceExample();
@@ -668,10 +687,37 @@ void RunAllExamples()
     BackpressureExample();
 
     // StartGate startup and source-to-sink shutdown
-    SystemLifecycleExample();
+    if (!SystemLifecycleExample()) {
+        std::cerr << "SystemLifecycleExample failed" << std::endl;
+        std::exit(1);
+    }
 
     // ServiceLink request/reply between two DataBus nodes
     RequestReplyExample();
+
+    // App-wide error and log hooks
+    if (!ErrorHandlingExample()) {
+        std::cerr << "ErrorHandlingExample failed" << std::endl;
+        std::exit(1);
+    }
+
+    // Latest-value delivery to a slow consumer
+    if (!LatestValueExample()) {
+        std::cerr << "LatestValueExample failed" << std::endl;
+        std::exit(1);
+    }
+
+    // IsrDelegate and SpscRing from an "interrupt" to a thread
+    if (!IsrToThreadExample()) {
+        std::cerr << "IsrToThreadExample failed" << std::endl;
+        std::exit(1);
+    }
+
+    // Drift-free periodic loop with sleep_until
+    if (!PeriodicTaskExample()) {
+        std::cerr << "PeriodicTaskExample failed" << std::endl;
+        std::exit(1);
+    }
 
     // C++20 examples
 #if defined(_MSVC_LANG) && _MSVC_LANG >= 202002L || __cplusplus >= 202002L

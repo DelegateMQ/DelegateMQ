@@ -15,11 +15,22 @@
 ///
 /// Two RX modes are supported:
 /// - **ISR-driven (`isrDriven = true`, default):** Enable `CAN_IT_RX_FIFO0_MSG_PENDING`
-///   and call `bus.OnRxFifoCallbackFromIsr()` from `HAL_CAN_RxFifo0MsgPendingCallback`
-///   (or FIFO1). Frames are buffered in a lock-free `SpscRing<CanFrame, RxSlots>`.
+///   and call `bus.OnRxFifoCallbackFromIsr(hcan)` from `HAL_CAN_RxFifo0MsgPendingCallback`
+///   (from `HAL_CAN_RxFifo1MsgPendingCallback`: `OnRxFifoCallbackFromIsr(hcan, CAN_RX_FIFO1)`),
+///   passing the callback's handle. Frames are buffered in a lock-free `SpscRing<CanFrame, RxSlots>`.
 /// - **Polled (`isrDriven = false`):** `RecvFrame()` drains the hardware RX FIFO
 ///   directly without requiring NVIC interrupts.
 ///
+/// Frames lost (software ring full, hardware FIFO overrun) are counted and
+/// handed to the caller by `TakeFault()`; `IsoTpTransport` reports them.
+///
+/// @note Call `Attach()` and `Detach()` while no `RecvFrame()` runs (before
+/// `IsoTpTransport::Create()`, after `Close()`): `Attach()` drains the RX ring,
+/// which has one consumer. The RX interrupt may run at any time: bxCAN's FIFO
+/// pending interrupt stays asserted until the FIFO is read, so while no
+/// handle is attached `OnRxFifoCallbackFromIsr(hcan)` reads and discards the
+/// frames (called with no handle, it can't, and the interrupt re-enters
+/// forever: keep `CAN_IT_RX_FIFOx_MSG_PENDING` off until `Attach()`).
 /// @note Requires `HAL_CAN_MODULE_ENABLED` in `stm32*xx_hal_conf.h`.
 
 #if defined(DMQ_STM32_HAL_HEADER)
@@ -73,7 +84,7 @@ public:
     /// @brief Attach an initialized and started `CAN_HandleTypeDef`.
     /// @param hcan        Initialized STM32 bxCAN handle (caller owns lifetime).
     /// @param rxFifo      `CAN_RX_FIFO0` (default) or `CAN_RX_FIFO1`.
-    /// @param isrDriven   true = RX fed via `OnRxFifoCallbackFromIsr()`; false = polled in `RecvFrame()`.
+    /// @param isrDriven   true = RX fed via `OnRxFifoCallbackFromIsr(hcan, rxFifo)`; false = polled in `RecvFrame()`.
     /// @param txTimeoutMs Max ms `SendFrame()` waits for a free TX mailbox (bxCAN has 3 mailboxes).
     /// @return 0 on success, -1 if `hcan == nullptr`.
     int Attach(CAN_HandleTypeDef* hcan,
@@ -86,7 +97,9 @@ public:
         }
 
         const dmq::LockGuard<dmq::Mutex> lock(m_txMutex);
-        m_hcan = hcan;
+        // Unpublish the handle first: the ISR ignores the bus until everything
+        // below is set up, then sees it all (release/acquire on m_hcan)
+        m_hcan.store(nullptr, std::memory_order_release);
         m_rxFifo = rxFifo;
         m_isrDriven = isrDriven;
         m_txTimeoutMs = txTimeoutMs;
@@ -94,12 +107,14 @@ public:
         while (m_rxRing.TryPeekPop() != nullptr) {
             m_rxRing.CommitPop();
         }
+        m_rxDropsTaken = m_rxRing.GetDroppedCount();   // only new drops count
 #if defined(DMQ_HAS_SEMAPHORE)
         if (!m_rxSem.has_value()) {
             m_rxSem.emplace();
         }
         while (m_rxSem->Wait(std::chrono::milliseconds(0))) {}
 #endif
+        m_hcan.store(hcan, std::memory_order_release);
         return 0;
     }
 
@@ -107,7 +122,7 @@ public:
     void Detach()
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_txMutex);
-        m_hcan = nullptr;
+        m_hcan.store(nullptr, std::memory_order_release);
 #if defined(DMQ_HAS_SEMAPHORE)
         if (m_rxSem.has_value()) {
             (void)m_rxSem->Signal();
@@ -117,10 +132,26 @@ public:
 
     /// @brief Call from `HAL_CAN_RxFifo0MsgPendingCallback` (or FIFO1) ISR to
     /// drain hardware RX FIFO into the lock-free software ring and wake `RecvFrame()`.
-    void OnRxFifoCallbackFromIsr()
+    /// @param hcan   The callback's handle. While no handle is attached
+    /// (before `Attach()`, during it, after `Detach()`) the FIFO is read from
+    /// it and the frames discarded: the interrupt is level-triggered and would
+    /// otherwise re-enter at once, forever.
+    /// @param rxFifo The FIFO whose callback this is (`CAN_RX_FIFO1` from
+    /// `HAL_CAN_RxFifo1MsgPendingCallback`): the one drained while no handle is
+    /// attached, before `Attach()` has said which. Once attached, the FIFO
+    /// given to `Attach()` is read.
+    void OnRxFifoCallbackFromIsr(CAN_HandleTypeDef* hcan = nullptr, uint32_t rxFifo = CAN_RX_FIFO0)
     {
-        CAN_HandleTypeDef* h = m_hcan;
+        CAN_HandleTypeDef* h = m_hcan.load(std::memory_order_acquire);
         if (h == nullptr) {
+            if (hcan != nullptr) {
+                // Not attached: no session to lose them from
+                CAN_RxHeaderTypeDef rxHdr{};
+                uint8_t discard[CanFrame::CLASSIC_MAX_LEN];
+                while (HAL_CAN_GetRxFifoFillLevel(hcan, rxFifo) > 0u &&
+                       HAL_CAN_GetRxMessage(hcan, rxFifo, &rxHdr, discard) == HAL_OK) {
+                }
+            }
             return;
         }
 
@@ -155,8 +186,8 @@ public:
         }
     }
 
-    /// Each new drop is also reported to the error hook by the next RecvFrame()
-    /// (`TRANSPORT/TRANSPORT_ERR_RX_DROPPED`, aux = drops since the last report).
+    /// Frames the ISR dropped (software ring full). Each new drop is also handed
+    /// out by TakeFault() (`TRANSPORT_ERR_RX_DROPPED`, count = drops since the last one).
     uint32_t GetRxDroppedCount() const { return m_rxRing.GetDroppedCount(); }
 
     uint8_t MaxFrameLen() const override
@@ -167,14 +198,15 @@ public:
     int SendFrame(const CanFrame& frame) override
     {
         const dmq::LockGuard<dmq::Mutex> lock(m_txMutex);
-        if (m_hcan == nullptr || frame.len > CanFrame::CLASSIC_MAX_LEN) {
+        CAN_HandleTypeDef* h = m_hcan.load(std::memory_order_acquire);
+        if (h == nullptr || frame.len > CanFrame::CLASSIC_MAX_LEN) {
             return -1;
         }
 
         // Wait briefly if all 3 bxCAN TX mailboxes are busy during a multi-frame burst
-        if (HAL_CAN_GetTxMailboxesFreeLevel(m_hcan) == 0u && m_txTimeoutMs > 0u) {
+        if (HAL_CAN_GetTxMailboxesFreeLevel(h) == 0u && m_txTimeoutMs > 0u) {
             const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(m_txTimeoutMs);
-            while (HAL_CAN_GetTxMailboxesFreeLevel(m_hcan) == 0u) {
+            while (HAL_CAN_GetTxMailboxesFreeLevel(h) == 0u) {
                 if (dmq::Clock::now() >= deadline) {
                     return -1;
                 }
@@ -196,15 +228,14 @@ public:
         }
 
         uint32_t txMailbox = 0u;
-        return (HAL_CAN_AddTxMessage(m_hcan, &txHdr, txBuf, &txMailbox) == HAL_OK) ? 0 : -1;
+        return (HAL_CAN_AddTxMessage(h, &txHdr, txBuf, &txMailbox) == HAL_OK) ? 0 : -1;
     }
 
     int RecvFrame(CanFrame& frame, uint32_t timeoutMs) override
     {
-        if (m_hcan == nullptr) {
+        if (m_hcan.load(std::memory_order_acquire) == nullptr) {
             return -1;
         }
-        ReportRxLoss();
 
         if (!m_isrDriven) {
             return RecvPolled(frame, timeoutMs);
@@ -219,7 +250,7 @@ public:
 
         const auto deadline = dmq::Clock::now() + std::chrono::milliseconds(timeoutMs);
         for (;;) {
-            if (m_hcan == nullptr) {
+            if (m_hcan.load(std::memory_order_acquire) == nullptr) {
                 return -1;
             }
             if (PopRing(frame)) {
@@ -245,28 +276,34 @@ public:
         }
     }
 
-private:
-    // RecvFrame()'s task: report frames the ISR dropped (software ring full)
-    // and frames the controller lost (hardware FIFO overrun) since the last call
-    void ReportRxLoss()
+    /// Frames the ISR dropped (software ring full), then frames the controller
+    /// lost (hardware FIFO overrun), since the last call. RecvFrame()'s task.
+    bool TakeFault(CanBusFault& fault) override
     {
         const uint32_t drops = m_rxRing.GetDroppedCount();
-        if (drops > m_rxDropsReported) {
-            dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_DROPPED,
-                             static_cast<int>(drops - m_rxDropsReported), 0, 0, "Stm32BxcanBus");
+        if (drops != m_rxDropsTaken) {   // wrap-safe
+            fault.code = TRANSPORT_ERR_RX_DROPPED;
+            fault.count = drops - m_rxDropsTaken;
+            fault.name = "Stm32BxcanBus";
+            m_rxDropsTaken = drops;
+            return true;
         }
-        m_rxDropsReported = drops;   // lower: the ring was reset
-        auto* h = m_hcan;
+        CAN_HandleTypeDef* h = m_hcan.load(std::memory_order_acquire);
         if (h != nullptr) {
             const uint32_t overrun = (m_rxFifo == CAN_RX_FIFO0) ? CAN_FLAG_FOV0 : CAN_FLAG_FOV1;
             if (__HAL_CAN_GET_FLAG(h, overrun) != 0u) {
                 __HAL_CAN_CLEAR_FLAG(h, overrun);
                 // At least one frame lost; the controller doesn't count them
-                dmq::ReportError(dmq::ErrorSource::TRANSPORT, TRANSPORT_ERR_RX_HW_ERROR,
-                                 1, 0, 0, "Stm32BxcanBus");
+                fault.code = TRANSPORT_ERR_RX_HW_ERROR;
+                fault.count = 1u;
+                fault.name = "Stm32BxcanBus";
+                return true;
             }
         }
+        return false;
     }
+
+private:
 
     bool PopRing(CanFrame& out)
     {
@@ -286,7 +323,7 @@ private:
             : dmq::TimePoint{};
 
         for (;;) {
-            CAN_HandleTypeDef* h = m_hcan;
+            CAN_HandleTypeDef* h = m_hcan.load(std::memory_order_acquire);
             if (h == nullptr) {
                 return -1;
             }
@@ -319,14 +356,14 @@ private:
         return (rxHdr.IDE == CAN_ID_EXT) ? rxHdr.ExtId : rxHdr.StdId;
     }
 
-    CAN_HandleTypeDef* m_hcan = nullptr;
+    std::atomic<CAN_HandleTypeDef*> m_hcan{ nullptr };   ///< Read by the ISR: published last by Attach()
     uint32_t m_rxFifo = CAN_RX_FIFO0;
     bool     m_isrDriven = true;
     uint32_t m_txTimeoutMs = dmq::CAN_TX_TIMEOUT_MS;
 
     dmq::Mutex m_txMutex;
     dmq::util::SpscRing<CanFrame, RxSlots> m_rxRing;
-    uint32_t m_rxDropsReported = 0;     // RecvFrame()'s task only
+    uint32_t m_rxDropsTaken = 0;        // TakeFault() (RecvFrame()'s task) and Attach()
 #if defined(DMQ_HAS_SEMAPHORE)
     std::optional<dmq::Semaphore> m_rxSem;
 #endif

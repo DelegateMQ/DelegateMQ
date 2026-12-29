@@ -83,14 +83,35 @@ int NetworkMgr::OpenTransport()
 
     m_sendTransport.SetTransportMonitor(&m_dispatcher.GetTransportMonitor());
     m_recvTransport.SetTransportMonitor(&m_dispatcher.GetTransportMonitor());
-    m_sendTransport.SetRecvTransport(&m_recvTransport);
+    // The SUB socket ACKs what it receives (back to the sender's address)
     m_recvTransport.SetSendTransport(&m_sendTransport);
+
+    // ACKs for our sends arrive on the PUB socket: poll it without waiting,
+    // every 50 ms (well inside the 2 s ACK timeout), on this (the network) thread
+    m_sendTransport.SetRecvTimeout(std::chrono::milliseconds(0));
+    m_ackTimerConn = m_ackTimer.OnExpired.Connect(
+        dmq::util::MakeTimerDelegate(this, &NetworkMgr::DrainAcks, m_dispatcher.GetThread()));
+    m_ackTimer.Start(std::chrono::milliseconds(50));
 
     return err;
 }
 
+void NetworkMgr::DrainAcks()
+{
+    // Receive() handles an ACK itself (clears it in the TransportMonitor) and
+    // returns 0; it returns non-zero once nothing is waiting
+    for (int i = 0; i < 32; i++) {
+        dmq::ByteReader is;
+        dmq::transport::DmqHeader header;
+        if (m_sendTransport.Receive(is, header) != 0)
+            break;
+    }
+}
+
 void NetworkMgr::CloseTransports()
 {
+    m_ackTimer.Stop();
+    m_ackTimerConn.Disconnect();
     m_recvTransport.Close();
     m_sendTransport.Close();
 }
@@ -144,5 +165,5 @@ bool NetworkMgr::SendActuatorMsgWait(ActuatorMsg& msg) {
 }
 
 std::future<bool> NetworkMgr::SendActuatorMsgFuture(ActuatorMsg& msg) {
-    return std::async(&NetworkMgr::SendActuatorMsgWait, this, std::ref(msg));
+    return std::async(std::launch::async, &NetworkMgr::SendActuatorMsgWait, this, std::ref(msg));
 }

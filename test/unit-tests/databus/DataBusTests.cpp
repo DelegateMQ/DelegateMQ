@@ -12,12 +12,14 @@ extern int DataBusSpyTestMain();
 extern int DataBusBenchmarkTestMain();
 extern int DataBusTypeMismatchTestMain();
 extern int DataBusErrorTestMain();
+extern int DataBusParticipantTestMain();
 extern int DataBusCapacityTestMain();
 extern int NetworkNodeTestMain();
 extern int LinkNodeTestMain();
 extern int ThreadMonitorTestMain();
 extern int NodeReporterTestMain();
 extern int ServiceLinkTestMain();
+extern int DataBusDeathTestMain();
 
 // The suites in the order RunDataBusTests() runs them, by name for DMQ_TEST
 // (see test/main.cpp): the name is the function's, without "TestMain".
@@ -31,12 +33,14 @@ static const NamedDataBusTest s_dataBusTests[] = {
     { "DataBusBenchmark", DataBusBenchmarkTestMain },
     { "DataBusTypeMismatch", DataBusTypeMismatchTestMain },
     { "DataBusError", DataBusErrorTestMain },
+    { "DataBusParticipant", DataBusParticipantTestMain },
     { "DataBusCapacity", DataBusCapacityTestMain },   // Disabled by default (#if 0) — see DataBusErrorTest.cpp
     { "NetworkNode", NetworkNodeTestMain },
     { "LinkNode", LinkNodeTestMain },
     { "ThreadMonitor", ThreadMonitorTestMain },
     { "NodeReporter", NodeReporterTestMain },
     { "ServiceLink", ServiceLinkTestMain },
+    { "DataBusDeath", DataBusDeathTestMain },   // child processes: calls that must fault
 };
 
 // Runs the suite with this name. Returns false if there is none.

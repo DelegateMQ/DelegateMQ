@@ -41,8 +41,9 @@ def copy_common_code(input_code, tag):
     if common_code_match:
         common_code = common_code_match.group(0)
         
-        # Replace the tags content 
-        output_code = re.sub(common_pattern, f"{common_code}", input_code)
+        # Replace the tags content. A function as the replacement inserts the
+        # code as is: a string would be read as a template (\n, \1 in the C++).
+        output_code = re.sub(common_pattern, lambda _: common_code, input_code)
         
         return output_code
     else:
@@ -50,15 +51,16 @@ def copy_common_code(input_code, tag):
 
 def process_file(file_name):
     try:
-        # Open the file and read the content
-        with open(file_name, 'r') as file:
+        # Open the file and read the content: UTF-8 (the headers have non-ASCII
+        # characters), and newline='' so CRLF line endings stay as they are
+        with open(file_name, 'r', encoding='utf-8', newline='') as file:
             input_code = file.read()
 
         # Process the code and get the modified version
         modified_code = copy_common_code(input_code, r'// <common_code>(.*?)// </common_code>')
 
-        # Output the modified code 
-        with open(file_name, 'w') as output_file:
+        # Output the modified code
+        with open(file_name, 'w', encoding='utf-8', newline='') as output_file:
             output_file.write(modified_code)
         
         print(f"Modified code has been written to {file_name}")

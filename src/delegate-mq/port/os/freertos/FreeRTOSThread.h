@@ -404,6 +404,11 @@ private:
     // stack are free again.
     bool m_staticTask = false;
     std::atomic<bool> m_taskParked{false};  // the static task has left Run() for good
+
+    // Messages finished: progress for the bounded waits (HangGuard.h), which
+    // restart their limit while it moves. Written only by the task itself
+    // (a plain store, no read-modify-write).
+    std::atomic<uint32_t> m_progress{ 0 };
     TaskHandle_t m_parkedTask = nullptr;    // a static task that exited itself, not yet deleted
     detail::StackWatermark m_stackWatermark;   // GetStackFreeMin()
 

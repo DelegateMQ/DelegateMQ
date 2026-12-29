@@ -23,20 +23,19 @@
  * fixed-block pools instead of the system heap; see "No Heap After Startup" in
  * docs/SAFETY.md.
  *
- * Two placements are shown: a Signal as a local (or member) variable, and as a
- * static. Signal is thread-safe either way; neither needs a shared_ptr.
+ * Two placements are shown: a Signal as a local variable (a class member works
+ * the same way), and as a static. Signal is thread-safe either way; neither needs a shared_ptr.
  *
  * @see https://github.com/DelegateMQ/DelegateMQ
  */
 
 #include "SignalSlotNoHeap.h"
 #include "delegate-mq/DelegateMQ.h"
-#include <iostream>
+#include <cstdio>
 
 using namespace dmq;
 using namespace dmq::os;
 using namespace dmq::util;
-using namespace std;
 
 namespace Example
 {
@@ -46,34 +45,34 @@ namespace Example
     // std::function.
     // ============================================================================
     static void MySubscriber(int value) {
-        cout << "[Subscriber] Received value: " << value << endl;
+        printf("[Subscriber] Received value: %d\n", value);
     }
 
 
     // ============================================================================
-    // APPROACH 1: Signal as a local or member variable
+    // APPROACH 1: Signal as a local variable (a class member works the same way)
     // No shared_ptr management required. Construction allocates the subscriber
     // list's state block; Connect() allocates once; the emits below don't.
     // ============================================================================
     void SignalSlotMemberExample()
     {
-        cout << "\n=== Approach 1: Signal as Plain Member Variable ===" << endl;
+        printf("\n=== Approach 1: Signal as Local Variable ===\n");
 
         // Declare Signal directly — no make_shared, no shared_ptr.
         Signal<void(int)> mySignal;
 
-        cout << "[Info] Signal at address: " << (void*)&mySignal << endl;
+        printf("[Info] Signal at address: %p\n", (void*)&mySignal);
 
         // Connect and fire
         ScopedConnection conn = mySignal.Connect(MakeDelegate(&MySubscriber));
 
-        cout << "[Main] Broadcasting 10..." << endl;
+        printf("[Main] Broadcasting 10...\n");
         mySignal(10);
 
         conn.Disconnect();
         mySignal(99); // Not heard — safely ignored.
 
-        cout << "=== Done ===" << endl;
+        printf("=== Done ===\n");
     }
 
 
@@ -84,20 +83,20 @@ namespace Example
     // ============================================================================
     void SignalSlotNoHeapExample()
     {
-        cout << "\n=== Approach 2: Signal as Static Variable ===" << endl;
+        printf("\n=== Approach 2: Signal as Static Variable ===\n");
 
         // Static Signal: the object itself is in static storage
         static Signal<void(int)> mySignal;
 
-        cout << "[Info] Signal at static address: " << (void*)&mySignal << endl;
+        printf("[Info] Signal at static address: %p\n", (void*)&mySignal);
 
         // Connect a free function (Connect() allocates the stored copy; the emit doesn't)
         auto conn = mySignal.Connect(MakeDelegate(&MySubscriber));
 
-        cout << "[Main] Broadcasting 42..." << endl;
+        printf("[Main] Broadcasting 42...\n");
         mySignal(42);
 
-        cout << "=== Done ===" << endl;
+        printf("=== Done ===\n");
     }
 
 } // namespace Example

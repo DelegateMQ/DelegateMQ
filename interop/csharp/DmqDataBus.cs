@@ -52,7 +52,21 @@ namespace DelegateMQ.Interop
         /// <summary>An exception in a user callback or payload deserialization (raised by this wrapper).</summary>
         Callback = 6,
         /// <summary>A transport couldn't be created (bind/join failed).</summary>
-        Transport = 7
+        Transport = 7,
+        /// <summary>A recoverable error the C++ library reported. The message is
+        /// "&lt;SOURCE&gt; code=&lt;n&gt; aux=&lt;n&gt; seq=&lt;n&gt; name=&lt;name&gt;" (extras/util/Error.h).</summary>
+        Library = 8,
+        /// <summary>An incoming frame was rejected or the receive failed (rate-limited).</summary>
+        Receive = 9
+    }
+
+    /// <summary>Severity of a library log line (mirrors DmqLogLevel in DmqInterop.h).</summary>
+    public enum DmqLogLevel
+    {
+        Err = 1,
+        Wrn = 2,
+        Inf = 3,
+        Dbg = 4
     }
 
     /// <summary>
@@ -66,6 +80,9 @@ namespace DelegateMQ.Interop
     /// error callback as <see cref="DmqErrorCode.Callback"/> -- an exception escaping
     /// into native code would otherwise terminate the process. Without an error
     /// callback, errors are written to stderr.
+    ///
+    /// The native core is one per process: use one DmqDataBus at a time. Its
+    /// callbacks are registered with the native core from Start() to Stop().
     /// </remarks>
     public sealed class DmqDataBus : IDisposable
     {
@@ -82,6 +99,9 @@ namespace DelegateMQ.Interop
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void InternalErrorCallback(IntPtr context, int code, ushort remoteId, [MarshalAs(UnmanagedType.LPStr)] string msg);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void InternalLogCallback(IntPtr context, int level, [MarshalAs(UnmanagedType.LPStr)] string tag, [MarshalAs(UnmanagedType.LPStr)] string msg);
+
         [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
         private static extern int DmqInterop_SetReliability(int enabled, int timeoutMs, int maxRetries);
 
@@ -95,10 +115,13 @@ namespace DelegateMQ.Interop
         private static extern void DmqInterop_RegisterCallback(ushort remoteId, InternalMessageCallback? cb, IntPtr context);
 
         [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-        private static extern void DmqInterop_RegisterStatusCallback(InternalStatusCallback cb, IntPtr context);
+        private static extern void DmqInterop_RegisterStatusCallback(InternalStatusCallback? cb, IntPtr context);
 
         [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
-        private static extern void DmqInterop_RegisterErrorCallback(InternalErrorCallback cb, IntPtr context);
+        private static extern void DmqInterop_RegisterErrorCallback(InternalErrorCallback? cb, IntPtr context);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
+        private static extern void DmqInterop_RegisterLogCallback(InternalLogCallback? cb, IntPtr context);
 
         [DllImport(DllName, CallingConvention = CallingConvention.StdCall)]
         private static extern int DmqInterop_Send(ushort remoteId, byte[] data, uint len, out ushort seqNum);
@@ -110,9 +133,16 @@ namespace DelegateMQ.Interop
         private readonly InternalMessageCallback _internalCallback;
         private readonly InternalStatusCallback _internalStatusCallback;
         private readonly InternalErrorCallback _internalErrorCallback;
+        private readonly InternalLogCallback _internalLogCallback;
         private readonly ConcurrentDictionary<ushort, Action<byte[]>> _callbacks = new();
         private Action<ushort, ushort, SendStatus>? _onStatus;
         private Action<DmqErrorCode, ushort, string>? _onError;
+        private Action<DmqLogLevel, string, string>? _onLog;
+        private readonly object _lock = new();
+        private bool _registered;   // with the native core, from Start() to Stop()
+
+        // > 0 while this thread runs one of the native callbacks
+        [ThreadStatic] private static int t_callbackDepth;
         private bool _disposed;
 
         // .NET's default P/Invoke resolution on Linux/macOS applies a "lib" prefix
@@ -143,11 +173,7 @@ namespace DelegateMQ.Interop
             _internalCallback = OnMessageReceived;
             _internalStatusCallback = OnStatusReceived;
             _internalErrorCallback = OnErrorReceived;
-
-            // Always registered, so native errors are reported (to stderr by default)
-            // even before the application registers its own handlers.
-            DmqInterop_RegisterErrorCallback(_internalErrorCallback, IntPtr.Zero);
-            DmqInterop_RegisterStatusCallback(_internalStatusCallback, IntPtr.Zero);
+            _internalLogCallback = OnLogReceived;
         }
 
         /// <summary>
@@ -185,28 +211,82 @@ namespace DelegateMQ.Interop
         /// multiple clients can receive the same stream concurrently.</param>
         public void Start(string remoteHost, int recvPort, int sendPort, string multicastGroup)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            RegisterAll();
             int result = DmqInterop_Start(remoteHost, recvPort, sendPort, multicastGroup);
             if (result != 0)
-                throw new Exception($"Failed to start DmqInterop DLL (Error: {result})");
+            {
+                UnregisterAll();
+                throw new Exception($"Failed to start DmqInterop DLL (Error: {result}); the error callback has the cause");
+            }
         }
 
         /// <summary>
         /// Stop the native transport and release all native resources.
         /// This must be called (directly or via Dispose) to ensure a clean shutdown.
-        /// Note: This method blocks until the native threads have exited.
+        /// Blocks until the native threads have exited. Each message still awaiting an
+        /// ACK is reported as <see cref="SendStatus.DeliveryFailed"/> before it returns.
+        /// Don't call it from a callback (it is ignored there). Start() may be called again.
         /// </summary>
         public void Stop()
         {
-            if (!_disposed)
+            DmqInterop_Stop();
+            // From a callback the native core refuses (and reports) the stop: it keeps
+            // running, so its callbacks stay registered
+            if (t_callbackDepth == 0)
+                UnregisterAll();
+        }
+
+        /// <summary>
+        /// Register a callback for the C++ library's log lines (DMQ_LOG_*): (level, tag, message).
+        /// Without one, the lines go to stdout. Null goes back to stdout.
+        /// </summary>
+        public void RegisterLogCallback(Action<DmqLogLevel, string, string>? onLog)
+        {
+            lock (_lock)
             {
-                DmqInterop_Stop();
-                _disposed = true;
-                GC.SuppressFinalize(this);
+                _onLog = onLog;
+                if (_registered)
+                    DmqInterop_RegisterLogCallback(onLog != null ? _internalLogCallback : null, IntPtr.Zero);
+            }
+        }
+
+        // Hand this object's delegates to the native core (Start()).
+        private void RegisterAll()
+        {
+            lock (_lock)
+            {
+                _registered = true;
+                DmqInterop_RegisterErrorCallback(_internalErrorCallback, IntPtr.Zero);
+                DmqInterop_RegisterStatusCallback(_internalStatusCallback, IntPtr.Zero);
+                if (_onLog != null)
+                    DmqInterop_RegisterLogCallback(_internalLogCallback, IntPtr.Zero);
+                foreach (var remoteId in _callbacks.Keys)
+                    DmqInterop_RegisterCallback(remoteId, _internalCallback, IntPtr.Zero);
+            }
+        }
+
+        // Take them back (Stop()), so the native core never calls a collected delegate.
+        private void UnregisterAll()
+        {
+            lock (_lock)
+            {
+                if (!_registered)
+                    return;
+                _registered = false;
+                foreach (var remoteId in _callbacks.Keys)
+                    DmqInterop_RegisterCallback(remoteId, null, IntPtr.Zero);
+                DmqInterop_RegisterLogCallback(null, IntPtr.Zero);
+                DmqInterop_RegisterStatusCallback(null, IntPtr.Zero);
+                DmqInterop_RegisterErrorCallback(null, IntPtr.Zero);
             }
         }
 
         /// <summary>
-        /// Register a callback for errors: (code, remoteId or 0, message).
+        /// Register a callback for errors: (code, remoteId or 0, message). It gets the native
+        /// core's errors, the C++ library's (<see cref="DmqErrorCode.Library"/>), rejected
+        /// incoming frames (<see cref="DmqErrorCode.Receive"/>) and exceptions in this
+        /// object's callbacks (<see cref="DmqErrorCode.Callback"/>).
         /// </summary>
         public void RegisterErrorCallback(Action<DmqErrorCode, ushort, string> onError)
         {
@@ -228,8 +308,12 @@ namespace DelegateMQ.Interop
         /// </summary>
         public void RegisterCallback(ushort remoteId, Action<byte[]> callback)
         {
-            _callbacks[remoteId] = callback;
-            DmqInterop_RegisterCallback(remoteId, _internalCallback, IntPtr.Zero);
+            lock (_lock)
+            {
+                _callbacks[remoteId] = callback;
+                if (_registered)
+                    DmqInterop_RegisterCallback(remoteId, _internalCallback, IntPtr.Zero);
+            }
         }
 
         /// <summary>
@@ -250,8 +334,12 @@ namespace DelegateMQ.Interop
         /// </summary>
         public void UnregisterCallback(ushort remoteId)
         {
-            _callbacks.TryRemove(remoteId, out _);
-            DmqInterop_RegisterCallback(remoteId, null, IntPtr.Zero);
+            lock (_lock)
+            {
+                _callbacks.TryRemove(remoteId, out _);
+                if (_registered)
+                    DmqInterop_RegisterCallback(remoteId, null, IntPtr.Zero);
+            }
         }
 
         /// <summary>
@@ -280,6 +368,7 @@ namespace DelegateMQ.Interop
         {
             if (!_callbacks.TryGetValue(remoteId, out var callback))
                 return;
+            t_callbackDepth++;
             try
             {
                 byte[] managedArray = new byte[len];
@@ -290,10 +379,15 @@ namespace DelegateMQ.Interop
             {
                 ReportError(DmqErrorCode.Callback, remoteId, $"Exception in callback for remote ID {remoteId}: {ex}");
             }
+            finally
+            {
+                t_callbackDepth--;
+            }
         }
 
         private void OnStatusReceived(IntPtr context, ushort remoteId, ushort seqNum, int status)
         {
+            t_callbackDepth++;
             try
             {
                 _onStatus?.Invoke(remoteId, seqNum, (SendStatus)status);
@@ -302,11 +396,40 @@ namespace DelegateMQ.Interop
             {
                 ReportError(DmqErrorCode.Callback, remoteId, $"Exception in status callback: {ex}");
             }
+            finally
+            {
+                t_callbackDepth--;
+            }
         }
 
         private void OnErrorReceived(IntPtr context, int code, ushort remoteId, string msg)
         {
-            ReportError((DmqErrorCode)code, remoteId, msg ?? string.Empty);
+            t_callbackDepth++;
+            try
+            {
+                ReportError((DmqErrorCode)code, remoteId, msg ?? string.Empty);
+            }
+            finally
+            {
+                t_callbackDepth--;
+            }
+        }
+
+        private void OnLogReceived(IntPtr context, int level, string tag, string msg)
+        {
+            t_callbackDepth++;
+            try
+            {
+                _onLog?.Invoke((DmqLogLevel)level, tag ?? string.Empty, msg ?? string.Empty);
+            }
+            catch (Exception ex)
+            {
+                ReportError(DmqErrorCode.Callback, 0, $"Exception in log callback: {ex}");
+            }
+            finally
+            {
+                t_callbackDepth--;
+            }
         }
 
         // Never throws: runs on native threads, where an escaping exception kills the process.
@@ -341,7 +464,10 @@ namespace DelegateMQ.Interop
         /// </summary>
         public void Dispose()
         {
+            if (_disposed)
+                return;
             Stop();
+            _disposed = true;
         }
     }
 }

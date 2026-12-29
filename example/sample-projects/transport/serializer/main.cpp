@@ -30,7 +30,10 @@ static void ProcessTimers()
 int main(int argc, char* argv[])
 {
     int duration = 5;
-    if (argc > 1) duration = atoi(argv[1]);
+    if (argc > 1) {
+        const int seconds = atoi(argv[1]);
+        duration = seconds > 0 ? seconds : 5;
+    }
 
     // Starts Winsock on Windows (cleaned up when main exits); nothing elsewhere
     NetworkContext networkContext;
@@ -56,6 +59,18 @@ int main(int argc, char* argv[])
     receiver = std::make_unique<Receiver>(id);
     sender = std::make_unique<Sender>(id);
 #endif
+
+    // A transport that failed to open (reported by Sender or Receiver) would
+    // only show as no messages: stop here instead
+    if (!sender->IsCreated() || !receiver->IsCreated())
+    {
+        receiver.reset();
+        sender.reset();
+        processTimerExit.store(true);
+        if (timerThread.joinable())
+            timerThread.join();
+        return 1;
+    }
 
     sender->Start();
     receiver->Start();

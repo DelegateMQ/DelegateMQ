@@ -29,7 +29,7 @@ Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build opt
 | Type / Helper | Namespace | What it does | Availability |
 | :--- | :--- | :--- | :--- |
 | `Thread` / `IThread` | `dmq::os` / `dmq` | Active-object worker thread with priority queues (`Priority::NORMAL`/`URGENT`), optional watchdog, stack high-water mark, idle handler, and custom `IThread` hook | Thread ports (`DMQ_THREAD_*`) |
-| `AsyncInvoke(...)` | `dmq::util` | One-line fire-and-forget or blocking cross-thread invocation without storing a delegate | Thread ports |
+| `AsyncInvoke(...)` | `dmq::util` | One-line blocking cross-thread invocation without storing a delegate; returns `std::optional<R>` (`bool` for `void`), empty if the call didn't run | Thread ports |
 | `ReplyToCaller<void(Args...)>` + `ReplyScope` + `AsyncRequest(...)` | `dmq::util` | Non-blocking C++17 cross-thread request/response with no C++20 coroutines: captures caller `IThread` via `ThisThread::GetCurrent()`, bounces replies back automatically, and cancels pending replies safely via RAII `ReplyScope` | Thread ports (`DelegateMQ.h`) |
 | `ThisThread::GetCurrent()` | `dmq` | Returns the running thread's `IThread*` (for reply-to-caller and `co_await` resume) | Thread ports |
 | `ThisThread::ThreadCheck()` | `dmq` | Refreshes the running thread's watchdog from code that doesn't know its `Thread`; nothing off a worker thread | Thread ports |
@@ -88,7 +88,7 @@ Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build opt
 
 | Component | Header / Binary | What it does |
 | :--- | :--- | :--- |
-| `SetErrorHandler()` / `ReportError()` / `ErrorEvent` | `extras/util/Error.h` (via `DelegateOpt.h`) | Global recoverable error hook with no subsystem dependencies (`ErrorSource`, `ErrorSourceName()`, `GetErrorHandler()`, `GetErrorSkippedCount()`, `ReliabilityError`, `ThreadError`, `TimerError`, `ReporterError`); fires unlatched outside locks alongside local signals |
+| `SetErrorHandler()` / `ReportError()` / `ErrorEvent` | `extras/util/Error.h` (via `DelegateOpt.h`) | Global recoverable error hook with no subsystem dependencies (`ErrorSource`, `ErrorSourceName()`, `GetErrorHandler()`, `GetErrorSkippedCount()`, `ReliabilityError`, `ThreadError`, `TimerError`, `ReporterError`, `HangWait`/`HangWaitName()` for `ThreadError::WAIT_HUNG`); fires unlatched outside locks alongside local signals |
 | `DMQ_LOG_ERR/WRN/INF/DBG` + `SetLogHandler()` | `extras/util/Log.h` (via `DelegateOpt.h`) | Portable zero-iostream logging compiled out above `DMQ_LOG_LEVEL` |
 | `StdioSink`, `EspLogSink`, `ZephyrSink`, `NuttXSink` | **Explicit:** `extras/util/LogSinks.h` | Ready-made log sinks for stdio, ESP-IDF, Zephyr, and NuttX |
 | `SpyReporter` + `SpyLogSink` | **Explicit:** `extras/databus/SpyReporter.h`, `SpyLogSink.h` | Streams DataBus topics and `DMQ_LOG_*` lines to `dmq-spy` (works on MCUs too) |
@@ -111,7 +111,7 @@ Full selection matrices live in [CHOOSING.md](CHOOSING.md) and implementation de
 
 ## 7. Frequently Tuned `DMQ_*` Config Macros
 
-Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc comment is in [`DelegateMQConfig_Template.h`](../src/delegate-mq/delegate/DelegateMQConfig_Template.h).
+Override via `DelegateMQConfig.h` or `-D` flags. The table is a selection: every macro, with its default and full doc comment, is in [`DelegateMQConfig_Template.h`](../src/delegate-mq/delegate/DelegateMQConfig_Template.h) (watchdogs, remote dispatcher, thread priorities, stop and fault-exit waits, reporters and more).
 
 | Macro | Default | Controls |
 | :--- | :--- | :--- |
@@ -128,9 +128,16 @@ Override via `DelegateMQConfig.h` or `-D` flags. Every macro with its full doc c
 | `DMQ_SERVICE_MAX_PENDING` / `_SERVICES` / `_ROUTES` | `8` / `8` / `4` | Fixed `ServiceLink` table capacities |
 | `DMQ_SHM_SLOT_COUNT` / `_MAX_PAYLOAD` | `16` / `256` | `ShmRingTransport` ring depth and slot payload bytes |
 | `DMQ_RPMSG_MAX_PAYLOAD` / `_RX_SLOTS` | `486` / `16` | `OpenAmpRpmsgTransport` / `LinuxRpmsgTransport` max payload (512 - 16 - 10) and MCU RX ring depth |
+| `DMQ_RPMSG_SEND_TIMEOUT_MS` | `100` | How long `LinuxRpmsgTransport::Send()` waits for room in the endpoint before it fails |
 | `DMQ_UART_RX_RING_SIZE` / `_MAX_PAYLOAD` | `1024` / `512` | Framed UART/serial RX ring and max frame payload |
 | `DMQ_RETRY_MONITOR_MAX_RETRIES` / `DMQ_TRANSPORT_MONITOR_TIMEOUT_SEC` | `3` / `2` | Default reliable-delivery retry count and ACK timeout (s) |
 | `DMQ_LOG_LEVEL` / `DMQ_LOG_LINE_SIZE` | `3` (INF) / `128` | Compiled-in log verbosity (0–4) and stack line buffer |
 | `DMQ_MAX_MONITOR_THREADS` | `16` | Max threads `ThreadMonitor` tracks |
+| `DMQ_THREAD_MONITOR_PERIOD_MS` / `DMQ_THREAD_MONITOR_QUEUE_SIZE` | `2000` / `10` | `ThreadMonitor` publish period and its thread's queue size |
+| `DMQ_TRANSPORT_MONITOR_BATCH_SIZE` | `16` | Expired messages `TransportMonitor::Process()` handles per pass |
 | `DMQ_REPLY_SCOPE_MAX_THREADS` | `8` | Max distinct threads simultaneously active on one `ReplyScope` |
+| `DMQ_HANG_TIMEOUT_MS` | `30000` | How long a library wait that can't give up (`CreateThread()`'s start, `ExitThread()`, a component's `Stop()`) goes without progress before it faults with `THREAD/WAIT_HUNG` (0 = wait forever) |
+| `DMQ_SEQ_HISTORY_MAX_KEYS` | `64` | Senders x remote IDs a participant's duplicate filter remembers; when full the oldest is evicted and `ERR_CAPACITY_EXCEEDED` reported |
+| `DMQ_SERIAL_MAX_PAYLOAD` | `4096` | Max frame payload of the PC `SerialTransport` (both ends must agree) |
+| `DMQ_THREAD_DESKTOP_QUEUE_SIZE` | `1000` | Default queue limit of desktop `Thread` ports: a safety net, not a throughput limit |
 | `DMQ_NODE_ID` | `0` | Node ID (1–255) stamped into `DmqHeader` for multi-node duplicate filtering & `ServiceLink` routing |
