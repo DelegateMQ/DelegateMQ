@@ -1080,13 +1080,16 @@ static void RecordWatchdogHook(const WatchdogInfo& info)
     s_watchdogHookCalls++;
 }
 
+// An idle thread refreshes its heartbeat every timeout / DMQ_WATCHDOG_HEARTBEAT_DIVISOR
+// (125 ms here), so only a stall of the whole process for over 375 ms could trip
+// it (#77: a 100 ms timeout tripped on a loaded machine). Checked for 4 timeouts.
 static void Watchdog_HookNotCalledForLiveThreads()
 {
     Thread thread("WatchdogHookLiveThread");
-    thread.CreateThread(std::chrono::milliseconds(100));
+    thread.CreateThread(std::chrono::milliseconds(500));
     s_watchdogHookCalls = 0;
     SetWatchdogHook(&RecordWatchdogHook);
-    WatchdogCheckFor(400);
+    WatchdogCheckFor(2000);
     SetWatchdogHook(nullptr);
     thread.ExitThread();
     DMQ_ASSERT_TRUE(s_watchdogHookCalls == 0);
@@ -1208,10 +1211,15 @@ static void Watchdog_SlowStartHandlerNotReported()
 // A handler that runs for most of the timeout, right after an idle wait, isn't
 // reported: the loop refreshes the heartbeat when it wakes, so the handler gets
 // the full timeout, not what was left of the last idle wait.
+//
+// Timeout 1000 ms, so the idle wait is 250 ms (DMQ_WATCHDOG_HEARTBEAT_DIVISOR 4)
+// and each handler runs 840 ms: 160 ms to spare (#77: 40 ms, with a 250 ms
+// timeout, tripped on a loaded machine).
 static void Watchdog_HandlerAfterIdleGetsFullTimeout()
 {
+    static_assert(dmq::WATCHDOG_HEARTBEAT_DIVISOR == 4, "the margins below assume a 250 ms idle wait");
     Thread thread("WatchdogAfterIdleThread");
-    thread.CreateThread(std::chrono::milliseconds(250));
+    thread.CreateThread(std::chrono::milliseconds(1000));
     std::atomic<bool> done{false};
     auto checks = std::async(std::launch::async, [&done]() {
         while (!done.load())
@@ -1222,12 +1230,13 @@ static void Watchdog_HandlerAfterIdleGetsFullTimeout()
     });
     for (int i = 0; i < 4; ++i)
     {
-        // Idle for a part of a heartbeat wait, then 210 ms of work: without the
-        // beat after the wait, a handler started up to 62 ms after the last idle
-        // beat had only 188 ms, so this fails if that beat is missing
-        std::this_thread::sleep_for(std::chrono::milliseconds(30 + 10 * i));
+        // Idle for part of a heartbeat wait (120 to 240 ms), then 840 ms of work.
+        // Without the beat when the loop wakes, the handler would have only
+        // 1000 ms minus the idle time, under 840 ms for the last two rounds, so
+        // this fails if that beat is missing.
+        std::this_thread::sleep_for(std::chrono::milliseconds(120 + 40 * i));
         MakeDelegate(std::function<void()>([]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(210));
+            std::this_thread::sleep_for(std::chrono::milliseconds(840));
         }), thread, TEST_TIMEOUT)();
     }
     done.store(true);

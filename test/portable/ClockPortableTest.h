@@ -82,23 +82,32 @@ inline void Run(bool highRes = true)
         DMQ_ASSERT_TRUE(Ms(dmq::Clock::now() - start) <= 15);
     }
 
-    // 4. A periodic loop doesn't drift: each period's body (10 ms) is absorbed
+    // 4. A periodic loop doesn't drift: each period's body (20 ms) is absorbed.
+    // 10 periods of 40 ms take 400 ms; a loop that drifted (sleep_for(PERIOD)
+    // after the work) would take at least 600 ms. The bound, 500 ms, leaves
+    // 100 ms for late wakes and a stall, and the work has room in its period
+    // even when a sleep_for() runs a 15.6 ms Windows timer tick over. A second
+    // try absorbs one bad stall on a loaded machine (#77).
     {
         constexpr int PERIODS = 10;
-        constexpr auto PERIOD = milliseconds(20);
-        const auto start = dmq::Clock::now();
-        auto next = start;
-        for (int i = 0; i < PERIODS; i++) {
-            dmq::ThisThread::sleep_for(milliseconds(10));   // the loop's work
-            next += PERIOD;
-            dmq::ThisThread::sleep_until(next);
-            DMQ_ASSERT_TRUE(dmq::Clock::now() >= next);     // never early
+        constexpr auto PERIOD = milliseconds(40);
+        long long total = 0;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            const auto start = dmq::Clock::now();
+            auto next = start;
+            for (int i = 0; i < PERIODS; i++) {
+                dmq::ThisThread::sleep_for(milliseconds(20));   // the loop's work
+                next += PERIOD;
+                dmq::ThisThread::sleep_until(next);
+                DMQ_ASSERT_TRUE(dmq::Clock::now() >= next);     // never early
+            }
+            total = Ms(dmq::Clock::now() - start);
+            printf("ClockPortableTest: %d x 40 ms periods (20 ms work each) took %ld ms\n", PERIODS, static_cast<long>(total));
+            DMQ_ASSERT_TRUE(total >= 400);                      // never early
+            if (total < 500)
+                break;
         }
-        const long long total = Ms(dmq::Clock::now() - start);
-        printf("ClockPortableTest: %d x 20 ms periods (10 ms work each) took %ld ms\n", PERIODS, static_cast<long>(total));
-        // sleep_for(PERIOD) would take 300 ms; allow a late wake at the end
-        // (a 15.6 ms Windows timer tick plus jitter)
-        DMQ_ASSERT_TRUE(total >= 200 && total < 260);
+        DMQ_ASSERT_TRUE(total < 500);
     }
 
     printf("ClockPortableTest PASSED\n");
