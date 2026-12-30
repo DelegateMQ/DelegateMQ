@@ -14,7 +14,8 @@
 /// **Prerequisites:**
 /// * Enable BSD Sockets: `CONFIG_NET_SOCKETS=y`
 /// * Enable IPv4: `CONFIG_NET_IPV4=y`
-/// * Receive timeouts: `CONFIG_NET_CONTEXT_RCVTIMEO=y` (checked at build time)
+/// * Receive timeouts: `CONFIG_NET_CONTEXT_RCVTIMEO=y` (checked at build time;
+///   not needed with offloaded sockets, `CONFIG_NET_SOCKETS_OFFLOAD`)
 /// * A network interface: on `native_sim` the loopback interface
 ///   (`CONFIG_NET_LOOPBACK=y`, needs `CONFIG_NET_DRIVERS=y`) is enough for
 ///   same-process testing with no host-side setup -- see
@@ -50,9 +51,11 @@
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>
 
-#if !defined(CONFIG_NET_CONTEXT_RCVTIMEO)
+#if !defined(CONFIG_NET_CONTEXT_RCVTIMEO) && !defined(CONFIG_NET_SOCKETS_OFFLOAD)
     // Without it setsockopt(SO_RCVTIMEO) fails, so Create() can't succeed, and
-    // a recvfrom() would block with no bound
+    // a recvfrom() would block with no bound. Offloaded sockets (such as
+    // native_sim's CONFIG_NET_NATIVE_OFFLOADED_SOCKETS) don't use net_context:
+    // the offload driver handles SO_RCVTIMEO, and Create() fails if it can't
     #error "ZephyrUdpTransport needs CONFIG_NET_CONTEXT_RCVTIMEO=y in prj.conf"
 #endif
 
