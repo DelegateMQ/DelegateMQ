@@ -22,7 +22,8 @@
 /// - `CONFIG_NET_TCP=y`
 /// - `CONFIG_NET_SOCKETS=y`
 /// - `CONFIG_NET_CONTEXT_RCVTIMEO=y` (checked at compile time: without it
-///   every recv() blocks with no bound)
+///   every recv() blocks with no bound; not needed with offloaded sockets,
+///   `CONFIG_NET_SOCKETS_OFFLOAD`)
 /// - `CONFIG_ZVFS_OPEN_MAX` (default 4) at least 1 listen socket +
 ///   `DMQ_TCP_MAX_CLIENTS` (default 4) + the app's other descriptors. Short of
 ///   that, a connecting peer can't be accepted: it waits in the listen queue,
@@ -57,10 +58,12 @@
 #include <zephyr/kernel.h>
 #include <zephyr/net/socket.h>
 
-#if !defined(CONFIG_NET_CONTEXT_RCVTIMEO)
+#if !defined(CONFIG_NET_CONTEXT_RCVTIMEO) && !defined(CONFIG_NET_SOCKETS_OFFLOAD)
     // Each recv() must return after one 10 ms slice, so Close() and the frame
     // deadline (DMQ_TCP_FRAME_TIMEOUT_MS) are seen; without the option
-    // setsockopt(SO_RCVTIMEO) fails and recv() blocks indefinitely
+    // setsockopt(SO_RCVTIMEO) fails and recv() blocks indefinitely. Offloaded
+    // sockets don't use net_context: the offload driver handles SO_RCVTIMEO,
+    // and a refused one fails Create() (CLIENT) or the connection (SERVER)
     #error "ZephyrTcpTransport needs CONFIG_NET_CONTEXT_RCVTIMEO=y in prj.conf"
 #endif
 #if (DMQ_TCP_KEEPALIVE_IDLE_S > 0) && !defined(CONFIG_NET_TCP_KEEPALIVE)

@@ -7,6 +7,11 @@ Versions correspond to git tags. Changes are from the perspective of library use
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- `ZephyrUdpTransport` and `ZephyrTcpTransport` no longer require `CONFIG_NET_CONTEXT_RCVTIMEO=y` with offloaded sockets (`CONFIG_NET_SOCKETS_OFFLOAD`, such as native_sim's `CONFIG_NET_NATIVE_OFFLOADED_SOCKETS`), where the offload driver handles `SO_RCVTIMEO`. 5.0.0's build-time check stopped the `databus/zephyr` server and `sensor-node` Zephyr samples from building.
+
 ## [5.0.0] - 2026-12-29
 
 ### Added
