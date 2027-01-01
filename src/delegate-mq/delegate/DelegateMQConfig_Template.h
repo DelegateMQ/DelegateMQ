@@ -236,10 +236,10 @@
 #define DMQ_MAX_CURRENT_THREADS         16
 
 /// Duplicate-detection ring buffer depth per sender and remote ID, in a
-/// Participant, RemoteDispatcher or the interop DLL. A retry is caught only if fewer than this many newer messages on
-/// that ID arrived since the original: keep it >= msg/s per reliable ID x the
-/// ACK timeout (default 8: ~4 msg/s at a 2 s timeout). Reduce on RAM-constrained
-/// targets with slow topics.
+/// Participant, RemoteDispatcher or the interop DLL. A retry is caught only if
+/// fewer than this many newer messages on that ID arrived since the original:
+/// keep it >= msg/s per reliable ID x the ACK timeout (default 8: ~4 msg/s at a
+/// 2 s timeout). Reduce on RAM-constrained targets with slow topics.
 #define DMQ_SEQ_HISTORY_SIZE            8
 
 /// Duplicate-detection histories per Participant, RemoteDispatcher or interop
