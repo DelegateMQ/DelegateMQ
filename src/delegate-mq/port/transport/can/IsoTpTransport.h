@@ -590,6 +590,15 @@ private:
     static constexpr uint8_t FC_WAIT  = 0x01u;
     static constexpr uint8_t FC_OVFLW = 0x02u;
 
+    /// Unlocks m_rxPollMutex taken with try_lock() when the block ends
+    struct PollUnlock {
+        dmq::Mutex& m;
+        explicit PollUnlock(dmq::Mutex& held) : m(held) {}
+        ~PollUnlock() { m.unlock(); }
+        PollUnlock(const PollUnlock&) = delete;
+        PollUnlock& operator=(const PollUnlock&) = delete;
+    };
+
     static constexpr uint32_t POLL_SLICE_MS = 5u;
     static constexpr size_t MAX_SEND_PUMP_ERRORS = 4u;   ///< Receive errors one Send() reports (local scratch)
     static constexpr size_t MAX_PENDING_ERRORS = 4u;     ///< Errors ServiceDeferredFc() keeps for ReportDeferred() (local scratch)
@@ -768,8 +777,23 @@ private:
                     bool busErrFirst = false;
                     CanError pumpErr = static_cast<CanError>(0);
                     {
-                        // Read and process under one lock (see Receive())
-                        const dmq::LockGuard<dmq::Mutex> pollLock(m_rxPollMutex);
+                        // Read and process under one lock (see Receive()). Never
+                        // wait for it: a Receive() that came in since the check
+                        // above holds it, reads our Flow Control and signals us.
+                        // Waiting starved this Send() (see ServiceDeferredFc()).
+                        if (!m_rxPollMutex.try_lock()) {
+#if defined(DMQ_HAS_SEMAPHORE)
+                            if (m_fcSem.has_value()) {
+                                (void)m_fcSem->Wait(std::chrono::milliseconds(sliceMs));   // a timeout just loops
+                            } else {
+                                dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+                            }
+#else
+                            dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
+#endif
+                            continue;
+                        }
+                        const PollUnlock pollLock{ m_rxPollMutex };
                         if (m_closing.load(std::memory_order_acquire)) {
                             return CAN_ERR_CLOSED;
                         }
@@ -1192,13 +1216,25 @@ private:
     /// m_rxPollMutex, as PumpRxFrame() runs under it, so a Flow Control from
     /// here and one from PumpRxFrame() (a First Frame's WAIT, a new message's
     /// FC) can't interleave or go out in the wrong order.
+    ///
+    /// Never waits for m_rxPollMutex: every holder is a loop that calls this
+    /// itself on each pass (Receive(), or a Send() reading the bus in
+    /// WaitForFlowControl()), so a busy lock means the CTS or WAIT goes out
+    /// from there within one poll slice. A blocking lock starved a Send():
+    /// Receive() holds the poll lock across each RecvFrame() slice and takes it
+    /// again at once, and neither std::mutex nor a Windows SRW lock is fair, so
+    /// the Send() waited for seconds with its own Flow Control already in, and
+    /// the peer timed the message out (N_Cr) meanwhile (#115).
     void ServiceDeferredFc(ICanBus* bus)
     {
         // Nearly always nothing is held: skip the lock
         if (!m_rxNeedCts.load(std::memory_order_acquire)) {
             return;
         }
-        const dmq::LockGuard<dmq::Mutex> pollLock(m_rxPollMutex);
+        if (!m_rxPollMutex.try_lock()) {
+            return;   // the holder services it on its next pass
+        }
+        const PollUnlock pollLock{ m_rxPollMutex };
         uint8_t fs = FC_CTS;
         IsoTpConfig cfg{};
         bool useFd = false;
