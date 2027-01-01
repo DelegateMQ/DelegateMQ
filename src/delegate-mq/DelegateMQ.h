@@ -306,6 +306,9 @@
 // atomic loads and stores only: every port, bare metal included
 #include "delegate-mq/extras/util/SpscRing.h"
 
+// DuplicateFilter: receive-side retry filter (xmap and dmq::Clock only): every port
+#include "delegate-mq/extras/util/DuplicateFilter.h"
+
 // TimerDelegate/AsyncInvoke/TransportMonitor/ThreadMonitor/RetryMonitor/
 // ReliableTransport/RemoteDispatcher all take or operate on a dmq::IThread&
 // (RetryMonitor/ReliableTransport indirectly, via TransportMonitor), which

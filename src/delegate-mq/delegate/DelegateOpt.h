@@ -641,12 +641,13 @@ namespace dmq
     /// Override via DMQ_SEQ_HISTORY_EXPIRY_MS in delegatemqconfig.h.
     inline constexpr Duration SEQ_HISTORY_EXPIRY = std::chrono::milliseconds(DMQ_SEQ_HISTORY_EXPIRY_MS);
 
-    /// @brief Duplicate-detection history depth per remote Participant.
+    /// @brief Duplicate-detection history depth per sender and remote ID
+    /// (dmq::util::DuplicateFilter).
     /// Override via DMQ_SEQ_HISTORY_SIZE in delegatemqconfig.h.
     inline constexpr size_t SEQ_HISTORY_SIZE = DMQ_SEQ_HISTORY_SIZE;
 
-    /// @brief Duplicate-detection histories per remote Participant, one per
-    /// (sender node ID, remote ID). Override via DMQ_SEQ_HISTORY_MAX_KEYS in
+    /// @brief Duplicate-detection histories per receiver (dmq::util::DuplicateFilter),
+    /// one per (sender node ID, remote ID). Override via DMQ_SEQ_HISTORY_MAX_KEYS in
     /// delegatemqconfig.h.
     inline constexpr size_t SEQ_HISTORY_MAX_KEYS = DMQ_SEQ_HISTORY_MAX_KEYS;
     static_assert(DMQ_SEQ_HISTORY_MAX_KEYS >= 1, "DMQ_SEQ_HISTORY_MAX_KEYS must be at least 1");

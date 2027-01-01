@@ -53,7 +53,8 @@ Include `"delegate-mq/DelegateMQ.h"` to get everything enabled by your build opt
 | Type / Helper | Namespace | What it does | Availability |
 | :--- | :--- | :--- | :--- |
 | `RemoteChannel<Sig>` | `dmq` | Aggregates `Dispatcher`, `ISerializer`, and `ByteWriter`/`ByteReader` for one remote call signature | Any `DMQ_TRANSPORT_*` |
-| `RemoteDispatcher` | `dmq::rpc` | Owns a receive thread/loop, routes incoming frames by `DelegateRemoteId`, integrates `RetryMonitor` | Thread ports |
+| `RemoteDispatcher` | `dmq::rpc` | Owns a receive thread/loop, routes incoming frames by `DelegateRemoteId`, drops retried duplicates (`OnDuplicateDropped`, `SetSeqHistoryExpiry()`), integrates `RetryMonitor` | Thread ports |
+| `DuplicateFilter` | `dmq::util` | Receive-side retry filter keyed on (sender node ID, remote ID, sequence number), used by `Participant`, `RemoteDispatcher` and the interop DLL; for an application's own receive loop (`extras/util/DuplicateFilter.h`) | Always |
 | `DataBus` + `QoS` | `dmq::databus` | Process-wide typed topic pub/sub (`Publish`/`Subscribe`/`SubscribeLatest`/`SubscribeFilter`/`SubscribeError`/`ForwardParticipantErrors`); QoS: Last Value Cache, Lifespan, Min Separation | `DMQ_DATABUS` (default ON on desktop, opt-in on RTOS/bare metal) |
 | `Participant` | `dmq::databus` | Bridges local `DataBus` topics over any `ITransport` with duplicate detection (`DMQ_SEQ_HISTORY_SIZE`), `Delivery::LOCAL`/`RELAY`, and `SetStopping()`/`StopSending()` for clean shutdown | `DMQ_DATABUS` |
 | `NetworkNode<Transport>` | `dmq::databus` | Complete UDP/network DataBus node with dynamic peer management (`bool AddPeer()`, `bool RemovePeer()`, `GetPeerCount()`), reliability, health signals (`OnDeliveryFailed`, `OnPeerSendStatus`, `OnPeerCapExceeded`, `OnPeerPendingExceeded`, `OnDuplicateDropped`), and `Services()` | `DMQ_DATABUS` + thread ports (**explicit include:** `extras/databus/NetworkNode.h`) |

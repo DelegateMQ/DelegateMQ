@@ -46,7 +46,8 @@ public:
             if (m_injectPending) {
                 m_injectPending = false;
                 is.assign(m_injectPayload.data(), m_injectPayload.size());
-                header = DmqHeader(m_injectId, 1);
+                header = DmqHeader(m_injectId, m_injectSeq);
+                header.SetNodeId(m_injectNodeId);
                 return 0;
             }
         }
@@ -58,18 +59,35 @@ public:
         return RECEIVE_NO_DATA; // no data this poll
     }
 
-    // Queue one message for the RecvThread's next Receive() to pick up.
+    // Queue one message for the RecvThread's next Receive() to pick up. Each
+    // gets a new sequence number, as from a real sender.
     void InjectMessage(dmq::DelegateRemoteId id, const std::string& payload) {
+        InjectMessage(id, payload, m_nextSeq++, 0);
+    }
+
+    // The same with a given sequence number and sender: a retry repeats them.
+    void InjectMessage(dmq::DelegateRemoteId id, const std::string& payload, uint16_t seq, uint8_t nodeId) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_injectId = id;
         m_injectPayload = payload;
+        m_injectSeq = seq;
+        m_injectNodeId = nodeId;
         m_injectPending = true;
+    }
+
+    // True once the last injected message was picked up.
+    bool InjectTaken() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return !m_injectPending;
     }
 
 private:
     std::mutex m_mutex;
     std::string m_injectPayload;
     dmq::DelegateRemoteId m_injectId{ 0 };
+    uint16_t m_injectSeq = 0;
+    uint8_t m_injectNodeId = 0;
+    std::atomic<uint16_t> m_nextSeq{ 1 };
     bool m_injectPending = false;
 };
 
@@ -657,6 +675,92 @@ static void RemoteDispatcher_UnregisterEndpoint_StopsDelivery()
     std::cout << "RemoteDispatcher_UnregisterEndpoint_StopsDelivery() complete!" << std::endl;
 }
 
+// Issue #101: a retry whose original was delivered (only the ACK was lost)
+// reuses the sequence number. The endpoint runs once; the drop is counted and
+// signalled. The same number from another sender, and a new number, pass.
+static void RemoteDispatcher_Duplicate_DeliveredOnce()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId ID = 90;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    std::atomic<int> dropped{ 0 };
+    std::atomic<uint16_t> droppedSeq{ 0 };
+    std::atomic<uint8_t> droppedNode{ 0 };
+    auto dupConn = dispatcher.OnDuplicateDropped.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId id, uint16_t seq, uint8_t node) {
+            if (id == ID) { droppedSeq = seq; droppedNode = node; dropped++; }
+        }));
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    auto inject = [&](uint16_t seq, uint8_t node) {
+        DMQ_ASSERT_TRUE(WaitFor([&] { return transport.InjectTaken(); }, std::chrono::milliseconds(2000)));
+        transport.InjectMessage(ID, payload, seq, node);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return transport.InjectTaken(); }, std::chrono::milliseconds(2000)));
+    };
+
+    inject(500, 3);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+
+    inject(500, 3);     // the retry
+    DMQ_ASSERT_TRUE(WaitFor([&] { return dropped.load() == 1; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(droppedSeq.load() == 500 && droppedNode.load() == 3);
+    DMQ_ASSERT_TRUE(dispatcher.DuplicatesDropped() == 1);
+
+    inject(500, 4);     // another sender, same number
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 2; }, std::chrono::milliseconds(2000)));
+    inject(501, 3);     // the next message
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 3; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.Stop();
+    DMQ_ASSERT_TRUE(received.load() == 3);
+    DMQ_ASSERT_TRUE(dropped.load() == 1);
+    std::cout << "RemoteDispatcher_Duplicate_DeliveredOnce() complete!" << std::endl;
+}
+
+// SetSeqHistoryExpiry(0) turns the filter off: a repeat reaches the endpoint.
+static void RemoteDispatcher_Duplicate_ZeroExpiryDelivers()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+    dispatcher.SetSeqHistoryExpiry(dmq::Duration::zero());
+
+    constexpr DelegateRemoteId ID = 91;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    transport.InjectMessage(ID, payload, 42, 1);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+    transport.InjectMessage(ID, payload, 42, 1);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 2; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(dispatcher.DuplicatesDropped() == 0);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_Duplicate_ZeroExpiryDelivers() complete!" << std::endl;
+}
+
 // A transport whose Receive() fails at once every time: reported once, and the
 // receive thread waits between calls instead of spinning.
 static void RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin()
@@ -803,6 +907,8 @@ void RemoteDispatcherTests()
     RemoteDispatcher_InvokeWait_FailedSendReturnsFalseAtOnce();
     RemoteDispatcher_InvokeWait_LvalueAndConstRefArgs();
     RemoteDispatcher_UnregisterEndpoint_StopsDelivery();
+    RemoteDispatcher_Duplicate_DeliveredOnce();
+    RemoteDispatcher_Duplicate_ZeroExpiryDelivers();
     RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin();
     RemoteDispatcher_ReceiveFailing_IdleEndsRun();
     RemoteDispatcher_Stop_EndsNetworkThread();

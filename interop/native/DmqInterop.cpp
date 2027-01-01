@@ -40,6 +40,7 @@
 #include "delegate-mq/extras/util/TransportMonitor.h"
 #include "delegate-mq/extras/util/RetryMonitor.h"
 #include "delegate-mq/extras/util/ReliableTransport.h"
+#include "delegate-mq/extras/util/DuplicateFilter.h"
 #include "delegate-mq/extras/util/Error.h"
 #include "delegate-mq/extras/util/Log.h"
 
@@ -227,6 +228,10 @@ namespace {
         std::atomic<bool> running{false};
         std::atomic<uint16_t> nextSeqNum{1};
 
+        // Drops a retried message whose original was delivered (its ACK was
+        // lost). Used only by RecvLoop().
+        dmq::util::DuplicateFilter dupFilter;
+
         // Sends hold it shared for their whole call; Stop() takes it exclusively,
         // so no send is half done when Stop() reports what is still pending.
         std::shared_mutex sendGate;
@@ -380,7 +385,26 @@ namespace {
                                 cb = it->second;
                             }
                         }
+                        // A retry of a message already delivered: the transport ACKed
+                        // it again, the callback doesn't get it twice. Only for an id
+                        // with a callback, as the C++ receivers do.
+                        bool duplicate = false;
                         if (cb.fn) {
+                            const auto seen = dupFilter.Check(header.GetNodeId(), header.GetId(),
+                                                              header.GetSeqNum(), dmq::Clock::now());
+                            // A live history was dropped to make room (DMQ_SEQ_HISTORY_MAX_KEYS):
+                            // a retry on it can now be delivered twice. Reaches the error
+                            // callback as DMQ_ERR_LIBRARY.
+                            if (seen.evicted)
+                                dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_CAPACITY_EXCEEDED),
+                                                 header.GetNodeId(), header.GetId(), header.GetSeqNum());
+                            duplicate = seen.duplicate;
+                            if (duplicate)
+                                DMQ_LOG_INF("DmqInterop", "Duplicate dropped: id=%u seq=%u node=%u",
+                                            static_cast<unsigned>(header.GetId()), static_cast<unsigned>(header.GetSeqNum()),
+                                            static_cast<unsigned>(header.GetNodeId()));
+                        }
+                        if (cb.fn && !duplicate) {
                             cb.fn(cb.context, header.GetId(), (const uint8_t*)payload.data(), (uint32_t)payload.size());
                         }
                     }

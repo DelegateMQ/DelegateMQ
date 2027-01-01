@@ -331,6 +331,33 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
                 endpoint = it->second;
         }
 
+        // A retry whose original was delivered (only its ACK was lost) reuses
+        // the sequence number: drop it. Only for a known id, as Participant does.
+        if (endpoint) {
+            dmq::util::DuplicateFilter::Result seen;
+            {
+                dmq::LockGuard<dmq::Mutex> lock(m_dupMutex);
+                seen = m_dupFilter.Check(header.GetNodeId(), header.GetId(), header.GetSeqNum(), dmq::Clock::now());
+                // Serialized under m_dupMutex: plain load+store avoids libatomic RMW on Cortex-M0
+                if (seen.duplicate)
+                    m_duplicatesDropped.store(m_duplicatesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            }
+
+            // The history table was full (DMQ_SEQ_HISTORY_MAX_KEYS): the least
+            // recently heard live sender and id lost its history, so a retry of
+            // one of its messages can now be handled twice. aux = the new sender.
+            if (seen.evicted) {
+                dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_CAPACITY_EXCEEDED), header.GetNodeId(), header.GetId(), header.GetSeqNum());
+                InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_CAPACITY_EXCEEDED, header.GetNodeId());
+            }
+
+            // Dropped, not delivered: counted above and reported here, never silently
+            if (seen.duplicate) {
+                OnDuplicateDropped(header.GetId(), header.GetSeqNum(), header.GetNodeId());
+                return;
+            }
+        }
+
         // If found, let the endpoint handle deserialization and execution. It
         // reports a failure to its own error handler.
         if (endpoint) {
@@ -341,6 +368,12 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
             InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_NO_DISPATCHER, 0);
         }
     }
+}
+
+void RemoteDispatcher::SetSeqHistoryExpiry(dmq::Duration expiry)
+{
+    dmq::LockGuard<dmq::Mutex> lock(m_dupMutex);
+    m_dupFilter.SetExpiry(expiry);
 }
 
 void RemoteDispatcher::Timeout()
