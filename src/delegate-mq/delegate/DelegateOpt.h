@@ -645,6 +645,7 @@ namespace dmq
     /// (dmq::util::DuplicateFilter).
     /// Override via DMQ_SEQ_HISTORY_SIZE in delegatemqconfig.h.
     inline constexpr size_t SEQ_HISTORY_SIZE = DMQ_SEQ_HISTORY_SIZE;
+    static_assert(DMQ_SEQ_HISTORY_SIZE >= 1, "DMQ_SEQ_HISTORY_SIZE must be at least 1");
 
     /// @brief Duplicate-detection histories per receiver (dmq::util::DuplicateFilter),
     /// one per (sender node ID, remote ID). Override via DMQ_SEQ_HISTORY_MAX_KEYS in

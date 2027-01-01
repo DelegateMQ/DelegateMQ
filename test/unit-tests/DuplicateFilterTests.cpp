@@ -44,7 +44,7 @@ static void DuplicateFilter_Expired_NotDuplicate()
     std::cout << "DuplicateFilter_Expired_NotDuplicate() complete!" << std::endl;
 }
 
-// Zero expiry turns the filter off.
+// Zero expiry turns the filter off: nothing is recorded.
 static void DuplicateFilter_ZeroExpiry_Off()
 {
     DuplicateFilter f(dmq::Duration::zero());
@@ -53,8 +53,22 @@ static void DuplicateFilter_ZeroExpiry_Off()
     DMQ_ASSERT_TRUE(!f.Check(1, 10, 5, t0).duplicate);
     f.SetExpiry(1000ms);
     DMQ_ASSERT_TRUE(f.GetExpiry() == dmq::Duration(1000ms));
-    DMQ_ASSERT_TRUE(f.Check(1, 10, 5, t0 + 1ms).duplicate);
+    DMQ_ASSERT_TRUE(!f.Check(1, 10, 5, t0 + 1ms).duplicate);
+    DMQ_ASSERT_TRUE(f.Check(1, 10, 5, t0 + 2ms).duplicate);
     std::cout << "DuplicateFilter_ZeroExpiry_Off() complete!" << std::endl;
+}
+
+// The 16-bit number wraps: the next message is new, a retry from before the
+// wrap is still caught.
+static void DuplicateFilter_SeqWraps()
+{
+    DuplicateFilter f(1000ms);
+    const dmq::TimePoint t0 = dmq::Clock::now();
+    DMQ_ASSERT_TRUE(!f.Check(1, 10, 0xFFFF, t0).duplicate);
+    DMQ_ASSERT_TRUE(!f.Check(1, 10, 0x0000, t0 + 1ms).duplicate);
+    DMQ_ASSERT_TRUE(f.Check(1, 10, 0xFFFF, t0 + 2ms).duplicate);
+    DMQ_ASSERT_TRUE(f.Check(1, 10, 0x0000, t0 + 3ms).duplicate);
+    std::cout << "DuplicateFilter_SeqWraps() complete!" << std::endl;
 }
 
 // Only the last SEQ_HISTORY_SIZE numbers per key are remembered.
@@ -97,6 +111,7 @@ void DuplicateFilterTests()
     DuplicateFilter_KeyedOnNodeAndId();
     DuplicateFilter_Expired_NotDuplicate();
     DuplicateFilter_ZeroExpiry_Off();
+    DuplicateFilter_SeqWraps();
     DuplicateFilter_HistorySize();
     DuplicateFilter_FullTable_ReportsLiveEviction();
     std::cout << "DuplicateFilterTests() complete!" << std::endl;

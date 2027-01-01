@@ -142,13 +142,14 @@ public:
 
     /// @brief How long a received sequence number counts toward duplicate
     /// detection. Defaults to dmq::SEQ_HISTORY_EXPIRY (DMQ_SEQ_HISTORY_EXPIRY_MS).
-    /// Zero turns filtering off, so every message reaches its endpoint.
-    /// @details Set it to the sender's retry window (its ACK timeout times its
-    /// retries). A sender that restarts numbers its messages from the start
+    /// Zero turns filtering off, so every message reaches its endpoint and no
+    /// history is allocated.
+    /// @details Set it to the sender's retry window: (retries + 1) x its ACK
+    /// timeout. A sender that restarts numbers its messages from the start
     /// again, so within this window its new messages look like retries of old
     /// ones and are dropped (reported through OnDuplicateDropped).
     /// @note See dmq::util::DuplicateFilter for the per-ID history size
-    /// (DMQ_SEQ_HISTORY_SIZE) and the rate it covers.
+    /// (DMQ_SEQ_HISTORY_SIZE), the rate it covers and the RAM it takes.
     void SetSeqHistoryExpiry(dmq::Duration expiry);
 
     /// @brief Attach the transport(s) this engine sends/receives through, and

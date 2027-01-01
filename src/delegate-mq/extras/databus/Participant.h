@@ -88,8 +88,9 @@ public:
 
     /// @brief How long a received sequence number counts toward duplicate
     /// detection. Defaults to dmq::SEQ_HISTORY_EXPIRY (DMQ_SEQ_HISTORY_EXPIRY_MS).
-    /// @details Set it to the sender's retry window (its ACK timeout times its
-    /// retries): long enough that every retry of a message is caught, and no
+    /// Zero turns filtering off: nothing is recorded, so no history is allocated.
+    /// @details Set it to the sender's retry window ((retries + 1) x its ACK
+    /// timeout): long enough that every retry of a message is caught, and no
     /// longer. A sender that restarts numbers its messages from the start again,
     /// so within this window its new messages look like retries of old ones and
     /// are dropped (reported through OnDuplicateDropped). Messages that must get

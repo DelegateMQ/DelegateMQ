@@ -249,7 +249,9 @@
 /// full, the least recently heard one is dropped; dropping one heard within
 /// DMQ_SEQ_HISTORY_EXPIRY_MS reports ERR_CAPACITY_EXCEEDED, since a retry of its
 /// messages can then be handled twice. Keep it >= senders x incoming remote IDs
-/// per receiver.
+/// per receiver. With DMQ_ALLOCATOR on a 32-bit MCU a history of the default size
+/// takes a 256-byte block (64 of them: 16 KB); size DMQ_XALLOC_POOL_256 for it
+/// with static pools.
 #define DMQ_SEQ_HISTORY_MAX_KEYS        64
 
 /// How long (ms) a received sequence number counts toward duplicate detection.

@@ -41,6 +41,11 @@ namespace dmq::util {
 /// recently makes room; Check() sets Result::evicted if that one was still
 /// inside the expiry window, since a retry on it can now be delivered twice.
 /// The caller reports it.
+/// @note RAM: a history is allocated for each sender and remote ID heard. At
+/// the default size it is 104 bytes plus a map node on a 32-bit MCU, which with
+/// DMQ_ALLOCATOR takes a 256-byte block: up to 16 KB for 64 of them. With
+/// DMQ_XALLOCATOR_STATIC_POOLS, size DMQ_XALLOC_POOL_256 for the histories in
+/// use, lower DMQ_SEQ_HISTORY_MAX_KEYS, or turn the filter off.
 /// @note Keep `expiry < 65536 / (per-sender msg/s)` so a high-rate sender's
 /// 16-bit numbers don't wrap within the window (a wrapped number would be
 /// taken for a duplicate).
@@ -53,7 +58,8 @@ public:
     };
 
     /// @param[in] expiry How long a sequence number is remembered. Zero turns
-    /// the filter off: nothing is a duplicate.
+    /// the filter off: nothing is a duplicate, and nothing is recorded or
+    /// allocated.
     explicit DuplicateFilter(dmq::Duration expiry = dmq::SEQ_HISTORY_EXPIRY) : m_expiry(expiry) {}
 
     /// @brief Sets how long a sequence number is remembered (zero: off).
@@ -67,6 +73,8 @@ public:
     /// @param[in] now The receive time (dmq::Clock::now()).
     Result Check(uint8_t nodeId, dmq::DelegateRemoteId id, uint16_t seq, dmq::TimePoint now) {
         Result result;
+        if (m_expiry <= dmq::Duration::zero())
+            return result;      // off: no history, so no allocation
         SeqHistory& history = HistoryFor(Key(nodeId, id), now, result.evicted);
         result.duplicate = history.IsDuplicate(seq, now, m_expiry);
         return result;
