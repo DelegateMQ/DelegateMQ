@@ -101,7 +101,7 @@ enum class ErrorSource : uint8_t
     SERVICE,        ///< ServiceLink drops/failures (`code` = dmq::databus::RequestStatus)
     THREAD,         ///< OS Thread queue drops (`code` = dmq::ThreadError)
     TIMER,          ///< Timer starvation / batch cap (`code` = dmq::TimerError)
-    REPORTER        ///< NodeReporter / SpyReporter drops (`code` = dmq::ReporterError)
+    REPORTER        ///< NodeReporter / SpyReporter drops and cut strings (`code` = dmq::ReporterError)
 };
 
 /// @brief Error codes for `ErrorSource::RELIABILITY`.
@@ -208,7 +208,9 @@ enum class TimerError : int
 /// @brief Error codes for `ErrorSource::REPORTER`.
 enum class ReporterError : int
 {
-    DROPPED = 1             ///< NodeReporter / SpyReporter dropped a packet
+    DROPPED = 1,            ///< NodeReporter / SpyReporter dropped a packet
+    TRUNCATED = 2           ///< A string was cut to DIAG_STRING_CAP (SpyPacket.h) and sent
+                            ///< ending "..." (`aux` = total cut so far)
 };
 
 /// @brief A name a component reports as `ErrorEvent::name` (e.g. the peer a

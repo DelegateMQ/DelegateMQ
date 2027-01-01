@@ -87,6 +87,13 @@ void ReadSerialize(dmq::ByteReader& is, serialize::I& packet) {
 
 constexpr auto HEARTBEAT = std::chrono::milliseconds(50);
 
+// Strings cut to DIAG_STRING_CAP, reported as ReporterError::TRUNCATED
+std::atomic<int> g_truncatedReports{0};
+void OnTruncatedError(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::REPORTER && e.code == static_cast<int>(dmq::ReporterError::TRUNCATED))
+        g_truncatedReports.store(g_truncatedReports.load() + 1);
+}
+
 } // namespace
 
 int NodeReporterTestMain() {
@@ -161,7 +168,7 @@ int NodeReporterTestMain() {
         DMQ_ASSERT_TRUE(transport.WaitFor(NODE_INFO_REMOTE_ID,
             [](dmq::ByteReader& is, NodeInfoPacket& p) { ReadSerialize(is, p); },
             [](const NodeInfoPacket& p) { return p.totalMsgCount >= static_cast<uint32_t>(TOPICS); }, info));
-        DMQ_ASSERT_TRUE(info.topicsStr.size() <= dmq::SERIALIZE_MAX_STRING_SIZE);
+        DMQ_ASSERT_TRUE(info.topicsStr.size() <= DIAG_STRING_CAP);
         const size_t more = info.topicsStr.rfind(";...+");
         DMQ_ASSERT_TRUE(more != dmq::xstring::npos);
         const int omitted = std::atoi(info.topicsStr.c_str() + more + 5);
@@ -171,6 +178,37 @@ int NodeReporterTestMain() {
         DMQ_ASSERT_TRUE(kept + omitted == TOPICS);
         DMQ_ASSERT_TRUE(reporter.GetDropped() == 0);
         reporter.Stop();
+    }
+
+    // 1c. Issue #105: every string is at most DIAG_STRING_CAP (1024 bytes, or
+    //     the build's limit if smaller), which the consoles accept. A longer
+    //     hostname is cut to it and ends "...", counted and reported; before,
+    //     every NodeInfo packet failed to serialize (or, built with a larger
+    //     limit, the consoles rejected it) and the node never appeared.
+    {
+        const dmq::ErrorHandler saved = dmq::GetErrorHandler();
+        g_truncatedReports.store(0);
+        dmq::SetErrorHandler(&OnTruncatedError);
+
+        DataBus::ResetForTesting();
+        ReporterCaptureTransport transport;
+        NodeReporter reporter;
+        const std::string longHost(DIAG_STRING_CAP + 200, 'h');
+        DMQ_ASSERT_TRUE(reporter.Start(transport, "NodeL", "10.0.0.8", longHost.c_str(), HEARTBEAT));
+        DMQ_ASSERT_TRUE(reporter.GetTruncated() == 1);
+        DMQ_ASSERT_TRUE(g_truncatedReports.load() == 1);
+
+        NodeInfoPacket info;
+        DMQ_ASSERT_TRUE(transport.WaitFor(NODE_INFO_REMOTE_ID,
+            [](dmq::ByteReader& is, NodeInfoPacket& p) { ReadSerialize(is, p); },
+            [](const NodeInfoPacket&) { return true; }, info));
+        DMQ_ASSERT_TRUE(info.nodeId == "NodeL");
+        DMQ_ASSERT_TRUE(info.hostname.size() == DIAG_STRING_CAP);
+        DMQ_ASSERT_TRUE(info.hostname.compare(DIAG_STRING_CAP - 3, 3, "...") == 0);
+        reporter.Stop();
+        DMQ_ASSERT_TRUE(reporter.GetDropped() == 0);
+        DMQ_ASSERT_TRUE(reporter.GetTruncated() == 1);        // once, at Start(): not per heartbeat
+        dmq::SetErrorHandler(saved);
     }
 
     // 2. Watch(): a watched TransportMonitor's ACK timeout and a RetryMonitor's

@@ -61,6 +61,8 @@ Reserved IDs:
 
 Applications SHOULD use IDs `0x0001`-`0xFEFF` and leave `0xFF00`-`0xFFFF` to the library.
 
+A string in a diagnostic packet (`0xFFFB`-`0xFFFE`) MUST be at most 1024 bytes, whatever the sender's `DMQ_SERIALIZE_MAX_STRING_SIZE`, and a receiver of those packets MUST accept strings up to 1024 bytes. The consoles are built with the default limit, so a longer string would lose the whole packet. `SpyReporter` and `NodeReporter` cut each string to 1024 bytes, or to the build's limit if it is smaller (`DIAG_STRING_CAP`, `SpyPacket.h`), end it with `...`, and report the cut (`ReporterError::TRUNCATED`).
+
 ### 2.4 Sequence numbers
 
 The sender assigns `seqNum`. Retries of a message MUST reuse its original sequence number. An ACK carries the sequence number of the message it acknowledges, and nothing else identifies that message, so:
@@ -233,7 +235,7 @@ The C++ default serializer. Summarized here so a non-C++ implementation can deco
 
 - Container elements that are primitives have no tag. Elements that are strings, containers or objects keep theirs.
 - An object's `u16` size counts from the start of the size field itself to the end of the object. A reader that knows fewer fields skips the rest using the size, which is how a newer sender stays compatible with an older receiver.
-- Limits (defaults): strings 1024 bytes, containers 64 elements, objects nested 5 deep.
+- Limits (defaults): strings 1024 bytes, containers 64 elements, objects nested 5 deep. A build may change them; the diagnostic packets keep strings within 1024 bytes in every build ([§2.3](#23-remote-ids)).
 
 Source of truth: `src/delegate-mq/port/serialize/serialize/msg_serialize.h`.
 

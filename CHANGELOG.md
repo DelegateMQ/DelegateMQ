@@ -10,6 +10,10 @@ Versions correspond to git tags. Changes are from the perspective of library use
 ## [Unreleased]
 
 ### Fixed
+- **`SpyReporter` and `NodeReporter` keep every string within 1024 bytes, so a node built with a larger `DMQ_SERIALIZE_MAX_STRING_SIZE` still shows up in the consoles** (#105). dmq-spy, dmq-monitor and dmq-thread are built with the default limit, 1024, and rejected a whole packet with a longer string, so such a node never appeared. Each string is now cut to 1024 bytes, or to the build's limit if it is smaller (`dmq::databus::DIAG_STRING_CAP`), at a UTF-8 character boundary, and ends `...`. `WIRE-PROTOCOL.md` §2.3 makes 1024 bytes the limit for every diagnostic packet.
+  - **What an existing application sees differently:** a DataBus value whose stringified text is longer than the limit now reaches dmq-spy cut short instead of being dropped (it failed to serialize and counted in `GetDropped()`). A node, host or thread name that long is cut the same way instead of losing every packet.
+  - Each cut is counted (`GetTruncated()`, new on both reporters) and reported through `dmq::ReportError` as `ErrorSource::REPORTER` with the new `ReporterError::TRUNCATED`. A name given to `Start()` is cut, and reported, once, at `Start()`.
+  - Unit tests: `DataBusSpy` (a long value and node name; a cut that would split a 2-byte UTF-8 character) and `NodeReporter` (a long hostname). Also built and run with `DMQ_SERIALIZE_MAX_STRING_SIZE` 4096 and 256.
 - `ZephyrUdpTransport` and `ZephyrTcpTransport` no longer require `CONFIG_NET_CONTEXT_RCVTIMEO=y` with offloaded sockets (`CONFIG_NET_SOCKETS_OFFLOAD`, such as native_sim's `CONFIG_NET_NATIVE_OFFLOADED_SOCKETS`), where the offload driver handles `SO_RCVTIMEO`. 5.0.0's build-time check stopped the `databus/zephyr` server and `sensor-node` Zephyr samples from building.
 
 ## [5.0.0] - 2026-12-29

@@ -13,7 +13,7 @@
 /// @details What it sends, each as one DelegateMQ message (NodePackets.h):
 /// - Every heartbeat period (DMQ_NODE_REPORTER_HEARTBEAT_MS, 1 s by default):
 ///   a NodeInfoPacket (name, address, uptime, DataBus message count, topics
-///   seen: as many as fit in DMQ_SERIALIZE_MAX_STRING_SIZE, then "...+N" for
+///   seen: as many as fit in DIAG_STRING_CAP, then "...+N" for
 ///   the N left out) and a NodeHealthPacket (DataBus errors, and the link problems of
 ///   whatever Watch() was given: ACK timeouts, abandoned messages, backlog
 ///   limits, with the most recent as text).
@@ -46,6 +46,11 @@
 /// dropped too. Every drop is counted (GetDropped()) and reported (OnDropped).
 /// Messages are UNRELIABLE: no ACK, no retry. A lost heartbeat loses nothing,
 /// since the counters are totals.
+///
+/// Every string it sends is at most DIAG_STRING_CAP bytes (1024, or
+/// DMQ_SERIALIZE_MAX_STRING_SIZE if smaller; SpyPacket.h): the consoles reject
+/// a longer one. A longer name is cut to it and ends "...", counted
+/// (GetTruncated()) and reported (ReporterError::TRUNCATED).
 ///
 /// One transport per reporter, used only by the reporter: Send() runs on the
 /// reporter's thread.
@@ -189,53 +194,19 @@ public:
     /// @return false if the thread could not be created, or a Stop() is
     ///         still running on another thread. True at once if already
     ///         running, with every argument ignored: Stop() first to change one.
+    /// @note A nodeId, ipAddress or hostname longer than DIAG_STRING_CAP
+    ///       (SpyPacket.h) is cut to it, and reported (ReporterError::TRUNCATED).
     bool Start(dmq::transport::ITransport& transport, const char* nodeId, const char* ipAddress,
                const char* hostname = "", dmq::Duration heartbeat = dmq::NODE_REPORTER_HEARTBEAT,
                std::optional<dmq::Duration> watchdog = std::nullopt)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_running)
-            return true;
-        if (m_stopping)
-            return false;   // its thread is still exiting
-        m_transport = &transport;
-        m_nodeId = nodeId ? nodeId : "";
-        m_ipAddress = ipAddress ? ipAddress : "";
-        m_hostname = hostname ? hostname : "";
-        m_start = dmq::Clock::now();
-        m_msgCount = 0;
-        m_dataBusErrors = m_sendTimeouts = m_deliveryFailures = m_capExceeded = m_pendingExceeded = 0;
-        {
-            dmq::LockGuard<dmq::Mutex> dataLock(m_dataMutex);
-            m_topics.clear();
-            m_lastEvent[0] = '\0';
-        }
-
-        if (!m_thread.CreateThread(watchdog))
-            return false;
-
-        // Message count and topics: on the publishing thread (no queueing)
-        m_monitorConn = DataBus::Monitor(dmq::MakeDelegate(this, &NodeReporter::OnMonitor));
-        // DataBus errors count toward health on every node, with no app code
-        m_dataBusErrorConn = DataBus::SubscribeError(dmq::MakeDelegate(this, &NodeReporter::OnDataBusError));
-#if defined(DMQ_DATABUS_TOOLS)
-        // ThreadMonitor's statistics, forwarded on the reporter's thread. The
-        // stringifier gives them readable values in dmq-spy too.
-        // Owned by DataBus (a copy, not m_threadStatsSer): the process-wide bus
-        // keeps it after this reporter is destroyed
-        DataBus::RegisterSerializer<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
-            std::shared_ptr<dmq::ISerializer<void(dmq::util::ThreadStatsPacket)>>(
-                dmq::xmake_shared<dmq::util::ThreadStatsPacketSerializer>()));
-        DataBus::RegisterStringifier<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
-            dmq::MakeDelegate(&dmq::util::ThreadStatsPacketToString));
-        m_threadStatsConn = DataBus::Subscribe<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
-            dmq::MakeDelegate(this, &NodeReporter::OnThreadStats), &m_thread);
-#endif
-        m_timerConn = m_heartbeatTimer.OnExpired.Connect(
-            dmq::MakeDelegate(this, &NodeReporter::OnHeartbeat, m_thread));
-        m_heartbeatTimer.Start(heartbeat);
-        m_running = true;
-        return true;
+        uint32_t cuts = 0;
+        const bool started = StartLocked(transport, nodeId, ipAddress, hostname, heartbeat, watchdog, cuts);
+        // Outside m_mutex: the error handler may call Stop(). Only once
+        // started: a failed Start() sends nothing
+        if (started && cuts != 0u)
+            Truncated(cuts);
+        return started;
     }
 
     /// @brief Stop reporting: unsubscribe, drop all Watch() connections and
@@ -317,6 +288,11 @@ public:
     /// @brief Messages dropped so far: queue full, serialization or send failed.
     uint32_t GetDropped() const { return m_dropped.load(); }
 
+    /// @brief Strings cut to DIAG_STRING_CAP so far (the names given to
+    ///        Start(), thread statistics' CPU and thread names), each sent
+    ///        ending "...".
+    uint32_t GetTruncated() const { return m_truncated.load(); }
+
     /// @brief Fired on every dropped message with the total dropped so far.
     /// @note Fires on the thread that queued (queue full) or on the reporter's
     ///       thread (send failed). Keep handlers short; rate-limit any logging.
@@ -327,6 +303,58 @@ public:
 
 private:
     using Status = dmq::util::TransportMonitor::Status;
+
+    // Start() under m_mutex; cuts: how many of the names were cut to DIAG_STRING_CAP
+    bool StartLocked(dmq::transport::ITransport& transport, const char* nodeId, const char* ipAddress,
+                     const char* hostname, dmq::Duration heartbeat,
+                     std::optional<dmq::Duration> watchdog, uint32_t& cuts)
+    {
+        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+        if (m_running)
+            return true;
+        if (m_stopping)
+            return false;   // its thread is still exiting
+        m_transport = &transport;
+        m_nodeId = nodeId ? nodeId : "";
+        m_ipAddress = ipAddress ? ipAddress : "";
+        m_hostname = hostname ? hostname : "";
+        cuts = (CapDiagString(m_nodeId) ? 1u : 0u) + (CapDiagString(m_ipAddress) ? 1u : 0u)
+             + (CapDiagString(m_hostname) ? 1u : 0u);
+        m_start = dmq::Clock::now();
+        m_msgCount = 0;
+        m_dataBusErrors = m_sendTimeouts = m_deliveryFailures = m_capExceeded = m_pendingExceeded = 0;
+        {
+            dmq::LockGuard<dmq::Mutex> dataLock(m_dataMutex);
+            m_topics.clear();
+            m_lastEvent[0] = '\0';
+        }
+
+        if (!m_thread.CreateThread(watchdog))
+            return false;
+
+        // Message count and topics: on the publishing thread (no queueing)
+        m_monitorConn = DataBus::Monitor(dmq::MakeDelegate(this, &NodeReporter::OnMonitor));
+        // DataBus errors count toward health on every node, with no app code
+        m_dataBusErrorConn = DataBus::SubscribeError(dmq::MakeDelegate(this, &NodeReporter::OnDataBusError));
+#if defined(DMQ_DATABUS_TOOLS)
+        // ThreadMonitor's statistics, forwarded on the reporter's thread. The
+        // stringifier gives them readable values in dmq-spy too.
+        // Owned by DataBus (a copy, not m_threadStatsSer): the process-wide bus
+        // keeps it after this reporter is destroyed
+        DataBus::RegisterSerializer<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
+            std::shared_ptr<dmq::ISerializer<void(dmq::util::ThreadStatsPacket)>>(
+                dmq::xmake_shared<dmq::util::ThreadStatsPacketSerializer>()));
+        DataBus::RegisterStringifier<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
+            dmq::MakeDelegate(&dmq::util::ThreadStatsPacketToString));
+        m_threadStatsConn = DataBus::Subscribe<dmq::util::ThreadStatsPacket>(THREAD_STATS_TOPIC,
+            dmq::MakeDelegate(this, &NodeReporter::OnThreadStats), &m_thread);
+#endif
+        m_timerConn = m_heartbeatTimer.OnExpired.Connect(
+            dmq::MakeDelegate(this, &NodeReporter::OnHeartbeat, m_thread));
+        m_heartbeatTimer.Start(heartbeat);
+        m_running = true;
+        return true;
+    }
 
     // Another thread's Stop() is waiting for the thread to exit: return once
     // it has, so the caller (a destructor) may free what the thread uses. Not
@@ -372,9 +400,10 @@ private:
         info.uptimeMs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(dmq::Clock::now() - m_start).count());
         {
-            // As many topics as fit in one serialized string, then ";...+N":
-            // a longer one fails to serialize, and the whole packet is dropped
-            constexpr size_t BUDGET = dmq::SERIALIZE_MAX_STRING_SIZE;
+            // As many topics as fit in one diagnostic string, then ";...+N":
+            // a longer one fails to serialize (or the consoles reject it), and
+            // the whole packet is lost
+            constexpr size_t BUDGET = DIAG_STRING_CAP;
             constexpr size_t TAIL_ROOM = 16;    // ";...+4294967295"
             static_assert(BUDGET > TAIL_ROOM, "DMQ_SERIALIZE_MAX_STRING_SIZE too small for the topic list");
             unsigned omitted = 0;
@@ -436,12 +465,18 @@ private:
     void OnThreadStats(const dmq::util::ThreadStatsPacket& packet)
     {
         m_writer.reset();
-        if (packet.cpu_name.empty() && !m_nodeId.empty()) {
-            // A thread without a CPU name (the Thread constructor's cpuName,
-            // and every thread the library creates itself: NetworkNode, the
-            // reporters) is grouped under this node in dmq-thread
+        // A thread without a CPU name (the Thread constructor's cpuName,
+        // and every thread the library creates itself: NetworkNode, the
+        // reporters) is grouped under this node in dmq-thread
+        const bool rename = packet.cpu_name.empty() && !m_nodeId.empty();
+        if (rename || packet.cpu_name.size() > DIAG_STRING_CAP || packet.thread_name.size() > DIAG_STRING_CAP) {
             dmq::util::ThreadStatsPacket named = packet;
-            named.cpu_name = m_nodeId;
+            if (rename)
+                named.cpu_name = m_nodeId;      // already cut, by Start()
+            const uint32_t cuts = (CapDiagString(named.cpu_name) ? 1u : 0u)
+                                + (CapDiagString(named.thread_name) ? 1u : 0u);
+            if (cuts != 0u)
+                Truncated(cuts);
             m_threadStatsSer.Write(m_writer, named);
         } else {
             m_threadStatsSer.Write(m_writer, packet);
@@ -474,6 +509,12 @@ private:
         const uint32_t total = dmq::detail::LockedAdd<NodeReporter>(m_dropped, 1u);
         dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::DROPPED), static_cast<int>(total), 0, 0, "NodeReporter");
         OnDropped(total);
+    }
+
+    // Any thread, no lock held: count and report strings cut to DIAG_STRING_CAP
+    void Truncated(uint32_t count) {
+        const uint32_t total = dmq::detail::LockedAdd<NodeReporter>(m_truncated, count);
+        dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::TRUNCATED), static_cast<int>(total), 0, 0, "NodeReporter");
     }
 
     // What the health packet reports on (NodeHealthPacket::SRC_*)
@@ -589,6 +630,7 @@ private:
     std::atomic<uint32_t> m_pendingExceeded{0};
     std::atomic<uint32_t> m_sent{0};
     std::atomic<uint32_t> m_dropped{0};
+    std::atomic<uint32_t> m_truncated{0};
 
     dmq::Mutex m_dataMutex;                             // m_topics, m_sources, m_lastEvent
     dmq::xset<dmq::xstring> m_topics;
