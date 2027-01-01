@@ -399,10 +399,13 @@ namespace {
                                 dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_CAPACITY_EXCEEDED),
                                                  header.GetNodeId(), header.GetId(), header.GetSeqNum());
                             duplicate = seen.duplicate;
+                            // WRN: a restarted sender's real message, or one from a second
+                            // sender left at node ID 0, is dropped the same way as a retry
                             if (duplicate)
-                                DMQ_LOG_INF("DmqInterop", "Duplicate dropped: id=%u seq=%u node=%u",
+                                DMQ_LOG_WRN("DmqInterop", "Duplicate dropped: id=%u seq=%u node=%u%s",
                                             static_cast<unsigned>(header.GetId()), static_cast<unsigned>(header.GetSeqNum()),
-                                            static_cast<unsigned>(header.GetNodeId()));
+                                            static_cast<unsigned>(header.GetNodeId()),
+                                            header.GetNodeId() == 0 ? " (node ID 0: give each sender a unique node ID)" : "");
                         }
                         if (cb.fn && !duplicate) {
                             cb.fn(cb.context, header.GetId(), (const uint8_t*)payload.data(), (uint32_t)payload.size());

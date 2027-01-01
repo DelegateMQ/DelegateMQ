@@ -242,10 +242,9 @@
 /// targets with slow topics.
 #define DMQ_SEQ_HISTORY_SIZE            8
 
-/// Duplicate-detection histories per remote Participant or RemoteDispatcher (and
-/// in the interop DLL): one for each (sender
-/// node ID, remote ID) it hears, each about 10 x DMQ_SEQ_HISTORY_SIZE + 24 bytes
-/// plus a map node. The node ID comes from the network, so this caps what a
+/// Duplicate-detection histories per Participant, RemoteDispatcher or interop
+/// DLL: one for each (sender node ID, remote ID) it hears, each about
+/// 10 x DMQ_SEQ_HISTORY_SIZE + 24 bytes plus a map node. The node ID comes from the network, so this caps what a
 /// misbehaving sender can make it hold. When full, the least recently heard one
 /// is dropped; dropping one heard within DMQ_SEQ_HISTORY_EXPIRY_MS reports
 /// ERR_CAPACITY_EXCEEDED, since a retry of its messages can then be handled

@@ -130,6 +130,11 @@ public:
     /// each time). The transport ACKs a duplicate as usual. When the history
     /// table is full (DMQ_SEQ_HISTORY_MAX_KEYS) and a live history is dropped,
     /// OnError reports ERR_CAPACITY_EXCEEDED with aux = the new sender's node ID.
+    /// @note Give every sender a unique node ID (DMQ_NODE_ID, 1-255). Senders
+    /// left at 0 share one history per remote ID, and each numbers its messages
+    /// from 0, so with two or more of them calling the same id, one's real
+    /// messages can be dropped as the other's retries. The first such drop logs
+    /// a warning.
     dmq::Signal<void(dmq::DelegateRemoteId id, uint16_t seqNum, uint8_t nodeId)> OnDuplicateDropped;
 
     /// @brief How many received messages were dropped as duplicates.
@@ -639,6 +644,8 @@ private:
     dmq::Mutex m_dupMutex;
     dmq::util::DuplicateFilter m_dupFilter;
     std::atomic<uint32_t> m_duplicatesDropped{ 0 };
+    /// The node-0 warning in Incoming() was logged; network thread only
+    bool m_warnedNodeZeroDrop = false;
     dmq::ScopedConnection m_statusConn;
     dmq::ScopedConnection m_deliveryFailedConn;
 

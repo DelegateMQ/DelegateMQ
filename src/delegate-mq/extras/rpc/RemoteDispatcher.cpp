@@ -353,6 +353,15 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
 
             // Dropped, not delivered: counted above and reported here, never silently
             if (seen.duplicate) {
+                // Node 0 (unset) senders share one history per id: several of them
+                // number from 0 alike, so a real message can be taken for a retry.
+                // Said once; every drop still reaches OnDuplicateDropped.
+                if (header.GetNodeId() == 0 && !m_warnedNodeZeroDrop) {
+                    m_warnedNodeZeroDrop = true;
+                    DMQ_LOG_WRN("RemoteDispatcher", "Dropped a duplicate from node ID 0 (id=%u seq=%u): "
+                                "senders without a unique node ID share one duplicate history; set DMQ_NODE_ID on each",
+                                static_cast<unsigned>(header.GetId()), static_cast<unsigned>(header.GetSeqNum()));
+                }
                 OnDuplicateDropped(header.GetId(), header.GetSeqNum(), header.GetNodeId());
                 return;
             }

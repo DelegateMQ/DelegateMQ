@@ -730,6 +730,54 @@ static void RemoteDispatcher_Duplicate_DeliveredOnce()
     std::cout << "RemoteDispatcher_Duplicate_DeliveredOnce() complete!" << std::endl;
 }
 
+// Senders left at node ID 0 share one history, so their real messages can be
+// dropped as each other's retries: the first such drop logs one warning.
+std::atomic<int> g_nodeZeroWarnings{ 0 };
+static void CaptureNodeZeroWarning(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    if (level == dmq::LogLevel::WRN && tag && std::string(tag) == "RemoteDispatcher"
+        && msg && std::string(msg).find("node ID 0") != std::string::npos)
+        g_nodeZeroWarnings++;
+}
+
+static void RemoteDispatcher_Duplicate_NodeZeroWarnsOnce()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId ID = 92;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    const dmq::LogHandler previous = dmq::GetLogHandler();
+    g_nodeZeroWarnings = 0;
+    dmq::SetLogHandler(&CaptureNodeZeroWarning);
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    transport.InjectMessage(ID, payload, 10, 0);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+    for (int i = 0; i < 2; ++i) {
+        transport.InjectMessage(ID, payload, 10, 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return dispatcher.DuplicatesDropped() == static_cast<uint32_t>(i + 1); },
+                                std::chrono::milliseconds(2000)));
+    }
+
+    dispatcher.Stop();
+    dmq::SetLogHandler(previous);
+    DMQ_ASSERT_TRUE(received.load() == 1);
+    DMQ_ASSERT_TRUE(g_nodeZeroWarnings.load() == 1);
+    std::cout << "RemoteDispatcher_Duplicate_NodeZeroWarnsOnce() complete!" << std::endl;
+}
+
 // SetSeqHistoryExpiry(0) turns the filter off: a repeat reaches the endpoint.
 static void RemoteDispatcher_Duplicate_ZeroExpiryDelivers()
 {
@@ -909,6 +957,7 @@ void RemoteDispatcherTests()
     RemoteDispatcher_UnregisterEndpoint_StopsDelivery();
     RemoteDispatcher_Duplicate_DeliveredOnce();
     RemoteDispatcher_Duplicate_ZeroExpiryDelivers();
+    RemoteDispatcher_Duplicate_NodeZeroWarnsOnce();
     RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin();
     RemoteDispatcher_ReceiveFailing_IdleEndsRun();
     RemoteDispatcher_Stop_EndsNetworkThread();
