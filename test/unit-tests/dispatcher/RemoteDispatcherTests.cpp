@@ -7,6 +7,7 @@
 #include "delegate-mq/extras/util/ReliableTransport.h"
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -46,7 +47,8 @@ public:
             if (m_injectPending) {
                 m_injectPending = false;
                 is.assign(m_injectPayload.data(), m_injectPayload.size());
-                header = DmqHeader(m_injectId, 1);
+                header = DmqHeader(m_injectId, m_injectSeq);
+                header.SetNodeId(m_injectNodeId);
                 return 0;
             }
         }
@@ -58,18 +60,35 @@ public:
         return RECEIVE_NO_DATA; // no data this poll
     }
 
-    // Queue one message for the RecvThread's next Receive() to pick up.
+    // Queue one message for the RecvThread's next Receive() to pick up. Each
+    // gets a new sequence number, as from a real sender.
     void InjectMessage(dmq::DelegateRemoteId id, const std::string& payload) {
+        InjectMessage(id, payload, m_nextSeq++, 0);
+    }
+
+    // The same with a given sequence number and sender: a retry repeats them.
+    void InjectMessage(dmq::DelegateRemoteId id, const std::string& payload, uint16_t seq, uint8_t nodeId) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_injectId = id;
         m_injectPayload = payload;
+        m_injectSeq = seq;
+        m_injectNodeId = nodeId;
         m_injectPending = true;
+    }
+
+    // True once the last injected message was picked up.
+    bool InjectTaken() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return !m_injectPending;
     }
 
 private:
     std::mutex m_mutex;
     std::string m_injectPayload;
     dmq::DelegateRemoteId m_injectId{ 0 };
+    uint16_t m_injectSeq = 0;
+    uint8_t m_injectNodeId = 0;
+    std::atomic<uint16_t> m_nextSeq{ 1 };
     bool m_injectPending = false;
 };
 
@@ -657,6 +676,211 @@ static void RemoteDispatcher_UnregisterEndpoint_StopsDelivery()
     std::cout << "RemoteDispatcher_UnregisterEndpoint_StopsDelivery() complete!" << std::endl;
 }
 
+// Issue #101: a retry whose original was delivered (only the ACK was lost)
+// reuses the sequence number. The endpoint runs once; the drop is counted and
+// signalled. The same number from another sender, and a new number, pass.
+static void RemoteDispatcher_Duplicate_DeliveredOnce()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId ID = 90;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    std::atomic<int> dropped{ 0 };
+    std::atomic<uint16_t> droppedSeq{ 0 };
+    std::atomic<uint8_t> droppedNode{ 0 };
+    auto dupConn = dispatcher.OnDuplicateDropped.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId id, uint16_t seq, uint8_t node) {
+            if (id == ID) { droppedSeq = seq; droppedNode = node; dropped++; }
+        }));
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    auto inject = [&](uint16_t seq, uint8_t node) {
+        DMQ_ASSERT_TRUE(WaitFor([&] { return transport.InjectTaken(); }, std::chrono::milliseconds(2000)));
+        transport.InjectMessage(ID, payload, seq, node);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return transport.InjectTaken(); }, std::chrono::milliseconds(2000)));
+    };
+
+    inject(500, 3);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+
+    inject(500, 3);     // the retry
+    DMQ_ASSERT_TRUE(WaitFor([&] { return dropped.load() == 1; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(droppedSeq.load() == 500 && droppedNode.load() == 3);
+    DMQ_ASSERT_TRUE(dispatcher.DuplicatesDropped() == 1);
+
+    inject(500, 4);     // another sender, same number
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 2; }, std::chrono::milliseconds(2000)));
+    inject(501, 3);     // the next message
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 3; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.Stop();
+    DMQ_ASSERT_TRUE(received.load() == 3);
+    DMQ_ASSERT_TRUE(dropped.load() == 1);
+    std::cout << "RemoteDispatcher_Duplicate_DeliveredOnce() complete!" << std::endl;
+}
+
+// Senders left at node ID 0 share one history, so their real messages can be
+// dropped as each other's retries: the first such drop logs one warning.
+std::atomic<int> g_nodeZeroWarnings{ 0 };
+static void CaptureNodeZeroWarning(dmq::LogLevel level, const char* tag, const char* msg)
+{
+    if (level == dmq::LogLevel::WRN && tag && std::string(tag) == "RemoteDispatcher"
+        && msg && std::string(msg).find("node ID 0") != std::string::npos)
+        g_nodeZeroWarnings++;
+}
+
+static void RemoteDispatcher_Duplicate_NodeZeroWarnsOnce()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId ID = 92;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    const dmq::LogHandler previous = dmq::GetLogHandler();
+    g_nodeZeroWarnings = 0;
+    const uint32_t truncatedBefore = dmq::GetLogTruncatedCount();
+    dmq::SetLogHandler(&CaptureNodeZeroWarning);
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    // The longest sequence number: the warning still fits DMQ_LOG_LINE_SIZE
+    transport.InjectMessage(ID, payload, 65535, 0);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+    for (int i = 0; i < 2; ++i) {
+        transport.InjectMessage(ID, payload, 65535, 0);
+        DMQ_ASSERT_TRUE(WaitFor([&] { return dispatcher.DuplicatesDropped() == static_cast<uint32_t>(i + 1); },
+                                std::chrono::milliseconds(2000)));
+    }
+
+    dispatcher.Stop();
+    dmq::SetLogHandler(previous);
+    DMQ_ASSERT_TRUE(received.load() == 1);
+    DMQ_ASSERT_TRUE(g_nodeZeroWarnings.load() == 1);
+    DMQ_ASSERT_TRUE(dmq::GetLogTruncatedCount() == truncatedBefore);
+    std::cout << "RemoteDispatcher_Duplicate_NodeZeroWarnsOnce() complete!" << std::endl;
+}
+
+// A full history table that drops a live history says so once per drop, through
+// OnError and dmq::SetErrorHandler. It says so after the endpoint ran, so the
+// handler may unregister and destroy the endpoint.
+std::atomic<int> g_fullTableReports{ 0 };
+std::atomic<int> g_fullTableAux{ 0 };
+static void CaptureFullTable(const dmq::ErrorEvent& info)
+{
+    if (info.source == dmq::ErrorSource::REMOTE
+        && info.code == static_cast<int>(dmq::DelegateError::ERR_CAPACITY_EXCEEDED)) {
+        g_fullTableAux = static_cast<int>(info.aux);
+        g_fullTableReports++;
+    }
+}
+
+static void RemoteDispatcher_Duplicate_FullTableReported()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+
+    constexpr DelegateRemoteId ID = 93;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    auto recvChannel = std::make_unique<RemoteChannel<void(int)>>(transport, serRecv);
+    recvChannel->Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, *recvChannel);
+
+    static_assert(dmq::SEQ_HISTORY_MAX_KEYS < 255, "test uses one node ID per history");
+    const int senders = static_cast<int>(dmq::SEQ_HISTORY_MAX_KEYS) + 1;
+    std::atomic<int> errors{ 0 };
+    std::atomic<int> errorAux{ 0 };
+    std::atomic<int> receivedAtError{ 0 };
+    auto errConn = dispatcher.OnError.Connect(dmq::MakeDelegate(
+        [&](dmq::DelegateRemoteId id, dmq::DelegateError err, dmq::DelegateErrorAux aux) {
+            if (id == ID && err == dmq::DelegateError::ERR_CAPACITY_EXCEEDED) {
+                receivedAtError = received.load();
+                errorAux = static_cast<int>(aux);
+                dispatcher.UnregisterEndpoint(ID);
+                recvChannel.reset();
+                errors++;
+            }
+        }));
+    g_fullTableReports = 0;
+    const dmq::ErrorHandler previous = dmq::GetErrorHandler();
+    dmq::SetErrorHandler(&CaptureFullTable);
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    for (int node = 1; node <= senders; ++node) {
+        DMQ_ASSERT_TRUE(errors.load() == 0);
+        transport.InjectMessage(ID, payload, 1, static_cast<uint8_t>(node));
+        DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == node; }, std::chrono::milliseconds(2000)));
+    }
+    DMQ_ASSERT_TRUE(WaitFor([&] { return errors.load() == 1; }, std::chrono::milliseconds(2000)));
+
+    dispatcher.Stop();
+    dmq::SetErrorHandler(previous);
+    DMQ_ASSERT_TRUE(receivedAtError.load() == senders);     // delivered first
+    DMQ_ASSERT_TRUE(errorAux.load() == senders);            // the new sender's node ID
+    DMQ_ASSERT_TRUE(g_fullTableReports.load() == 1 && g_fullTableAux.load() == senders);
+    DMQ_ASSERT_TRUE(dispatcher.DuplicatesDropped() == 0);
+    std::cout << "RemoteDispatcher_Duplicate_FullTableReported() complete!" << std::endl;
+}
+
+// SetSeqHistoryExpiry(0) turns the filter off: a repeat reaches the endpoint.
+static void RemoteDispatcher_Duplicate_ZeroExpiryDelivers()
+{
+    RDTestTransport transport;
+    RemoteDispatcher dispatcher;
+    dispatcher.Attach(transport, transport);
+    dispatcher.SetSeqHistoryExpiry(dmq::Duration::zero());
+
+    constexpr DelegateRemoteId ID = 91;
+    Serializer<void(int)> serRecv;
+    Serializer<void(int)> serSend;
+    std::atomic<int> received{ 0 };
+    RemoteChannel<void(int)> recvChannel(transport, serRecv);
+    recvChannel.Bind([&received](int) { received++; }, ID);
+    dispatcher.RegisterEndpoint(ID, recvChannel);
+
+    RemoteChannel<void(int)> sendChannel(transport, serSend, ID);
+    dispatcher.Start();
+    sendChannel(7);
+    const std::string payload = transport.lastSendPayload;
+
+    transport.InjectMessage(ID, payload, 42, 1);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 1; }, std::chrono::milliseconds(2000)));
+    transport.InjectMessage(ID, payload, 42, 1);
+    DMQ_ASSERT_TRUE(WaitFor([&] { return received.load() == 2; }, std::chrono::milliseconds(2000)));
+    DMQ_ASSERT_TRUE(dispatcher.DuplicatesDropped() == 0);
+
+    dispatcher.Stop();
+    std::cout << "RemoteDispatcher_Duplicate_ZeroExpiryDelivers() complete!" << std::endl;
+}
+
 // A transport whose Receive() fails at once every time: reported once, and the
 // receive thread waits between calls instead of spinning.
 static void RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin()
@@ -803,6 +1027,10 @@ void RemoteDispatcherTests()
     RemoteDispatcher_InvokeWait_FailedSendReturnsFalseAtOnce();
     RemoteDispatcher_InvokeWait_LvalueAndConstRefArgs();
     RemoteDispatcher_UnregisterEndpoint_StopsDelivery();
+    RemoteDispatcher_Duplicate_DeliveredOnce();
+    RemoteDispatcher_Duplicate_ZeroExpiryDelivers();
+    RemoteDispatcher_Duplicate_NodeZeroWarnsOnce();
+    RemoteDispatcher_Duplicate_FullTableReported();
     RemoteDispatcher_ReceiveFailing_ReportedOnceNoSpin();
     RemoteDispatcher_ReceiveFailing_IdleEndsRun();
     RemoteDispatcher_Stop_EndsNetworkThread();
