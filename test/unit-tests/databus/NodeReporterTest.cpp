@@ -91,7 +91,7 @@ constexpr auto HEARTBEAT = std::chrono::milliseconds(50);
 std::atomic<int> g_truncatedReports{0};
 void OnTruncatedError(const dmq::ErrorEvent& e) {
     if (e.source == dmq::ErrorSource::REPORTER && e.code == static_cast<int>(dmq::ReporterError::TRUNCATED))
-        g_truncatedReports.store(g_truncatedReports.load() + 1);
+        g_truncatedReports.fetch_add(1);
 }
 
 } // namespace
@@ -209,6 +209,29 @@ int NodeReporterTestMain() {
         DMQ_ASSERT_TRUE(reporter.GetDropped() == 0);
         DMQ_ASSERT_TRUE(reporter.GetTruncated() == 1);        // once, at Start(): not per heartbeat
         dmq::SetErrorHandler(saved);
+    }
+
+    // 1c. A DataBus error on a long topic: the last event is cut to fit, and the
+    //     health packet still arrives (also with a small DMQ_SERIALIZE_MAX_STRING_SIZE)
+    {
+        DataBus::ResetForTesting();
+        ReporterCaptureTransport transport;
+        NodeReporter reporter;
+        DMQ_ASSERT_TRUE(reporter.Start(transport, "NodeE", "10.0.0.9", "", HEARTBEAT));
+        // No serializer for a topic a participant sends: ERR_NO_SERIALIZER
+        ReporterCaptureTransport peer;
+        auto participant = dmq::xmake_shared<Participant>(peer);
+        const dmq::xstring longTopic(120, 't');
+        participant->AddRemoteTopic(longTopic, 100);
+        DataBus::AddParticipant(participant);
+        DataBus::Publish<int>(longTopic, 1);
+        NodeHealthPacket health;
+        DMQ_ASSERT_TRUE(transport.WaitFor(NODE_HEALTH_REMOTE_ID,
+            [](dmq::ByteReader& is, NodeHealthPacket& p) { ReadSerialize(is, p); },
+            [](const NodeHealthPacket& p) { return !p.lastEvent.empty(); }, health));
+        DMQ_ASSERT_TRUE(health.lastEvent.size() == (DIAG_STRING_CAP < 95 ? DIAG_STRING_CAP : size_t{95}));
+        reporter.Stop();
+        DMQ_ASSERT_TRUE(reporter.GetDropped() == 0);
     }
 
     // 2. Watch(): a watched TransportMonitor's ACK timeout and a RetryMonitor's

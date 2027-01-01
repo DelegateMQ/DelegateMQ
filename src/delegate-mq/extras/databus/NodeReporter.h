@@ -201,7 +201,11 @@ public:
                std::optional<dmq::Duration> watchdog = std::nullopt)
     {
         uint32_t cuts = 0;
-        const bool started = StartLocked(transport, nodeId, ipAddress, hostname, heartbeat, watchdog, cuts);
+        bool started = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            started = StartLocked(transport, nodeId, ipAddress, hostname, heartbeat, watchdog, cuts);
+        }
         // Outside m_mutex: the error handler may call Stop(). Only once
         // started: a failed Start() sends nothing
         if (started && cuts != 0u)
@@ -304,12 +308,11 @@ public:
 private:
     using Status = dmq::util::TransportMonitor::Status;
 
-    // Start() under m_mutex; cuts: how many of the names were cut to DIAG_STRING_CAP
+    // Start()'s work, called with m_mutex held; cuts: how many of the names were cut to DIAG_STRING_CAP
     bool StartLocked(dmq::transport::ITransport& transport, const char* nodeId, const char* ipAddress,
                      const char* hostname, dmq::Duration heartbeat,
                      std::optional<dmq::Duration> watchdog, uint32_t& cuts)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
         if (m_running)
             return true;
         if (m_stopping)
@@ -376,7 +379,9 @@ private:
             dmq::ThisThread::sleep_for(std::chrono::milliseconds(1));
         }
     }
-    static constexpr size_t LAST_EVENT_SIZE = 96;
+    // NodeHealthPacket::lastEvent with its NUL: 95 characters, or DIAG_STRING_CAP
+    // if smaller (a longer one would lose the whole health packet)
+    static constexpr size_t LAST_EVENT_SIZE = DIAG_STRING_CAP < 95 ? DIAG_STRING_CAP + 1 : 96;
 
     // --- Publishing thread ---------------------------------------------------
 

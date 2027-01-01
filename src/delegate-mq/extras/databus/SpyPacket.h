@@ -40,9 +40,14 @@ inline bool CapDiagString(dmq::xstring& s) {
         return false;
     constexpr size_t MARK = 3;      // "..."
     size_t n = DIAG_STRING_CAP - MARK;
-    // s[n] is the first byte dropped: back up while it continues a character
-    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u)
-        --n;
+    // s[n] is the first byte dropped: if it continues a character, back up to
+    // that character's first byte, at most 3 back. Text that isn't UTF-8 may
+    // have none there: cut it where it is.
+    size_t start = n;
+    while (n - start < 3 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u)
+        --start;
+    if ((static_cast<unsigned char>(s[start]) & 0xC0u) == 0xC0u)
+        n = start;
     s.resize(n);
     s += "...";
     return true;

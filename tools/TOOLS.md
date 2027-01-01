@@ -172,7 +172,7 @@ spy.Start(spyTransport, "Controller", std::chrono::seconds(10));   // node ID; o
 
 - **Its own thread.** Publishing only stringifies the value and queues a copy; the reporter's thread serializes and sends. Set its priority, stack and core (`SetCoreAffinity()`) through `GetThread()` before `Start()`.
 - **Never stalls the application.** The queue drops when full (`FullPolicy::DROP`), and a failed send is dropped too. Every drop is counted (`GetDropped()`) and reported (`OnDropped`, with the total). Size the queue with `DMQ_SPY_REPORTER_QUEUE_SIZE` (default 64) or the constructor.
-- **Long strings are cut.** A topic, value or node name longer than 1024 bytes (or the build's `DMQ_SERIALIZE_MAX_STRING_SIZE`, if smaller) is sent cut to it, ending `...`: the consoles reject a longer one. Each cut is counted (`GetTruncated()`) and reported (`ReporterError::TRUNCATED`).
+- **Long strings are cut.** A topic, value or node name longer than 1024 bytes (or the build's `DMQ_SERIALIZE_MAX_STRING_SIZE`, if smaller) is sent cut to it, ending `...`: the consoles reject a longer one. Each cut is counted (`GetTruncated()`), and each packet or `Start()` with a cut is reported once (`ReporterError::TRUNCATED`).
 - **Watchdog optional.** `Start()`'s third argument watches the reporter's thread like any other (`Thread::WatchdogCheckAll()`); off by default.
 - **Cost on an ESP32-S3:** about 15 KB of flash and 4 KB of static RAM with Pumptron's stringifiers. See [Pumptron's ESP32-S3 controller](../example/pumptron/PUMPTRON.md#esp32-s3-firmware).
 

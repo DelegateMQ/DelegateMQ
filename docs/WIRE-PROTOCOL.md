@@ -61,7 +61,7 @@ Reserved IDs:
 
 Applications SHOULD use IDs `0x0001`-`0xFEFF` and leave `0xFF00`-`0xFFFF` to the library.
 
-A string in a diagnostic packet (`0xFFFB`-`0xFFFE`) MUST be at most 1024 bytes, whatever the sender's `DMQ_SERIALIZE_MAX_STRING_SIZE`, and a receiver of those packets MUST accept strings up to 1024 bytes. The consoles are built with the default limit, so a longer string would lose the whole packet. `SpyReporter` and `NodeReporter` cut each string to 1024 bytes, or to the build's limit if it is smaller (`DIAG_STRING_CAP`, `SpyPacket.h`), end it with `...`, and report the cut (`ReporterError::TRUNCATED`).
+A string in a diagnostic packet (`0xFFFB`-`0xFFFE`) MUST be at most 1024 bytes, whatever the sender's `DMQ_SERIALIZE_MAX_STRING_SIZE`, and a receiver of those packets MUST accept strings up to 1024 bytes. The consoles are built with the default limit, so a longer string would lose the whole packet. `SpyReporter` and `NodeReporter` cut each string to 1024 bytes, or to the build's limit if it is smaller (`DIAG_STRING_CAP`, `SpyPacket.h`), end it with `...`, and report the cut (`ReporterError::TRUNCATED`). `NodeInfoPacket`'s topic list leaves out whole topics instead and ends with `...+N`, and `NodeHealthPacket`'s last event is at most 95 bytes; neither is reported as a cut.
 
 ### 2.4 Sequence numbers
 

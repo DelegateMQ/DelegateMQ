@@ -81,7 +81,7 @@ private:
 std::atomic<int> g_truncatedReports{0};
 void OnTruncatedError(const dmq::ErrorEvent& e) {
     if (e.source == dmq::ErrorSource::REPORTER && e.code == static_cast<int>(dmq::ReporterError::TRUNCATED))
-        g_truncatedReports.store(g_truncatedReports.load() + 1);
+        g_truncatedReports.fetch_add(1);
 }
 
 } // namespace
@@ -466,6 +466,16 @@ int DataBusSpyTestMain() {
         DMQ_ASSERT_TRUE(CapDiagString(utf8));
         DMQ_ASSERT_TRUE(utf8.size() == DIAG_STRING_CAP - 1);
         DMQ_ASSERT_TRUE(utf8 == dmq::xstring(DIAG_STRING_CAP - 4, 'x') + "...");
+        // A 4-byte character with only its last byte past the cut goes whole too
+        dmq::xstring utf8x4(DIAG_STRING_CAP - 6, 'x');
+        utf8x4 += "\xF0\x9F\x98\x80";
+        utf8x4 += dmq::xstring(16, 'y');
+        DMQ_ASSERT_TRUE(CapDiagString(utf8x4));
+        DMQ_ASSERT_TRUE(utf8x4 == dmq::xstring(DIAG_STRING_CAP - 6, 'x') + "...");
+        // Not UTF-8 (a run of continuation bytes): cut at the limit, not emptied
+        dmq::xstring binary(DIAG_STRING_CAP + 10, '\x80');
+        DMQ_ASSERT_TRUE(CapDiagString(binary));
+        DMQ_ASSERT_TRUE(binary.size() == DIAG_STRING_CAP);
 
         const dmq::ErrorHandler saved = dmq::GetErrorHandler();
         g_truncatedReports.store(0);
