@@ -33,7 +33,7 @@ Source of truth: `src/delegate-mq/port/transport/common/DmqHeader.h`.
 
 ### 2.1 Validation
 
-A receiver MUST drop a message whose `marker` is not `0xAA55` or whose `version` is not `1`. A dropped message MUST NOT be delivered or acknowledged. A well-formed marker with another version is a frame from an incompatible peer, not line noise; an implementation SHOULD report the two cases separately.
+A receiver MUST drop a message whose `marker` is not `0xAA55` or whose `version` is not `1`. A dropped message MUST NOT be delivered or acknowledged. A well-formed marker with another version is a frame from an incompatible peer, not line noise; an implementation MAY report the two cases separately. The C++ transports don't: both are one invalid header (`DmqHeader::IsValid()`), and `DmqHeader::HasValidMarker()` is there to tell them apart.
 
 Where the framing gives the message's total size (a datagram, an ISO-TP message, an RPMsg message), the receiver MUST drop the message unless `length` equals the total size minus 10.
 
@@ -47,7 +47,7 @@ An ACK carries the node ID of the node sending the ACK (the receiver of the orig
 
 The remote ID names the destination endpoint (a remote delegate) or the DataBus topic's wire ID. Applications assign IDs; both ends MUST agree on the ID and the payload encoding for each.
 
-Reserved IDs:
+Reserved IDs. A C++ `Participant` faults when `0x0000` or `0xFFFA`-`0xFFFF` is given as a topic's wire ID (`Participant::IsReservedRemoteId()`). The rest of `0xFF00`-`0xFFFF` is kept for future library IDs and isn't enforced:
 
 | ID | Name | Use |
 | :--- | :--- | :--- |
@@ -66,6 +66,7 @@ Applications SHOULD use IDs `0x0001`-`0xFEFF` and leave `0xFF00`-`0xFFFF` to the
 The sender assigns `seqNum`. Retries of a message MUST reuse its original sequence number. An ACK carries the sequence number of the message it acknowledges, and nothing else identifies that message, so:
 
 - A sender MUST use one counter for all the remote IDs it sends on one link, so that no two of its unacknowledged messages share a sequence number.
+- The C++ `SpyReporter` and `NodeReporter` each number their messages with a counter of their own, so each MUST have a link (transport) to itself. On a link shared with application messages, an ACK for a reporter message could clear a pending application message with the same number: a false delivery success.
 - The counter increments by one per new message and wraps from `0xFFFF` to `0x0000`. The start value is not significant: the C++ `Dispatcher` starts at 0, the interop DLL at 1.
 
 ## 3. Framing per transport class
@@ -74,7 +75,7 @@ The header and payload are the same on every transport. What differs is how a me
 
 ### 3.1 Message transports
 
-UDP (Windows, Linux, lwIP, NetX, Zephyr), multicast UDP, Unix domain datagram sockets, ISO-TP over CAN, RPMsg, NNG, MQTT.
+UDP (Windows, Linux, lwIP, NetX, Zephyr), multicast UDP, Unix domain datagram sockets, Win32 named pipes, ISO-TP over CAN, RPMsg, NNG and ZeroMQ (both with an optional ID prefix, [§3.2](#32-zeromq-and-nng)), MQTT.
 
 ```
 [ header (10) ][ payload (length) ]
@@ -85,10 +86,11 @@ One transport message is exactly one DelegateMQ message. No padding, no trailer.
 - **UDP:** the receiver ACKs to the source address of the datagram (`recvfrom()`).
 - **ISO-TP:** the 10-byte header counts toward the ISO-TP message length, so a payload is at most 4085 bytes (4095 − 10).
 - **MQTT:** messages travel as binary MQTT payloads on one MQTT topic that both ends configure. ACKs go back on a reply topic the sender subscribes to (see `MqttTransport.h`).
+- **Win32 named pipes:** message-mode pipes (`PIPE_TYPE_MESSAGE`, `PIPE_READMODE_MESSAGE`), so one read returns one whole message. A message larger than the receiver's buffer (`ERROR_MORE_DATA`) is read to its end and dropped, so its tail isn't taken for the next message.
 
-### 3.2 ZeroMQ
+### 3.2 ZeroMQ and NNG
 
-As [§3.1](#31-message-transports). With the PUB/SUB `filterById` option, each message is prefixed by 2 bytes holding the remote ID again, big-endian, so ZeroMQ's subscription filter can match on it:
+As [§3.1](#31-message-transports). With the PUB/SUB `filterById` option (`ZeroMqTransport`, `NngTransport`), each message is prefixed by 2 bytes holding the remote ID again, big-endian, so the library's subscription filter can match on it:
 
 ```
 [ id (2) ][ header (10) ][ payload (length) ]
@@ -117,6 +119,7 @@ ACKs are written back on the same connection.
 - `crc` is CRC-16/CCITT-FALSE over the header and payload: polynomial `0x1021`, initial value `0xFFFF`, not reflected, no final XOR. Check value for ASCII `123456789`: `0x29B1`. Sent big-endian.
 - **Synchronization:** the receiver scans for the bytes `AA 55`. It tracks the previous byte, so `AA AA 55` syncs on the second `AA`. The marker is not escaped: an `AA 55` inside a payload can cause a false sync after line noise, which the CRC then rejects.
 - **Drops:** a bad header, a `length` larger than the receive buffer, or a bad CRC drops the frame, and the receiver goes back to scanning for a marker. A frame cut short by lost bytes is dropped when the next byte doesn't arrive within the receiver's inter-byte timeout.
+- **Re-scan:** the scan after a drop starts at the byte after the dropped frame's `AA`, not after the bytes it took. A false sync (an `AA 55` in line noise or a payload) whose bogus `length` swallowed the start of a real frame therefore doesn't lose that frame. Source: `FrameCodec::Fail()`.
 - **SPI:** bytes `0xFF` and `0x00` outside a frame are idle filler and are skipped by the marker scan.
 
 Source of truth: `src/delegate-mq/port/transport/framed-stream/FrameCodec.h`, `src/delegate-mq/extras/util/crc16.h`.
@@ -157,6 +160,7 @@ A retry whose original arrived (only the ACK was lost) arrives twice. A receiver
 - The key is (`nodeId`, `id`). For each key the receiver remembers the last N sequence numbers it delivered (C++ default N = 8, `DMQ_SEQ_HISTORY_SIZE`) and when each arrived.
 - A message whose `seqNum` matches a remembered entry younger than the expiry window is a duplicate: ACK it, don't deliver it.
 - A match older than the window is a new message reusing the number (the sender restarted or wrapped). It is delivered and the entry's time refreshed.
+- The receiver SHOULD bound the number of keys it keeps, since `nodeId` comes from the network (C++: 64, `DMQ_SEQ_HISTORY_MAX_KEYS`). When the table is full, the key heard from least recently is evicted. If it was heard within the window, a retry on it can now be delivered twice; the C++ `Participant` reports `ERR_CAPACITY_EXCEEDED`.
 - The window SHOULD equal the sender's retry window, timeout × (retries + 1). C++ default: (3 + 1) × 2 s = 8 s (`DMQ_SEQ_HISTORY_EXPIRY_MS`).
 
 In the C++ library the DataBus `Participant` filters duplicates, and so do `NetworkNode` and `LinkNode`, which are built on it. `RemoteDispatcher`, `RemoteChannel`, a plain remote delegate and the interop DLL don't ([#101](https://github.com/DelegateMQ/DelegateMQ/issues/101)): with a `RetryMonitor` on the sending side, a lost ACK delivers the message to their handler twice. Their handlers MUST tolerate a repeat (be idempotent), or the payload carries its own sequence field for the handler to check.
@@ -223,19 +227,35 @@ The C++ default serializer. Summarized here so a non-C++ implementation can deco
 | :--- | :--- | :--- |
 | `0x01` | Literal (integer, float, bool, enum) | `sizeof(T)` bytes, little-endian |
 | `0x08` | String | `u16` byte count, then bytes (no terminator) |
-| `0x09` | Wide string | `u16` count, then `wchar_t` units: size is platform-dependent, not portable |
+| `0x09` | Wide string | `u16` count of 2-byte units, then the units, little-endian, on every platform. Where `wchar_t` is 2 bytes (Windows) a character above U+FFFF goes as its two UTF-16 units; where it is 4 bytes (Linux, `arm-none-eabi`) such a character fails to serialize (`INVALID_INPUT`) |
 | `0x14` | Vector, `std::array` | `u16` element count, then elements |
 | `0x15` | Map | `u16` entry count, then key, value, key, value ... |
 | `0x16` | List | `u16` element count, then elements |
 | `0x17` | Set | `u16` element count, then elements |
-| `0x1E` | Endian marker | 1 byte, `1` = little-endian writer |
+| `0x1E` | Endian marker | 1 byte, `1` = little-endian writer. Written only by an explicit `serialize::writeEndian()` call; the library never writes it, and numbers are little-endian regardless |
 | `0x1F` | User-defined object | `u16` size, then its fields as the object's `write()` emits them |
 
-- Container elements that are primitives have no tag. Elements that are strings, containers or objects keep theirs.
+- Container elements that are primitives have no tag, except in a `std::vector<bool>`: each of its elements is a tagged literal (`01 00` or `01 01`), so a `vector<bool>` can't be read as a `std::array<bool, N>`. Elements that are strings, containers or objects keep theirs.
 - An object's `u16` size counts from the start of the size field itself to the end of the object. A reader that knows fewer fields skips the rest using the size, which is how a newer sender stays compatible with an older receiver.
 - Limits (defaults): strings 1024 bytes, containers 64 elements, objects nested 5 deep.
 
 Source of truth: `src/delegate-mq/port/serialize/serialize/msg_serialize.h`.
+
+### 6.3 Diagnostic payloads
+
+The reserved IDs `0xFFFB`-`0xFFFE` ([§2.3](#23-remote-ids)) carry MessageSerialize payloads that `dmq-spy`, `dmq-monitor` and `dmq-thread` read. `LINK_HEARTBEAT_REMOTE_ID` (`0xFFFA`) has an empty payload. Every number below is a tagged literal (`01`, then its bytes little-endian), every string a tagged string (`08`, `u16` length, bytes).
+
+Three of them are one user-defined object (`1F`, `u16` size), whose fields follow in this order. A reader skips fields past the ones it knows using the size ([§6.2](#62-messageserialize-informative)), so new fields go at the end.
+
+| ID | Packet | Fields, in order |
+| :--- | :--- | :--- |
+| `0xFFFE` | `SpyPacket` | `topic` str, `value` str (the stringified message, `?` without a stringifier), `timestamp_us` u64 (sender's clock, usually since boot), `nodeId` str |
+| `0xFFFD` | `NodeInfoPacket` | `nodeId` str, `hostname` str, `ipAddress` str, `uptimeMs` u64, `totalMsgCount` u32, `topicsStr` str: topics joined by `;`. If they don't all fit, the list ends `;...+N` for the N left out (or is `...+N` alone). A `;` inside a topic name is ambiguous |
+| `0xFFFC` | `NodeHealthPacket` | `nodeId` str, `ipAddress` str, `sources` u32 (bits: 1 DataBus, 2 transport, 4 retry, 8 allocator), `dataBusErrors`, `sendTimeouts`, `deliveryFailures`, `capExceeded`, `pendingExceeded` u32, `lastEvent` str, then optionally `poolBlockSize`, `poolPeak`, `poolCapacity`, `poolPeakBytes` u32. A sender built before the pool fields stops after `lastEvent`: read them as 0 |
+
+`0xFFFB` `ThreadStatsPacket` has no object wrapper; its fields are written one after another: `cpu_name` str, `thread_name` str, `queue_depth`, `queue_depth_max_window`, `queue_depth_max_all`, `queue_size_limit` u32, `latency_avg_ms`, `latency_max_window_ms`, `latency_max_all_ms`, `invoke_avg_ms`, `invoke_max_window_ms`, `invoke_max_all_ms` f32, `dispatch_count` u64, `stack_size`, `stack_free_min` u32 (`0xFFFFFFFF`: unknown on this port).
+
+Source of truth: `src/delegate-mq/extras/databus/SpyPacket.h`, `NodePackets.h`, `src/delegate-mq/extras/util/ThreadMonitorSer.h`. Decoder: `tools/mcp/dmq_wire.py`.
 
 ## 7. ServiceLink request/reply trailer
 
@@ -280,5 +300,4 @@ Node 1 acknowledges it:
 
 - **Conformance tests:** a set of captured frames, and a test that runs a non-C++ peer against a C++ node over UDP and serial, covering ACK, retry, duplicate, bad CRC and bad version.
 - **MessageSerialize:** decide whether it becomes a supported cross-language format (needs a full grammar and test vectors) or stays C++-only, with MessagePack as the interop format.
-- **Payload descriptors for the reserved IDs:** `SpyPacket`, `NodeInfoPacket`, `NodeHealthPacket` and `ThreadStatsPacket` use MessageSerialize; their field lists are in `SpyPacket.h` and `NodePackets.h` but not described here.
 - **`nodeId` in practice:** whether a non-zero node ID should become required for multi-sender deployments.

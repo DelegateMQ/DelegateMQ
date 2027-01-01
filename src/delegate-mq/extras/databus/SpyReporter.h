@@ -38,7 +38,12 @@
 /// no retry.
 ///
 /// One transport per bridge, used only by the bridge: Send() runs on the
-/// bridge's thread.
+/// bridge's thread. The bridge also numbers its messages with a counter of its
+/// own, from 0, not the Dispatcher's. On a transport shared with application
+/// traffic, an ACK from a receiver (every DelegateMQ node ACKs what it
+/// receives) for one of its messages could clear the application's pending
+/// reliable message with the same sequence number, reporting a delivery that
+/// never happened (docs/WIRE-PROTOCOL.md section 2.4).
 ///
 /// Lifetime: the DataBus::Monitor() connection calls the bridge through a raw
 /// pointer, and Stop() can't wait for a publish already delivering to it on
