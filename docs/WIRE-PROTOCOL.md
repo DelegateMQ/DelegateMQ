@@ -33,7 +33,7 @@ Source of truth: `src/delegate-mq/port/transport/common/DmqHeader.h`.
 
 ### 2.1 Validation
 
-A receiver MUST drop a message whose `marker` is not `0xAA55` or whose `version` is not `1`. A dropped message MUST NOT be delivered or acknowledged. A well-formed marker with another version is a frame from an incompatible peer, not line noise; an implementation MAY report the two cases separately. The C++ transports don't: both are one invalid header (`DmqHeader::IsValid()`), and `DmqHeader::HasValidMarker()` is there to tell them apart.
+A receiver MUST drop a message whose `marker` is not `0xAA55` or whose `version` is not `1`. A dropped message MUST NOT be delivered or acknowledged. A well-formed marker with another version is a frame from an incompatible peer, not line noise; an implementation MAY report the two cases separately. The C++ message and TCP transports don't: both are one invalid header (`DmqHeader::IsValid()`), and `DmqHeader::HasValidMarker()` is there to tell them apart. On a byte stream ([§3.4](#34-byte-streams-uart-usb-cdc-rs-485-spi-serial-ports)) the receiver skips bytes until it finds a marker, so an invalid header there is always a wrong version.
 
 Where the framing gives the message's total size (a datagram, an ISO-TP message, an RPMsg message), the receiver MUST drop the message unless `length` equals the total size minus 10.
 
@@ -119,7 +119,7 @@ ACKs are written back on the same connection.
 - `crc` is CRC-16/CCITT-FALSE over the header and payload: polynomial `0x1021`, initial value `0xFFFF`, not reflected, no final XOR. Check value for ASCII `123456789`: `0x29B1`. Sent big-endian.
 - **Synchronization:** the receiver scans for the bytes `AA 55`. It tracks the previous byte, so `AA AA 55` syncs on the second `AA`. The marker is not escaped: an `AA 55` inside a payload can cause a false sync after line noise, which the CRC then rejects.
 - **Drops:** a bad header, a `length` larger than the receive buffer, or a bad CRC drops the frame, and the receiver goes back to scanning for a marker. A frame cut short by lost bytes is dropped when the next byte doesn't arrive within the receiver's inter-byte timeout.
-- **Re-scan:** the scan after a drop starts at the byte after the dropped frame's `AA`, not after the bytes it took. A false sync (an `AA 55` in line noise or a payload) whose bogus `length` swallowed the start of a real frame therefore doesn't lose that frame. Source: `FrameCodec::Fail()`.
+- **Re-scan:** the scan after a drop starts at the byte after the dropped frame's `AA`, not after the bytes it took. A false sync (an `AA 55` in line noise or a payload) whose bogus `length` swallowed the start of a real frame therefore doesn't lose that frame. Source: `FrameDecoder::Fail()`.
 - **SPI:** bytes `0xFF` and `0x00` outside a frame are idle filler and are skipped by the marker scan.
 
 Source of truth: `src/delegate-mq/port/transport/framed-stream/FrameCodec.h`, `src/delegate-mq/extras/util/crc16.h`.
@@ -160,7 +160,7 @@ A retry whose original arrived (only the ACK was lost) arrives twice. A receiver
 - The key is (`nodeId`, `id`). For each key the receiver remembers the last N sequence numbers it delivered (C++ default N = 8, `DMQ_SEQ_HISTORY_SIZE`) and when each arrived.
 - A message whose `seqNum` matches a remembered entry younger than the expiry window is a duplicate: ACK it, don't deliver it.
 - A match older than the window is a new message reusing the number (the sender restarted or wrapped). It is delivered and the entry's time refreshed.
-- The receiver SHOULD bound the number of keys it keeps, since `nodeId` comes from the network (C++: 64, `DMQ_SEQ_HISTORY_MAX_KEYS`). When the table is full, the key heard from least recently is evicted. If it was heard within the window, a retry on it can now be delivered twice; the C++ `Participant` reports `ERR_CAPACITY_EXCEEDED`.
+- The receiver SHOULD bound the number of keys it keeps, since `nodeId` comes from the network (C++: 64, `DMQ_SEQ_HISTORY_MAX_KEYS`). When the table is full, the key heard from least recently is evicted. If it was heard within the window, a retry on it can now be delivered twice; the C++ receivers that filter (below) report `ERR_CAPACITY_EXCEEDED`.
 - The window SHOULD equal the sender's retry window, timeout × (retries + 1). C++ default: (3 + 1) × 2 s = 8 s (`DMQ_SEQ_HISTORY_EXPIRY_MS`).
 
 In the C++ library the DataBus `Participant` filters duplicates, and so do `NetworkNode` and `LinkNode`, which are built on it. `RemoteDispatcher`, `RemoteChannel`, a plain remote delegate and the interop DLL don't ([#101](https://github.com/DelegateMQ/DelegateMQ/issues/101)): with a `RetryMonitor` on the sending side, a lost ACK delivers the message to their handler twice. Their handlers MUST tolerate a repeat (be idempotent), or the payload carries its own sequence field for the handler to check.
@@ -243,7 +243,7 @@ Source of truth: `src/delegate-mq/port/serialize/serialize/msg_serialize.h`.
 
 ### 6.3 Diagnostic payloads
 
-The reserved IDs `0xFFFB`-`0xFFFE` ([§2.3](#23-remote-ids)) carry MessageSerialize payloads that `dmq-spy`, `dmq-monitor` and `dmq-thread` read. `LINK_HEARTBEAT_REMOTE_ID` (`0xFFFA`) has an empty payload. Every number below is a tagged literal (`01`, then its bytes little-endian), every string a tagged string (`08`, `u16` length, bytes).
+The reserved IDs `0xFFFB`-`0xFFFE` ([§2.3](#23-remote-ids)) carry MessageSerialize payloads that `dmq-spy`, `dmq-monitor` and `dmq-thread` read. `LINK_HEARTBEAT_REMOTE_ID` (`0xFFFA`) has an empty payload. Every number below is a tagged literal (`01`, then its bytes little-endian), every string a tagged string (`08`, `u16` length, bytes), at most 1024 bytes ([§2.3](#23-remote-ids)).
 
 Three of them are one user-defined object (`1F`, `u16` size), whose fields follow in this order. A reader skips fields past the ones it knows using the size ([§6.2](#62-messageserialize-informative)), so new fields go at the end.
 
