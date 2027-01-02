@@ -31,7 +31,7 @@ Then `git grep -n "<old version>" -- . ':!external' ':!CHANGELOG.md'` must find 
 
 The Claude Code plugin (`plugins/delegatemq/.claude-plugin/plugin.json`) has its own version: bump it (minor for new guidance, patch for wording) if `plugins/` changed since the last tag (`git diff --stat v<last> -- plugins/`) and its version wasn't already bumped for that change. Installed plugins only update when it changes.
 
-The MCP server's PyPI package `dmq-mcp` (`tools/mcp/`) has its own version too, and a library release doesn't publish it. If `tools/mcp/` changed since its last release (`git diff --stat $(git describe --tags --match 'dmq-mcp-v*' --abbrev=0 origin/master) -- tools/mcp/`), offer to release it after the library: bump `__version__` and `server.json` in the release PR, then tag the release merge commit `dmq-mcp-vX.Y.Z` as well; workflow `dmq-mcp` publishes it to PyPI and the MCP Registry (`tools/mcp/README.md`, "Versions and Releases"). Ask before pushing that tag, as for the library's.
+The MCP server (`tools/mcp/`) has its own version too (`__version__` and `server.json`). It runs from a clone and isn't published to PyPI or the MCP Registry, by decision (#48): don't offer to publish it or push a `dmq-mcp-v*` tag, which would start the publishing workflow.
 
 ## 3. Changelog
 
