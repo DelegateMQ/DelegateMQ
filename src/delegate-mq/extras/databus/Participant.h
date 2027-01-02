@@ -17,6 +17,7 @@
 #include "delegate-mq/port/transport/common/DmqHeader.h"
 #include "delegate-mq/extras/dispatcher/RemoteChannel.h"
 #include "delegate-mq/extras/util/Fault.h"
+#include "delegate-mq/extras/util/DuplicateFilter.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -87,8 +88,9 @@ public:
 
     /// @brief How long a received sequence number counts toward duplicate
     /// detection. Defaults to dmq::SEQ_HISTORY_EXPIRY (DMQ_SEQ_HISTORY_EXPIRY_MS).
-    /// @details Set it to the sender's retry window (its ACK timeout times its
-    /// retries): long enough that every retry of a message is caught, and no
+    /// Zero turns filtering off: nothing is recorded, so no history is allocated.
+    /// @details Set it to the sender's retry window ((retries + 1) x its ACK
+    /// timeout): long enough that every retry of a message is caught, and no
     /// longer. A sender that restarts numbers its messages from the start again,
     /// so within this window its new messages look like retries of old ones and
     /// are dropped (reported through OnDuplicateDropped). Messages that must get
@@ -113,7 +115,7 @@ public:
     /// twice.
     void SetSeqHistoryExpiry(dmq::Duration expiry) {
         dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        m_seqHistoryExpiry = expiry;
+        m_dupFilter.SetExpiry(expiry);
     }
 
     /// @brief Fired when a received message is dropped as a duplicate: a retry of
@@ -254,8 +256,9 @@ public:
                 if (it != m_channels.end()) {
                     // Filter out duplicate messages (retries)
                     const dmq::TimePoint now = dmq::Clock::now();
-                    SeqHistory& history = HistoryForLocked(HistoryKey(header.GetNodeId(), id), now, historyEvicted);
-                    if (history.is_duplicate(seqNum, now, m_seqHistoryExpiry)) {
+                    const dmq::util::DuplicateFilter::Result seen = m_dupFilter.Check(header.GetNodeId(), id, seqNum, now);
+                    historyEvicted = seen.evicted;
+                    if (seen.duplicate) {
                         duplicate = true;
                         // Serialized under m_mutex: plain load+store avoids libatomic RMW on Cortex-M0
                         m_duplicatesDropped.store(m_duplicatesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -695,7 +698,6 @@ private:
     std::atomic<dmq::IThread*> m_sendThread{ nullptr };
     std::atomic<bool> m_sendStopped{ false };   // StopSending()
     dmq::RecursiveMutex m_sendMutex;            // held across an inline send
-    dmq::Duration m_seqHistoryExpiry = dmq::SEQ_HISTORY_EXPIRY;
     std::atomic<bool> m_continuousErrors{ false };
     bool m_ownedByNode = false;                 // set once, before any channel: detail::MakeNodeParticipant()
     std::atomic<bool> m_stopping{ false };
@@ -710,74 +712,9 @@ private:
     dmq::Signal<void(const dmq::xstring&, dmq::DelegateError)> m_errorSignal;
 
     // --- Duplicate Filtering ---
-    // Retries reuse the original sequence number, so a recently seen number from
-    // the same sender and remote ID is a duplicate. Sequence numbers are per
-    // sender, so history is kept per (sender node ID, remote ID); senders that
-    // leave their node ID unset (0) share one history per remote ID.
-    // Entries expire after m_seqHistoryExpiry, which covers the sender's whole
-    // retry window: an older match is a restarted sender reusing the number,
-    // not a retry.
-    static uint32_t HistoryKey(uint8_t nodeId, dmq::DelegateRemoteId id) {
-        return (static_cast<uint32_t>(nodeId) << 16) | id;
-    }
-
-    struct SeqHistory {
-        static constexpr size_t SIZE = dmq::SEQ_HISTORY_SIZE;
-        std::array<uint16_t, SIZE> buffer{};
-        std::array<dmq::TimePoint, SIZE> received{};
-        std::array<bool, SIZE> valid{};
-        size_t head = 0;
-        dmq::TimePoint lastHeard{};             // the newest message, duplicate or not
-
-        SeqHistory() = default;
-
-        bool is_duplicate(uint16_t seq, dmq::TimePoint now, dmq::Duration expiry) {
-            lastHeard = now;
-            for (size_t i = 0; i < SIZE; ++i) {
-                if (valid[i] && buffer[i] == seq) {
-                    if (now - received[i] < expiry)
-                        return true;
-                    // Expired: a new message reusing the number. Recorded at
-                    // the head below, as the newest entry (refreshed in place it
-                    // would keep its old position and be evicted first, and a
-                    // retry of this message would pass); one slot per number.
-                    valid[i] = false;
-                    break;
-                }
-            }
-            buffer[head] = seq;
-            received[head] = now;
-            valid[head] = true;
-            head = (head + 1) % SIZE;
-            return false;
-        }
-    };
-
-    /// The history for `key`, added if new. The table holds at most
-    /// dmq::SEQ_HISTORY_MAX_KEYS (DMQ_SEQ_HISTORY_MAX_KEYS) entries: the node ID
-    /// comes from the network, so without a cap a sender varying it would grow
-    /// the table with every message. When full, the least recently heard entry
-    /// makes room. If it was heard within the expiry window, its retries are no
-    /// longer caught: `evicted` is set for the caller to report. Caller holds m_mutex.
-    SeqHistory& HistoryForLocked(uint32_t key, dmq::TimePoint now, bool& evicted) {
-        auto found = m_history.find(key);
-        if (found != m_history.end())
-            return found->second;
-        if (m_history.size() >= dmq::SEQ_HISTORY_MAX_KEYS) {
-            auto oldest = m_history.begin();
-            for (auto it = m_history.begin(); it != m_history.end(); ++it) {
-                if (it->second.lastHeard < oldest->second.lastHeard)
-                    oldest = it;
-            }
-            // An expired one holds nothing a retry could still match
-            if (now - oldest->second.lastHeard < m_seqHistoryExpiry)
-                evicted = true;
-            m_history.erase(oldest);
-        }
-        return m_history[key];
-    }
-
-    dmq::xmap<uint32_t, SeqHistory> m_history;
+    // Retries reuse the original sequence number: see dmq::util::DuplicateFilter.
+    // Guarded by m_mutex.
+    dmq::util::DuplicateFilter m_dupFilter;
     std::atomic<uint32_t> m_duplicatesDropped{ 0 };
 };
 

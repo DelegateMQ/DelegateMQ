@@ -37,6 +37,11 @@
 /// (GetDropped()) and reported (OnDropped). Packets are UNRELIABLE: no ACK,
 /// no retry.
 ///
+/// A topic, value or node name longer than DIAG_STRING_CAP (1024 bytes, or
+/// DMQ_SERIALIZE_MAX_STRING_SIZE if smaller; SpyPacket.h) is cut to it and
+/// ends "...": the consoles reject a longer string. Each cut is counted
+/// (GetTruncated()) and reported (ReporterError::TRUNCATED).
+///
 /// One transport per bridge, used only by the bridge: Send() runs on the
 /// bridge's thread. The bridge also numbers its messages with a counter of its
 /// own, from 0, not the Dispatcher's. On a transport shared with application
@@ -101,20 +106,29 @@ public:
     /// @return false if the thread could not be created, or a Stop() is
     ///         still running on another thread. True at once if already
     ///         running, with every argument ignored: Stop() first to change one.
+    /// @note A nodeId longer than DIAG_STRING_CAP is cut to it, and reported
+    ///       (ReporterError::TRUNCATED).
     bool Start(dmq::transport::ITransport& transport, const char* nodeId,
                std::optional<dmq::Duration> watchdog = std::nullopt)
     {
-        dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
-        if (m_running)
-            return true;
-        if (m_stopping)
-            return false;   // its thread is still exiting
-        m_transport = &transport;
-        m_nodeId = nodeId ? nodeId : "";
-        if (!m_thread.CreateThread(watchdog))
-            return false;
-        m_monitorConn = DataBus::Monitor(dmq::MakeDelegate(this, &SpyReporter::OnPacket), &m_thread);
-        m_running = true;
+        bool cut = false;
+        {
+            dmq::LockGuard<dmq::RecursiveMutex> lock(m_mutex);
+            if (m_running)
+                return true;
+            if (m_stopping)
+                return false;   // its thread is still exiting
+            m_transport = &transport;
+            m_nodeId = nodeId ? nodeId : "";
+            cut = CapDiagString(m_nodeId);
+            if (!m_thread.CreateThread(watchdog))
+                return false;
+            m_monitorConn = DataBus::Monitor(dmq::MakeDelegate(this, &SpyReporter::OnPacket), &m_thread);
+            m_running = true;
+        }
+        // Outside m_mutex: the error handler may call Stop() or Report()
+        if (cut)
+            Truncated(1u);
         return true;
     }
 
@@ -217,6 +231,10 @@ public:
     /// @brief Packets dropped so far: queue full, or the send failed.
     uint32_t GetDropped() const { return m_dropped.load(); }
 
+    /// @brief Strings cut to DIAG_STRING_CAP so far (topics, values, the node
+    ///        name), each sent ending "...".
+    uint32_t GetTruncated() const { return m_truncated.load(); }
+
     /// @brief Fired on every dropped packet with the total dropped so far.
     /// @note Fires on the publishing thread when the queue is full, on the
     ///       bridge's thread when a send fails. Keep handlers short; rate-limit
@@ -255,7 +273,10 @@ private:
     void OnPacket(const SpyPacket& packet)
     {
         SpyPacket out = packet;
-        out.nodeId = m_nodeId;
+        out.nodeId = m_nodeId;     // already cut, by Start()
+        const uint32_t cuts = (CapDiagString(out.topic) ? 1u : 0u) + (CapDiagString(out.value) ? 1u : 0u);
+        if (cuts != 0u)
+            Truncated(cuts);
 
         m_writer.reset();
         m_serialize.write(m_writer, out);
@@ -283,6 +304,12 @@ private:
         OnDropped(total);
     }
 
+    // Any thread, no lock held: count and report strings cut to DIAG_STRING_CAP
+    void Truncated(uint32_t count) {
+        const uint32_t total = dmq::detail::LockedAdd<SpyReporter>(m_truncated, count);
+        dmq::ReportError(dmq::ErrorSource::REPORTER, static_cast<int>(dmq::ReporterError::TRUNCATED), static_cast<int>(total), 0, 0, "SpyReporter");
+    }
+
     dmq::os::Thread m_thread;
     dmq::ScopedConnection m_monitorConn;
     dmq::transport::ITransport* m_transport = nullptr;
@@ -292,6 +319,7 @@ private:
     uint16_t m_seqNum = 0;           // bridge thread only
     std::atomic<uint32_t> m_sent{0};
     std::atomic<uint32_t> m_dropped{0};
+    std::atomic<uint32_t> m_truncated{0};
     std::atomic<bool> m_running{false};    // under m_mutex; also read by Report()
     bool m_stopping = false;               // under m_mutex: Stop() waiting for the thread to exit
     uint32_t m_reportsInFlight = 0;        // under m_mutex: Report() calls dispatching

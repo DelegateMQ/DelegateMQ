@@ -106,6 +106,13 @@ int DataBusDeadlineTestMain()
     }
 
     // 4. Recovery: after a miss, resuming publishes resets the timer and stops further misses
+    //
+    // The deadline timer is periodic: while silent it misses once per deadline.
+    // Timing margins (issue #115): the first publish follows the first miss
+    // within one 5 ms poll, so the next periodic miss is a whole deadline
+    // (200 ms) away, and publishes 20 ms apart leave 180 ms for a runner stall.
+    // A 50 ms deadline with a fixed 120 ms sleep left 30 ms, and failed on
+    // loaded Windows CI runners.
     {
         dmq::databus::DataBus::ResetForTesting();
         auto stopDriver = StartTimerDriver();
@@ -114,13 +121,14 @@ int DataBusDeadlineTestMain()
 
         DeadlineSubscription<int> sub{
             "deadline/topic",
-            std::chrono::milliseconds(50),
+            std::chrono::milliseconds(200),
             dmq::MakeDelegate([](const int&) {}),
             dmq::MakeDelegate([&]() { missedCount++; })
         };
 
-        // Let it miss once
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        // Wait for the first miss (expected at ~200 ms; give up after 5 s)
+        for (int i = 0; missedCount.load() == 0 && i < 1000; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         int missesAfterSilence = missedCount.load();
         DMQ_ASSERT_TRUE(missesAfterSilence >= 1);
 

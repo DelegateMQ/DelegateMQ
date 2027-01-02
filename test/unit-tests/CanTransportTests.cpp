@@ -683,8 +683,10 @@ static void TestFlowControlSendFailed()
 
 // ---------------------------------------------------------------------------
 // Test 9: Simultaneous full-duplex multi-frame bursts in both directions
+// Test 9f: the same with receivers that pause, so each side's queue fills and
+// it holds the other's sender with FC WAIT while its own Send() runs
 // ---------------------------------------------------------------------------
-static void TestFullDuplexConcurrent()
+static void RunFullDuplex(bool receiverPauses)
 {
     for (int mode = 0; mode < 2; ++mode) {
         const bool useFd = (mode == 1);
@@ -716,6 +718,12 @@ static void TestFullDuplexConcurrent()
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         };
+        // With pauses, a Send() waits at most about one pause for its CTS.
+        // Half the 5 s timeouts: a Send() starved of the poll lock (#115)
+        // took seconds even when it didn't time out
+        auto sendOnTime = [&](int64_t startMs) {
+            return !receiverPauses || nowMs() - startMs < 2500;
+        };
 
         std::thread aRx([&] {
             while ((!stop.load() || aRecv.load() < kCount) && nowMs() < giveUpAt.load()) {
@@ -725,7 +733,11 @@ static void TestFullDuplexConcurrent()
                     const auto expected = MakePattern(120u, static_cast<uint8_t>(rh.GetSeqNum()));
                     DMQ_ASSERT_TRUE(br.size() == expected.size());
                     DMQ_ASSERT_TRUE(std::memcmp(br.data(), expected.data(), expected.size()) == 0);
-                    ++aRecv;
+                    // A pause after every third message fills this side's
+                    // receive queue, so it holds the peer's next First Frame
+                    // with FC WAIT
+                    if (++aRecv % 3 == 0 && receiverPauses)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(80));
                 }
             }
         });
@@ -738,7 +750,11 @@ static void TestFullDuplexConcurrent()
                     const auto expected = MakePattern(140u, static_cast<uint8_t>(rh.GetSeqNum()));
                     DMQ_ASSERT_TRUE(br.size() == expected.size());
                     DMQ_ASSERT_TRUE(std::memcmp(br.data(), expected.data(), expected.size()) == 0);
-                    ++bRecv;
+                    // A pause after every third message fills this side's
+                    // receive queue, so it holds the peer's next First Frame
+                    // with FC WAIT
+                    if (++bRecv % 3 == 0 && receiverPauses)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(80));
                 }
             }
         });
@@ -748,7 +764,9 @@ static void TestFullDuplexConcurrent()
                 const auto p = MakePattern(140u, static_cast<uint8_t>(i));
                 dmq::ByteWriter bw;
                 bw.write(reinterpret_cast<const char*>(p.data()), p.size());
+                const int64_t startMs = nowMs();
                 DMQ_ASSERT_TRUE(a.Send(bw, DmqHeader(10u, static_cast<uint16_t>(i))) == 0);
+                DMQ_ASSERT_TRUE(sendOnTime(startMs));
             }
         });
 
@@ -757,7 +775,9 @@ static void TestFullDuplexConcurrent()
                 const auto p = MakePattern(120u, static_cast<uint8_t>(i));
                 dmq::ByteWriter bw;
                 bw.write(reinterpret_cast<const char*>(p.data()), p.size());
+                const int64_t startMs = nowMs();
                 DMQ_ASSERT_TRUE(b.Send(bw, DmqHeader(20u, static_cast<uint16_t>(i))) == 0);
+                DMQ_ASSERT_TRUE(sendOnTime(startMs));
             }
         });
 
@@ -775,6 +795,9 @@ static void TestFullDuplexConcurrent()
         b.Close();
     }
 }
+
+static void TestFullDuplexConcurrent() { RunFullDuplex(false); }
+static void TestFullDuplexReceiverPauses() { RunFullDuplex(true); }
 
 // ---------------------------------------------------------------------------
 // Test 9b: Receive queue. A Send() waiting for Flow Control reads the bus
@@ -1558,6 +1581,7 @@ void CanTransportTests()
     TestFirstFrameHeldWithWait();           std::cout << "  [9c] FirstFrameHeldWithWait OK" << std::endl;
     TestFirstFrameRefusedWhenNoWaits();     std::cout << "  [9e] FirstFrameRefusedWhenNoWaits OK" << std::endl;
     TestAckNotStalledByFullQueue();         std::cout << "  [9d] AckNotStalledByFullQueue OK" << std::endl;
+    TestFullDuplexReceiverPauses();         std::cout << "  [9f] FullDuplexReceiverPauses OK" << std::endl;
     TestErrorHandlerSends();                std::cout << "  [12] ErrorHandlerSends OK" << std::endl;
     TestBusErrorReported();                 std::cout << "  [13] BusErrorReported OK" << std::endl;
     TestStrayCfIgnored();                   std::cout << "  [14] StrayCfIgnored OK" << std::endl;

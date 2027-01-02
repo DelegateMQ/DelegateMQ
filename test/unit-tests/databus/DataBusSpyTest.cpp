@@ -77,6 +77,13 @@ private:
     bool m_entered = false;
 };
 
+// Strings cut to DIAG_STRING_CAP, reported as ReporterError::TRUNCATED
+std::atomic<int> g_truncatedReports{0};
+void OnTruncatedError(const dmq::ErrorEvent& e) {
+    if (e.source == dmq::ErrorSource::REPORTER && e.code == static_cast<int>(dmq::ReporterError::TRUNCATED))
+        g_truncatedReports.fetch_add(1);
+}
+
 } // namespace
 
 int DataBusSpyTestMain() {
@@ -440,6 +447,66 @@ int DataBusSpyTestMain() {
         SpyLogSink::Detach();
         DMQ_ASSERT_TRUE(dmq::GetLogHandler() == later);
         dmq::SetLogHandler(saved);
+    }
+
+    // 10. Issue #105: a string longer than DIAG_STRING_CAP (1024 bytes, or the
+    //     build's limit if smaller) is cut to it and ends "...", counted and
+    //     reported. The consoles reject a longer one whole; in a default build
+    //     it failed to serialize and the packet was dropped.
+    {
+        // CapDiagString: short strings untouched; a cut never splits a UTF-8
+        // character (a 2-byte "\xC3\xA9" straddling the cut point goes whole)
+        dmq::xstring shortText = "abc";
+        DMQ_ASSERT_TRUE(!CapDiagString(shortText) && shortText == "abc");
+        dmq::xstring exact(DIAG_STRING_CAP, 'x');
+        DMQ_ASSERT_TRUE(!CapDiagString(exact) && exact.size() == DIAG_STRING_CAP);
+        dmq::xstring utf8(DIAG_STRING_CAP - 4, 'x');
+        utf8 += "\xC3\xA9";                       // its 2nd byte is the first one dropped
+        utf8 += dmq::xstring(16, 'y');
+        DMQ_ASSERT_TRUE(CapDiagString(utf8));
+        DMQ_ASSERT_TRUE(utf8.size() == DIAG_STRING_CAP - 1);
+        DMQ_ASSERT_TRUE(utf8 == dmq::xstring(DIAG_STRING_CAP - 4, 'x') + "...");
+        // A 4-byte character with only its last byte past the cut goes whole too
+        dmq::xstring utf8x4(DIAG_STRING_CAP - 6, 'x');
+        utf8x4 += "\xF0\x9F\x98\x80";
+        utf8x4 += dmq::xstring(16, 'y');
+        DMQ_ASSERT_TRUE(CapDiagString(utf8x4));
+        DMQ_ASSERT_TRUE(utf8x4 == dmq::xstring(DIAG_STRING_CAP - 6, 'x') + "...");
+        // Not UTF-8 (a run of continuation bytes): cut at the limit, not emptied
+        dmq::xstring binary(DIAG_STRING_CAP + 10, '\x80');
+        DMQ_ASSERT_TRUE(CapDiagString(binary));
+        DMQ_ASSERT_TRUE(binary.size() == DIAG_STRING_CAP);
+
+        const dmq::ErrorHandler saved = dmq::GetErrorHandler();
+        g_truncatedReports.store(0);
+        dmq::SetErrorHandler(&OnTruncatedError);
+
+        DataBus::ResetForTesting();
+        DataBus::RegisterStringifier<int>("spy/long", dmq::MakeDelegate([](int) -> dmq::xstring {
+            return dmq::xstring(DIAG_STRING_CAP + 500, 'v');
+        }));
+        SpyCaptureTransport transport;
+        SpyReporter bridge;
+        const dmq::xstring longName(DIAG_STRING_CAP + 1, 'n');
+        DMQ_ASSERT_TRUE(bridge.Start(transport, longName.c_str()));
+        DMQ_ASSERT_TRUE(bridge.GetTruncated() == 1);          // the node name, at Start()
+
+        DataBus::Publish<int>("spy/long", 1);
+        DMQ_ASSERT_TRUE(transport.WaitForSends(1));
+        dmq::transport::DmqHeader header;
+        SpyPacket packet;
+        DMQ_ASSERT_TRUE(transport.Get(0, header, packet));
+        DMQ_ASSERT_TRUE(packet.topic == "spy/long");
+        DMQ_ASSERT_TRUE(packet.value.size() == DIAG_STRING_CAP);
+        DMQ_ASSERT_TRUE(packet.value.compare(DIAG_STRING_CAP - 3, 3, "...") == 0);
+        DMQ_ASSERT_TRUE(packet.nodeId.size() == DIAG_STRING_CAP);
+        DMQ_ASSERT_TRUE(packet.nodeId.compare(0, 4, "nnnn") == 0);
+        bridge.Stop();                                         // the bridge thread has counted by now
+        DMQ_ASSERT_TRUE(bridge.GetTruncated() == 2);
+        DMQ_ASSERT_TRUE(bridge.GetDropped() == 0);
+        DMQ_ASSERT_TRUE(g_truncatedReports.load() == 2);
+        dmq::SetErrorHandler(saved);
+        DataBus::ResetForTesting();
     }
 
     std::cout << "DataBusSpyTest PASSED!" << std::endl;

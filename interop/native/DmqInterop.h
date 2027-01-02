@@ -14,7 +14,12 @@
 /// ReliableTransport. Each message is tracked until the peer ACKs it and is
 /// resent on timeout; the outcome is reported per message through the status
 /// callback. Incoming messages (the multicast recv channel) are best-effort and
-/// not ACKed.
+/// not ACKed (ZeroMQ builds ACK them). One that repeats a sequence number heard
+/// from the same sender node ID on the same remote ID within
+/// DMQ_SEQ_HISTORY_EXPIRY_MS is a retry: it is dropped and logged at WRN, and the
+/// callback doesn't see it. Give each sender a unique node ID: senders left at 0
+/// share one history. If the history table fills (DMQ_SEQ_HISTORY_MAX_KEYS) and a
+/// live history is dropped, the error callback gets DMQ_ERR_LIBRARY.
 ///
 /// Threading: callbacks run on native threads -- the receive thread, the
 /// send-monitor thread, or (for an immediate send failure) the thread calling

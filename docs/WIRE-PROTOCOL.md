@@ -61,6 +61,8 @@ Reserved IDs. A C++ `Participant` faults when `0x0000` or `0xFFFA`-`0xFFFF` is g
 
 Applications SHOULD use IDs `0x0001`-`0xFEFF` and leave `0xFF00`-`0xFFFF` to the library.
 
+A string in a diagnostic packet (`0xFFFB`-`0xFFFE`) MUST be at most 1024 bytes, whatever the sender's `DMQ_SERIALIZE_MAX_STRING_SIZE`, and a receiver of those packets MUST accept strings up to 1024 bytes. The consoles are built with the default limit, so a longer string would lose the whole packet. `SpyReporter` and `NodeReporter` cut each string to 1024 bytes, or to the build's limit if it is smaller (`DIAG_STRING_CAP`, `SpyPacket.h`), end it with `...`, and report the cut (`ReporterError::TRUNCATED`). `NodeInfoPacket`'s topic list leaves out whole topics instead and ends with `...+N`, and `NodeHealthPacket`'s last event is at most 95 bytes; neither is reported as a cut.
+
 ### 2.4 Sequence numbers
 
 The sender assigns `seqNum`. Retries of a message MUST reuse its original sequence number. An ACK carries the sequence number of the message it acknowledges, and nothing else identifies that message, so:
@@ -163,7 +165,7 @@ A retry whose original arrived (only the ACK was lost) arrives twice. A receiver
 - The receiver SHOULD bound the number of keys it keeps, since `nodeId` comes from the network (C++: 64, `DMQ_SEQ_HISTORY_MAX_KEYS`). When the table is full, the key heard from least recently is evicted. If it was heard within the window, a retry on it can now be delivered twice; the C++ receivers that filter (below) report `ERR_CAPACITY_EXCEEDED`.
 - The window SHOULD equal the sender's retry window, timeout × (retries + 1). C++ default: (3 + 1) × 2 s = 8 s (`DMQ_SEQ_HISTORY_EXPIRY_MS`).
 
-In the C++ library the DataBus `Participant` filters duplicates, and so do `NetworkNode` and `LinkNode`, which are built on it. `RemoteDispatcher`, `RemoteChannel`, a plain remote delegate and the interop DLL don't ([#101](https://github.com/DelegateMQ/DelegateMQ/issues/101)): with a `RetryMonitor` on the sending side, a lost ACK delivers the message to their handler twice. Their handlers MUST tolerate a repeat (be idempotent), or the payload carries its own sequence field for the handler to check.
+In the C++ library the DataBus `Participant` filters duplicates (and so `NetworkNode` and `LinkNode`, which are built on it), as do `RemoteDispatcher` and the interop DLL, all with `dmq::util::DuplicateFilter` (`extras/util/DuplicateFilter.h`). A receive loop that an application writes itself for a plain remote delegate or `RemoteChannel` filters only if it calls that filter before invoking the endpoint; otherwise, with a `RetryMonitor` on the sending side, a lost ACK delivers the message to its handler twice, and the handler MUST tolerate a repeat (be idempotent) or check a sequence field in the payload.
 
 Consequence for senders: a sender that restarts and numbers from the start again has its first messages dropped as duplicates for up to one window, if the numbers collide with ones the receiver still remembers. A message that must survive a sender restart carries its own session or sequence field in the payload.
 
@@ -237,7 +239,7 @@ The C++ default serializer. Summarized here so a non-C++ implementation can deco
 
 - Container elements that are primitives have no tag, except in a `std::vector<bool>`: each of its elements is a tagged literal (`01 00` or `01 01`), so a `vector<bool>` can't be read as a `std::array<bool, N>`. Elements that are strings, containers or objects keep theirs.
 - An object's `u16` size counts from the start of the size field itself to the end of the object. A reader that knows fewer fields skips the rest using the size, which is how a newer sender stays compatible with an older receiver.
-- Limits (defaults): strings 1024 bytes, containers 64 elements, objects nested 5 deep.
+- Limits (defaults): strings 1024 bytes, containers 64 elements, objects nested 5 deep. A build may change them; the diagnostic packets keep strings within 1024 bytes in every build ([§2.3](#23-remote-ids)).
 
 Source of truth: `src/delegate-mq/port/serialize/serialize/msg_serialize.h`.
 

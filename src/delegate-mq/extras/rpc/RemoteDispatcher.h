@@ -15,6 +15,7 @@
 #include "delegate-mq/delegate/UnicastDelegate.h"
 #include "delegate-mq/extras/util/TransportMonitor.h"
 #include "delegate-mq/extras/util/RetryMonitor.h"
+#include "delegate-mq/extras/util/DuplicateFilter.h"
 #include "delegate-mq/extras/util/Timer.h"
 #include "delegate-mq/extras/dispatcher/RemoteChannel.h"
 #include "delegate-mq/port/transport/common/ITransport.h"
@@ -117,6 +118,39 @@ public:
     /// without being ACKed (RetryMonitor::OnDeliveryFailed), on the network
     /// thread. Only fires if the owning class called AttachRetryMonitor().
     dmq::Signal<void(dmq::DelegateRemoteId id, uint16_t seqNum)> OnDeliveryFailed;
+
+    /// @brief Fires when a received message is dropped as a duplicate: a retry
+    /// of one already delivered (its ACK was lost), or a restarted sender
+    /// reusing a sequence number within the history window (see
+    /// SetSeqHistoryExpiry()). Runs on the network thread. Subscribers
+    /// receive: (remoteId, seqNum, sender node ID).
+    /// @details Received messages are filtered per (sender node ID, remote ID)
+    /// by a dmq::util::DuplicateFilter, as DataBus `Participant` does, and only
+    /// for ids with a registered endpoint (an unknown id is ERR_NO_DISPATCHER
+    /// each time). The transport ACKs a duplicate as usual. When the history
+    /// table is full (DMQ_SEQ_HISTORY_MAX_KEYS) and a live history is dropped,
+    /// OnError reports ERR_CAPACITY_EXCEEDED with aux = the new sender's node ID.
+    /// @note Give every sender a unique node ID (DMQ_NODE_ID, 1-255). Senders
+    /// left at 0 share one history per remote ID, and each numbers its messages
+    /// from 0, so with two or more of them calling the same id, one's real
+    /// messages can be dropped as the other's retries. The first such drop logs
+    /// a warning.
+    dmq::Signal<void(dmq::DelegateRemoteId id, uint16_t seqNum, uint8_t nodeId)> OnDuplicateDropped;
+
+    /// @brief How many received messages were dropped as duplicates.
+    uint32_t DuplicatesDropped() const noexcept { return m_duplicatesDropped.load(std::memory_order_relaxed); }
+
+    /// @brief How long a received sequence number counts toward duplicate
+    /// detection. Defaults to dmq::SEQ_HISTORY_EXPIRY (DMQ_SEQ_HISTORY_EXPIRY_MS).
+    /// Zero turns filtering off, so every message reaches its endpoint and no
+    /// history is allocated.
+    /// @details Set it to the sender's retry window: (retries + 1) x its ACK
+    /// timeout. A sender that restarts numbers its messages from the start
+    /// again, so within this window its new messages look like retries of old
+    /// ones and are dropped (reported through OnDuplicateDropped).
+    /// @note See dmq::util::DuplicateFilter for the per-ID history size
+    /// (DMQ_SEQ_HISTORY_SIZE), the rate it covers and the RAM it takes.
+    void SetSeqHistoryExpiry(dmq::Duration expiry);
 
     /// @brief Attach the transport(s) this engine sends/receives through, and
     /// create the network thread.
@@ -605,6 +639,14 @@ private:
     /// network thread
     dmq::Mutex m_endpointMutex;
     dmq::xmap<dmq::DelegateRemoteId, dmq::IRemoteInvoker*> m_receiveIdMap;
+
+    /// Guards m_dupFilter and writes of m_duplicatesDropped: checks run on the
+    /// network thread, SetSeqHistoryExpiry() on any
+    dmq::Mutex m_dupMutex;
+    dmq::util::DuplicateFilter m_dupFilter;
+    std::atomic<uint32_t> m_duplicatesDropped{ 0 };
+    /// The node-0 warning in Incoming() was logged; network thread only
+    bool m_warnedNodeZeroDrop = false;
     dmq::ScopedConnection m_statusConn;
     dmq::ScopedConnection m_deliveryFailedConn;
 
