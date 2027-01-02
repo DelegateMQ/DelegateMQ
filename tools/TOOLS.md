@@ -172,6 +172,7 @@ spy.Start(spyTransport, "Controller", std::chrono::seconds(10));   // node ID; o
 
 - **Its own thread.** Publishing only stringifies the value and queues a copy; the reporter's thread serializes and sends. Set its priority, stack and core (`SetCoreAffinity()`) through `GetThread()` before `Start()`.
 - **Never stalls the application.** The queue drops when full (`FullPolicy::DROP`), and a failed send is dropped too. Every drop is counted (`GetDropped()`) and reported (`OnDropped`, with the total). Size the queue with `DMQ_SPY_REPORTER_QUEUE_SIZE` (default 64) or the constructor.
+- **Long strings are cut.** A topic, value or node name longer than 1024 bytes (or the build's `DMQ_SERIALIZE_MAX_STRING_SIZE`, if smaller) is sent cut to it, ending `...`: the consoles reject a longer one. Each cut is counted (`GetTruncated()`), and each packet or `Start()` with a cut is reported once (`ReporterError::TRUNCATED`).
 - **Watchdog optional.** `Start()`'s third argument watches the reporter's thread like any other (`Thread::WatchdogCheckAll()`); off by default.
 - **Cost on an ESP32-S3:** about 15 KB of flash and 4 KB of static RAM with Pumptron's stringifiers. See [Pumptron's ESP32-S3 controller](../example/pumptron/PUMPTRON.md#esp32-s3-firmware).
 
@@ -375,6 +376,7 @@ dmq::util::ThreadMonitor::Enable();
 ```
 
 - **Its own thread**, like `SpyReporter`: the queue (heartbeat ticks, thread statistics) drops when full, a failed send is dropped too, and every drop is counted (`GetDropped()`) and reported (`OnDropped`). Queue size `DMQ_NODE_REPORTER_QUEUE_SIZE` (default 16), heartbeat `DMQ_NODE_REPORTER_HEARTBEAT_MS` (default 1000) or `Start()`'s arguments; optional watchdog in `Start()`. `Watch()` holds up to `DMQ_NODE_REPORTER_MAX_WATCHES` (default 16) signal connections: 4 per `NetworkNode`, 3 per `TransportMonitor`, 1 per `RetryMonitor`.
+- **Long strings are cut**, as `SpyReporter`'s are: a node name, address or hostname, or a thread's CPU or thread name, longer than 1024 bytes (or the build's limit, if smaller) is sent cut to it, ending `...`, counted (`GetTruncated()`) and reported (`ReporterError::TRUNCATED`). The topic list holds as many topics as fit, then `...+N`.
 - **The message count and topics** are counted on the publishing thread (a counter and a set lookup under a mutex), through `DataBus::Monitor()`.
 - **Timers:** the heartbeat is a `dmq::util::Timer`, so the target must call `Timer::ProcessTimers()`.
 - **Cost on an ESP32-S3:** about 32 KB of flash and 6 KB of static RAM, with `ThreadMonitor` and `DMQ_DATABUS_TOOLS`. See [Pumptron's ESP32-S3 controller](../example/pumptron/PUMPTRON.md#esp32-s3-firmware).
