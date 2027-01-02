@@ -168,7 +168,7 @@ pio run -e esp32dev -t upload -t monitor
 
 - **Writing apps:** one skill, [`SKILL.md`](plugins/delegatemq/skills/delegatemq/SKILL.md), holds the [Application Guide](docs/APP-GUIDE.md) rules. Claude Code: `claude plugin install delegatemq --marketplace DelegateMQ/DelegateMQ`. agy: copy the skill folder to `.agents/skills/`. Others (Codex, Cursor, Copilot, ...): point your `AGENTS.md` at it.
 - **Chat:** attach [llms-full.txt](https://delegatemq.github.io/DelegateMQ/llms-full.txt) (all docs in one file).
-- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client. From the clone: `pip install -r tools/mcp/requirements.txt`, then `claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py` (the PyPI package `dmq-mcp` is not published yet).
+- **Live debugging:** an [MCP server](tools/mcp/README.md) for any MCP client. From the clone: `pip install -r tools/mcp/requirements.txt`, then `claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py`.
 - **Changing the library:** [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md) and their skills load automatically in a clone ([Quality & Verification](docs/QUALITY.md#4-review-by-two-ai-agents)).
 
 # Overview

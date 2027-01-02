@@ -16,15 +16,14 @@ Description:
     The application decides which topics can be commanded and validates every
     payload in its fromJson; --command-topics narrows that further.
 
-    Runs over stdio. Install it from PyPI (package dmq-mcp) and register it
-    with an MCP client, e.g. Claude Code:
-        claude mcp add delegatemq -- uvx dmq-mcp
-    or, from a clone of the repository:
+    Runs over stdio, from a clone of the repository. Install its dependencies
+    and register it with an MCP client, e.g. Claude Code:
+        pip install -r tools/mcp/requirements.txt
         claude mcp add delegatemq -- python tools/mcp/dmq_mcp.py
     See tools/mcp/README.md for options (ports, multicast, MQTT) and the tools.
 
 Usage:
-    dmq-mcp (or python tools/mcp/dmq_mcp.py) [--spy-port 9999] [--node-port 9998]
+    python tools/mcp/dmq_mcp.py [--spy-port 9999] [--node-port 9998]
                                 [--bind 0.0.0.0] [--multicast-group 239.0.0.1 --interface 192.168.0.10]
                                 [--mqtt-broker tcp://127.0.0.1:1883 --mqtt-prefix thermo]
                                 [--allow-commands [--command-topics "thermostat/*,pump/cmd"]]
@@ -520,8 +519,8 @@ def main() -> int:
             import dmq_mqtt
             MQTT = dmq_mqtt.MqttLink(args.mqtt_broker, args.mqtt_prefix)
         except ImportError:
-            ap.error("--mqtt-broker needs paho-mqtt: pip install \"dmq-mcp[mqtt]\" "
-                     "(from a clone: pip install -r tools/mcp/requirements.txt)")
+            ap.error("--mqtt-broker needs paho-mqtt: "
+                     "pip install -r tools/mcp/requirements.txt")
         except ValueError as e:
             ap.error(str(e))
         mcp.tool(annotations=READ_ONLY)(mqtt_state)
