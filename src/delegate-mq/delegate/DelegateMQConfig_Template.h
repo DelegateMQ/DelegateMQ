@@ -235,20 +235,23 @@
 /// Unused on desktop ports, which use thread_local storage.
 #define DMQ_MAX_CURRENT_THREADS         16
 
-/// Duplicate-detection ring buffer depth per remote Participant, per sender and
-/// remote ID. A retry is caught only if fewer than this many newer messages on
-/// that ID arrived since the original: keep it >= msg/s per reliable ID x the
-/// ACK timeout (default 8: ~4 msg/s at a 2 s timeout). Reduce on RAM-constrained
-/// targets with slow topics.
+/// Duplicate-detection ring buffer depth per sender and remote ID, in a
+/// Participant, RemoteDispatcher or the interop DLL. A retry is caught only if
+/// fewer than this many newer messages on that ID arrived since the original:
+/// keep it >= msg/s per reliable ID x the ACK timeout (default 8: ~4 msg/s at a
+/// 2 s timeout). Reduce on RAM-constrained targets with slow topics.
 #define DMQ_SEQ_HISTORY_SIZE            8
 
-/// Duplicate-detection histories per remote Participant: one for each (sender
-/// node ID, remote ID) it hears, each about 10 x DMQ_SEQ_HISTORY_SIZE + 24 bytes
-/// plus a map node. The node ID comes from the network, so this caps what a
-/// misbehaving sender can make it hold. When full, the least recently heard one
-/// is dropped; dropping one heard within DMQ_SEQ_HISTORY_EXPIRY_MS reports
-/// ERR_CAPACITY_EXCEEDED, since a retry of its messages can then be handled
-/// twice. Keep it >= senders x incoming remote IDs per participant.
+/// Duplicate-detection histories per Participant, RemoteDispatcher or interop
+/// DLL: one for each (sender node ID, remote ID) it hears, each about
+/// 10 x DMQ_SEQ_HISTORY_SIZE + 24 bytes plus a map node. The node ID comes from
+/// the network, so this caps what a misbehaving sender can make it hold. When
+/// full, the least recently heard one is dropped; dropping one heard within
+/// DMQ_SEQ_HISTORY_EXPIRY_MS reports ERR_CAPACITY_EXCEEDED, since a retry of its
+/// messages can then be handled twice. Keep it >= senders x incoming remote IDs
+/// per receiver. With DMQ_ALLOCATOR on a 32-bit MCU a history of the default size
+/// takes a 256-byte block (64 of them: 16 KB); size DMQ_XALLOC_POOL_256 for it
+/// with static pools.
 #define DMQ_SEQ_HISTORY_MAX_KEYS        64
 
 /// How long (ms) a received sequence number counts toward duplicate detection.

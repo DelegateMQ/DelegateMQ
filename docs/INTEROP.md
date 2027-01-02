@@ -264,6 +264,13 @@ All messages begin with a fixed 10-byte header, followed immediately by the payl
 
 Receivers drop retried duplicates by (NodeId, ID, SeqNum). When several nodes send the same ID, give each a unique NodeId; with NodeId 0 their sequence numbers can collide and real messages get dropped as duplicates.
 
+The DLL filters its incoming messages the same way, for IDs with a registered callback:
+
+- Each drop is logged at WRN through the log callback ("Duplicate dropped").
+- A sender that restarts and numbers from the start again has its first messages dropped for up to `DMQ_SEQ_HISTORY_EXPIRY_MS` (8 s by default).
+- The DLL remembers `DMQ_SEQ_HISTORY_MAX_KEYS` (64) pairs of sender and ID. Past that it forgets the one heard from least recently, and raises `LIBRARY` if that one was still inside the window, since a retry from it can then be delivered twice.
+- Over UDP the DLL never ACKs incoming messages (its receive channel is multicast), so a C++ sender that uses a `RetryMonitor` resends each one until it gives up; the callback still runs once. ZeroMQ builds ACK.
+
 ### ACK Convention
 DelegateMQ uses explicit ACKs to provide reliability over connectionless transports (like UDP).
 - **ACK ID**: The `DelegateRemoteId` for an ACK message is always `0`.

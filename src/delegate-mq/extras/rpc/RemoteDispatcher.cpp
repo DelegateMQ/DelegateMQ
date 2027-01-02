@@ -331,16 +331,60 @@ void RemoteDispatcher::Incoming(DmqHeader& header, std::shared_ptr<dmq::ByteWrit
                 endpoint = it->second;
         }
 
+        // A retry whose original was delivered (only its ACK was lost) reuses
+        // the sequence number: drop it. Only for a known id, as Participant does.
+        dmq::util::DuplicateFilter::Result seen;
+        if (endpoint) {
+            {
+                dmq::LockGuard<dmq::Mutex> lock(m_dupMutex);
+                seen = m_dupFilter.Check(header.GetNodeId(), header.GetId(), header.GetSeqNum(), dmq::Clock::now());
+                // Serialized under m_dupMutex: plain load+store avoids libatomic RMW on Cortex-M0
+                if (seen.duplicate)
+                    m_duplicatesDropped.store(m_duplicatesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            }
+
+            // Dropped, not delivered: counted above and reported here, never silently
+            if (seen.duplicate) {
+                // Node 0 (unset) senders share one history per id: several of them
+                // number from 0 alike, so a real message can be taken for a retry.
+                // Said once; every drop still reaches OnDuplicateDropped.
+                if (header.GetNodeId() == 0 && !m_warnedNodeZeroDrop) {
+                    m_warnedNodeZeroDrop = true;
+                    DMQ_LOG_WRN("RemoteDispatcher", "Dropped a duplicate from node ID 0 (id=%u seq=%u): "
+                                "senders at 0 share one history; set DMQ_NODE_ID",
+                                static_cast<unsigned>(header.GetId()), static_cast<unsigned>(header.GetSeqNum()));
+                }
+                OnDuplicateDropped(header.GetId(), header.GetSeqNum(), header.GetNodeId());
+                return;
+            }
+        }
+
         // If found, let the endpoint handle deserialization and execution. It
         // reports a failure to its own error handler.
         if (endpoint) {
             dmq::ByteReader reader(*arg_data);
             (void)endpoint->Invoke(reader);
+
+            // The history table was full (DMQ_SEQ_HISTORY_MAX_KEYS): the least
+            // recently heard live sender and id lost its history, so a retry of
+            // one of its messages can now be handled twice. aux = the new sender.
+            // Reported after the call: an error handler may unregister and
+            // destroy the endpoint (UnregisterEndpoint() doesn't wait on this thread).
+            if (seen.evicted) {
+                dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_CAPACITY_EXCEEDED), header.GetNodeId(), header.GetId(), header.GetSeqNum());
+                InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_CAPACITY_EXCEEDED, header.GetNodeId());
+            }
         } else {
             dmq::ReportError(dmq::ErrorSource::REMOTE, static_cast<int>(dmq::DelegateError::ERR_NO_DISPATCHER), 0, header.GetId(), header.GetSeqNum());
             InternalErrorHandler(header.GetId(), dmq::DelegateError::ERR_NO_DISPATCHER, 0);
         }
     }
+}
+
+void RemoteDispatcher::SetSeqHistoryExpiry(dmq::Duration expiry)
+{
+    dmq::LockGuard<dmq::Mutex> lock(m_dupMutex);
+    m_dupFilter.SetExpiry(expiry);
 }
 
 void RemoteDispatcher::Timeout()

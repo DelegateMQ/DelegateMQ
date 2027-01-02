@@ -7,9 +7,11 @@
 // inline and ProcessIncoming() delivers before it returns.
 
 #include "delegate-mq/DelegateMQ.h"
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(DMQ_DATABUS)
@@ -225,7 +227,7 @@ int SeqHistoryCappedExpired() {
     DataBus::ResetForTesting();
     FrameTransport transport;
     auto participant = dmq::xmake_shared<Participant>(transport);
-    participant->SetSeqHistoryExpiry(std::chrono::milliseconds(0));
+    participant->SetSeqHistoryExpiry(std::chrono::milliseconds(20));
     TagSerializer ser('x');
     int delivered = 0;
     participant->RegisterHandler<int>(301, ser, [&](int) { ++delivered; });
@@ -239,6 +241,9 @@ int SeqHistoryCappedExpired() {
     transport.id = 301;
     transport.seq = 7;
     for (int node = 1; node <= senders; ++node) {
+        // The last one needs room: let every history expire first
+        if (node == senders)
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
         transport.nodeId = static_cast<uint8_t>(node);
         PT_CHECK(participant->ProcessIncoming() == 0);
     }

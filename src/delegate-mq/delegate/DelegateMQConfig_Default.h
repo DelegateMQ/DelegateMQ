@@ -221,7 +221,7 @@
     #define DMQ_SEQ_HISTORY_SIZE            8
 #endif
 
-// Duplicate-detection histories a Participant keeps, one per (sender node ID,
+// Duplicate-detection histories a Participant or RemoteDispatcher keeps, one per (sender node ID,
 // remote ID) heard. When full, the least recently heard one is dropped; dropping
 // one heard within DMQ_SEQ_HISTORY_EXPIRY_MS reports ERR_CAPACITY_EXCEEDED.
 #ifndef DMQ_SEQ_HISTORY_MAX_KEYS
