@@ -53,7 +53,12 @@
 /// (GetTruncated()) and reported (ReporterError::TRUNCATED).
 ///
 /// One transport per reporter, used only by the reporter: Send() runs on the
-/// reporter's thread.
+/// reporter's thread. The reporter also numbers its messages with a counter of
+/// its own, from 0, not the Dispatcher's. On a transport shared with
+/// application traffic, an ACK from a receiver (every DelegateMQ node ACKs what
+/// it receives) for one of its messages could clear the application's pending
+/// reliable message with the same sequence number, reporting a delivery that
+/// never happened (docs/WIRE-PROTOCOL.md section 2.4).
 ///
 /// Lifetime: the reporter's DataBus, error and Watch() connections call it
 /// through a raw pointer, and Stop() can't wait for a call already running on
