@@ -211,7 +211,7 @@ int NodeReporterTestMain() {
         dmq::SetErrorHandler(saved);
     }
 
-    // 1c. A DataBus error on a long topic: the last event is cut to fit, and the
+    // 1d. A DataBus error on a long topic: the last event is cut to fit, and the
     //     health packet still arrives (also with a small DMQ_SERIALIZE_MAX_STRING_SIZE)
     {
         DataBus::ResetForTesting();
@@ -230,6 +230,7 @@ int NodeReporterTestMain() {
             [](dmq::ByteReader& is, NodeHealthPacket& p) { ReadSerialize(is, p); },
             [](const NodeHealthPacket& p) { return !p.lastEvent.empty(); }, health));
         DMQ_ASSERT_TRUE(health.lastEvent.size() == (DIAG_STRING_CAP < 95 ? DIAG_STRING_CAP : size_t{95}));
+        DataBus::RemoveParticipant(participant);    // its transport is a local of this block
         reporter.Stop();
         DMQ_ASSERT_TRUE(reporter.GetDropped() == 0);
     }
